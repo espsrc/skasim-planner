@@ -1,0 +1,22 @@
+# Handoff materials (kept locally, not tracked in git)
+handoff/
+skasim-planner-handoff/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Node / frontend build deps (built static assets under src/skasim_planner/static ARE shipped)
+web/node_modules/
+web/.vite/
+
+# Temporary / editor
+.DS_Store
+*.swp
+*.log
