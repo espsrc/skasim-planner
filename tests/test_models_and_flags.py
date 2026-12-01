@@ -1,0 +1,318 @@
+import json
+import shlex
+from io import BytesIO
+
+import numpy as np
+import pytest
+from astropy.coordinates import SkyCoord
+from astropy.coordinates.name_resolve import NameResolveError
+from astropy.io import fits
+from astropy.wcs import WCS
+from pydantic import ValidationError
+
+from skasim_planner.flags import extra_checks, extra_from_import, parse_extra
+from skasim_planner.models import (
+    DEMOS,
+    InlineSourceInput,
+    build_inline_catalogue,
+    load_alpha_fits,
+    load_continuum_i_alpha,
+    load_csv_catalogue,
+    load_json_catalogue,
+    load_spectral_cube,
+    load_stokes_i_fits,
+    validate_models,
+)
+from skasim_planner.presets import (
+    CHW,
+    CONT,
+    LINEF,
+    TARGETS,
+    ZOOMW,
+    parse_center,
+    parse_coords,
+    resolve_target_name,
+)
+from skasim_planner.skasim_adapter import resolve_run
+
+
+def _fits_bytes(
+    data,
+    *,
+    ctypes=("RA---SIN", "DEC--SIN"),
+    reference=None,
+    steps=None,
+    units=None,
+    bunit="Jy/pixel",
+    rest_freq=None,
+):
+    wcs = WCS(naxis=len(ctypes))
+    wcs.wcs.ctype = ctypes
+    wcs.wcs.crval = [150, -30] if reference is None else reference
+    wcs.wcs.crpix = [1] * len(ctypes)
+    wcs.wcs.cdelt = [-0.001, 0.001] if steps is None else steps
+    if units is not None:
+        wcs.wcs.cunit = units
+    header = wcs.to_header()
+    if bunit is not None:
+        header["BUNIT"] = bunit
+    if rest_freq is not None:
+        header["RESTFRQ"] = rest_freq
+    buffer = BytesIO()
+    fits.PrimaryHDU(np.array(data, dtype=np.float32), header).writeto(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("10h00m00s −30d00m00s", (150, -30)),
+        ("10:02:30, -00:12:00", (150.625, -0.2)),
+        ("10 02 30 -00 12 00", (150.625, -0.2)),
+        ("150.625, -.2", (150.625, -0.2)),
+        ("10h02m30s -00°12′00″", (150.625, -0.2)),
+        ("24:00:00 10:00:00", None),
+        ("10:60:00 00:00:00", None),
+        ("40 93", None),
+    ],
+)
+def test_parse_coords(value, expected):
+    assert parse_coords(value) == expected
+
+
+def test_offline_presets_and_online_fallback(monkeypatch):
+    assert len(TARGETS) == 39
+    assert CONT["LOW"]["full"] == (200, 300)
+    assert CONT["MID"]["5a"] == (6550, 3900)
+    assert LINEF["HI 21 cm"] == pytest.approx(1420.405752)
+    assert ZOOMW[0] == 0.78125
+    assert CHW[-1] == 1000
+    assert parse_center("NGC_4486").name == "M87"
+    assert parse_center("booTES").name == "Boötes"
+    assert parse_center("150 -30").source == "coords"
+    calls = []
+
+    def from_name(query):
+        calls.append(query)
+        if query == "online target":
+            return SkyCoord(1, 2, unit="deg")
+        raise NameResolveError("Name service unavailable")
+
+    monkeypatch.setattr(SkyCoord, "from_name", from_name)
+    assert resolve_target_name("demo").source == "list"
+    assert resolve_target_name("online target", allow_online=False) is None
+    assert not calls
+    assert resolve_target_name("online target").source == "sesame"
+    assert resolve_target_name("unresolved") is None
+    assert calls == ["online target", "unresolved"]
+
+
+def test_parse_extra_and_import_round_trip():
+    parsed = parse_extra(
+        "-weight briggs -0.5 -size 512 512 -mgain 0.8 -j 3.5 -multiscale-scales 0,4,16 "
+        "-taper-gaussian 0.1arcmin -minuv-l 1e2 -maxuv-l 1500 -log-file 'run 1.log'"
+    )
+    assert parsed.managed == ["-weight", "-size"]
+    assert parsed.fields == {"mgain": 0.8, "threads": 4, "multiscale_scales": [0, 4, 16]}
+    assert (parsed.taper, parsed.minuv, parsed.maxuv) == (6, 100, 1500)
+    assert parsed.passthrough[-2:] == ["-log-file", "run 1.log"]
+    result = extra_from_import(
+        {
+            "wsclean_command": "'/path with spaces/wsclean' -taper-gaussian 1arcsec",
+            "threads": 4,
+            "local_rms": False,
+            "multiscale_scales": [0, 8],
+            "join_channels": True,
+        }
+    )
+    assert shlex.split(result.cmd) == ["/path with spaces/wsclean"]
+    assert result.keep == {"local_rms": False, "join_channels": True}
+    assert parse_extra(result.extra).fields == {"threads": 4, "multiscale_scales": [0, 8]}
+
+
+def test_flag_diagnostics():
+    checks = extra_checks(
+        [
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "extra": "-niter 2 -mgain no -minuv-l -100 -taper-gaussian 6asec -padding 1.3",
+            },
+            {"tag": "dirty", "extra": "-j 2"},
+            {"tag": "clean", "imager": "wsclean", "local_rms": False, "join_channels": False},
+        ]
+    )
+    assert sum(check.code == "invalid_wsclean_flag" for check in checks) == 2
+    assert {check.code for check in checks} >= {
+        "managed_wsclean_flag",
+        "wsclean_taper",
+        "mapped_wsclean_fields",
+        "ignored_wsclean_flags",
+    }
+    assert not any(check.field == "imaging[2]" for check in checks)
+    assert parse_extra("-file 'unclosed").bad
+
+
+def test_inline_sources_and_catalogue_import():
+    model = build_inline_catalogue(
+        [
+            InlineSourceInput(flux_jy=1.0),
+            {
+                "flux_jy": 2.0,
+                "east_offset_arcsec": 10,
+                "north_offset_arcsec": -4,
+                "major_axis_arcsec": 3,
+                "minor_axis_arcsec": 2,
+                "pa_deg": 45,
+            },
+            {"flux_jy": 0.5, "ra_deg": 42, "dec_deg": -21},
+        ],
+        150,
+        -30,
+        "My field",
+    )
+    assert model.path == "models/My_field.json"
+    assert model.sources[0].ra == pytest.approx(150)
+    source = model.sources[1]
+    east, north = SkyCoord(150, -30, unit="deg").spherical_offsets_to(
+        SkyCoord(source.ra, source.dec, unit="deg")
+    )
+    assert (east.arcsec, north.arcsec) == pytest.approx((10, -4))
+    assert source.major_axis == 3
+    assert model.sources[2].ra == 42
+    rows = model.catalogue_json()
+    assert load_json_catalogue(json.dumps(rows)).sources == model.sources
+    del rows[1]["ref_freq"]
+    with pytest.raises(ValidationError, match="1.ref_freq"):
+        load_json_catalogue(json.dumps(rows))
+    with pytest.raises(ValidationError, match="Gaussian"):
+        InlineSourceInput(flux_jy=1, major_axis_arcsec=3)
+    assert validate_models([model, model])[0].code == "multiple_component_models"
+
+
+def test_csv_aliases_and_bad_rows():
+    catalogue = load_csv_catalogue("# header\nRA_deg;dec;flux;alpha;maj;min\n150;-30;0.12;-0.5;2;1")
+    source = catalogue.sources[0]
+    assert (source.ra, source.dec, source.I) == (150, -30, 0.12)
+    assert (source.ref_freq, source.spec_index, source.major_axis) == (1.4e9, -0.5, 2)
+    assert catalogue.checks[0].code == "csv_converted"
+    with pytest.raises(ValueError, match="row 2"):
+        load_csv_catalogue("ra,dec,I\n5,-999,2")
+
+
+def test_images_units_wcs_and_footprint():
+    stokes = _fits_bytes(np.ones((48, 64)), bunit="Jy/beam")
+    model = load_stokes_i_fits(stokes)
+    assert model.spatial_shape == (48, 64)
+    assert {check.code for check in model.checks} == {"image_bunit", "non_square_image"}
+    alpha = _fits_bytes(np.ones((47, 64)), reference=[151, -30], bunit="Jy")
+    model = load_continuum_i_alpha(stokes, alpha, 1.4e9)
+    assert {check.code for check in model.checks} >= {"alpha_bunit", "alpha_shape", "alpha_wcs"}
+    alpha = load_alpha_fits(_fits_bytes(np.ones((48, 64)), bunit="dimensionless"))
+    assert not alpha.checks
+    opposite = SkyCoord(330, 30, unit="deg")
+    assert "model_footprint" in {check.code for check in validate_models([model], center=opposite)}
+
+
+@pytest.mark.parametrize("descending", [False, True])
+def test_frequency_cubes_and_band_validation(descending):
+    shape = (4, 64, 64)
+    data = np.broadcast_to(np.arange(4)[:, None, None], shape)
+    first, step = (1401.5, -1) if descending else (1398.5, 1)
+    raw = _fits_bytes(
+        data[None, ...],
+        ctypes=("RA---SIN", "DEC--SIN", "FREQ", "STOKES"),
+        reference=[150, -30, first, 1],
+        steps=[-0.001, 0.001, step, 1],
+        units=["deg", "deg", "MHz", ""],
+    )
+    cube = load_spectral_cube(raw)
+    assert cube.data.shape == shape
+    np.testing.assert_array_equal(cube.data[:, 0, 0], np.arange(4))
+    np.testing.assert_allclose(cube.frequencies_hz, (first + np.arange(4) * step) * 1e6)
+    assert cube.frequency_range_hz == pytest.approx((1398e6, 1402e6))
+    # With 4 MHz bandwidth, an offset of 0.03 MHz is tolerated but 0.05 MHz is outside.
+    assert "cube_outside_band" not in {
+        c.code for c in validate_models([cube], frequency_mhz=1400.03, bandwidth_mhz=4)
+    }
+    assert "cube_outside_band" in {
+        c.code for c in validate_models([cube], frequency_mhz=1400.05, bandwidth_mhz=4)
+    }
+    assert "cube_channel_smoothing" in {
+        c.code for c in validate_models([cube], channel_width_mhz=2)
+    }
+
+
+def test_permuted_small_cube():
+    # FITS axes are frequency, longitude and latitude. NumPy stores the reverse.
+    data = np.broadcast_to(np.arange(4)[None, None, :], (32, 64, 4))
+    cube = load_spectral_cube(
+        _fits_bytes(
+            data,
+            ctypes=("FREQ", "RA---SIN", "DEC--SIN"),
+            reference=[1400e6, 150, -30],
+            steps=[1e6, -0.001, 0.001],
+            units=["Hz", "deg", "deg"],
+        )
+    )
+    assert cube.data.shape == (4, 32, 64)
+    np.testing.assert_array_equal(cube.data[:, 0, 0], np.arange(4))
+    assert {check.code for check in cube.checks} == {"cube_spatial_size", "non_square_image"}
+
+
+@pytest.mark.parametrize("velocity", ["VRAD", "VOPT"])
+def test_velocity_cube_preview_and_export_diagnostic(velocity):
+    data = np.ones((3, 64, 64))
+    kwargs = dict(
+        ctypes=("RA---SIN", "DEC--SIN", velocity),
+        reference=[150, -30, 0],
+        steps=[-0.001, 0.001, 10_000],
+        units=["deg", "deg", "m/s"],
+    )
+    raw = _fits_bytes(data, **kwargs, rest_freq=1.420405752e9)
+    cube = load_spectral_cube(raw)
+    fraction = np.arange(3) * 10_000 / 299792458
+    expected = 1 - fraction if velocity == "VRAD" else 1 / (1 + fraction)
+    np.testing.assert_allclose(cube.frequencies_hz, 1.420405752e9 * expected)
+    assert cube.checks[-1].code == "cube_velocity_axis"
+    with pytest.raises(ValueError, match="RESTFRQ"):
+        load_spectral_cube(_fits_bytes(data, **kwargs))
+
+
+def test_demos_are_deterministic_and_flux_normalized():
+    cat, fr, hi = (DEMO() for DEMO in DEMOS.values())
+    assert len(cat.sources) == 140
+    assert cat.sources == DEMOS["cat"]().sources
+    assert cat.sources[0].I == pytest.approx(3.735e-5)
+    assert fr.data.shape == fr.alpha.data.shape == (160, 160)
+    assert fr.data.sum() == pytest.approx(0.12)
+    assert hi.data.shape == (128, 64, 64)
+    np.testing.assert_array_equal(hi.data, DEMOS["hi"]().data)
+    integrated = hi.data.sum() * 25e3 * (299792458 / 1000) / hi.frequencies_hz.mean()
+    assert integrated == pytest.approx(2.0)
+    run = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h -30d",
+            "observation": {"frequency_mhz": 1393.239, "bandwidth_mhz": 25, "n_channels": 500},
+            "imaging": {"imager": "wsclean", "fov_deg": 0.7},
+            "models": [{"type": "spectral_cube", "cube": hi.path}],
+        },
+        models=[cat, fr, hi],
+    )
+    assert run.spectral_modes["default"] == "cube"
+    assert "missing_model_file" not in {check.code for check in run.checks}
+
+
+def test_run_loads_local_models_and_checks_bunit(tmp_path):
+    path = tmp_path / "image.fits"
+    path.write_bytes(_fits_bytes(np.ones((64, 64)), bunit="K"))
+    run = resolve_run(
+        {
+            "models": [{"type": "static_stokes_maps", "stokes_i": path.name}],
+        },
+        base_dir=tmp_path,
+    )
+    assert run.models[0].path == str(path)
+    assert "image_bunit" in {check.code for check in run.checks}
+    assert "missing_model_file" not in {check.code for check in run.checks}

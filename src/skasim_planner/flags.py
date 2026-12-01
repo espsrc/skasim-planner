@@ -1,0 +1,231 @@
+"""Map extra WSClean command-line options to imaging fields and diagnostics."""
+
+from __future__ import annotations
+
+import math
+import re
+import shlex
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from pydantic import BaseModel
+
+from .provenance import CheckSeverity, DiagnosticCheck
+
+MANAGED = frozenset({"-weight", "-size", "-scale", "-niter", "-name", "-channels-out"})
+_FIELDS = {
+    "-mgain": "mgain",
+    "-auto-threshold": "auto_threshold",
+    "-auto-mask": "auto_mask",
+    "-padding": "padding",
+    "-j": "threads",
+    "-multiscale-scales": "multiscale_scales",
+}
+_KEPT = ("multiscale", "local_rms", "join_channels", "channels_out", "wsclean_predict_command")
+_FLAG = re.compile(r"^-{1,2}[a-z]", re.IGNORECASE)
+_ANGLE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(asec|arcsec|amin|arcmin|deg)?", re.IGNORECASE)
+FlagValue = float | int | list[int]
+
+
+@dataclass
+class ParsedExtra:
+    passthrough: list[str] = field(default_factory=list)
+    fields: dict[str, FlagValue] = field(default_factory=dict)
+    managed: list[str] = field(default_factory=list)
+    bad: list[str] = field(default_factory=list)
+    taper: float = 0.0  # arcsec
+    minuv: float = 0.0  # wavelengths
+    maxuv: float = 0.0  # wavelengths
+
+
+@dataclass(frozen=True)
+class ImportedExtra:
+    extra: str
+    cmd: str
+    keep: dict[str, Any]
+
+
+def _mapping(imaging: Mapping[str, Any] | BaseModel) -> Mapping[str, Any]:
+    return imaging.model_dump() if isinstance(imaging, BaseModel) else imaging
+
+
+def _number(text: str) -> float:
+    number = float(text)
+    if not math.isfinite(number):
+        raise ValueError("Expected a finite number")
+    return number
+
+
+def _angle_arcsec(value: str) -> float:
+    match = _ANGLE.fullmatch(value)
+    if match is None:
+        raise ValueError("Expected an angle in arcsec, arcmin, or degrees")
+    number, unit = match.groups()
+    scale = {"deg": 3600, "amin": 60, "arcmin": 60}.get((unit or "").lower(), 1)
+    return _number(number) * scale
+
+
+def _field_value(flag: str, value: str) -> FlagValue:
+    if flag == "-j":
+        return math.floor(_number(value) + 0.5)
+    if flag == "-multiscale-scales":
+        scales = [_number(item) for item in value.split(",")]
+        if any(not item.is_integer() or item < 0 for item in scales):
+            raise ValueError("Expected nonnegative integer scales")
+        return [int(item) for item in scales]
+    return _number(value)
+
+
+def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
+    """Parse flags, preserving tokens intended for the external command."""
+    result = ParsedExtra()
+    if isinstance(extra, Mapping):
+        extra = extra.get("extra")
+    try:
+        tokens = shlex.split(extra or "")
+    except ValueError as exc:
+        result.bad.append(str(exc))
+        return result
+
+    index = 0
+    while index < len(tokens):
+        flag = tokens[index]
+        index += 1
+        if not _FLAG.match(flag):
+            result.bad.append(flag)
+            continue
+        start = index
+        while index < len(tokens) and not _FLAG.match(tokens[index]):
+            index += 1
+        args = tokens[start:index]
+        if flag in MANAGED:
+            result.managed.append(flag)
+            continue
+        try:
+            if flag in _FIELDS:
+                (value,) = args
+                result.fields[_FIELDS[flag]] = _field_value(flag, value)
+                continue
+            if flag == "-taper-gaussian":
+                (value,) = args
+                result.taper = _angle_arcsec(value)
+            if flag in {"-minuv-l", "-maxuv-l"}:
+                (value,) = args
+                uv = _number(value)
+                if uv < 0:
+                    raise ValueError("Expected a nonnegative baseline length")
+                if flag == "-minuv-l":
+                    result.minuv = uv
+                else:
+                    result.maxuv = uv
+        except ValueError:
+            result.bad.append(shlex.join([flag, *args]))
+            continue
+        result.passthrough.extend([flag, *args])
+    return result
+
+
+def extra_from_import(imaging: Mapping[str, Any] | BaseModel) -> ImportedExtra:
+    """Recover the editable flag text, executable, and remaining imaging fields."""
+    data = _mapping(imaging)
+    command = data.get("wsclean_command") or "wsclean"
+    try:
+        tokens = shlex.split(command)
+    except ValueError:
+        # Keep malformed command text so parse_extra can report its quoting error.
+        tokens = []
+    first_flag = next((i for i, token in enumerate(tokens) if _FLAG.match(token)), len(tokens))
+    args = tokens[first_flag:]
+    for flag, name in _FIELDS.items():
+        value = data.get(name)
+        if value is not None and value != []:
+            args.extend(
+                (flag, ",".join(map(str, value)) if isinstance(value, list) else str(value))
+            )
+    keep = {key: data[key] for key in _KEPT if data.get(key) is not None}
+    extra = shlex.join(args)
+    if not tokens and command.strip():
+        extra = f"{command} {extra}".rstrip()
+    return ImportedExtra(extra, shlex.join(tokens[:first_flag]) or "wsclean", keep)
+
+
+def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[DiagnosticCheck]:
+    checks: list[DiagnosticCheck] = []
+    for index, block in enumerate(imaging):
+        data = _mapping(block)
+        imported = extra_from_import(data)
+        extra = data.get("extra", imported.extra)
+        parsed = parse_extra(extra)
+        tag = data.get("tag", "default")
+        field = f"imaging[{index}]"
+
+        def add(
+            severity: CheckSeverity,
+            source: str,
+            code: str,
+            message: str,
+            tag: str = tag,
+            field: str = field,
+        ) -> None:
+            checks.append(
+                DiagnosticCheck(
+                    severity=severity,
+                    source=source,
+                    message=f"[{tag}] {message}",
+                    code=code,
+                    field=field,
+                )
+            )
+
+        if data.get("imager", "oskar-dirty") != "wsclean":
+            if extra or imported.cmd != "wsclean" or imported.keep:
+                add(
+                    CheckSeverity.WARNING,
+                    "Planner",
+                    "ignored_wsclean_flags",
+                    "The OSKAR dirty imager ignores WSClean flags.",
+                )
+            continue
+        for flag in parsed.managed:
+            add(
+                CheckSeverity.WARNING,
+                "SKASim runtime",
+                "managed_wsclean_flag",
+                f"SKASim sets {flag} after wsclean_command. Use the imaging fields to change it.",
+            )
+        for flag in parsed.bad:
+            add(
+                CheckSeverity.ERROR,
+                "Planner",
+                "invalid_wsclean_flag",
+                f"Cannot parse WSClean argument {flag!r}.",
+            )
+        if parsed.taper:
+            add(
+                CheckSeverity.INFO,
+                "Planner",
+                "wsclean_taper",
+                f"The planner uses a {parsed.taper:g} arcsec Gaussian uv taper for estimates.",
+            )
+        if data.get("extra") and parsed.fields:
+            names = ", ".join(parsed.fields)
+            add(
+                CheckSeverity.INFO,
+                "Planner",
+                "mapped_wsclean_fields",
+                f"Extra flags map to the imaging fields {names}.",
+            )
+        defaults = [
+            flag
+            for flag, name in (("-local-rms", "local_rms"), ("-join-channels", "join_channels"))
+            if data.get(name) is not False
+        ]
+        if defaults:
+            add(
+                CheckSeverity.INFO,
+                "SKASim runtime",
+                "wsclean_defaults",
+                f"SKASim adds {' and '.join(defaults)} unless explicitly disabled.",
+            )
+    return checks

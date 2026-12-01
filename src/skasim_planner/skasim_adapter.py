@@ -1,0 +1,1194 @@
+"""Planning subset of the SKASim config and runtime rules at commit fae01dc."""
+
+from __future__ import annotations
+
+import math
+import re
+import shlex
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Annotated, Any, Literal, NamedTuple, Self
+
+import numpy as np
+from astropy import units as u
+from astropy.coordinates import SkyCoord
+from astropy.time import Time
+from astropy.utils import iers
+from astropy.wcs import WcsError
+from numpy.typing import ArrayLike, NDArray
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from .flags import extra_checks, parse_extra
+from .models import (
+    SkyModelDescriptor,
+    load_catalogue,
+    load_continuum_i_alpha,
+    load_spectral_cube,
+    load_stokes_i_fits,
+    validate_models,
+)
+from .provenance import CheckSeverity as Severity
+from .provenance import DiagnosticCheck, Provenance
+from .registry import (
+    BANDS,
+    C_M_S,
+    LOW_SEFD_FILE,
+    MID_SEFD,
+    LowModel,
+    StationSEFDs,
+    TelescopeArray,
+    get_array,
+    station_sefds,
+)
+
+DUMP_TIME_S = 7.997
+SIDEREAL_DAY_S = 86164.0905
+MIN_IMAGE_PIXELS = 64
+MAX_IMAGE_PIXELS = 16384
+TOLERANCE = 1e-6
+
+CatalogName = Literal["MIGHTEE", "GLEAM", "SKAMid"]
+SkyFormat = Literal["auto", "fits", "json", "pickle", "random"]
+SpectralMode = Literal["continuum", "cube"]
+TrackMode = Literal["centred", "skasim_culmination_start", "explicit_start"]
+_COLUMN_MAPPING = "0,1,2,3,4,5,6,7,8,9,10,11,12"
+_GENERATED_FIELDS = ("source_flux_jy", "stokes_q_jy", "stokes_u_jy", "stokes_v_jy")
+_LEGACY_SKY_FIELDS = ("sky_file", "catalog", "fits_image")
+
+
+class SpectralGrid(NamedTuple):
+    bandwidth_mhz: float
+    n_channels: int
+    channel_width_mhz: float
+
+
+def _positive(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be finite and positive.")
+
+
+def resolve_grid(
+    bandwidth_mhz: float | None = None,
+    n_channels: int | None = None,
+    channel_width_mhz: float | None = None,
+) -> SpectralGrid:
+    """Resolve the three spectral fields with SKASim's half-even rounding."""
+    bw, n, df = bandwidth_mhz, n_channels, channel_width_mhz
+    if bw is not None:
+        _positive("bandwidth_mhz", bw)
+    if df is not None:
+        _positive("channel_width_mhz", df)
+    if n is not None and (isinstance(n, bool) or not isinstance(n, (int, np.integer)) or n < 1):
+        raise ValueError("n_channels must be a positive integer.")
+    count = sum(value is not None for value in (bw, n, df))
+    if count == 0:
+        return SpectralGrid(100.0, 8, 12.5)
+    if count == 1:
+        raise ValueError("Supply at least two of bandwidth_mhz, n_channels, channel_width_mhz.")
+    if bw is None:
+        assert n is not None and df is not None
+        bw = n * df
+    elif n is None:
+        assert df is not None
+        ratio = bw / df
+        _positive("bandwidth_mhz / channel_width_mhz", ratio)
+        n = max(1, round(ratio))
+        bw = n * df
+    elif df is None:
+        df = bw / n
+    elif abs(bw - n * df) > TOLERANCE:
+        raise ValueError(f"Inconsistent grid. {bw=:g}, but {n} × {df:g} = {n * df:g} MHz.")
+    _positive("resolved bandwidth_mhz", bw)
+    _positive("resolved channel_width_mhz", df)
+    return SpectralGrid(bw, int(n), df)
+
+
+def channel_frequencies(
+    freq_mhz: float,
+    n_channels: int,
+    channel_width_mhz: float,
+    *,
+    legacy_half_channel_offset: bool = False,
+) -> NDArray[np.float64]:
+    """Return channel centres in MHz in OSKAR order."""
+    _positive("freq_mhz", freq_mhz)
+    _, n, width = resolve_grid(None, n_channels, channel_width_mhz)
+    offsets = np.arange(n, dtype=np.float64) - n / 2
+    if not legacy_half_channel_offset:
+        offsets += 0.5
+    return freq_mhz + offsets * width
+
+
+@dataclass(frozen=True)
+class ImageGeometry:
+    requested_fov_deg: float | None
+    requested_pixels: int | None
+    requested_cell_size_arcsec: float | None
+    effective_fov_deg: float
+    effective_pixels: int
+    effective_cell_size_arcsec: float
+    theoretical_beam_arcsec: float
+    reference_frequency_hz: float
+    pixels_per_beam: float
+    pixels_rounded_up: bool
+    legacy_fallback: bool
+    warnings: tuple[str, ...]
+
+
+def derive_px(required_pixels: float) -> int:
+    """Round a derived dimension up to a power of two."""
+    if not math.isfinite(required_pixels):
+        raise ValueError("The required image dimension must be finite.")
+    dimension = 1 << (max(MIN_IMAGE_PIXELS, math.ceil(required_pixels)) - 1).bit_length()
+    if dimension > MAX_IMAGE_PIXELS:
+        raise ValueError(f"Image dimension {dimension} exceeds the maximum of {MAX_IMAGE_PIXELS}.")
+    return dimension
+
+
+def _diffraction_fov(freq_mhz: float, dish_diam_m: float) -> float:
+    return math.degrees(1.25 * C_M_S / (freq_mhz * 1e6 * dish_diam_m))
+
+
+def _validate_geometry_triplet(fov: float, pixels: int, cell: float) -> None:
+    if not math.isclose(fov, pixels * cell / 3600, rel_tol=TOLERANCE):
+        raise ValueError(
+            "Inconsistent image geometry. fov_deg must equal pixels * cell_size_arcsec / 3600 "
+            "within a relative tolerance of 1e-6."
+        )
+
+
+def resolve_image_geometry(
+    fov_deg: float | None,
+    pixels: int | None,
+    cell_size_arcsec: float | None,
+    freq_mhz: float,
+    bmax_m: float,
+    dish_diam_m: float,
+) -> ImageGeometry:
+    for name, value in (("freq_mhz", freq_mhz), ("bmax_m", bmax_m), ("dish_diam_m", dish_diam_m)):
+        _positive(name, value)
+    if fov_deg is not None:
+        _positive("fov_deg", fov_deg)
+    if cell_size_arcsec is not None:
+        _positive("cell_size_arcsec", cell_size_arcsec)
+    if pixels is not None and (
+        isinstance(pixels, bool)
+        or not isinstance(pixels, (int, np.integer))
+        or not 1 <= pixels <= MAX_IMAGE_PIXELS
+    ):
+        raise ValueError(f"pixels must be an integer between 1 and {MAX_IMAGE_PIXELS}.")
+    diffraction = _diffraction_fov(freq_mhz, dish_diam_m)
+    beam = math.degrees(C_M_S / (freq_mhz * 1e6 * bmax_m)) * 3600
+    fov, px, cell = fov_deg, pixels, cell_size_arcsec
+    legacy = fov is None and px is None and cell is None
+    rounded = False
+    warnings = []
+    if fov is not None and px is not None and cell is not None:
+        _validate_geometry_triplet(fov, px, cell)
+    elif legacy:
+        fov, px = diffraction, 512
+        warnings.append(
+            "Legacy image geometry is in use. Set fov_deg, pixels, or cell_size_arcsec."
+        )
+    elif px is None and cell is not None:
+        required = (fov if fov is not None else diffraction) * 3600 / cell
+        px = derive_px(required)
+        rounded = px != required
+        fov = px * cell / 3600
+    elif px is None:
+        assert fov is not None
+        required = fov * 3600 / (beam / 5)
+        if required > MAX_IMAGE_PIXELS:
+            px = MAX_IMAGE_PIXELS
+            warnings.append(
+                f"Five pixels per beam would require {required:.5g} pixels. "
+                f"Using the maximum dimension of {MAX_IMAGE_PIXELS}."
+            )
+        else:
+            px = derive_px(required)
+            rounded = px != required
+    elif fov is None:
+        fov = px * cell / 3600 if cell is not None else diffraction
+
+    assert fov is not None and px is not None
+    if cell is None:
+        cell = fov * 3600 / px
+    sampling = beam / cell
+    if sampling < 3:
+        warnings.append(f"Image geometry under-samples the theoretical beam ({sampling:.3g} px).")
+    elif sampling > 10:
+        warnings.append(f"Image geometry over-samples the theoretical beam ({sampling:.3g} px).")
+    return ImageGeometry(
+        fov_deg,
+        pixels,
+        cell_size_arcsec,
+        fov,
+        int(px),
+        cell,
+        beam,
+        freq_mhz * 1e6,
+        sampling,
+        rounded,
+        legacy,
+        tuple(warnings),
+    )
+
+
+@dataclass(frozen=True)
+class GaussianStationBeam:
+    """The OSKAR Gaussian beam with voltage FWHM specified at ref_freq_hz."""
+
+    field_fwhm_deg: float
+    ref_freq_hz: float
+
+    def __post_init__(self) -> None:
+        _positive("field_fwhm_deg", self.field_fwhm_deg)
+        _positive("ref_freq_hz", self.ref_freq_hz)
+
+    def sigma_rad(self, freq_hz: float) -> float:
+        _positive("freq_hz", freq_hz)
+        field = math.radians(self.field_fwhm_deg * self.ref_freq_hz / freq_hz)
+        return math.sin(field) / (2 * math.sqrt(2 * math.log(2)))
+
+    def power_response(self, theta_rad: ArrayLike, freq_hz: float) -> NDArray[np.float64]:
+        return np.exp(-np.square(np.sin(theta_rad) / self.sigma_rad(freq_hz)))
+
+    def power_fwhm_deg(self, freq_hz: float) -> float:
+        return math.degrees(2 * math.asin(self.sigma_rad(freq_hz) * math.sqrt(math.log(2))))
+
+
+def simulation_fov_deg(diffraction_fov_deg: float, pass_fovs: Iterable[float]) -> float:
+    return max(diffraction_fov_deg, max(pass_fovs, default=diffraction_fov_deg))
+
+
+def _normalise_catalog(value: Any) -> Any:
+    if value is None or value == "":
+        return None
+    if isinstance(value, int) or (isinstance(value, str) and value.isdigit()):
+        raise ValueError("Numeric catalog IDs were removed. Use MIGHTEE, GLEAM, or SKAMid.")
+    if isinstance(value, str):
+        return {"MIGHTEE": "MIGHTEE", "GLEAM": "GLEAM", "SKAMID": "SKAMid"}.get(
+            value.upper(),
+            value,
+        )
+    return value
+
+
+class _ConfigModel(BaseModel):
+    # File availability is checked separately so a plan can be imported on another host.
+    model_config = ConfigDict(extra="forbid")
+
+
+class ComponentSkyModelEntry(_ConfigModel):
+    type: Literal["component_sky_model"]
+    path: str | None = Field(default=None, min_length=1)
+    catalog: CatalogName | None = None
+    sky_format: SkyFormat = "auto"
+    column_mapping: str | None = _COLUMN_MAPPING
+    flux_scale: float = 1.0
+
+    _catalog_name = field_validator("catalog", mode="before")(_normalise_catalog)
+
+    @model_validator(mode="after")
+    def _require_one_source(self) -> Self:
+        if (self.path is None) == (self.catalog is None):
+            raise ValueError("component_sky_model requires exactly one of path or catalog.")
+        return self
+
+
+class ContinuumIAlphaModelEntry(_ConfigModel):
+    type: Literal["continuum_i_alpha"]
+    stokes_i: str = Field(min_length=1)
+    alpha: str = Field(min_length=1)
+    reference_frequency_hz: float = Field(gt=0, allow_inf_nan=False)
+    injection_backend: Literal["wsclean_predict", "casa_ft"] = "wsclean_predict"
+
+
+class CasaTaylorTermsModelEntry(_ConfigModel):
+    type: Literal["casa_taylor_terms"]
+    tt0: str = Field(min_length=1)
+    tt1: str | None = Field(default=None, min_length=1)
+    reference_frequency_hz: float = Field(gt=0, allow_inf_nan=False)
+    injection_backend: Literal["casa_ft"] = "casa_ft"
+
+
+class SpectralCubeModelEntry(_ConfigModel):
+    type: Literal["spectral_cube"]
+    cube: str = Field(min_length=1)
+    reference_frequency_hz: float | None = None
+    channel_width_hz: float | None = Field(default=None, gt=0)
+    n_channels: int | None = Field(default=None, ge=1)
+
+
+class StaticStokesMapsModelEntry(_ConfigModel):
+    type: Literal["static_stokes_maps"]
+    stokes_i: str = Field(min_length=1)
+    stokes_q: str | None = Field(default=None, min_length=1)
+    stokes_u: str | None = Field(default=None, min_length=1)
+    stokes_v: str | None = Field(default=None, min_length=1)
+
+
+ModelEntry = Annotated[
+    ComponentSkyModelEntry
+    | ContinuumIAlphaModelEntry
+    | CasaTaylorTermsModelEntry
+    | SpectralCubeModelEntry
+    | StaticStokesMapsModelEntry,
+    Field(discriminator="type"),
+]
+
+
+class NoiseInjectionConfig(_ConfigModel):
+    enabled: bool = False
+    sefd_file: str | None = Field(default=None, min_length=1)
+    eta_c: float = Field(default=0.88, gt=0, allow_inf_nan=False)
+
+    @model_validator(mode="after")
+    def _require_sefd_file(self) -> Self:
+        if self.enabled and self.sefd_file is None:
+            raise ValueError("noise_injection.sefd_file is required when enabled=true.")
+        return self
+
+
+class ObsConfig(_ConfigModel):
+    frequency_mhz: float = Field(default=700, gt=0, allow_inf_nan=False)
+    bandwidth_mhz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    n_channels: int | None = Field(default=None, ge=1)
+    channel_width_mhz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    observation_time_s: int = Field(default=600, gt=0)
+    start_time: datetime | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_phase_center_fields(cls, data: Any) -> Any:
+        if not isinstance(data, Mapping):
+            return data
+        removed = ("phase_center_ra_deg", "phase_center_dec_deg")
+        for key in removed:
+            if data.get(key) is not None:
+                raise ValueError(
+                    f'{key} is no longer supported. Set the top-level "center" field '
+                    'to a coordinate such as "10h01m35s 2d41m41s".'
+                )
+        return {key: value for key, value in data.items() if key not in removed}
+
+    @field_validator("start_time")
+    @classmethod
+    def _normalise_start_time(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.tzinfo is not None:
+            return value.astimezone(UTC).replace(tzinfo=None)
+        return value
+
+    @model_validator(mode="after")
+    def _resolve_grid(self) -> Self:
+        grid = resolve_grid(self.bandwidth_mhz, self.n_channels, self.channel_width_mhz)
+        lower_edge = self.frequency_mhz - grid.bandwidth_mhz / 2
+        if lower_edge <= 0:
+            raise ValueError(f"The lower band edge must be above 0 MHz. Got {lower_edge:g} MHz.")
+        self.bandwidth_mhz, self.n_channels, self.channel_width_mhz = grid
+        return self
+
+
+class ImgConfig(_ConfigModel):
+    tag: str = "default"
+    pixels: int = Field(default=512, ge=MIN_IMAGE_PIXELS, le=MAX_IMAGE_PIXELS)
+    fov_deg: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    cell_size_arcsec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    robust: float = 0.0
+    imager: Literal["oskar-dirty", "wsclean"] = "oskar-dirty"
+    wsclean_command: str = "wsclean"
+    wsclean_predict_command: str | None = None
+    clean_iterations: int = 5000
+    mgain: float | None = None
+    multiscale: bool | None = None
+    multiscale_scales: list[int] | None = None
+    auto_threshold: float | None = None
+    auto_mask: float | None = None
+    local_rms: bool | None = None
+    join_channels: bool | None = None
+    channels_out: int | None = None
+    spectral_mode: Literal["auto", "cube", "continuum"] = "auto"
+    padding: float | None = None
+    threads: int | None = None
+
+    @field_validator("tag")
+    @classmethod
+    def _validate_tag(cls, value: str) -> str:
+        value = value.strip()
+        if not value or re.search(r'[\s/\\:*?"<>|]', value):
+            raise ValueError("tag must be nonempty and contain no whitespace or path separators.")
+        return value
+
+    @property
+    def requested_pixels(self) -> int | None:
+        return self.pixels if "pixels" in self.model_fields_set else None
+
+    @model_validator(mode="after")
+    def _validate_imaging(self) -> Self:
+        if self.spectral_mode == "cube" and self.imager != "wsclean":
+            raise ValueError("spectral_mode='cube' requires imager='wsclean'.")
+        if (
+            self.requested_pixels is not None
+            and self.fov_deg is not None
+            and self.cell_size_arcsec is not None
+        ):
+            _validate_geometry_triplet(self.fov_deg, self.pixels, self.cell_size_arcsec)
+        return self
+
+
+def _config_center(value: str) -> SkyCoord:
+    # SKASim treats a plain numeric RA as hours, unlike the planner's target search.
+    try:
+        return SkyCoord(value.replace(",", " ").replace(":", " "), unit=(u.hourangle, u.deg))
+    except ValueError as exc:
+        raise ValueError("SKASim center requires RA in hours and Dec in degrees.") from exc
+
+
+class SimConfig(_ConfigModel):
+    telescope: str = "SKA1MID"
+    telescope_version: str | None = None
+    models: list[ModelEntry] = Field(default_factory=list)
+    sky_file: str | None = None
+    sky_format: SkyFormat = "auto"
+    catalog: CatalogName | None = None
+    fits_image: str | None = None
+    column_mapping: str | None = _COLUMN_MAPPING
+    flux_scale: float = 1.0
+    source_flux_jy: list[float] | None = None
+    stokes_q_jy: list[float] | None = None
+    stokes_u_jy: list[float] | None = None
+    stokes_v_jy: list[float] | None = None
+    center: str | None = None
+    seed: int | None = Field(default=None, ge=0)
+    rms: bool = False
+    rms_value: float = 0.0
+    rms_sigma: float = 3.0
+    noise_rms_start: float | None = None
+    noise_rms_end: float | None = None
+    noise_injection: NoiseInjectionConfig = Field(default_factory=NoiseInjectionConfig)
+    observation: ObsConfig = Field(default_factory=ObsConfig)
+    imaging: list[ImgConfig] = Field(default_factory=lambda: [ImgConfig()])
+    uv_coverage: bool = True
+    shadems_command: str = "shadems"
+    uv_coverage_canvas_size: int = Field(default=600, ge=1)
+    output_dir: str | None = None
+    overwrite: bool = False
+    title: str | None = None
+    description: str | None = None
+
+    _catalog_name = field_validator("catalog", mode="before")(_normalise_catalog)
+
+    @field_validator("center")
+    @classmethod
+    def _validate_center(cls, value: str | None) -> str | None:
+        if value is not None:
+            _config_center(value)
+        return value
+
+    @field_validator("imaging", mode="before")
+    @classmethod
+    def _wrap_single_pass(cls, value: Any) -> Any:
+        return [value] if isinstance(value, Mapping) else value
+
+    @model_validator(mode="after")
+    def _validate_sky(self) -> Self:
+        legacy_sources = sum(getattr(self, key) is not None for key in _LEGACY_SKY_FIELDS)
+        has_intensities = any(getattr(self, key) not in (None, []) for key in _GENERATED_FIELDS)
+        if self.models and (legacy_sources or has_intensities):
+            raise ValueError("Use typed models without legacy sky fields or generated sources.")
+        if legacy_sources > 1 or (legacy_sources and has_intensities):
+            raise ValueError(
+                "Choose one file-backed model, named catalog, FITS image, or generated-source mode."
+            )
+        if self.models:
+            if sum(model.type == "component_sky_model" for model in self.models) > 1:
+                raise ValueError("Provide at most one component_sky_model entry.")
+            if len(self.models) > 1 and any(
+                getattr(model, "injection_backend", None) == "casa_ft" for model in self.models
+            ):
+                raise ValueError("A model using the deprecated casa_ft backend must be used alone.")
+        if self.models or legacy_sources:
+            object.__setattr__(self, "source_flux_jy", [])
+            for field in _GENERATED_FIELDS[1:]:
+                object.__setattr__(self, field, None)
+        elif self.source_flux_jy is None:
+            object.__setattr__(self, "source_flux_jy", [10.0])
+        elif not self.source_flux_jy:
+            raise ValueError("Generated source mode requires at least one flux density.")
+        else:
+            for field in _GENERATED_FIELDS[1:]:
+                stokes = getattr(self, field)
+                if stokes is not None and len(stokes) != len(self.source_flux_jy):
+                    raise ValueError(f"{field} must have as many values as source_flux_jy.")
+        return self
+
+    @model_validator(mode="after")
+    def _validate_passes_and_noise(self) -> Self:
+        if not self.imaging:
+            raise ValueError("At least one imaging block is required.")
+        if len({block.tag for block in self.imaging}) != len(self.imaging):
+            raise ValueError("Duplicate imaging tags are not allowed.")
+        if self.noise_injection.enabled and (self.rms or self.noise_rms_start is not None):
+            raise ValueError("Use either noise injection or OSKAR noise (rms or noise_rms_start).")
+        return self
+
+
+@dataclass(frozen=True, eq=False)
+class ResolvedRun:
+    config: SimConfig
+    array: TelescopeArray
+    grid: SpectralGrid
+    channel_frequencies_mhz: NDArray[np.float64]
+    band_edges_mhz: tuple[float, float]
+    n_timesteps: int
+    track_mode: TrackMode
+    start_time: datetime | None
+    hour_angle_start_rad: float
+    hour_angle_end_rad: float
+    center: SkyCoord
+    geometries: dict[str, ImageGeometry]
+    spectral_modes: dict[str, SpectralMode]
+    diffraction_fov_deg: float
+    simulation_fov_deg: float
+    beam: GaussianStationBeam
+    sefd: StationSEFDs | None
+    models: tuple[SkyModelDescriptor, ...]
+    checks: tuple[DiagnosticCheck, ...]
+
+
+def _diagnostic(
+    severity: Severity,
+    source: str,
+    code: str,
+    field: str,
+    message: str,
+) -> DiagnosticCheck:
+    return DiagnosticCheck(
+        severity=severity, source=source, message=message, field=field, code=code
+    )
+
+
+def _path_in(path: str, base_dir: Path) -> Path:
+    return base_dir / Path(path).expanduser()
+
+
+_ENTRY_PATH_FIELDS = {
+    "component_sky_model": ("path",),
+    "continuum_i_alpha": ("stokes_i", "alpha"),
+    "casa_taylor_terms": ("tt0", "tt1"),
+    "spectral_cube": ("cube",),
+    "static_stokes_maps": ("stokes_i", "stokes_q", "stokes_u", "stokes_v"),
+}
+
+
+def _entry_paths(entry: ModelEntry) -> dict[str, str]:
+    return {
+        key: path
+        for key in _ENTRY_PATH_FIELDS[entry.type]
+        if (path := getattr(entry, key)) is not None
+    }
+
+
+def _config_checks(
+    config: SimConfig,
+    base_dir: Path,
+    attached: Sequence[SkyModelDescriptor] = (),
+) -> list[DiagnosticCheck]:
+    checks = []
+
+    def add(severity: Severity, code: str, field: str, message: str) -> None:
+        checks.append(_diagnostic(severity, "SKASim config", code, field, message))
+
+    try:
+        array = get_array(config.telescope)
+    except KeyError:
+        add(
+            Severity.ERROR,
+            "unsupported_telescope",
+            "telescope",
+            f"{config.telescope!r} is outside the planner's SKA telescope registry.",
+        )
+    else:
+        version = config.telescope_version
+        if array.telescope_version is None and version is not None:
+            add(
+                Severity.ERROR,
+                "unexpected_telescope_version",
+                "telescope_version",
+                f"Karabo requires telescope_version to be omitted for {array.name}.",
+            )
+        elif array.telescope_version and version not in (
+            array.telescope_version,
+            "SKA_OST_ARRAY_CONFIG_2_3_1",
+        ):
+            add(
+                Severity.WARNING,
+                "incorrect_telescope_version",
+                "telescope_version",
+                f"Use telescope_version={array.telescope_version!r} for {array.name}.",
+            )
+
+    paths = {model.path for model in attached}
+    paths.update(model.alpha.path for model in attached if model.alpha is not None)
+    for index, entry in enumerate(config.models):
+        field = f"models[{index}]"
+        for key, path in _entry_paths(entry).items():
+            if path not in paths and not _path_in(path, base_dir).exists():
+                add(
+                    Severity.ERROR,
+                    "missing_model_file",
+                    f"{field}.{key}",
+                    f"Model file {path!r} is missing. Attach the file to preview it.",
+                )
+        if isinstance(entry, SpectralCubeModelEntry):
+            for key in ("reference_frequency_hz", "channel_width_hz", "n_channels"):
+                if getattr(entry, key) is not None:
+                    add(
+                        Severity.INFO,
+                        "ignored_cube_field",
+                        f"{field}.{key}",
+                        f"SKASim reads {key} from the spectral cube FITS header.",
+                    )
+        if getattr(entry, "injection_backend", None) == "casa_ft":
+            add(
+                Severity.WARNING,
+                "deprecated_casa_ft",
+                field,
+                "The CASA ft injection backend is deprecated in SKASim.",
+            )
+        if isinstance(entry, StaticStokesMapsModelEntry) and any(
+            (entry.stokes_q, entry.stokes_u, entry.stokes_v)
+        ):
+            add(
+                Severity.WARNING,
+                "unsupported_stokes",
+                field,
+                "Static Stokes map prediction in SKASim supports Stokes I only.",
+            )
+
+    for field in _LEGACY_SKY_FIELDS:
+        value = getattr(config, field)
+        if value is not None:
+            replacement = "static_stokes_maps" if field == "fits_image" else "component_sky_model"
+            add(
+                Severity.INFO,
+                "legacy_sky_field",
+                field,
+                f"{field} is a legacy sky field. The typed equivalent is {replacement}.",
+            )
+            if field != "catalog" and not _path_in(value, base_dir).is_file():
+                add(
+                    Severity.ERROR, "missing_model_file", field, f"Model file {value!r} is missing."
+                )
+    if config.noise_injection.sefd_file is not None:
+        path = config.noise_injection.sefd_file
+        known_tables = {LOW_SEFD_FILE, *(table.file for table in MID_SEFD.values() if table.file)}
+        if path not in known_tables and not _path_in(path, base_dir).is_file():
+            add(
+                Severity.ERROR,
+                "missing_sefd_file",
+                "noise_injection.sefd_file",
+                f"SEFD file {path!r} is missing.",
+            )
+        if path in known_tables and config.noise_injection.enabled:
+            expected = "SKA-LOW-AAstar" if path == LOW_SEFD_FILE else "SKA-MID-AAstar"
+            if config.telescope != expected:
+                add(
+                    Severity.ERROR,
+                    "sefd_layout_mismatch",
+                    "noise_injection.sefd_file",
+                    f"The bundled table lists stations for {expected}. "
+                    f"Use a table in {config.telescope} station order.",
+                )
+    if config.center is not None:
+        parts = config.center.replace(",", " ").split()
+        if len(parts) == 2:
+            try:
+                float(parts[0])
+                float(parts[1])
+            except ValueError:
+                pass
+            else:
+                add(
+                    Severity.INFO,
+                    "numeric_center_ra_hours",
+                    "center",
+                    "SKASim interprets the first numeric center coordinate as hours of RA.",
+                )
+    return checks
+
+
+def _load_external_models(
+    config: SimConfig,
+    base_dir: Path,
+    attached: Sequence[SkyModelDescriptor],
+    checks: list[DiagnosticCheck],
+) -> tuple[SkyModelDescriptor, ...]:
+    models = list(attached)
+    attached_paths = {model.path for model in attached if model.path is not None}
+    for index, entry in enumerate(config.models):
+        if getattr(entry, "injection_backend", None) == "casa_ft":
+            continue
+        paths = _entry_paths(entry)
+        if not paths or next(iter(paths.values())) in attached_paths:
+            continue
+        local = {key: _path_in(path, base_dir) for key, path in paths.items()}
+        if not all(path.exists() for path in local.values()):
+            continue
+        try:
+            if isinstance(entry, ComponentSkyModelEntry):
+                path = local["path"]
+                if entry.sky_format == "json" or path.suffix.lower() in {".json", ".csv", ".txt"}:
+                    models.append(load_catalogue(path))
+            elif isinstance(entry, ContinuumIAlphaModelEntry):
+                models.append(
+                    load_continuum_i_alpha(
+                        local["stokes_i"],
+                        local["alpha"],
+                        entry.reference_frequency_hz,
+                    )
+                )
+            elif isinstance(entry, SpectralCubeModelEntry):
+                models.append(load_spectral_cube(local["cube"]))
+            elif isinstance(entry, StaticStokesMapsModelEntry):
+                models.append(load_stokes_i_fits(local["stokes_i"]))
+        except (OSError, ValueError, WcsError) as exc:
+            checks.append(
+                _diagnostic(
+                    Severity.ERROR,
+                    "Sky model",
+                    "model_load_error",
+                    f"models[{index}]",
+                    str(exc),
+                )
+            )
+    return tuple(models)
+
+
+def _phase_center(config: SimConfig, models: Sequence[SkyModelDescriptor]) -> SkyCoord | None:
+    if config.center is not None:
+        return _config_center(config.center)
+    for model in models:
+        if model.sources:
+            return SkyCoord(
+                np.mean([source.ra % 360 for source in model.sources]),
+                np.mean([source.dec for source in model.sources]),
+                unit="deg",
+            )
+    for model in models:
+        if model.wcs is not None and model.spatial_shape is not None:
+            ny, nx = model.spatial_shape
+            center = model.wcs.pixel_to_world((nx - 1) / 2, (ny - 1) / 2).icrs
+            if np.isfinite(center.ra.deg) and np.isfinite(center.dec.deg):
+                return center
+    return None
+
+
+def _hour_angle(
+    start_time: datetime | None,
+    track_mode: TrackMode,
+    sweep: float,
+    center: SkyCoord,
+    longitude_deg: float,
+) -> float:
+    if start_time is None:
+        return -sweep / 2 if track_mode == "centred" else 0.0
+    # Use the packaged Earth rotation data without a network request during planning.
+    with iers.conf.set_temp("auto_download", False):
+        lst = Time(start_time, scale="utc").sidereal_time("mean", longitude=longitude_deg * u.deg)
+    return float((lst - center.icrs.ra).wrap_at(180 * u.deg).rad)
+
+
+def _noise_checks(
+    config: SimConfig,
+    sefd: StationSEFDs | None,
+    low_model: LowModel,
+) -> list[DiagnosticCheck]:
+    field = "noise_injection"
+    if config.noise_injection.enabled:
+        return (
+            [
+                _diagnostic(
+                    Severity.INFO,
+                    "SKASim data",
+                    "low_flat_noise",
+                    field,
+                    "SKASim's bundled LOW injection table uses a flat 200 MHz SEFD. "
+                    f"The planner sensitivity uses {low_model}.",
+                )
+            ]
+            if (
+                sefd is not None
+                and sefd.band.id == "LOW"
+                and low_model != "skasim_flat"
+                and config.noise_injection.sefd_file == LOW_SEFD_FILE
+            )
+            else []
+        )
+    if config.noise_rms_start is not None:
+        if not math.isfinite(config.noise_rms_start) or config.noise_rms_start <= 0:
+            return [
+                _diagnostic(
+                    Severity.ERROR,
+                    "Planner",
+                    "invalid_noise_rms",
+                    "noise_rms_start",
+                    "Specify a finite positive noise_rms_start.",
+                )
+            ]
+        return []
+    if config.rms:
+        return [
+            _diagnostic(
+                Severity.INFO,
+                "Full simulation",
+                "oskar_noise",
+                "rms",
+                "The OSKAR telescope model supplies the noise level. Check the simulation output.",
+            )
+        ]
+    return [
+        _diagnostic(
+            Severity.WARNING,
+            "Planner",
+            "no_noise",
+            field,
+            "No thermal noise is configured. SKASim will simulate noiseless visibilities.",
+        )
+    ]
+
+
+def resolve_run(
+    config: SimConfig | Mapping[str, Any],
+    *,
+    track_mode: Literal["centred", "skasim_culmination_start"] = "centred",
+    legacy_half_channel_offset: bool = False,
+    low_model: LowModel = "braun2019_anchored",
+    models: Sequence[SkyModelDescriptor] = (),
+    base_dir: str | Path = ".",
+) -> ResolvedRun:
+    """Resolve the planner's run parameters without calling OSKAR or WSClean."""
+    if not isinstance(config, SimConfig):
+        config = SimConfig.model_validate(config)
+    try:
+        array = get_array(config.telescope)
+    except KeyError as exc:
+        raise ValueError(
+            f"{config.telescope!r} is outside the planner's SKA telescope registry."
+        ) from exc
+    if track_mode not in ("centred", "skasim_culmination_start"):
+        raise ValueError(f"Unknown track mode {track_mode!r}.")
+    obs = config.observation
+    freq = obs.frequency_mhz
+    grid = resolve_grid(obs.bandwidth_mhz, obs.n_channels, obs.channel_width_mhz)
+    bw, n, df = grid
+    times = max(1, int(obs.observation_time_s / DUMP_TIME_S))
+    lo, hi = freq - bw / 2, freq + bw / 2
+    channels = channel_frequencies(
+        freq, n, df, legacy_half_channel_offset=legacy_half_channel_offset
+    )
+    checks = _config_checks(config, Path(base_dir), models)
+
+    def add(severity: Severity, source: str, code: str, field: str, message: str) -> None:
+        checks.append(_diagnostic(severity, source, code, field, message))
+
+    loaded = _load_external_models(config, Path(base_dir), models, checks)
+    center = _phase_center(config, loaded)
+    if center is None:
+        center = SkyCoord(150, -30, unit="deg")
+        add(
+            Severity.INFO,
+            "Planner",
+            "preview_phase_center",
+            "center",
+            "The preview uses the demo field until the SKASim phase centre is supplied or loaded.",
+        )
+    resolved_track: TrackMode = "explicit_start" if obs.start_time is not None else track_mode
+    sweep = math.tau * obs.observation_time_s / SIDEREAL_DAY_S
+    ha_start = _hour_angle(obs.start_time, resolved_track, sweep, center, array.lon_deg)
+    if resolved_track == "centred":
+        add(
+            Severity.WARNING,
+            "SKASim runtime",
+            "centred_track",
+            "observation.start_time",
+            "The planner centres the track on culmination. With start_time=None, SKASim "
+            "starts at culmination. An explicit UTC start time can align the tracks.",
+        )
+    if obs.observation_time_s < DUMP_TIME_S:
+        add(
+            Severity.WARNING,
+            "Planner",
+            "short_observation",
+            "observation.observation_time_s",
+            f"An observation shorter than {DUMP_TIME_S} s still produces one time step.",
+        )
+    if legacy_half_channel_offset:
+        add(
+            Severity.INFO,
+            "Planner PoC",
+            "legacy_half_channel_offset",
+            "observation",
+            f"The legacy grid shifts the channel centres down by {df / 2:g} MHz.",
+        )
+    if array.name == "SKA1LOW":
+        add(
+            Severity.WARNING,
+            "Karabo",
+            "legacy_low_site",
+            "telescope",
+            "The legacy SKA1LOW layout is at longitude 0°, latitude −50°.",
+        )
+
+    geometries = {}
+    spectral_modes: dict[str, SpectralMode] = {}
+    has_cube = any(model.type == "spectral_cube" for model in config.models) or any(
+        model.kind == "spectral_cube" for model in loaded
+    )
+    flag_blocks = []
+    for index, block in enumerate(config.imaging):
+        try:
+            geometry = resolve_image_geometry(
+                block.fov_deg,
+                block.requested_pixels,
+                block.cell_size_arcsec,
+                freq,
+                array.bmax_m,
+                array.dish_diameter_m,
+            )
+        except ValueError as exc:
+            add(
+                Severity.ERROR,
+                "SKASim runtime",
+                "image_geometry",
+                f"imaging[{index}]",
+                f"[{block.tag}] {exc}",
+            )
+        else:
+            geometries[block.tag] = geometry
+            for warning in geometry.warnings:
+                add(
+                    Severity.WARNING,
+                    "SKASim runtime",
+                    "image_geometry",
+                    f"imaging[{index}]",
+                    f"[{block.tag}] {warning}",
+                )
+        if block.imager == "oskar-dirty" and block.robust != 0:
+            add(
+                Severity.INFO,
+                "SKASim runtime",
+                "ignored_robust",
+                f"imaging[{index}].robust",
+                f"[{block.tag}] The OSKAR dirty imager ignores robust and uses natural weighting.",
+            )
+        if block.spectral_mode == "auto":
+            effective_mode: SpectralMode = (
+                "cube" if has_cube and block.imager == "wsclean" else "continuum"
+            )
+        else:
+            effective_mode = block.spectral_mode
+        spectral_modes[block.tag] = effective_mode
+        flag_block = block.model_dump()
+        if block.imager == "wsclean" and (
+            effective_mode == "cube"
+            or (block.spectral_mode == "continuum" and block.channels_out is None)
+        ):
+            flag_block["join_channels"] = False
+        flag_blocks.append(flag_block)
+    checks.extend(extra_checks(flag_blocks))
+
+    diffraction = _diffraction_fov(freq, array.dish_diameter_m)
+    sim_fov = simulation_fov_deg(diffraction, (g.effective_fov_deg for g in geometries.values()))
+    beam = GaussianStationBeam(sim_fov, freq * 1e6)
+    if sim_fov > diffraction * 1.0001:
+        add(
+            Severity.WARNING,
+            "SKASim runtime",
+            "widened_simulation_beam",
+            "imaging",
+            f"An imaging pass expands the Gaussian beam field to {sim_fov:.4g}° "
+            f"from the diffraction field of {diffraction:.4g}°.",
+        )
+
+    coverage_lo, coverage_hi = array.freq_range_mhz
+    if lo < coverage_lo or hi > coverage_hi:
+        add(
+            Severity.ERROR,
+            "Planner",
+            "band_outside_coverage",
+            "observation",
+            f"The observing band [{lo:g}, {hi:g}] MHz exceeds the array's "
+            f"[{coverage_lo:g}, {coverage_hi:g}] MHz coverage.",
+        )
+    elif array.instrument == "MID" and not any(
+        band.lo_mhz <= lo and hi <= band.hi_mhz for band in BANDS["MID"]
+    ):
+        add(
+            Severity.WARNING,
+            "Planner",
+            "receiver_band_straddle",
+            "observation",
+            "The observing band straddles SKA-MID receiver bands.",
+        )
+    sefd = station_sefds(array, freq, bw, low_model) if coverage_lo <= freq <= coverage_hi else None
+    if sefd is not None:
+        if sefd.provenance == Provenance.PLACEHOLDER:
+            add(
+                Severity.INFO, "Planner", "placeholder_sefd", "observation.frequency_mhz", sefd.note
+            )
+        if sefd.band.id in {"5a", "5b"}:
+            for index, block in enumerate(config.imaging):
+                if block.imager == "oskar-dirty":
+                    add(
+                        Severity.WARNING,
+                        "Planner",
+                        "band5_oskar_dirty",
+                        f"imaging[{index}].imager",
+                        f"[{block.tag}] Band {sefd.band.id} uses 1e12 Jy for MeerKAT. "
+                        "OSKAR dirty imaging does not apply the post-simulation injection weights.",
+                    )
+    checks.extend(_noise_checks(config, sefd, low_model))
+
+    continuum_refs = {
+        model.reference_frequency_hz
+        for model in [*config.models, *loaded]
+        if (
+            isinstance(model, ContinuumIAlphaModelEntry)
+            or isinstance(model, SkyModelDescriptor)
+            and model.kind == "continuum_i_alpha"
+        )
+        and model.reference_frequency_hz is not None
+    }
+    for reference_hz in sorted(continuum_refs):
+        offset = max(abs(lo * 1e6 / reference_hz - 1), abs(hi * 1e6 / reference_hz - 1))
+        if bw / freq >= 0.2 or offset >= 0.1:
+            add(
+                Severity.WARNING,
+                "SKASim runtime",
+                "wideband_linear_taylor",
+                "models",
+                "SKASim predicts continuum_i_alpha with a linear Taylor approximation. "
+                f"This band reaches {offset:.1%} from the {reference_hz / 1e6:g} MHz reference.",
+            )
+    if not (loaded or config.models or any(getattr(config, key) for key in _LEGACY_SKY_FIELDS)):
+        if config.source_flux_jy == [10.0]:
+            add(
+                Severity.INFO,
+                "SKASim runtime",
+                "default_point_source",
+                "models",
+                "SKASim generates a single 10 Jy source in the default field.",
+            )
+    rows = array.n_stations * (array.n_stations - 1) // 2 * times
+    has_images = any(model.type != "component_sky_model" for model in config.models) or any(
+        model.kind != "component_sky_model" for model in loaded
+    )
+    ms_bytes = rows * (n * (80 if has_images else 48) + 120)
+    if ms_bytes > 200e9:
+        add(
+            Severity.WARNING,
+            "Planner",
+            "large_measurement_set",
+            "observation",
+            f"The estimated measurement set size is {ms_bytes / 1e9:.3g} GB.",
+        )
+    checks.extend(
+        validate_models(
+            loaded,
+            center=center,
+            frequency_mhz=freq,
+            bandwidth_mhz=bw,
+            channel_width_mhz=df,
+            simulation_fov_deg=sim_fov,
+            power_fwhm_deg=beam.power_fwhm_deg(freq * 1e6),
+        )
+    )
+
+    return ResolvedRun(
+        config=config,
+        array=array,
+        grid=grid,
+        channel_frequencies_mhz=channels,
+        band_edges_mhz=(lo, hi),
+        n_timesteps=times,
+        track_mode=resolved_track,
+        start_time=obs.start_time,
+        hour_angle_start_rad=ha_start,
+        hour_angle_end_rad=ha_start + sweep,
+        center=center,
+        geometries=geometries,
+        spectral_modes=spectral_modes,
+        diffraction_fov_deg=diffraction,
+        simulation_fov_deg=sim_fov,
+        beam=beam,
+        sefd=sefd,
+        models=loaded,
+        checks=tuple(checks),
+    )
+
+
+def import_skasim_config(
+    raw_json: str | bytes,
+    *,
+    base_dir: str | Path = ".",
+) -> tuple[SimConfig, list[DiagnosticCheck]]:
+    """Parse SKASim JSON and report compatibility and file-availability checks."""
+    config = SimConfig.model_validate_json(raw_json)
+    return config, _config_checks(config, Path(base_dir))
+
+
+def export_skasim_config(
+    config: SimConfig | ResolvedRun | Mapping[str, Any],
+    *,
+    extra_flags: Mapping[str, str] | None = None,
+    indent: int = 2,
+) -> str:
+    """Export a portable SKASim JSON config, optionally mapping extra WSClean flags."""
+    if isinstance(config, ResolvedRun):
+        config = config.config
+    if not isinstance(config, SimConfig):
+        config = SimConfig.model_validate(config)
+
+    # In particular, preserve the absence of implicit pixels for FoV-/cell-only geometry.
+    data = config.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+    if not config.source_flux_jy:
+        data.pop("source_flux_jy", None)
+    if config.telescope_version is None:
+        try:
+            required_version = get_array(config.telescope).telescope_version
+        except KeyError:
+            required_version = None
+        if required_version is not None:
+            data["telescope_version"] = required_version
+    if extra_flags:
+        passes = data.setdefault(
+            "imaging",
+            [
+                block.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+                for block in config.imaging
+            ],
+        )
+        remaining = dict(extra_flags)
+        for block, imaging in zip(config.imaging, passes, strict=True):
+            extra = remaining.pop(block.tag, "")
+            if not extra or block.imager != "wsclean":
+                continue
+            flags = parse_extra(extra)
+            if flags.bad:
+                raise ValueError(f"[{block.tag}] Invalid WSClean arguments {flags.bad!r}.")
+            imaging.update(flags.fields)
+            if flags.passthrough:
+                imaging["wsclean_command"] = shlex.join(
+                    [
+                        *shlex.split(block.wsclean_command),
+                        *flags.passthrough,
+                    ]
+                )
+        if remaining:
+            raise ValueError(f"Unknown imaging tags {', '.join(remaining)}.")
+    # Revalidate any first-class fields populated from WSClean flags.
+    validated = SimConfig.model_validate(data)
+    return validated.model_dump_json(exclude_none=True, exclude_unset=True, indent=indent)

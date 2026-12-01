@@ -1,0 +1,506 @@
+"""Read sky-model files and report SKASim's image and catalogue checks."""
+
+from __future__ import annotations
+
+import csv
+import json
+from collections.abc import Sequence
+from dataclasses import replace
+from io import BytesIO, StringIO
+from pathlib import Path
+from typing import BinaryIO
+
+import numpy as np
+from astropy import units as u
+from astropy.coordinates import SkyCoord, SpectralCoord
+from astropy.io import fits
+from astropy.wcs import WCS
+from numpy.typing import NDArray
+from pydantic import TypeAdapter
+
+from ..provenance import CheckSeverity as Severity
+from ..provenance import DiagnosticCheck
+from .schemas import CatalogSource, ModelKind, SkyModelDescriptor
+
+FITSInput = str | Path | bytes | BinaryIO
+_JY_PER_PIXEL = frozenset(
+    {
+        "jy/pixel",
+        "jy pix-1",
+        "jy/pix",
+        "jy",
+        "jy px-1",
+        "jy/px",
+        "jy pixels-1",
+        "jy pixel-1",
+        "jy pixel^-1",
+        "jy pix^-1",
+        "jy px^-1",
+    }
+)
+_DIMENSIONLESS = frozenset({"", "1", "dimensionless", "none"})
+_VELOCITY_TYPES = ("VRAD", "VOPT", "VELO", "FELO", "ZOPT", "VELOCITY")
+_CATALOGUE = TypeAdapter(list[CatalogSource])
+
+
+def _check(
+    model: SkyModelDescriptor,
+    severity: Severity,
+    code: str,
+    message: str,
+    source: str = "SKASim runtime",
+) -> DiagnosticCheck:
+    return DiagnosticCheck(
+        severity=severity,
+        source=source,
+        message=f"{model.name} — {message}",
+        field=model.path,
+        code=code,
+    )
+
+
+def _read_fits(source: FITSInput) -> tuple[NDArray[np.float32], fits.Header, str | None]:
+    path = str(Path(source).expanduser()) if isinstance(source, (str, Path)) else None
+    if isinstance(source, bytes):
+        stream = BytesIO(source)
+    elif path is None:
+        stream = BytesIO(source.read())
+    else:
+        stream = path
+    with fits.open(stream, memmap=False) as hdus:
+        hdu = hdus[0]
+        if hdu.data is None:
+            raise ValueError("The FITS primary HDU has no image data.")
+        return np.array(hdu.data, dtype=np.float32), hdu.header.copy(), path
+
+
+def _celestial_wcs(header: fits.Header) -> WCS:
+    celestial = WCS(header).celestial
+    if celestial.pixel_n_dim != 2 or not celestial.has_celestial:
+        raise ValueError("FITS image requires a two-dimensional celestial WCS.")
+    return celestial
+
+
+def _image_checks(model: SkyModelDescriptor) -> tuple[DiagnosticCheck, ...]:
+    checks = []
+    unit = model.bunit.strip().lower()
+    if model.kind == "alpha":
+        if unit not in _DIMENSIONLESS:
+            checks.append(
+                _check(
+                    model,
+                    Severity.ERROR,
+                    "alpha_bunit",
+                    f"The alpha map must be dimensionless. BUNIT is {model.bunit!r}.",
+                )
+            )
+        return tuple(checks)
+    # SKASim supplies Jy/px as the default for cubes with an omitted BUNIT.
+    if unit not in _JY_PER_PIXEL and not (model.kind == "spectral_cube" and not unit):
+        checks.append(
+            _check(
+                model,
+                Severity.ERROR,
+                "image_bunit",
+                f"Declare a Jy/pixel-compatible BUNIT. The file has {model.bunit!r}.",
+            )
+        )
+    assert model.spatial_shape is not None
+    ny, nx = model.spatial_shape
+    if nx != ny:
+        checks.append(
+            _check(
+                model,
+                Severity.WARNING,
+                "non_square_image",
+                f"The image is {nx} × {ny} pixels. WSClean prediction uses a square.",
+            )
+        )
+    if model.kind == "spectral_cube" and min(nx, ny) < 64:
+        checks.append(
+            _check(
+                model,
+                Severity.ERROR,
+                "cube_spatial_size",
+                f"A spectral cube requires at least 64 pixels on each spatial axis. "
+                f"This cube is {nx} × {ny}.",
+            )
+        )
+    return tuple(checks)
+
+
+def _load_image(source: FITSInput, kind: ModelKind, name: str | None) -> SkyModelDescriptor:
+    data, header, path = _read_fits(source)
+    if data.ndim != 2:
+        raise ValueError(f"{kind} requires a 2D FITS image. Found shape {data.shape}.")
+    model = SkyModelDescriptor(
+        kind=kind,
+        name=name or (Path(path).name if path else kind),
+        path=path,
+        data=data,
+        wcs=_celestial_wcs(header),
+        bunit=str(header.get("BUNIT") or ""),
+    )
+    return replace(model, checks=_image_checks(model))
+
+
+def load_stokes_i_fits(source: FITSInput, *, name: str | None = None) -> SkyModelDescriptor:
+    return _load_image(source, "static_stokes_maps", name)
+
+
+def load_alpha_fits(source: FITSInput, *, name: str | None = None) -> SkyModelDescriptor:
+    return _load_image(source, "alpha", name)
+
+
+def load_continuum_i_alpha(
+    stokes_i: FITSInput,
+    alpha: FITSInput,
+    reference_frequency_hz: float,
+    *,
+    name: str | None = None,
+) -> SkyModelDescriptor:
+    if not np.isfinite(reference_frequency_hz) or reference_frequency_hz <= 0:
+        raise ValueError("reference_frequency_hz must be finite and positive.")
+    model = load_stokes_i_fits(stokes_i, name=name)
+    alpha_map = load_alpha_fits(alpha)
+    checks = [*model.checks, *alpha_map.checks]
+    if model.spatial_shape != alpha_map.spatial_shape:
+        checks.append(
+            _check(
+                model,
+                Severity.ERROR,
+                "alpha_shape",
+                "Stokes I and alpha require matching spatial dimensions.",
+            )
+        )
+    assert model.wcs is not None and alpha_map.wcs is not None
+    if model.wcs.to_header() != alpha_map.wcs.to_header():
+        checks.append(
+            _check(
+                model,
+                Severity.ERROR,
+                "alpha_wcs",
+                "Stokes I and alpha require matching celestial WCS.",
+            )
+        )
+    return replace(
+        model,
+        kind="continuum_i_alpha",
+        alpha=alpha_map,
+        reference_frequency_hz=reference_frequency_hz,
+        checks=tuple(checks),
+    )
+
+
+def _spectral_samples(
+    header: fits.Header,
+    wcs: WCS,
+    n_channels: int,
+    velocity: bool,
+) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
+    spectral = wcs.spectral
+    pixels = np.arange(2 * n_channels + 1, dtype=float) / 2 - 0.5
+    ctype = spectral.wcs.ctype[0]
+    if ctype.startswith("ZOPT"):
+        rest_hz = float(spectral.wcs.restfrq)
+        if not rest_hz and spectral.wcs.restwav > 0:
+            rest_hz = (spectral.wcs.restwav * u.m).to_value(u.Hz, equivalencies=u.spectral())
+        if not rest_hz:
+            raise ValueError("Redshift axes require RESTFRQ or RESTWAV to derive frequencies.")
+        frequencies = rest_hz / (1 + spectral.pixel_to_world_values(pixels))
+    else:
+        values = spectral.pixel_to_world(pixels)
+        if velocity and not values.unit.is_equivalent(u.Hz):
+            rest = header.get("RESTFRQ", header.get("RESTFREQ"))
+            rest_quantity = rest * u.Hz if rest else (header.get("RESTWAV", 0) * u.m)
+            if rest_quantity.value <= 0:
+                raise ValueError("Velocity axes require RESTFRQ or RESTWAV to derive frequencies.")
+            convention = (
+                "radio"
+                if ctype.startswith("VRAD")
+                else ("optical" if ctype.startswith(("VOPT", "FELO")) else "relativistic")
+            )
+            values = SpectralCoord(
+                values.quantity, doppler_rest=rest_quantity, doppler_convention=convention
+            )
+        frequencies = values.to_value(u.Hz)
+    if not np.all(np.isfinite(frequencies) & (frequencies > 0)):
+        raise ValueError("Spectral channels require finite positive frequencies.")
+    differences = np.diff(frequencies)
+    if not (np.all(differences > 0) or np.all(differences < 0)):
+        raise ValueError("Spectral frequencies must be strictly monotonic.")
+    return frequencies[1::2].copy(), frequencies[::2].copy()
+
+
+def load_spectral_cube(source: FITSInput, *, name: str | None = None) -> SkyModelDescriptor:
+    """Load data as (channel, y, x), preserving ascending or descending order."""
+    data, header, path = _read_fits(source)
+    if data.ndim not in {3, 4}:
+        raise ValueError(f"A spectral cube must be 3D or 4D. Found shape {data.shape}.")
+    ctypes = [str(header.get(f"CTYPE{i + 1}", "")).strip().upper() for i in range(data.ndim)]
+    spectral_axes = [
+        i for i, label in enumerate(ctypes) if label.startswith(("FREQ", *_VELOCITY_TYPES))
+    ]
+    if len(spectral_axes) != 1:
+        raise ValueError("A spectral cube requires exactly one frequency or velocity axis.")
+    spec_axis = spectral_axes[0]
+    ctype = ctypes[spec_axis]
+    velocity = ctype.startswith(_VELOCITY_TYPES)
+    axis_number = spec_axis + 1
+    header[f"CTYPE{axis_number}"] = "VELO" if ctype == "VELOCITY" else ctype
+    unit_key = f"CUNIT{axis_number}"
+    if ctype.startswith("FREQ") and unit_key in header:
+        unit = str(header[unit_key]).strip()
+        # SKASim's FITS frequency-unit aliases are case-insensitive.
+        header[unit_key] = {
+            "hz": "Hz",
+            "khz": "kHz",
+            "mhz": "MHz",
+            "ghz": "GHz",
+        }.get(unit.lower(), unit)
+    wcs = WCS(header)
+    axis_types = wcs.get_axis_types()
+    spatial_axes = [
+        i for i, axis in enumerate(axis_types) if axis.get("coordinate_type") == "celestial"
+    ]
+    if len(spatial_axes) != 2:
+        raise ValueError("A spectral cube requires two celestial axes.")
+    x_axis, y_axis = spatial_axes
+    numpy_axes = tuple(data.ndim - 1 - i for i in (spec_axis, y_axis, x_axis))
+    data = np.moveaxis(data, numpy_axes, (0, 1, 2))
+    if data.ndim == 4:
+        if data.shape[3] != 1:
+            raise ValueError("The fourth FITS axis must have length 1 for a Stokes I cube.")
+        if any(label.startswith("STOKES") for label in ctypes):
+            stokes = wcs.sub(["stokes"]).pixel_to_world_values(0)
+            if float(stokes) != 1:
+                raise ValueError("The singleton Stokes axis must contain Stokes I.")
+        data = data[..., 0]
+    frequencies, edges = _spectral_samples(header, wcs, data.shape[0], velocity)
+    model = SkyModelDescriptor(
+        kind="spectral_cube",
+        name=name or (Path(path).name if path else "Spectral cube"),
+        path=path,
+        data=data,
+        wcs=_celestial_wcs(header),
+        bunit=str(header.get("BUNIT") or "Jy/px"),
+        frequencies_hz=frequencies,
+        frequency_edges_hz=edges,
+        specsys=str(header.get("SPECSYS") or "").strip() or None,
+    )
+    checks = list(_image_checks(model))
+    if velocity:
+        checks.append(
+            _check(
+                model,
+                Severity.ERROR,
+                "cube_velocity_axis",
+                "SKASim requires a FREQ axis. Convert this velocity axis before "
+                "using the cube in a simulation.",
+            )
+        )
+    return replace(model, checks=tuple(checks))
+
+
+def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyModelDescriptor:
+    """Load the SKASim list of source objects. Every row must contain all source fields."""
+    sources = _CATALOGUE.validate_python(json.loads(text))
+    if not sources:
+        raise ValueError("A component catalogue requires at least one source.")
+    return SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
+
+
+_CSV_ALIASES = {
+    "ra": ("ra", "ra_deg"),
+    "dec": ("dec", "dec_deg"),
+    "I": ("i", "flux", "s", "flux_jy", "stokes_i"),
+    "Q": ("q", "stokes_q"),
+    "U": ("u", "stokes_u"),
+    "V": ("v", "stokes_v"),
+    "ref_freq": ("ref_freq", "freq", "reference_frequency_hz"),
+    "spec_index": ("spec_index", "alpha"),
+    "rot_meas": ("rot_meas", "rm"),
+    "major_axis": ("major_axis", "maj"),
+    "minor_axis": ("minor_axis", "min"),
+    "pa": ("pa",),
+    "true_redshift": ("true_redshift",),
+    "obs_redshift": ("obs_redshift",),
+}
+
+
+def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescriptor:
+    """Convert CSV, semicolon-separated, or whitespace-separated sources to SKASim rows."""
+    lines = [
+        line.strip()
+        for line in text.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not lines:
+        raise ValueError("The catalogue is empty.")
+    if "," in lines[0] or ";" in lines[0]:
+        rows = csv.reader(StringIO("\n".join(lines)), delimiter="," if "," in lines[0] else ";")
+    else:
+        rows = iter([line.split() for line in lines])
+    headers = [header.strip().lower().lstrip("\ufeff") for header in next(rows)]
+    columns = {
+        key: next(headers.index(alias) for alias in aliases if alias in headers)
+        for key, aliases in _CSV_ALIASES.items()
+        if any(alias in headers for alias in aliases)
+    }
+    if not {"ra", "dec", "I"} <= columns.keys():
+        raise ValueError("CSV requires RA, Dec, and I (or flux) columns in degrees and Jy.")
+    sources = []
+    for index, row in enumerate(rows, start=2):
+        fields = dict.fromkeys(CatalogSource.model_fields, 0.0)
+        fields.update(ref_freq=1.4e9, spec_index=-0.7)
+        try:
+            for field, column in columns.items():
+                fields[field] = float(row[column])
+            sources.append(CatalogSource.model_validate(fields))
+        except (ValueError, IndexError) as exc:
+            raise ValueError(f"Invalid catalogue row {index}. {exc}") from exc
+    if not sources:
+        raise ValueError("A component catalogue requires at least one source.")
+    model = SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
+    return replace(
+        model,
+        checks=(
+            _check(
+                model,
+                Severity.INFO,
+                "csv_converted",
+                "Save the converted SKASim JSON before running.",
+                "Planner",
+            ),
+        ),
+    )
+
+
+def load_catalogue(path: str | Path) -> SkyModelDescriptor:
+    file = Path(path).expanduser()
+    text = file.read_text(encoding="utf-8-sig")
+    if file.suffix.lower() == ".json" or text.lstrip().startswith("["):
+        return replace(load_json_catalogue(text, name=file.name), path=str(file))
+    return replace(load_csv_catalogue(text, name=file.name), path=str(file.with_suffix(".json")))
+
+
+def footprint_radius_deg(model: SkyModelDescriptor, center: SkyCoord) -> float:
+    """Find the farthest pixel-edge corner from the phase centre."""
+    if model.wcs is None or model.spatial_shape is None:
+        raise ValueError("A footprint requires an image with a celestial WCS.")
+    ny, nx = model.spatial_shape
+    corners = model.wcs.pixel_to_world(
+        [-0.5, nx - 0.5, nx - 0.5, -0.5],
+        [-0.5, -0.5, ny - 0.5, ny - 0.5],
+    )
+    return float(corners.separation(center).deg.max())
+
+
+def validate_models(
+    models: Sequence[SkyModelDescriptor],
+    *,
+    center: SkyCoord | None = None,
+    frequency_mhz: float | None = None,
+    bandwidth_mhz: float | None = None,
+    channel_width_mhz: float | None = None,
+    simulation_fov_deg: float | None = None,
+    power_fwhm_deg: float | None = None,
+) -> list[DiagnosticCheck]:
+    """Collect file checks and checks that depend on the resolved observation."""
+    checks = []
+    if sum(model.kind == "component_sky_model" for model in models) > 1:
+        checks.append(
+            DiagnosticCheck(
+                severity=Severity.ERROR,
+                source="SKASim schema",
+                field="models",
+                code="multiple_component_models",
+                message="Provide at most one component_sky_model.",
+            )
+        )
+    for model in models:
+        checks.extend(model.checks)
+        if model.kind == "continuum_i_alpha" and model.alpha is None:
+            checks.append(
+                _check(
+                    model,
+                    Severity.ERROR,
+                    "missing_alpha",
+                    "A continuum_i_alpha model requires an alpha map.",
+                )
+            )
+        if model.kind == "spectral_cube":
+            bounds = model.frequency_range_hz
+            if bounds is not None and frequency_mhz is not None and bandwidth_mhz is not None:
+                low, high = (edge / 1e6 for edge in bounds)
+                obs_low = frequency_mhz - bandwidth_mhz / 2
+                obs_high = frequency_mhz + bandwidth_mhz / 2
+                tol = 0.01 * bandwidth_mhz
+                if low < obs_low - tol or high > obs_high + tol:
+                    checks.append(
+                        _check(
+                            model,
+                            Severity.ERROR,
+                            "cube_outside_band",
+                            f"Cube range [{low:.6g}, {high:.6g}] MHz extends beyond the "
+                            f"observing band [{obs_low:.6g}, {obs_high:.6g}] MHz.",
+                        )
+                    )
+            edges = model.frequency_edges_hz
+            if edges is not None and channel_width_mhz is not None:
+                if channel_width_mhz * 1e6 > np.min(np.abs(np.diff(edges))) * (1 + 1e-6):
+                    checks.append(
+                        _check(
+                            model,
+                            Severity.WARNING,
+                            "cube_channel_smoothing",
+                            "MS channels are wider than cube channels. Rebinning smooths the line.",
+                        )
+                    )
+        if frequency_mhz is not None:
+            references = {source.ref_freq for source in model.sources}
+            if model.reference_frequency_hz:
+                references.add(model.reference_frequency_hz)
+            for ref in sorted(references):
+                if ref > 0 and not 0.5 <= frequency_mhz * 1e6 / ref <= 2:
+                    checks.append(
+                        _check(
+                            model,
+                            Severity.WARNING,
+                            "model_frequency_extrapolation",
+                            f"Fluxes at {ref / 1e6:g} MHz are extrapolated by more "
+                            "than a factor of two in frequency.",
+                            "Planner",
+                        )
+                    )
+        if center is None or model.wcs is None:
+            continue
+        radius = footprint_radius_deg(model, center)
+        if not np.isfinite(radius) or radius >= 90:
+            checks.append(
+                _check(
+                    model,
+                    Severity.ERROR,
+                    "model_footprint",
+                    "All image corners must project within 90° of the phase centre.",
+                )
+            )
+        elif simulation_fov_deg is not None and radius > simulation_fov_deg / 2:
+            checks.append(
+                _check(
+                    model,
+                    Severity.WARNING,
+                    "model_beyond_field",
+                    f"The {radius:g}° footprint radius exceeds the simulation field.",
+                )
+            )
+        elif power_fwhm_deg is not None and radius > power_fwhm_deg / 2:
+            checks.append(
+                _check(
+                    model,
+                    Severity.INFO,
+                    "model_beyond_half_power",
+                    "The footprint extends past the beam half-power radius.",
+                )
+            )
+    return checks
