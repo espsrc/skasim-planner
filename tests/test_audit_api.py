@@ -1,0 +1,292 @@
+import json
+from dataclasses import replace
+from unittest.mock import Mock
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+from starlette.datastructures import UploadFile
+from test_api import _default_payload
+from test_estimate_physics import reference
+from test_models_and_flags import _fits_bytes
+
+from skasim_planner.api import SessionStore, create_app, routes
+from skasim_planner.estimate import estimate_observation, render_preview
+from skasim_planner.models import load_spectral_cube, load_stokes_i_fits
+from skasim_planner.registry import get_array, station_sefds
+
+
+@pytest.fixture
+def client():
+    with TestClient(create_app(allow_local_paths=False)) as client:
+        yield client
+
+
+@pytest.fixture
+def config(client):
+    config = _default_payload(client)["config"]
+    config["observation"]["observation_time_s"] = 8
+    return config
+
+
+@pytest.mark.parametrize("sky_field", ["models", "sky_file", "fits_image"])
+def test_remote_paths_never_probed(client, config, tmp_path, monkeypatch, sky_field):
+    path = tmp_path / "private.csv"
+    path.write_text("ra,dec,I\n150,-30,42\n")
+    config[sky_field] = (
+        [{"type": "component_sky_model", "path": str(path)}] if sky_field == "models" else str(path)
+    )
+    config["noise_injection"]["sefd_file"] = str(tmp_path / "private-sefd.json")
+    monkeypatch.setattr(
+        "skasim_planner.skasim_adapter._path_in", lambda *_: pytest.fail("remote path probe")
+    )
+    for route in ["resolve", "estimate", "preview", "config/import"]:
+        payload = (
+            {"raw_json": json.dumps(config)}
+            if route == "config/import"
+            else {"config": config, "view": "model", "gridding": "nearest"}
+        )
+        response = client.post("/api/" + route, json=payload)
+        assert response.status_code == 200, (
+            response.text[:200] if route != "preview" else response.status_code
+        )
+        if route == "preview":
+            assert not np.frombuffer(response.content, "f4").any()
+        else:
+            codes = {c["code"] for c in response.json()["checks"]}
+            assert "external_paths_unchecked" in codes
+            assert "missing_model_file" not in codes
+
+
+@pytest.mark.parametrize("cube", [False, True])
+def test_masked_fits_end_to_end(client, config, cube):
+    pixels = np.ones((3, 4, 4) if cube else (4, 4))
+    pixels[..., 0, 0] = np.nan
+    pixels[..., 0, -1] = np.inf
+    pixels[..., -1, 0] = -np.inf
+    raw = _fits_bytes(
+        pixels,
+        **(
+            dict(
+                ctypes=("RA---SIN", "DEC--SIN", "FREQ"),
+                reference=[150, -30, 1393.19e6],
+                steps=[-0.001, 0.001, 50000],
+            )
+            if cube
+            else {}
+        ),
+    )
+    model = (load_spectral_cube if cube else load_stokes_i_fits)(raw)
+    run = reference(duration=8, models=[model])
+    est = estimate_observation(run, gridding="nearest")
+    assert 0 < est.detectability[0].apparent_flux_jy <= 13.001
+    preview = render_preview(run, channel=250, size=64, noise=False, gridding="nearest")
+    assert np.isfinite(preview.image).all() and preview.image.max() > 0
+    uploaded = client.post("/api/models", files={"file": ("masked.fits", raw)})
+    assert uploaded.status_code == 200
+    req = dict(
+        config=config,
+        session_id=uploaded.json()["session_id"],
+        gridding="nearest",
+        channel=250,
+        noise=False,
+        size=64,
+    )
+    estimate = client.post("/api/estimate", json=req)
+    assert estimate.status_code == 200
+    assert np.isfinite(estimate.json()["model_spectra"][0]["flux_jy"]).all()
+    response = client.post("/api/preview", json=req)
+    assert response.status_code == 200
+    assert np.isfinite(np.frombuffer(response.content, "f4")).all()
+    meta = json.loads(response.headers["X-Preview-Meta"])
+    assert np.isfinite([meta["vmin"], meta["vmax"]]).all()
+
+
+def test_upload_session_limits(monkeypatch):
+    sizes = []
+    read = UploadFile.read
+
+    async def measured(file, size=-1):
+        sizes.append(size)
+        return await read(file, size)
+
+    monkeypatch.setattr(UploadFile, "read", measured)
+    raw = b"ra,dec,I\n150,-30,1\n"
+    with TestClient(create_app(max_upload_bytes=len(raw))) as client:
+
+        def upload(content):
+            return client.post(
+                "/api/models", files={"file": ("sky.csv", content)}, data={"session_id": "field"}
+            )
+
+        assert upload(raw * 100).status_code == 413
+        assert sizes == [len(raw) + 1]
+        first = upload(raw)
+        assert first.status_code == 200
+        assert upload(raw).status_code == 200
+        assert upload(raw).status_code == 413
+        mid = first.json()["model"]["model_id"]
+        assert (
+            client.delete("/api/models/" + mid, params={"session_id": "field"}).status_code == 200
+        )
+        assert upload(raw).status_code == 200
+
+
+def test_expiration_and_lru(tmp_path):
+    store = SessionStore(base_dir=tmp_path, max_sessions=2)
+    a, b = (store.get_or_create(sid) for sid in ("a", "b"))
+    store.get("a")
+    store.get_or_create("c")
+    assert a.root_dir.exists() and not b.root_dir.exists()
+    a.last_access -= store.ttl_seconds + 1
+    store.get_or_create("d")
+    assert not a.root_dir.exists() and store.get("c")
+
+
+def test_cache_across_routes_and_diagnostics(client, config, monkeypatch):
+    build = Mock(wraps=routes.compute_psf)
+    monkeypatch.setattr(routes, "compute_psf", build)
+    routes._PSF_CACHE.clear()
+    req = dict(config=config, gridding="nearest", size=64, channel=0)
+    for endpoint in ["resolve", "estimate", "solve-time", "export/summary", "uv", "psf", "preview"]:
+        response = client.post("/api/" + endpoint, json={**req, "target_rms_jy": 1e-4})
+        assert response.status_code == 200
+        if endpoint == "estimate":
+            curve = response.json()["primary_beam_curve"]
+            theta = np.deg2rad(curve["theta_deg"])
+            width = 1.2 * 299792458 / (1393.24e6 * get_array(config["telescope"]).dish_diameter_m)
+            assert curve["dish_ref_power"] == pytest.approx(
+                np.exp(-4 * np.log(2) * (theta / width) ** 2)
+            )
+        if endpoint == "psf":
+            d = response.json()
+            assert d["size"] == 2 * np.clip(
+                np.ceil(5 * d["maj_arcsec"] / d["cell_arcsec"]), 32, 128
+            )
+            assert np.sum(d["natural_weight_histogram"]) > 0
+        if endpoint == "preview":
+            meta = json.loads(response.headers["X-Preview-Meta"])
+            run = routes.resolve_run(config)
+            freq = run.channel_frequencies_mhz[0]
+            assert meta["channel_freq_mhz"] == freq
+            assert meta["pb_fwhm_deg"] == pytest.approx(run.beam.power_fwhm_deg(freq * 1e6))
+    assert build.call_count == 1
+    for extra in [{"legacy_half_channel_offset": True}, {"low_model": "skasim_flat"}]:
+        assert client.post("/api/psf", json={**req, **extra}).status_code == 200
+    assert build.call_count == 3
+    interior = run.sefd.value.copy()
+    interior[2] *= 2
+    routes._cached_uv_weights_psf(
+        replace(run, sefd=run.sefd.model_copy(update={"value": interior})), "cont", "nearest", False
+    )
+    assert build.call_count == 4
+    for route in ["psf", "preview"]:
+        assert (
+            client.post("/api/" + route, json={**req, "active_tag": "missing"}).status_code == 422
+        )
+        config["imaging"][0].update(fov_deg=179, cell_size_arcsec=0.001)
+        config["imaging"][0].pop("pixels", None)
+        assert client.post("/api/" + route, json=req).status_code == 422
+
+
+def test_import_export_session_models(client, config):
+    config["imaging"] = [
+        dict(
+            tag="cont",
+            imager="wsclean",
+            fov_deg=0.5,
+            wsclean_command="wsclean -taper-gaussian 5asec",
+        )
+    ]
+    imp = client.post("/api/config/import", json={"raw_json": json.dumps(config)}).json()
+    assert imp["extra_flags"] == {"cont": "-taper-gaussian 5asec"}
+    assert "pixels" not in imp["config"]["imaging"][0]
+    assert (
+        "source_flux_jy" not in imp["config"] and "n_channels" not in imp["config"]["observation"]
+    )
+    demos = client.post("/api/models/demos", json={}).json()
+    sid = demos["session_id"]
+    req = {"config": imp["config"], "extra_flags": imp["extra_flags"], "session_id": sid}
+    exp = client.post("/api/config/export", json=req).json()["parsed"]
+    assert exp["imaging"] == config["imaging"]
+    assert [m["type"] for m in exp["models"]] == [
+        "component_sky_model",
+        "continuum_i_alpha",
+        "spectral_cube",
+    ]
+    selected = client.post("/api/config/export", json={**req, "model_ids": ["demo_hi"]}).json()[
+        "parsed"
+    ]
+    assert selected["models"] == exp["models"][-1:]
+    explicit = client.post("/api/config/export", json={**req, "config": selected}).json()["parsed"]
+    assert explicit["models"] == selected["models"]
+    uploaded = client.post(
+        "/api/models",
+        data={"session_id": sid},
+        files={"file": ("compare.csv", b"ra,dec,I\n150,-30,0.5\n")},
+    ).json()
+    inline = client.post(
+        "/api/models/builder",
+        json={
+            "session_id": sid,
+            "center_ra_deg": 150,
+            "center_dec_deg": -30,
+            "sources": [{"flux_jy": 5}],
+        },
+    ).json()
+    for entry, flux in [(uploaded, 0.5), (inline, 5)]:
+        mid = entry["model"]["model_id"]
+        response = client.get(f"/api/models/{mid}/catalogue", params={"session_id": sid})
+        assert response.headers["content-type"] == "application/json"
+        assert response.json()[0]["I"] == flux
+        assert (
+            client.get(f"/api/models/{mid}/catalogue", params={"session_id": "other"}).status_code
+            == 404
+        )
+    result = client.post("/api/config/export", json=req).json()
+    combined = result["parsed"]["models"][0]["path"]
+    assert len(result["catalogues"][combined]) == demos["models"][0]["n_sources"] + 2
+
+
+def test_flags_track_and_sefd(client, config):
+    config["observation"]["frequency_mhz"] = 6550
+    req = dict(config=config, extra_flags={"cont": "-size 256 256 -padding 1.1 -mgain invalid"})
+    result = client.post("/api/resolve", json=req)
+    codes = {c["code"] for c in result.json()["checks"]}
+    assert codes >= {
+        "sefd_band_mismatch",
+        "invalid_wsclean_flag",
+        "managed_wsclean_flag",
+        "mapped_wsclean_fields",
+    }
+    assert (
+        client.post("/api/resolve", json={**req, "track_mode": "explicit_start"}).status_code == 422
+    )
+    config["observation"]["start_time"] = "2020-01-01T04:00:00"
+    assert client.post("/api/resolve", json=req).json()["track_mode"] == "explicit_start"
+    arr = get_array("SKA-MID-AAstar")
+    body = client.post(
+        "/api/sefd/generate", json={"telescope": arr.name, "frequency_mhz": 6550}
+    ).json()
+    rows = json.loads(body["json"])["antennas"]
+    table = station_sefds(arr, 6550)
+    assert body["band"] == "5a" and body["provenance"] == table.provenance.value
+    assert body["n_stations"] == len(rows) == arr.n_stations and body["filename"].endswith(".json")
+    assert [r["name"] for r in rows] == [f"station{i:03d}" for i in range(1, len(rows) + 1)]
+    assert [r["sefd_jy"] for r in rows] == pytest.approx(table.value)
+
+
+@pytest.mark.parametrize("oskar", [False, True])
+def test_configured_noise_mode(client, config, oskar):
+    config.update(noise_injection={"enabled": False}, rms=oskar)
+    req = dict(config=config, gridding="nearest", size=64)
+    expected = None if oskar else 0
+    for endpoint in ["estimate", "export/summary"]:
+        response = client.post("/api/" + endpoint, json={**req, "format": "json"})
+        assert response.status_code == 200
+        kpis = response.json()["kpis"]
+        for key in ["natural_rms_jy", "channel_rms_jy", "continuum_rms_jy", "brightness_temp_k"]:
+            assert kpis[key]["value"] == expected
+    preview = client.post("/api/preview", json=req)
+    assert json.loads(preview.headers["X-Preview-Meta"])["sigma_jy"] == 0
+    assert client.post("/api/solve-time", json={**req, "target_rms_jy": 1e-5}).status_code == 422

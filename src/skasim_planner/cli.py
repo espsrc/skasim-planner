@@ -60,9 +60,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         print(f"Error: config file not found: {path}", file=sys.stderr)
         return 2
     try:
-        cfg, import_checks = import_skasim_config(
-            path.read_text(encoding="utf-8"), base_dir=path.parent
-        )
+        cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
         run = resolve_run(
             cfg, track_mode=args.track_mode, low_model=args.low_model, base_dir=path.parent
         )
@@ -73,7 +71,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             print(f"Validation error: {exc}", file=sys.stderr)
         return 1
 
-    all_checks = [*import_checks, *run.checks]
+    all_checks = run.checks
     has_errors = any(
         (c.severity.value if hasattr(c.severity, "value") else str(c.severity)) == "error"
         for c in all_checks
@@ -148,11 +146,14 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
             f'PSF {est.maj_arcsec:.2f}" x {est.min_arcsec:.2f}" (PA {est.pa_deg:.1f} deg) | '
             f"factor x{est.weighting_factor:.2f}"
         )
-        print(
-            f"  Natural rms: {est.natural_rms_jy * 1e6:.3g} uJy/beam | "
-            f"Continuum rms: {est.continuum_rms_jy * 1e6:.3g} uJy/beam | "
-            f"Channel rms: {est.channel_rms_jy * 1e6:.3g} uJy/beam"
-        )
+        if est.continuum_rms_jy is None:
+            print("  Noise level requires an OSKAR simulation.")
+        else:
+            print(
+                f"  Natural rms: {est.natural_rms_jy * 1e6:.3g} uJy/beam | "
+                f"Continuum rms: {est.continuum_rms_jy * 1e6:.3g} uJy/beam | "
+                f"Channel rms: {est.channel_rms_jy * 1e6:.3g} uJy/beam"
+            )
         print(
             f"  PB FWHM: {est.pb_fwhm_deg * 60:.2f}' | "
             f"LAS: {est.las_arcsec / 60:.2f}' | "
@@ -190,7 +191,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_val.add_argument(
         "--track-mode",
         default="centred",
-        choices=("centred", "skasim_culmination_start", "explicit_start"),
+        choices=("centred", "skasim_culmination_start"),
     )
     p_val.add_argument(
         "--low-model",
@@ -214,7 +215,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_est.add_argument(
         "--track-mode",
         default="centred",
-        choices=("centred", "skasim_culmination_start", "explicit_start"),
+        choices=("centred", "skasim_culmination_start"),
     )
     p_est.add_argument(
         "--low-model",

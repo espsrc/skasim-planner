@@ -76,7 +76,8 @@ def spectral_plane(model, f_hz, width_hz):
 
 def primary_beam(run, east, north, f_hz):
     # SIN offsets are direction cosines expressed in degrees.
-    return np.exp(-(np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2) / run.beam.sigma_rad(f_hz) ** 2)
+    radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
+    return np.exp(-np.where(np.isfinite(radius2), radius2, np.inf) / run.beam.sigma_rad(f_hz) ** 2)
 
 
 def catalogue_flux(source, run, east, north, f_hz, pb=True):
@@ -93,6 +94,36 @@ def model_offsets(model, run, x, y):
     return off_deg(ra, dec, run.center.ra.deg, run.center.dec.deg)
 
 
+def _apparent_cube_batches(model, run, frequencies, east, north):
+    """Average overlapping native planes, then apply the beam at each output frequency."""
+    edges = model.frequency_edges_hz
+    lo, hi = np.minimum(edges[:-1], edges[1:]), np.maximum(edges[:-1], edges[1:])
+    width = run.grid.channel_width_mhz * 1e6
+    radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
+    radius2 = np.where(np.isfinite(radius2), radius2, np.inf)
+    batch_size = max(1, min(64, 1_000_000 // east.size))
+    for start in range(0, len(frequencies), batch_size):
+        f = frequencies[start : start + batch_size]
+        overlap = (
+            np.maximum(
+                0, np.minimum(hi, f[:, None] + width / 2) - np.maximum(lo, f[:, None] - width / 2)
+            )
+            / width
+        )
+        planes = np.zeros((len(f), *east.shape))
+        # Group by overlap ordinal so aligned channels use a single gather.
+        rows, native = np.nonzero(overlap)
+        counts = np.bincount(rows, minlength=len(f))
+        offsets = np.cumsum(counts) - counts
+        for k in range(counts.max(initial=0)):
+            out = np.flatnonzero(counts > k)
+            idx = native[offsets[out] + k]
+            planes[out] += model.data[idx] * overlap[out, idx, None, None]
+        sigma2 = np.array([run.beam.sigma_rad(freq) ** 2 for freq in f])
+        planes *= np.exp(-radius2 / sigma2[:, None, None])
+        yield planes
+
+
 def apparent_spectrum(model, run, frequencies_mhz):
     freqs = np.atleast_1d(frequencies_mhz) * 1e6
     if model.kind == "component_sky_model":
@@ -103,6 +134,16 @@ def apparent_spectrum(model, run, frequencies_mhz):
         return total
     y, x = np.indices(model.spatial_shape)
     east, north = model_offsets(model, run, x, y)
+    if model.kind == "spectral_cube":
+        return np.fromiter(
+            (
+                value
+                for batch in _apparent_cube_batches(model, run, freqs, east, north)
+                for value in batch.sum(axis=(1, 2))
+            ),
+            dtype=float,
+            count=len(freqs),
+        )
     return np.array(
         [
             np.sum(
@@ -129,41 +170,56 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
     area = psf.maj_arcsec * psf.min_arcsec
     peak = extent = 0.0
     count = None
-    rms = continuum_rms
+    rms = channel_rms if run.spectral_modes[tag] == "cube" else continuum_rms
     if model.kind == "component_sky_model":
         count = 0
         for s in model.sources:
             east, north = off_deg(s.ra, s.dec, run.center.ra.deg, run.center.dec.deg)
-            if max(abs(east), abs(north)) > run.geometries[tag].effective_fov_deg / 2:
+            if (
+                not np.isfinite(east)
+                or max(abs(east), abs(north)) > run.geometries[tag].effective_fov_deg / 2
+            ):
                 continue
-            value = (
-                catalogue_flux(s, run, east, north, f) * area / (area + s.major_axis * s.minor_axis)
+            # In beam principal axes, common FWHM-to-sigma factors cancel.
+            angle = np.deg2rad(s.pa - psf.pa_deg)
+            major2, minor2 = s.major_axis**2, s.minor_axis**2
+            c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
+            det = (
+                area**2
+                + major2 * minor2
+                + psf.maj_arcsec**2 * (major2 * s2 + minor2 * c2)
+                + psf.min_arcsec**2 * (major2 * c2 + minor2 * s2)
             )
+            value = catalogue_flux(s, run, east, north, f) * area / np.sqrt(det)
             peak = max(peak, value)
-            count += int(value >= 5 * rms)
+            if rms:
+                count += int(value >= 5 * rms)
             extent = max(extent, s.major_axis)
     else:
         y, x = np.indices(model.spatial_shape)
         east, north = model_offsets(model, run, x, y)
         pixel_area = abs(np.linalg.det(model.wcs.pixel_scale_matrix)) * 3600**2
-        extent = max(np.ptp(east), np.ptp(north)) * 3600
+        visible = np.isfinite(east) & np.isfinite(north)
+        if visible.any():
+            extent = max(np.ptp(east[visible]), np.ptp(north[visible])) * 3600
         factor = max(1, np.pi * area / (4 * np.log(2) * pixel_area))
-        freqs = [f]
         if model.kind == "spectral_cube":
             rms = channel_rms
             lo, hi = model.frequency_range_hz
             width = run.grid.channel_width_mhz * 1e6
             channels = run.channel_frequencies_mhz * 1e6
             freqs = channels[(channels + width / 2 > lo) & (channels - width / 2 < hi)]
-        for freq in freqs:
-            plane = spectral_plane(model, freq, run.grid.channel_width_mhz * 1e6)
-            peak = max(peak, np.max(plane * primary_beam(run, east, north, freq)) * factor)
+            for batch in _apparent_cube_batches(model, run, freqs, east, north):
+                peak = max(peak, batch.max() * factor)
+        else:
+            plane = spectral_plane(model, f, run.grid.channel_width_mhz * 1e6)
+            peak = max(peak, np.max(plane * primary_beam(run, east, north, f)) * factor)
     has_noise = (
         run.config.noise_injection.enabled
         or run.config.rms
         or run.config.noise_rms_start is not None
     )
-    if not has_noise:
+    if not has_noise or rms is None:
         rms, count = 0, None
     return Detectability(
         model.name,

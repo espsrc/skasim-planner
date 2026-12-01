@@ -16,14 +16,13 @@ from pydantic import ValidationError
 from .. import __version__
 from ..estimate import (
     _sensitivity,
-    compute_uv_detail,
     estimate_observation,
 )
 from ..estimate.preview import render_sky_preview
 from ..estimate.projection import off_deg
 from ..estimate.psf import PSFDetail, compute_psf
 from ..estimate.sensitivity import solve_time_for_rms
-from ..estimate.smearing import apparent_spectrum, model_offsets
+from ..estimate.smearing import apparent_spectrum
 from ..estimate.uv import UVSamples, compute_uv_samples
 from ..estimate.weighting import Weights, compute_weights
 from ..export import (
@@ -32,11 +31,11 @@ from ..export import (
     render_summary_markdown,
     serialize_planner_session,
 )
-from ..flags import parse_extra
+from ..flags import extra_from_import, parse_extra
 from ..models import SkyModelDescriptor, footprint_radius_deg
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import Provenance
-from ..registry import BANDS, list_telescopes
+from ..registry import BANDS, C_M_S, get_array, list_telescopes, station_sefds
 from ..skasim_adapter import (
     ResolvedRun,
     export_skasim_config,
@@ -52,12 +51,13 @@ from .schemas import (
     ModelToggleRequest,
     ObservationRequest,
     PreviewRequest,
+    SEFDRequest,
     SessionExportRequest,
     SessionImportRequest,
     SolveTimeRequest,
     SummaryExportRequest,
 )
-from .session import SessionStore, StoredModel
+from .session import SessionLimitError, SessionStore, StoredModel
 
 
 def _store(request: Request) -> SessionStore:
@@ -76,20 +76,25 @@ def _cached_uv_weights_psf(
     exact: bool,
 ) -> tuple[UVSamples, Weights, PSFDetail]:
     """LRU cache for pure geometry/weighting/PSF results (no user sky-model state)."""
+    if run.sefd is None:
+        raise ValueError("Sensitivity unavailable outside receiver coverage")
     obs = run.config.observation
     blk = next(b for b in run.config.imaging if b.tag == tag)
     geo = run.geometries[tag]
     key = (
         run.array.name,
-        round(float(run.center.dec.deg), 5),
+        float(run.center.dec.deg),
         obs.frequency_mhz,
         run.grid.bandwidth_mhz,
         run.grid.n_channels,
+        float(run.channel_frequencies_mhz[0]),
+        run.low_model,
+        run.legacy_half_channel_offset,
         obs.observation_time_s,
-        round(run.hour_angle_start_rad, 6),
-        round(run.hour_angle_end_rad, 6),
+        run.hour_angle_start_rad,
+        run.hour_angle_end_rad,
         run.config.noise_injection.enabled,
-        None if run.sefd is None else (float(run.sefd.value[0]), float(run.sefd.value[-1])),
+        None if run.sefd is None else run.sefd.value.tobytes(),
         blk.imager,
         blk.robust,
         blk.wsclean_command,
@@ -103,10 +108,9 @@ def _cached_uv_weights_psf(
         if hit is not None:
             _PSF_CACHE.move_to_end(key)
             return hit
-    uv = compute_uv_samples(run)
-    weights = compute_weights(run, uv, tag, exact=exact)
-    psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
-    with _PSF_CACHE_LOCK:
+        uv = compute_uv_samples(run)
+        weights = compute_weights(run, uv, tag, exact=exact)
+        psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
         _PSF_CACHE[key] = (uv, weights, psf)
         _PSF_CACHE.move_to_end(key)
         while len(_PSF_CACHE) > _PSF_CACHE_MAX:
@@ -136,13 +140,17 @@ def _model_footprint(
         ra = np.array([s.ra for s in model.sources], dtype=float)
         dec = np.array([s.dec for s in model.sources], dtype=float)
         l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+        valid = np.isfinite(l_deg) & np.isfinite(m_deg)
+        if not valid.any():
+            return None
+        l_deg, m_deg = l_deg[valid], m_deg[valid]
         return {
             "kind": "catalogue",
             "min_l_deg": float(np.min(l_deg)),
             "max_l_deg": float(np.max(l_deg)),
             "min_m_deg": float(np.min(m_deg)),
             "max_m_deg": float(np.max(m_deg)),
-            "n_sources": len(model.sources),
+            "n_sources": len(l_deg),
         }
     if model.wcs is not None and model.spatial_shape is not None:
         ny, nx = model.spatial_shape
@@ -150,6 +158,10 @@ def _model_footprint(
         cy = np.array([0, 0, ny - 1, ny - 1], dtype=float)
         ra, dec = model.wcs.pixel_to_world_values(cx, cy)
         l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+        valid = np.isfinite(l_deg) & np.isfinite(m_deg)
+        if not valid.any():
+            return None
+        l_deg, m_deg = l_deg[valid], m_deg[valid]
         return {
             "kind": "image",
             "corners_lm": [[float(lv), float(mv)] for lv, mv in zip(l_deg, m_deg, strict=True)],
@@ -196,7 +208,8 @@ def _serialize_stored_model(
             ra = np.array([s.ra for s in d.sources], dtype=float)
             dec = np.array([s.dec for s in d.sources], dtype=float)
             l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
-            radius_deg = float(np.max(np.hypot(l_deg, m_deg)))
+            if np.any(np.isfinite(l_deg)):
+                radius_deg = float(np.nanmax(np.hypot(l_deg, m_deg)))
     return {
         "model_id": entry.model_id,
         "name": d.name,
@@ -212,7 +225,9 @@ def _serialize_stored_model(
         ),
         "freq_range_mhz": freq_range_mhz,
         "n_sources": len(d.sources) if d.kind == "component_sky_model" else None,
-        "footprint_radius_deg": radius_deg,
+        "footprint_radius_deg": radius_deg
+        if radius_deg is not None and np.isfinite(radius_deg)
+        else None,
         "footprint": footprint,
         "inline_sources": entry.inline_sources,
         "checks": [_check_dict(c) for c in d.checks],
@@ -248,17 +263,7 @@ def _resolve_from_request(
     req: ObservationRequest, store: SessionStore
 ) -> tuple[ResolvedRun, list[StoredModel]]:
     cfg = _apply_extra_flags(req.config, req.extra_flags)
-    bucket = store.get(req.session_id)
-    stored: list[StoredModel] = []
-    if bucket is not None:
-        if req.model_ids is None:
-            stored = [m for m in bucket.models.values() if m.enabled]
-        else:
-            stored = [
-                bucket.models[mid]
-                for mid in req.model_ids
-                if mid in bucket.models and bucket.models[mid].enabled
-            ]
+    stored = store.selected_entries(req.session_id, req.model_ids)
     descriptors = tuple(m.descriptor for m in stored)
     try:
         run = resolve_run(
@@ -266,6 +271,9 @@ def _resolve_from_request(
             track_mode=req.track_mode,
             low_model=req.low_model,
             models=descriptors,
+            allow_external_paths=store.allow_local_paths,
+            extra_flags=req.extra_flags,
+            legacy_half_channel_offset=req.legacy_half_channel_offset,
         )
     except (ValidationError, ValueError, KeyError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -409,12 +417,15 @@ def build_router() -> APIRouter:
     @router.post("/models/demos")
     def load_demos(req: DemoLoadRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
-        sid, models = store.load_demos(
-            req.session_id,
-            center_ra_deg=req.center_ra_deg,
-            center_dec_deg=req.center_dec_deg,
-            hi_freq_mhz=req.hi_freq_mhz,
-        )
+        try:
+            sid, models = store.load_demos(
+                req.session_id,
+                center_ra_deg=req.center_ra_deg,
+                center_dec_deg=req.center_dec_deg,
+                hi_freq_mhz=req.hi_freq_mhz,
+            )
+        except SessionLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         return {
             "session_id": sid,
             "models": [
@@ -437,7 +448,11 @@ def build_router() -> APIRouter:
         center_dec_deg: Annotated[float | None, Form()] = None,
     ) -> dict[str, Any]:
         store = _store(request)
-        content = await file.read()
+        content = bytearray()
+        while chunk := await file.read(min(1024 * 1024, store.max_upload_bytes - len(content) + 1)):
+            if len(content) + len(chunk) > store.max_upload_bytes:
+                raise HTTPException(status_code=413, detail="Upload exceeds the file size limit.")
+            content.extend(chunk)
         try:
             sid, entry = store.add_uploaded_file(
                 session_id,
@@ -447,6 +462,8 @@ def build_router() -> APIRouter:
                 reference_frequency_hz=reference_frequency_hz,
                 attach_to_model_id=attach_to_model_id,
             )
+        except SessionLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
@@ -473,6 +490,8 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except SessionLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {"session_id": sid, "model": _serialize_stored_model(entry)}
@@ -489,6 +508,8 @@ def build_router() -> APIRouter:
                 center_dec_deg=req.center_dec_deg,
                 model_id=req.model_id,
             )
+        except SessionLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -577,10 +598,11 @@ def build_router() -> APIRouter:
                 tag=tag,
                 gridding=req.gridding,
                 exact=req.exact,
+                precomputed=_cached_uv_weights_psf(run, tag, req.gridding, req.exact),
                 min_el_deg=req.min_el_deg,
                 channel=req.channel,
             )
-        except ValueError as exc:
+        except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         freq_mhz = run.config.observation.frequency_mhz
@@ -753,6 +775,15 @@ def build_router() -> APIRouter:
             "primary_beam_curve": {
                 "theta_deg": theta_grid.tolist(),
                 "power": pb_power.tolist(),
+                "dish_ref_power": np.exp(
+                    -4
+                    * np.log(2)
+                    * (
+                        np.deg2rad(theta_grid)
+                        / (1.2 * C_M_S / (freq_mhz * 1e6 * run.array.dish_diameter_m))
+                    )
+                    ** 2
+                ).tolist(),
             },
             "smearing": {
                 loc: {"bandwidth_peak": float(bw), "time_peak": float(tm)}
@@ -790,12 +821,17 @@ def build_router() -> APIRouter:
                 tag=tag,
                 gridding=req.gridding,
                 exact=req.exact,
+                precomputed=_cached_uv_weights_psf(run, tag, req.gridding, req.exact),
                 min_el_deg=req.min_el_deg,
                 channel=req.channel,
             )
-        except ValueError as exc:
+        except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         current_rms = est.channel_rms_jy if req.mode == "channel" else est.continuum_rms_jy
+        if not current_rms:
+            raise HTTPException(
+                422, "Solving integration time requires a known positive noise level."
+            )
         solved_s = solve_time_for_rms(
             run.config.observation.observation_time_s,
             current_rms,
@@ -816,11 +852,13 @@ def build_router() -> APIRouter:
         tag = req.active_tag or run.config.imaging[0].tag
         try:
             _, _, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
-        except (ValueError, StopIteration) as exc:
+        except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        # Crop central 256x256 around peak for crisp fast browser canvas rendering.
+        # Keep five major-axis beamwidths on either side of the peak.
         full_n = psf.image.shape[0]
-        crop_n = min(256, full_n)
+        crop_n = min(
+            2 * int(np.clip(np.ceil(5 * psf.maj_arcsec / psf.cell_arcsec), 32, 128)), full_n
+        )
         s0 = (full_n - crop_n) // 2
         patch = np.ascontiguousarray(
             psf.image[s0 : s0 + crop_n, s0 : s0 + crop_n], dtype=np.float32
@@ -836,6 +874,7 @@ def build_router() -> APIRouter:
             "cut_maj": psf.major_cut.tolist(),
             "cut_min": psf.minor_cut.tolist(),
             "uv_edges": psf.uv_edges.tolist(),
+            "natural_weight_histogram": psf.natural_weight_histogram.tolist(),
             "weight_histogram": psf.weight_histogram.tolist(),
             "image_b64": base64.b64encode(patch.tobytes()).decode("ascii"),
             "provenance": Provenance.ESTIMATE.value,
@@ -845,7 +884,11 @@ def build_router() -> APIRouter:
     def api_uv(req: ObservationRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
         run, _ = _resolve_from_request(req, store)
-        uv = compute_uv_detail(run)
+        tag = req.active_tag or run.config.imaging[0].tag
+        try:
+            uv, _, _ = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+        except (ValueError, KeyError, StopIteration) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         u_flat = np.asarray(uv.u, dtype=np.float32).ravel()
         v_flat = np.asarray(uv.v, dtype=np.float32).ravel()
         n_total = len(u_flat)
@@ -894,11 +937,13 @@ def build_router() -> APIRouter:
                 noise=req.noise,
                 seed=req.seed,
             )
-        except (ValueError, StopIteration) as exc:
+        except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         arr = np.ascontiguousarray(prev.image, dtype=np.float32)
-        freq_hz = run.config.observation.frequency_mhz * 1e6
+        chan_freq = float(prev.frequencies_mhz[0]) if req.channel is not None else None
+        freq_hz = (chan_freq or run.config.observation.frequency_mhz) * 1e6
+        scale = run.channel_frequencies_mhz.mean() / chan_freq if chan_freq else 1.0
         geo = run.geometries[tag]
         footprints = []
         for entry in stored:
@@ -929,13 +974,14 @@ def build_router() -> APIRouter:
             "simulation_fov_deg": float(run.simulation_fov_deg),
             "center_ra_deg": float(run.center.ra.deg),
             "center_dec_deg": float(run.center.dec.deg),
-            "psf_maj_arcsec": float(psf.maj_arcsec),
-            "psf_min_arcsec": float(psf.min_arcsec),
+            "psf_maj_arcsec": float(psf.maj_arcsec * scale),
+            "psf_min_arcsec": float(psf.min_arcsec * scale),
             "psf_pa_deg": float(psf.pa_deg),
             "unit": prev.unit,
             "view": prev.view,
             "gridding": prev.gridding,
             "channel": prev.channel,
+            "channel_freq_mhz": chan_freq,
             "vmin": float(np.nanmin(arr)) if arr.size else 0.0,
             "vmax": float(np.nanmax(arr)) if arr.size else 0.0,
             "footprints": footprints,
@@ -950,24 +996,108 @@ def build_router() -> APIRouter:
             },
         )
 
-    @router.post("/config/export")
-    def api_config_export(req: ConfigExportRequest) -> dict[str, Any]:
+    @router.get("/models/{model_id}/catalogue")
+    def catalogue(model_id: str, session_id: str, request: Request):
+        bucket = _store(request).get(session_id)
+        entry = bucket.models.get(model_id) if bucket else None
+        if entry is None:
+            raise HTTPException(404, "Unknown session model")
+        if entry.descriptor.kind != "component_sky_model":
+            raise HTTPException(422, "Only component sky models have a catalogue")
+        return entry.descriptor.catalogue_json()
+
+    @router.post("/sefd/generate")
+    def generate_sefd(req: SEFDRequest):
         try:
-            text = export_skasim_config(req.config, extra_flags=req.extra_flags)
+            array = get_array(req.telescope)
+            table = station_sefds(array, req.frequency_mhz, req.bandwidth_mhz, req.low_model)
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(422, str(exc)) from exc
+        antennas = [
+            {"name": f"station{i:03d}", "sefd_jy": float(value)}
+            for i, value in enumerate(table.value, 1)
+        ]
+        return {
+            "filename": f"{array.name.lower()}-band{table.band.id}-sefd.json",
+            "json": json.dumps({"antennas": antennas}, indent=2),
+            "n_stations": len(antennas),
+            "band": table.band.id,
+            "provenance": table.provenance.value,
+        }
+
+    @router.post("/config/export")
+    def api_config_export(req: ConfigExportRequest, request: Request) -> dict[str, Any]:
+        config = dict(req.config)
+        catalogues = {}
+        if not config.get("models") and req.session_id:
+            entries = _store(request).selected_entries(req.session_id, req.model_ids)
+            models = []
+            components = []
+            for entry in entries:
+                d = entry.descriptor
+
+                if d.kind == "alpha":
+                    raise HTTPException(
+                        422, "Attach the spectral-index map to a Stokes I image before export."
+                    )
+                path = entry.export_path(d.path)
+                if d.kind == "component_sky_model":
+                    components.append((path, d))
+                elif d.kind == "spectral_cube":
+                    models.append({"type": d.kind, "cube": path})
+                elif d.kind == "continuum_i_alpha":
+                    models.append(
+                        {
+                            "type": d.kind,
+                            "stokes_i": path,
+                            "alpha": entry.export_path(d.alpha.path),
+                            "reference_frequency_hz": d.reference_frequency_hz,
+                        }
+                    )
+                else:
+                    models.append({"type": d.kind, "stokes_i": path})
+            if components:
+                path = (
+                    components[0][0] if len(components) == 1 else "models/combined_catalogue.json"
+                )
+                models.insert(0, {"type": "component_sky_model", "path": path})
+                if len(components) > 1:
+                    catalogues[path] = [row for _, d in components for row in d.catalogue_json()]
+            if models:
+                for key in (
+                    "source_flux_jy",
+                    "stokes_q_jy",
+                    "stokes_u_jy",
+                    "stokes_v_jy",
+                    "fits_image",
+                    "sky_file",
+                    "catalog",
+                ):
+                    config.pop(key, None)
+                config["models"] = models
+        try:
+            text = export_skasim_config(config, extra_flags=req.extra_flags)
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"json": text, "parsed": json.loads(text)}
+        return {"json": text, "parsed": json.loads(text), "catalogues": catalogues}
 
     @router.post("/config/import")
-    def api_config_import(req: ConfigImportRequest) -> dict[str, Any]:
+    def api_config_import(req: ConfigImportRequest, request: Request) -> dict[str, Any]:
         try:
-            cfg, checks = import_skasim_config(req.raw_json)
+            cfg, checks = import_skasim_config(
+                req.raw_json, allow_external_paths=_store(request).allow_local_paths
+            )
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {
-            "config": cfg.model_dump(mode="json", exclude_none=True),
-            "checks": [_check_dict(c) for c in checks],
-        }
+        config = cfg.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+        flags = {}
+        for block, imaging in zip(config.get("imaging", []), cfg.imaging, strict=False):
+            if imaging.imager == "wsclean":
+                imported = extra_from_import(block)
+                flags[imaging.tag] = imported.extra
+                if "wsclean_command" in block:
+                    block["wsclean_command"] = imported.cmd
+        return {"config": config, "extra_flags": flags, "checks": [_check_dict(c) for c in checks]}
 
     @router.post("/export/summary")
     def api_export_summary(req: SummaryExportRequest, request: Request) -> Response:
@@ -980,10 +1110,11 @@ def build_router() -> APIRouter:
                 tag=tag,
                 gridding=req.gridding,
                 exact=req.exact,
+                precomputed=_cached_uv_weights_psf(run, tag, req.gridding, req.exact),
                 min_el_deg=req.min_el_deg,
                 channel=req.channel,
             )
-        except ValueError as exc:
+        except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         if req.format == "json":
             data = build_summary_dict(
@@ -1010,6 +1141,4 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"state": state}
 
-    # Keep model_offsets imported/used cleanly if needed later
-    _ = model_offsets
     return router

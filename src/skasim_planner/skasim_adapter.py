@@ -249,7 +249,7 @@ class GaussianStationBeam:
 
     def sigma_rad(self, freq_hz: float) -> float:
         _positive("freq_hz", freq_hz)
-        field = math.radians(self.field_fwhm_deg * self.ref_freq_hz / freq_hz)
+        field = math.radians(min(90.0, self.field_fwhm_deg * self.ref_freq_hz / freq_hz))
         return math.sin(field) / (2 * math.sqrt(2 * math.log(2)))
 
     def power_response(self, theta_rad: ArrayLike, freq_hz: float) -> NDArray[np.float64]:
@@ -387,14 +387,17 @@ class ObsConfig(_ConfigModel):
         lower_edge = self.frequency_mhz - grid.bandwidth_mhz / 2
         if lower_edge <= 0:
             raise ValueError(f"The lower band edge must be above 0 MHz. Got {lower_edge:g} MHz.")
-        self.bandwidth_mhz, self.n_channels, self.channel_width_mhz = grid
+        for key, value in zip(
+            ("bandwidth_mhz", "n_channels", "channel_width_mhz"), grid, strict=True
+        ):
+            object.__setattr__(self, key, value)
         return self
 
 
 class ImgConfig(_ConfigModel):
     tag: str = "default"
     pixels: int = Field(default=512, ge=MIN_IMAGE_PIXELS, le=MAX_IMAGE_PIXELS)
-    fov_deg: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    fov_deg: float | None = Field(default=None, gt=0, le=180, allow_inf_nan=False)
     cell_size_arcsec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     robust: float = 0.0
     imager: Literal["oskar-dirty", "wsclean"] = "oskar-dirty"
@@ -556,6 +559,8 @@ class ResolvedRun:
     sefd: StationSEFDs | None
     models: tuple[SkyModelDescriptor, ...]
     checks: tuple[DiagnosticCheck, ...]
+    low_model: LowModel
+    legacy_half_channel_offset: bool
 
 
 def _diagnostic(
@@ -595,6 +600,7 @@ def _config_checks(
     config: SimConfig,
     base_dir: Path,
     attached: Sequence[SkyModelDescriptor] = (),
+    allow_external_paths: bool = True,
 ) -> list[DiagnosticCheck]:
     checks = []
 
@@ -630,12 +636,24 @@ def _config_checks(
                 f"Use telescope_version={array.telescope_version!r} for {array.name}.",
             )
 
+    if not allow_external_paths and (
+        any(_entry_paths(entry) for entry in config.models)
+        or config.sky_file
+        or config.fits_image
+        or config.noise_injection.sefd_file
+    ):
+        add(
+            Severity.INFO,
+            "external_paths_unchecked",
+            "models",
+            "Remote mode leaves external file paths unchecked and loads only attached models.",
+        )
     paths = {model.path for model in attached}
     paths.update(model.alpha.path for model in attached if model.alpha is not None)
     for index, entry in enumerate(config.models):
         field = f"models[{index}]"
         for key, path in _entry_paths(entry).items():
-            if path not in paths and not _path_in(path, base_dir).exists():
+            if allow_external_paths and path not in paths and not _path_in(path, base_dir).exists():
                 add(
                     Severity.ERROR,
                     "missing_model_file",
@@ -678,14 +696,22 @@ def _config_checks(
                 field,
                 f"{field} is a legacy sky field. The typed equivalent is {replacement}.",
             )
-            if field != "catalog" and not _path_in(value, base_dir).is_file():
+            if (
+                allow_external_paths
+                and field != "catalog"
+                and not _path_in(value, base_dir).is_file()
+            ):
                 add(
                     Severity.ERROR, "missing_model_file", field, f"Model file {value!r} is missing."
                 )
     if config.noise_injection.sefd_file is not None:
         path = config.noise_injection.sefd_file
         known_tables = {LOW_SEFD_FILE, *(table.file for table in MID_SEFD.values() if table.file)}
-        if path not in known_tables and not _path_in(path, base_dir).is_file():
+        if (
+            allow_external_paths
+            and path not in known_tables
+            and not _path_in(path, base_dir).is_file()
+        ):
             add(
                 Severity.ERROR,
                 "missing_sefd_file",
@@ -808,6 +834,18 @@ def _noise_checks(
 ) -> list[DiagnosticCheck]:
     field = "noise_injection"
     if config.noise_injection.enabled:
+        filename = Path(config.noise_injection.sefd_file or "").name.lower()
+        band = re.search(r"band[-_ ]?([1-4]|5[ab])(?=[^a-z0-9]|$)", filename)
+        if sefd and sefd.band.id != "LOW" and band and band[1] != sefd.band.id:
+            return [
+                _diagnostic(
+                    Severity.WARNING,
+                    "Planner",
+                    "sefd_band_mismatch",
+                    field + ".sefd_file",
+                    f"The file names Band {band[1]}, but the observation uses Band {sefd.band.id}.",
+                )
+            ]
         return (
             [
                 _diagnostic(
@@ -867,7 +905,9 @@ def resolve_run(
     legacy_half_channel_offset: bool = False,
     low_model: LowModel = "braun2019_anchored",
     models: Sequence[SkyModelDescriptor] = (),
+    extra_flags: Mapping[str, str] | None = None,
     base_dir: str | Path = ".",
+    allow_external_paths: bool = True,
 ) -> ResolvedRun:
     """Resolve the planner's run parameters without calling OSKAR or WSClean."""
     if not isinstance(config, SimConfig):
@@ -889,12 +929,16 @@ def resolve_run(
     channels = channel_frequencies(
         freq, n, df, legacy_half_channel_offset=legacy_half_channel_offset
     )
-    checks = _config_checks(config, Path(base_dir), models)
+    checks = _config_checks(config, Path(base_dir), models, allow_external_paths)
 
     def add(severity: Severity, source: str, code: str, field: str, message: str) -> None:
         checks.append(_diagnostic(severity, source, code, field, message))
 
-    loaded = _load_external_models(config, Path(base_dir), models, checks)
+    loaded = (
+        _load_external_models(config, Path(base_dir), models, checks)
+        if allow_external_paths
+        else tuple(models)
+    )
     center = _phase_center(config, loaded)
     if center is None:
         center = SkyCoord(150, -30, unit="deg")
@@ -997,6 +1041,8 @@ def resolve_run(
             or (block.spectral_mode == "continuum" and block.channels_out is None)
         ):
             flag_block["join_channels"] = False
+        if extra_flags and extra_flags.get(block.tag):
+            flag_block["extra"] = extra_flags[block.tag]
         flag_blocks.append(flag_block)
     checks.extend(extra_checks(flag_blocks))
 
@@ -1126,6 +1172,8 @@ def resolve_run(
         beam=beam,
         sefd=sefd,
         models=loaded,
+        low_model=low_model,
+        legacy_half_channel_offset=legacy_half_channel_offset,
         checks=tuple(checks),
     )
 
@@ -1134,10 +1182,11 @@ def import_skasim_config(
     raw_json: str | bytes,
     *,
     base_dir: str | Path = ".",
+    allow_external_paths: bool = True,
 ) -> tuple[SimConfig, list[DiagnosticCheck]]:
     """Parse SKASim JSON and report compatibility and file-availability checks."""
     config = SimConfig.model_validate_json(raw_json)
-    return config, _config_checks(config, Path(base_dir))
+    return config, _config_checks(config, Path(base_dir), allow_external_paths=allow_external_paths)
 
 
 def export_skasim_config(

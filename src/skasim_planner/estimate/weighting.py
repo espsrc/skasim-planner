@@ -96,6 +96,7 @@ class Weights:
     frequencies_mhz: np.ndarray
     subband_shares: np.ndarray
     uv_edges: np.ndarray
+    natural_weight_histogram: np.ndarray
     weight_histogram: np.ndarray
 
     def sample_gain(self, u, v):
@@ -142,7 +143,8 @@ def compute_weights(run, uv, tag, *, exact=False):
     bins = np.floor(
         np.log(np.maximum(q, 1) / edges[0]) / np.log(edges[-1] / edges[0]) * 200
     ).astype(int)
-    valid = (bins >= 0) & (bins < 200)
+    bins = np.maximum(0, bins)
+    valid = bins < 200
     hist = np.bincount(bins[valid], natural[valid], minlength=200)
     k = np.searchsorted(np.cumsum(hist), hist.sum() * 0.05)
     las = 0.983 * ARCSEC / np.sqrt(edges[k] * edges[k + 1])
@@ -153,7 +155,9 @@ def compute_weights(run, uv, tag, *, exact=False):
         )
         / natural.sum()
     )
-    result = Weights(d, gain, pen, las, shadow, uv.frequencies_mhz, np.empty(0), edges, np.empty(0))
+    result = Weights(
+        d, gain, pen, las, shadow, uv.frequencies_mhz, np.empty(0), edges, hist, np.empty(0)
+    )
     wt = natural * result.sample_gain(uv.u, uv.v)
     result.weight_histogram = np.bincount(bins[valid], wt[valid], minlength=200)
     result.frequencies_mhz = uv_subband_freqs(run)

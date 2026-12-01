@@ -21,12 +21,16 @@ def create_app(
     *,
     allow_local_paths: bool = False,
     max_upload_bytes: int = 256 * 1024 * 1024,
+    max_session_bytes: int | None = None,
+    max_sessions: int = 64,
     session_ttl_seconds: float = 3600.0,
     static_dir: Path | None = None,
 ) -> FastAPI:
     """Create a configured FastAPI application instance."""
     store = SessionStore(
         max_upload_bytes=max_upload_bytes,
+        max_session_bytes=max_session_bytes,
+        max_sessions=max_sessions,
         ttl_seconds=session_ttl_seconds,
         allow_local_paths=allow_local_paths,
     )

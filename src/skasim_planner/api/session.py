@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import threading
@@ -25,6 +26,10 @@ from ..models import (
 )
 
 
+class SessionLimitError(ValueError):
+    """The requested addition exceeds a configured storage limit."""
+
+
 @dataclass
 class StoredModel:
     model_id: str
@@ -34,6 +39,14 @@ class StoredModel:
     file_path: Path | None = None
     alpha_path: Path | None = None
     inline_sources: list[dict] | None = None
+    storage_bytes: int = 0
+    session_dir: Path | None = None
+
+    def export_path(self, value: str) -> str:
+        path = Path(value)
+        if path.parent == self.session_dir:
+            return "models/" + path.name.split("_", 1)[-1]
+        return str(path)
 
 
 @dataclass
@@ -57,11 +70,19 @@ class SessionStore:
         self,
         *,
         max_upload_bytes: int = 256 * 1024 * 1024,
+        max_session_bytes: int | None = None,
+        max_sessions: int = 64,
         ttl_seconds: float = 3600.0,
         allow_local_paths: bool = False,
         base_dir: Path | None = None,
     ) -> None:
         self.max_upload_bytes = int(max_upload_bytes)
+        self.max_session_bytes = (
+            2 * self.max_upload_bytes if max_session_bytes is None else max_session_bytes
+        )
+        self.max_sessions = max_sessions
+        if min(self.max_upload_bytes, self.max_session_bytes, self.max_sessions) < 1:
+            raise ValueError("Session limits must be positive")
         self.ttl_seconds = float(ttl_seconds)
         self.allow_local_paths = bool(allow_local_paths)
         self._owns_base = base_dir is None
@@ -107,6 +128,10 @@ class SessionStore:
                 bucket.last_access = time.monotonic()
                 return bucket
             sid = session_id if (session_id and _is_safe_id(session_id)) else uuid.uuid4().hex
+            if len(self._sessions) >= self.max_sessions:
+                oldest = min(self._sessions.values(), key=lambda item: item.last_access)
+                del self._sessions[oldest.session_id]
+                shutil.rmtree(oldest.root_dir, ignore_errors=True)
             root = self._base_dir / sid
             root.mkdir(parents=True, exist_ok=True)
             bucket = SessionBucket(session_id=sid, root_dir=root)
@@ -123,6 +148,11 @@ class SessionStore:
                 bucket.last_access = time.monotonic()
             return bucket
 
+    def _check_size(self, bucket, entries, *, replacing=()):
+        used = sum(m.storage_bytes for mid, m in bucket.models.items() if mid not in replacing)
+        if used + sum(entries) > self.max_session_bytes:
+            raise SessionLimitError("Models exceed the session storage limit.")
+
     def load_demos(
         self,
         session_id: str | None = None,
@@ -131,21 +161,31 @@ class SessionStore:
         center_dec_deg: float = -30.0,
         hi_freq_mhz: float = 1393.24,
     ) -> tuple[str, list[StoredModel]]:
-        bucket = self.get_or_create(session_id)
         with self._lock:
+            bucket = self.get_or_create(session_id)
             # Replace any existing demo models cleanly without dropping user uploads.
-            for mid in [k for k, v in bucket.models.items() if v.descriptor.demo]:
-                del bucket.models[mid]
+            old_ids = [k for k, v in bucket.models.items() if v.descriptor.demo]
             demos = [
                 ("demo_catalogue", demo_catalogue(center_ra_deg, center_dec_deg)),
                 ("demo_frii", demo_frii(center_ra_deg, center_dec_deg)),
                 ("demo_hi", demo_hi(center_ra_deg, center_dec_deg)),
             ]
+            self._check_size(
+                bucket, [_descriptor_bytes(desc) for _, desc in demos], replacing=old_ids
+            )
+            for mid in old_ids:
+                del bucket.models[mid]
             created: list[StoredModel] = []
             for mid, desc in demos:
                 color = bucket.next_color % 6
                 bucket.next_color += 1
-                entry = StoredModel(model_id=mid, descriptor=desc, enabled=True, color_index=color)
+                entry = StoredModel(
+                    model_id=mid,
+                    descriptor=desc,
+                    storage_bytes=_descriptor_bytes(desc),
+                    enabled=True,
+                    color_index=color,
+                )
                 bucket.models[mid] = entry
                 created.append(entry)
             return bucket.session_id, created
@@ -155,30 +195,37 @@ class SessionStore:
         session_id: str | None,
         *,
         filename: str,
-        content: bytes,
+        content: bytes | bytearray,
         kind: str = "auto",
         reference_frequency_hz: float | None = None,
         attach_to_model_id: str | None = None,
     ) -> tuple[str, StoredModel]:
         if len(content) > self.max_upload_bytes:
-            raise ValueError(
+            raise SessionLimitError(
                 f"Upload exceeds maximum allowed size of "
                 f"{self.max_upload_bytes / (1024 * 1024):.1f} MB."
             )
-        bucket = self.get_or_create(session_id)
-        safe_name = Path(filename or "upload.dat").name
-        model_id = uuid.uuid4().hex[:12]
-        dest = bucket.root_dir / f"{model_id}_{safe_name}"
-        dest.write_bytes(content)
-        return self._register_path(
-            bucket,
-            model_id=model_id,
-            path=dest,
-            display_name=safe_name,
-            kind=kind,
-            reference_frequency_hz=reference_frequency_hz,
-            attach_to_model_id=attach_to_model_id,
-        )
+        with self._lock:
+            bucket = self.get_or_create(session_id)
+            if attach_to_model_id is None:
+                self._check_size(bucket, [len(content)])
+            safe_name = Path(filename or "upload.dat").name
+            model_id = uuid.uuid4().hex[:12]
+            dest = bucket.root_dir / f"{model_id}_{safe_name}"
+            try:
+                dest.write_bytes(content)
+                return self._register_path(
+                    bucket,
+                    model_id=model_id,
+                    path=dest,
+                    display_name=safe_name,
+                    kind=kind,
+                    reference_frequency_hz=reference_frequency_hz,
+                    attach_to_model_id=attach_to_model_id,
+                )
+            except Exception:
+                dest.unlink(missing_ok=True)
+                raise
 
     def add_local_path(
         self,
@@ -196,17 +243,18 @@ class SessionStore:
         path = Path(path_str).expanduser().resolve()
         if not path.is_file():
             raise FileNotFoundError(f"Model file not found: {path}")
-        bucket = self.get_or_create(session_id)
-        model_id = uuid.uuid4().hex[:12]
-        return self._register_path(
-            bucket,
-            model_id=model_id,
-            path=path,
-            display_name=path.name,
-            kind=kind,
-            reference_frequency_hz=reference_frequency_hz,
-            attach_to_model_id=attach_to_model_id,
-        )
+        with self._lock:
+            bucket = self.get_or_create(session_id)
+            model_id = uuid.uuid4().hex[:12]
+            return self._register_path(
+                bucket,
+                model_id=model_id,
+                path=path,
+                display_name=path.name,
+                kind=kind,
+                reference_frequency_hz=reference_frequency_hz,
+                attach_to_model_id=attach_to_model_id,
+            )
 
     def _register_path(
         self,
@@ -219,35 +267,43 @@ class SessionStore:
         reference_frequency_hz: float | None,
         attach_to_model_id: str | None,
     ) -> tuple[str, StoredModel]:
-        with self._lock:
-            if attach_to_model_id is not None:
-                parent = bucket.models.get(attach_to_model_id)
-                if parent is None or parent.file_path is None:
-                    raise KeyError(
-                        f"Cannot attach alpha map: target model {attach_to_model_id!r} not found."
-                    )
-                desc = load_continuum_i_alpha(
-                    parent.file_path,
-                    path,
-                    reference_frequency_hz=reference_frequency_hz or 1.4e9,
-                    name=parent.descriptor.name,
+        if attach_to_model_id is not None:
+            parent = bucket.models.get(attach_to_model_id)
+            if parent is None or parent.file_path is None:
+                raise KeyError(
+                    f"Cannot attach alpha map: target model {attach_to_model_id!r} not found."
                 )
-                parent.descriptor = desc
-                parent.alpha_path = path
-                return bucket.session_id, parent
-
-            desc = _load_by_kind(path, kind, display_name, reference_frequency_hz)
-            color = bucket.next_color % 6
-            bucket.next_color += 1
-            entry = StoredModel(
-                model_id=model_id,
-                descriptor=desc,
-                enabled=True,
-                color_index=color,
-                file_path=path,
+            desc = load_continuum_i_alpha(
+                parent.file_path,
+                path,
+                reference_frequency_hz=reference_frequency_hz or 1.4e9,
+                name=parent.descriptor.name,
             )
-            bucket.models[model_id] = entry
-            return bucket.session_id, entry
+            size = parent.file_path.stat().st_size + path.stat().st_size
+            self._check_size(bucket, [size], replacing=[parent.model_id])
+            if parent.alpha_path and parent.alpha_path.parent == bucket.root_dir:
+                parent.alpha_path.unlink(missing_ok=True)
+            parent.storage_bytes = size
+            parent.descriptor = desc
+            parent.alpha_path = path
+            return bucket.session_id, parent
+
+        desc = _load_by_kind(path, kind, display_name, reference_frequency_hz)
+        size = path.stat().st_size
+        self._check_size(bucket, [size])
+        color = bucket.next_color % 6
+        bucket.next_color += 1
+        entry = StoredModel(
+            storage_bytes=size,
+            session_dir=bucket.root_dir,
+            model_id=model_id,
+            descriptor=desc,
+            enabled=True,
+            color_index=color,
+            file_path=path,
+        )
+        bucket.models[model_id] = entry
+        return bucket.session_id, entry
 
     def upsert_inline_catalogue(
         self,
@@ -259,7 +315,6 @@ class SessionStore:
         center_dec_deg: float,
         model_id: str | None = None,
     ) -> tuple[str, StoredModel]:
-        bucket = self.get_or_create(session_id)
         desc = build_inline_catalogue(
             sources,
             center_ra_deg=center_ra_deg,
@@ -268,15 +323,22 @@ class SessionStore:
         )
         raw_sources = [s.model_dump() for s in sources]
         with self._lock:
+            bucket = self.get_or_create(session_id)
+            size = _descriptor_bytes(desc) + len(json.dumps(raw_sources).encode())
+            self._check_size(bucket, [size], replacing=[model_id])
             if model_id and model_id in bucket.models:
                 entry = bucket.models[model_id]
+                if entry.inline_sources is None:
+                    raise ValueError("Only inline catalogues can be edited with the builder")
                 entry.descriptor = desc
+                entry.storage_bytes = size
                 entry.inline_sources = raw_sources
                 return bucket.session_id, entry
             mid = model_id or f"inline_{uuid.uuid4().hex[:8]}"
             color = bucket.next_color % 6
             bucket.next_color += 1
             entry = StoredModel(
+                storage_bytes=size,
                 model_id=mid,
                 descriptor=desc,
                 enabled=True,
@@ -305,23 +367,29 @@ class SessionStore:
                 if p is not None and p.parent == bucket.root_dir:
                     p.unlink(missing_ok=True)
 
-    def resolve_models(
-        self,
-        session_id: str | None,
-        model_ids: list[str] | None = None,
-    ) -> tuple[SkyModelDescriptor, ...]:
-        bucket = self.get(session_id)
-        if bucket is None:
-            return ()
+    def selected_entries(
+        self, session_id: str | None, model_ids: list[str] | None
+    ) -> list[StoredModel]:
         with self._lock:
-            if model_ids is None:
-                return tuple(m.descriptor for m in bucket.models.values() if m.enabled)
-            selected = []
-            for mid in model_ids:
-                item = bucket.models.get(mid)
-                if item is not None and item.enabled:
-                    selected.append(item.descriptor)
-            return tuple(selected)
+            bucket = self.get(session_id)
+            if bucket is None:
+                return []
+            ids = bucket.models if model_ids is None else model_ids
+            return [
+                bucket.models[mid]
+                for mid in ids
+                if mid in bucket.models and bucket.models[mid].enabled
+            ]
+
+    def resolve_models(self, session_id, model_ids=None) -> tuple[SkyModelDescriptor, ...]:
+        return tuple(entry.descriptor for entry in self.selected_entries(session_id, model_ids))
+
+
+def _descriptor_bytes(desc):
+    if desc.sources:
+        return len(json.dumps(desc.catalogue_json()).encode())
+    size = desc.data.nbytes if desc.data is not None else 0
+    return size + (desc.alpha.data.nbytes if desc.alpha is not None else 0)
 
 
 def _is_safe_id(value: str) -> bool:

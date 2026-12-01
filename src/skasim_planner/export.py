@@ -14,7 +14,9 @@ from .skasim_adapter import ResolvedRun
 SESSION_FORMAT_VERSION = 1
 
 
-def _fmt_jy(val: float) -> str:
+def _fmt_jy(val: float | None) -> str:
+    if val is None:
+        return "Requires OSKAR simulation"
     if val <= 0:
         return "0 Jy"
     if val < 1e-6:
@@ -190,6 +192,11 @@ def render_summary_markdown(
     tel = s["telescope"]
     ap = s["active_pass"]
     kpi = s["kpis"]
+    temperature = (
+        f"{est.brightness_temp_k:.3g} K"
+        if est.brightness_temp_k is not None
+        else "Requires OSKAR simulation"
+    )
     lines = [
         f"# {title}",
         "",
@@ -224,8 +231,7 @@ def render_summary_markdown(
         f"{kpi['natural_rms_jy']['provenance']} |",
         f"| Synthesised PSF | {est.maj_arcsec:.2f}″ × {est.min_arcsec:.2f}″ "
         f"(PA {est.pa_deg:.1f}°) | estimate |",
-        f"| Brightness temp. rms | {est.brightness_temp_k:.3g} K | "
-        f"{kpi['brightness_temp_k']['provenance']} |",
+        f"| Brightness temp. rms | {temperature} | {kpi['brightness_temp_k']['provenance']} |",
         f"| Primary beam FWHM | {_fmt_angle_arcsec(est.pb_fwhm_deg * 3600)} | SKASim rule |",
         f"| Largest angular scale | {_fmt_angle_arcsec(est.las_arcsec)} | estimate |",
         f"| Transit elevation | {est.track.transit_deg:.1f}° "

@@ -29,3 +29,4 @@ jobs:
           node-version: "22"
       - working-directory: web
         run: npm ci && npx tsc --noEmit && npm run build
+      - run: git diff --exit-code src/skasim_planner/static

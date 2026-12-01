@@ -16,11 +16,12 @@ class ObservationRequest(BaseModel):
 
     config: dict[str, Any]
     active_tag: str | None = None
-    track_mode: Literal["centred", "skasim_culmination_start", "explicit_start"] = "centred"
+    track_mode: Literal["centred", "skasim_culmination_start"] = "centred"
     low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
     gridding: Literal["kaiser_bessel", "nearest"] = "kaiser_bessel"
     exact: bool = False
     min_el_deg: float = Field(default=15.0, ge=0.0, lt=90.0)
+    legacy_half_channel_offset: bool = False
     channel: int | None = None
     session_id: str | None = None
     model_ids: list[str] | None = None
@@ -72,7 +73,16 @@ class ModelToggleRequest(BaseModel):
     enabled: bool
 
 
+class SEFDRequest(BaseModel):
+    telescope: str
+    frequency_mhz: float = Field(gt=0, allow_inf_nan=False)
+    bandwidth_mhz: float = Field(default=0, ge=0, allow_inf_nan=False)
+    low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
+
+
 class ConfigExportRequest(BaseModel):
+    session_id: str | None = None
+    model_ids: list[str] | None = None
     config: dict[str, Any]
     extra_flags: dict[str, str] | None = None
 

@@ -71,13 +71,25 @@ def gridding_response(k, mode):
 
 
 def grid_visibilities(
-    run, weights, n, cell_rad, gridding, exact, *, noise=False, clip=False, imaging=True
+    run,
+    weights,
+    n,
+    cell_rad,
+    gridding,
+    exact,
+    *,
+    noise=False,
+    clip=False,
+    imaging=True,
+    frequencies_mhz=None,
 ):
     grid = VisibilityGrid(n, gridding) if imaging else None
     noise_grid = VisibilityGrid(n, gridding) if noise else None
     sw = sn = 0.0
     nt = dump_count(run, exact, 3_000_000)
-    for _, u, v in uv_chunks(run, nt, uv_subband_freqs(run)):
+    for _, u, v in uv_chunks(
+        run, nt, uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
+    ):
         gain = weights.sample_gain(u, v)
         wt = weights.density.natural * gain
         sw += 2 * wt.sum()
@@ -111,6 +123,7 @@ class PSFDetail:
     minor_cut: np.ndarray
     n_timesteps: int
     uv_edges: np.ndarray
+    natural_weight_histogram: np.ndarray
     weight_histogram: np.ndarray
     provenance: Provenance = Provenance.ESTIMATE
 
@@ -119,10 +132,8 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
     n = 512
     h = n // 2
     umax = uv.umax
-    if gridding == "kaiser_bessel":
-        # A giant array's plot can omit its outer sub-bands. Keep them inside
-        # the PSF Nyquist limit even when only the band centre is plotted.
-        umax *= uv_subband_freqs(run).max() / uv.frequencies_mhz.max()
+    # The display sample can omit the outer sub-bands on large arrays.
+    umax *= uv_subband_freqs(run).max() / uv.frequencies_mhz.max()
     cell = 1 / (2.2 * umax)
     grid, sw, _, _, nt = grid_visibilities(run, weights, n, cell, gridding, exact)
     coords = np.arange(-h, h)
@@ -213,5 +224,6 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
         cut(np.deg2rad(pa + 90)),
         nt,
         weights.uv_edges,
+        weights.natural_weight_histogram,
         weights.weight_histogram,
     )

@@ -80,3 +80,21 @@ def test_cli_validate_rejects_bad_config(tmp_path, capsys):
     assert rc == 1
     out = json.loads(capsys.readouterr().out)
     assert out["valid"] is False
+
+
+def test_cli_checks_once_and_track_mode_choices(tmp_path, capsys):
+    from pathlib import Path
+
+    import pytest
+
+    path = Path(_write_sample_config(tmp_path))
+    config = json.loads(path.read_text())
+    config.pop("telescope_version")
+    path.write_text(json.dumps(config))
+    assert main(["validate", str(path), "--json"]) == 0
+    checks = json.loads(capsys.readouterr().out)["checks"]
+    assert sum(c["code"] == "incorrect_telescope_version" for c in checks) == 1
+    for cmd in ["validate", "estimate"]:
+        with pytest.raises(SystemExit) as exc:
+            main([cmd, str(path), "--track-mode", "explicit_start"])
+        assert exc.value.code == 2

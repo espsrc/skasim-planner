@@ -316,3 +316,22 @@ def test_run_loads_local_models_and_checks_bunit(tmp_path):
     assert run.models[0].path == str(path)
     assert "image_bunit" in {check.code for check in run.checks}
     assert "missing_model_file" not in {check.code for check in run.checks}
+
+
+def test_alpha_wcs_uses_celestial_transform():
+    image = _fits_bytes(np.ones((8, 8)))
+
+    def alpha(shift):
+        hdu = fits.PrimaryHDU.readfrom(BytesIO(image))
+        hdu.header["DATE-OBS"] = "2020-01-01"
+        hdu.header["BUNIT"] = ""
+        for ax in [1, 2]:
+            hdu.header[f"CD{ax}_{ax}"] = hdu.header.pop(f"CDELT{ax}")
+        hdu.header["CRVAL1"] += shift
+        data = BytesIO()
+        hdu.writeto(data)
+        return data.getvalue()
+
+    for shift, mismatch in [(1e-12, False), (0.001, True)]:
+        model = load_continuum_i_alpha(image, alpha(shift), 1.4e9)
+        assert any(c.code == "alpha_wcs" for c in model.checks) == mismatch

@@ -196,3 +196,98 @@ def test_mfs_shares_and_gaussian_flux(field):
     assert np.sum((x + y) ** 2 * plane) / np.sum((x - y) ** 2 * plane) == pytest.approx(
         (8 / 3) ** 2, rel=0.01
     )
+
+
+@pytest.mark.parametrize("zoom", [1.5, 2.25, 3.38])
+def test_fractional_zoom_noise(field, zoom):
+    cell = 0.7 / (256 * zoom)
+    white = white_noise(256, cell, 0.7, 0, 0, 31) * zoom
+    assert white.std() == pytest.approx(1, rel=0.01)
+    assert abs(np.corrcoef(white[1:].ravel(), white[:-1].ravel())[0, 1]) < 0.01
+    pan = white_noise(256, cell, 0.7, cell, 0, 31) * zoom
+    np.testing.assert_allclose(pan[:, 1:], white[:, :-1], atol=1e-8)
+    view = render_sky_preview(*field, zoom=zoom, models=[], seed=31)
+    assert view.sigma_jy == pytest.approx(view.expected_sigma_jy, rel=0.02)
+
+
+def test_back_hemisphere(field):
+    from astropy.coordinates import SkyCoord
+
+    from skasim_planner.api.routes import _model_footprint
+    from skasim_planner.estimate.smearing import model_detectability
+
+    run, tag, psf, _, _ = field
+    run = replace(run, center=SkyCoord("22h +30d"))
+    assert np.isnan(off_deg(150, -30, 330, 30)).all()
+    for model in [point(), demo_frii(), demo_hi()]:
+        assert _model_footprint(model, 330, 30) is None
+        assert not apparent_spectrum(model, run, [1393.24]).any()
+        detection = model_detectability(model, run, tag, psf, 100, 0.01, 0.1)
+        assert detection.peak_jy_per_beam == detection.apparent_flux_jy == 0
+        assert not model_plane(run, [model], [1393.24], [1], 64, 0.01, 0, 0, False).any()
+
+
+def test_wide_low_station_beam():
+    from skasim_planner.skasim_adapter import GaussianStationBeam, ImgConfig
+
+    beam = GaussianStationBeam(30, 300e6)
+    assert beam.sigma_rad(50e6) == pytest.approx(1 / np.sqrt(8 * np.log(2)))
+    assert beam.power_fwhm_deg(50e6) > 0
+    with pytest.raises(ValueError):
+        ImgConfig(fov_deg=181)
+
+
+def test_rotated_gaussian_cube_pass(field):
+    from skasim_planner.estimate.smearing import model_detectability
+
+    run, tag, psf, _, _ = field
+    run = replace(run, spectral_modes={tag: "cube"})
+    psf = replace(psf, maj_arcsec=8, min_arcsec=2, pa_deg=35)
+    for angle, expected in [(35, 0.5), (125, 16 / 68)]:
+        model = build_inline_catalogue(
+            [
+                dict(
+                    flux_jy=1,
+                    spectral_index=0,
+                    major_axis_arcsec=8,
+                    minor_axis_arcsec=2,
+                    pa_deg=angle,
+                )
+            ],
+            150,
+            -30,
+            "ellipse",
+        )
+        det = model_detectability(model, run, tag, psf, 100, 0.01, 0.1)
+        assert det.peak_jy_per_beam == pytest.approx(expected)
+        assert det.peak_snr == pytest.approx(expected / 0.1)
+
+
+def test_channel_preview_uv_and_beam(monkeypatch):
+    from skasim_planner.estimate import preview
+
+    run = reference(low=True, duration=8)
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    psf = compute_psf(run, uv, weights, gridding="nearest")
+    sampled = []
+    original = preview.grid_visibilities
+
+    def grid(*args, **kwargs):
+        sampled.append(kwargs["frequencies_mhz"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(preview, "grid_visibilities", grid)
+    widths = []
+    for ch in [0, -1 + run.grid.n_channels]:
+        opts = dict(
+            channel=ch, size=128, zoom=32, models=[point()], noise=False, gridding="nearest"
+        )
+        preview.render_sky_preview(run, "cont", psf, weights, 1, view="dirty", **opts)
+        p = preview.render_sky_preview(run, "cont", psf, weights, 1, view="restored", **opts)
+        # Compare beam solid angles measured from the restored unit point.
+        widths.append(np.sqrt(p.image.sum()) * p.cell_arcsec)
+    assert sampled == [(run.channel_frequencies_mhz[0],), (run.channel_frequencies_mhz[-1],)]
+    assert widths[0] / widths[1] == pytest.approx(
+        run.channel_frequencies_mhz[-1] / run.channel_frequencies_mhz[0], rel=0.02
+    )

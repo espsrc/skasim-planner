@@ -172,3 +172,67 @@ def test_low_channel_uses_channel_sefd():
     expected = sefd / (0.88 * np.sqrt(2 * stations * (stations - 1) * 8 * width * 1e6))
     assert result.channel_rms_jy == pytest.approx(expected * result.weighting_factor)
     assert result.channel_rms_jy > result.continuum_rms_jy * np.sqrt(run.grid.n_channels)
+
+
+def test_foreshortened_baselines_count_in_first_bin():
+    from skasim_planner.estimate.uv import compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+
+    run = reference(duration=8)
+    uv = compute_uv_samples(run)
+    uv.u[..., 0] = uv.v[..., 0] = 0
+    wt = compute_weights(run, uv, "cont")
+    natural = np.broadcast_to(wt.density.natural, uv.u.shape)
+    below = np.hypot(uv.u, uv.v) < wt.uv_edges[1]
+    assert wt.natural_weight_histogram[0] == pytest.approx(natural[below].sum())
+    assert wt.natural_weight_histogram.sum() == pytest.approx(natural.sum())
+
+
+def test_large_low_nearest_uv_limit():
+    from skasim_planner.estimate.psf import compute_psf
+    from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+
+    cfg = reference(low=True, duration=8).config.model_dump(exclude_unset=True)
+    cfg["telescope"] = "SKA-LOW-AA4"
+    run = resolve_run(cfg)
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    psf = compute_psf(run, uv, weights, gridding="nearest")
+    assert psf.cell_arcsec == pytest.approx(ARCSEC / (2.2 * uv.umax * 320 / 200))
+    np.testing.assert_array_equal(psf.natural_weight_histogram, weights.natural_weight_histogram)
+
+
+def test_cube_batch_reductions_match_scalar_planes():
+    from types import SimpleNamespace
+
+    from skasim_planner.estimate.smearing import (
+        apparent_spectrum,
+        model_detectability,
+        model_offsets,
+        primary_beam,
+        spectral_plane,
+    )
+    from skasim_planner.models import demo_hi
+
+    run = reference(duration=8)
+    cube = demo_hi()
+    y, x = np.indices(cube.spatial_shape)
+    east, north = model_offsets(cube, run, x, y)
+    freqs = run.channel_frequencies_mhz * 1e6
+    width = run.grid.channel_width_mhz * 1e6
+    bounds = cube.frequency_range_hz
+    subset = freqs[(freqs + width / 2 > bounds[0]) & (freqs - width / 2 < bounds[1])]
+    psf = SimpleNamespace(maj_arcsec=1, min_arcsec=1)
+    for model in [
+        cube,
+        replace(cube, data=cube.data[::-1], frequency_edges_hz=cube.frequency_edges_hz[::-1]),
+    ]:
+        planes = [
+            spectral_plane(model, f, width) * primary_beam(run, east, north, f) for f in subset
+        ]
+        assert apparent_spectrum(model, run, subset / 1e6) == pytest.approx(
+            [plane.sum() for plane in planes], rel=1e-6
+        )
+        det = model_detectability(model, run, "cont", psf, 1, 1, 1)
+        assert det.peak_jy_per_beam == pytest.approx(np.max(planes), rel=1e-6)

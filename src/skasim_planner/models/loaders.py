@@ -71,7 +71,9 @@ def _read_fits(source: FITSInput) -> tuple[NDArray[np.float32], fits.Header, str
         hdu = hdus[0]
         if hdu.data is None:
             raise ValueError("The FITS primary HDU has no image data.")
-        return np.array(hdu.data, dtype=np.float32), hdu.header.copy(), path
+        data = np.array(hdu.data, dtype=np.float32)
+        np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+        return data, hdu.header.copy(), path
 
 
 def _celestial_wcs(header: fits.Header) -> WCS:
@@ -174,7 +176,14 @@ def load_continuum_i_alpha(
             )
         )
     assert model.wcs is not None and alpha_map.wcs is not None
-    if model.wcs.to_header() != alpha_map.wcs.to_header():
+    a, b = model.wcs.celestial, alpha_map.wcs.celestial
+    if not (
+        list(a.wcs.ctype) == list(b.wcs.ctype)
+        and np.allclose(a.wcs.crval, b.wcs.crval, rtol=0, atol=1e-9)
+        and np.allclose(a.wcs.crpix, b.wcs.crpix, rtol=0, atol=1e-7)
+        and np.allclose(a.pixel_scale_matrix, b.pixel_scale_matrix, rtol=1e-9, atol=1e-14)
+        and a.wcs.radesys == b.wcs.radesys
+    ):
         checks.append(
             _check(
                 model,

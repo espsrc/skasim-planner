@@ -6,9 +6,12 @@ import numpy as np
 def off_deg(ra, dec, ra0, dec0):
     da = np.deg2rad(np.asarray(ra) - ra0)
     d, d0 = np.deg2rad(dec), np.deg2rad(dec0)
+    front = np.sin(d) * np.sin(d0) + np.cos(d) * np.cos(d0) * np.cos(da) > 0
     return (
-        np.rad2deg(np.cos(d) * np.sin(da)),
-        np.rad2deg(np.sin(d) * np.cos(d0) - np.cos(d) * np.sin(d0) * np.cos(da)),
+        np.where(front, np.rad2deg(np.cos(d) * np.sin(da)), np.nan),
+        np.where(
+            front, np.rad2deg(np.sin(d) * np.cos(d0) - np.cos(d) * np.sin(d0) * np.cos(da)), np.nan
+        ),
     )
 
 

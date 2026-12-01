@@ -28,10 +28,10 @@ class ObservationEstimate:
     pa_deg: float
     max_sidelobe: float | None
     weighting_factor: float
-    natural_rms_jy: float
-    continuum_rms_jy: float
-    channel_rms_jy: float
-    brightness_temp_k: float
+    natural_rms_jy: float | None
+    continuum_rms_jy: float | None
+    channel_rms_jy: float | None
+    brightness_temp_k: float | None
     pb_fwhm_deg: float
     las_arcsec: float
     shadow_fraction: float
@@ -57,13 +57,16 @@ def _resolve(config, options):
     return resolve_run(config, **options)
 
 
-def _details(config, tag, gridding, exact, options):
+def _details(config, tag, gridding, exact, options, precomputed=None):
     run = _resolve(config, options)
     if run.sefd is None:
         raise ValueError("Sensitivity unavailable outside receiver coverage")
     tag = tag or run.config.imaging[0].tag
     if tag not in run.geometries:
         raise ValueError(f"No resolved geometry for imaging pass {tag!r}")
+    if precomputed is not None:
+        _, weights, psf = precomputed
+        return run, tag, weights, psf
     uv = compute_uv_samples(run)
     weights = compute_weights(run, uv, tag, exact=exact)
     psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)
@@ -72,6 +75,12 @@ def _details(config, tag, gridding, exact, options):
 
 def _sensitivity(run, weights, channel=None):
     cfg = run.config
+    if channel is not None and not 0 <= channel < run.grid.n_channels:
+        raise ValueError("Channel outside the observed band")
+    if not cfg.noise_injection.enabled and cfg.noise_rms_start is None:
+        if cfg.rms:
+            return None, None, None
+        return 0.0, 0.0, 0.0
     natural = sigma_natural_jy(
         run.sefd,
         cfg.observation.observation_time_s,
@@ -87,8 +96,6 @@ def _sensitivity(run, weights, channel=None):
             run.grid.n_channels,
         )
     continuum, channel_rms = weighted_rms(natural, weights.penalty, run.grid.n_channels)
-    if channel is not None and not 0 <= channel < run.grid.n_channels:
-        raise ValueError("Channel outside the observed band")
     if run.array.instrument == "LOW" and run.sefd.formula and cfg.noise_rms_start is None:
         # The registry's inverse-square band mean applies only to the continuum.
         frequency = (
@@ -96,7 +103,7 @@ def _sensitivity(run, weights, channel=None):
             if channel is None
             else run.channel_frequencies_mhz[channel]
         )
-        sefd = station_sefds(run.array, frequency, run.grid.channel_width_mhz)
+        sefd = station_sefds(run.array, frequency, run.grid.channel_width_mhz, run.low_model)
         channel_rms = weights.penalty * sigma_natural_jy(
             sefd,
             cfg.observation.observation_time_s,
@@ -131,10 +138,11 @@ def estimate_observation(
     exact=False,
     min_el_deg=15.0,
     channel=None,
+    precomputed=None,
     **resolve_options,
 ) -> ObservationEstimate:
     """Estimate the selected imaging pass (the first pass by default)."""
-    run, tag, wt, psf = _details(config, tag, gridding, exact, resolve_options)
+    run, tag, wt, psf = _details(config, tag, gridding, exact, resolve_options, precomputed)
     nat, cont, chan = _sensitivity(run, wt, channel)
     obs = run.config.observation
     f = obs.frequency_mhz
@@ -180,6 +188,13 @@ def estimate_observation(
         m.type != "component_sky_model" for m in run.config.models
     )
     size = ms_size_bytes(len(wt.density.natural), run.n_timesteps, run.grid.n_channels, images)
+    provenance = Provenance.ESTIMATE
+    if cont is None:
+        provenance = Provenance.FULL_SIM_NEEDED
+    elif cont == 0:
+        provenance = Provenance.SKASIM_RULE
+    elif run.sefd.provenance == Provenance.PLACEHOLDER and run.config.noise_rms_start is None:
+        provenance = Provenance.PLACEHOLDER
     return ObservationEstimate(
         tag,
         psf.maj_arcsec,
@@ -190,7 +205,9 @@ def estimate_observation(
         nat,
         cont,
         chan,
-        brightness_temp_k(
+        None
+        if cont is None
+        else brightness_temp_k(
             chan if run.spectral_modes[tag] == "cube" else cont,
             f * 1e6,
             psf.maj_arcsec,
@@ -209,9 +226,7 @@ def estimate_observation(
         smear,
         models,
         tuple(checks),
-        Provenance.PLACEHOLDER
-        if run.sefd.provenance == Provenance.PLACEHOLDER and run.config.noise_rms_start is None
-        else Provenance.ESTIMATE,
+        provenance,
     )
 
 

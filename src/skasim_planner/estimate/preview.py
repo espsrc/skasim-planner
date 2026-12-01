@@ -68,13 +68,26 @@ def white_noise(size, cell_deg, fov_deg, east_deg, north_deg, seed):
                 nx - 2 * x0 : (xmax >> shift) - 2 * x0 + 1,
             ]
             x0, y0 = nx, ny
-    for edge, start in zip(edges, (xmin, ymin), strict=True):
+    for axis, (edge, start) in enumerate(zip(edges, (xmin, ymin), strict=True)):
         if vals.shape[1] != n or not np.allclose(np.diff(edge), 1):
             # Piecewise-linear integral at pixel boundaries for non-dyadic zoom.
             integral = np.pad(np.cumsum(vals, axis=1), ((0, 0), (1, 0)))
             p = edge - start
             i = np.clip(np.floor(p).astype(int), 0, vals.shape[1] - 1)
-            vals = np.diff(integral[:, i] + (p - i) * vals[:, i], axis=1)
+            fraction = np.clip(p - i, 0, 1)
+            boundary = integral[:, i] + fraction * vals[:, i]
+            # Split the cell integral conditionally. The two parts have independent
+            # Gaussian increments with variances proportional to their widths.
+            if axis == 0:
+                rows = ymin + np.arange(vals.shape[0])
+                scale = 2.0**-depth
+            else:
+                rows = round(east_deg / cell_deg) - size + np.arange(n)
+                scale = 2.0**-depth * np.sqrt(cell_deg / units)
+            with np.errstate(over="ignore"):
+                bridge = _gaussian(depth + 2000 + axis, i[None, :] + start, rows[:, None], seed)
+            boundary += bridge * (scale * np.sqrt(fraction * (1 - fraction)))
+            vals = np.diff(boundary, axis=1)
         vals = vals.T
     return vals[::-1, ::-1] * 4096
 
@@ -120,7 +133,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
             for s in m.sources:
                 east, north = off_deg(s.ra, s.dec, run.center.ra.deg, run.center.dec.deg)
                 x, y = pixel(east, north)
-                if min(x, y) < -30 or max(x, y) > n + 30:
+                if not np.isfinite(east) or min(x, y) < -30 or max(x, y) > n + 30:
                     continue
                 flux = sum(
                     w * catalogue_flux(s, run, east, north, f * 1e6, pb)
@@ -225,6 +238,7 @@ def render_sky_preview(
     cs = ef / (size * zoom)
     cl, cm = (np.floor(c / cs + 0.5) * cs for c in (center_l_deg, center_m_deg))
     freqs, shares = spec_freqs(run, weights, channel)
+    beam_scale = run.channel_frequencies_mhz.mean() / freqs[0] if channel is not None else 1.0
     observed = view in ("restored", "dirty")
     n = size * 2 if observed else size
     plane = model_plane(
@@ -237,7 +251,9 @@ def render_sky_preview(
     if observed:
         if noise is None:
             cfg = run.config
-            noise = cfg.noise_injection.enabled or cfg.rms or cfg.noise_rms_start is not None
+            noise = cfg.noise_injection.enabled or cfg.noise_rms_start is not None
+        if noise and continuum_rms_jy is None:
+            raise ValueError("OSKAR telescope-model noise requires a simulation")
         k = np.fft.fftfreq(n)
         box = np.outer(np.sinc(k), np.sinc(k))
         if view == "dirty" or noise:
@@ -251,6 +267,7 @@ def render_sky_preview(
                 noise=noise,
                 clip=True,
                 imaging=view == "dirty",
+                frequencies_mhz=tuple(freqs) if channel is not None else None,
             )
         if view == "dirty":
             transfer = g * (n * n / sw)
@@ -261,7 +278,12 @@ def render_sky_preview(
                 transfer = np.fft.fft2(np.fft.ifft2(transfer).real / np.outer(response, response))
             transfer *= box
         else:
-            a, b = np.array([psf.maj_arcsec, psf.min_arcsec]) * FWHM_TO_SIGMA / (cs * 3600)
+            a, b = (
+                np.array([psf.maj_arcsec, psf.min_arcsec])
+                * FWHM_TO_SIGMA
+                * beam_scale
+                / (cs * 3600)
+            )
             pa = np.deg2rad(psf.pa_deg)
             p = k * np.sin(pa) + k[:, None] * np.cos(pa)
             q = k * np.cos(pa) - k[:, None] * np.sin(pa)
@@ -286,7 +308,7 @@ def render_sky_preview(
         plane.astype("f4"),
         sigma,
         expected_sigma,
-        observed and psf.min_arcsec < 2 * cs * 3600,
+        observed and psf.min_arcsec * beam_scale < 2 * cs * 3600,
         cs * 3600,
         cl,
         cm,
