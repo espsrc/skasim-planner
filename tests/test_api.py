@@ -196,3 +196,14 @@ def test_config_and_summary_and_session_exports():
         sess_in = client.post("/api/session/import", json={"raw_json": sess_out.json()["json"]})
         assert sess_in.status_code == 200
         assert sess_in.json()["state"]["title"] == default["title"]
+
+
+def test_spa_static_serving_and_api_404():
+    app = create_app(allow_local_paths=False)
+    with TestClient(app) as client:
+        root = client.get("/")
+        assert root.status_code == 200
+        assert "SKASim Planner" in root.text
+
+        missing_api = client.get("/api/does-not-exist")
+        assert missing_api.status_code == 404

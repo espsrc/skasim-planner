@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type {
   EstimateResponse,
   ImagingPassConfig,
@@ -66,6 +66,11 @@ export function SetupPanel({
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
 
+  // Keep target input box synced when state changes externally (config import, session load, presets).
+  useEffect(() => {
+    setTargetInput(state.config.center);
+  }, [state.config.center]);
+
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
   const currentTel = telescopes.find((t) => t.name === state.config.telescope);
   const instrument = currentTel?.instrument ?? "MID";
@@ -73,6 +78,7 @@ export function SetupPanel({
   const obs = state.config.observation;
   const activePass =
     state.config.imaging.find((p) => p.tag === state.active_tag) ?? state.config.imaging[0];
+  const activeCube = models.find((m) => m.enabled && m.kind === "spectral_cube" && m.freq_range_mhz);
 
   const restLineMhz = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
   const redshift = Math.max(0, restLineMhz / Math.max(obs.frequency_mhz, 1e-3) - 1);
@@ -333,6 +339,7 @@ export function SetupPanel({
             )}
 
             {specTab === "line" && presets && (
+              <>
               <div className="field-row">
                 <div className="field">
                   <label>Spectral line</label>
@@ -384,6 +391,33 @@ export function SetupPanel({
                   />
                 </div>
               </div>
+              {activeCube && activeCube.freq_range_mhz && (
+                <button
+                  className="btn btn-sm"
+                  style={{ alignSelf: "flex-start" }}
+                  onClick={() => {
+                    const [lo, hi] = activeCube.freq_range_mhz!;
+                    const center = (lo + hi) / 2;
+                    const bw = Math.max(0.5, (hi - lo) * 1.15);
+                    onChange((prev) => ({
+                      ...prev,
+                      config: {
+                        ...prev.config,
+                        observation: {
+                          ...prev.config.observation,
+                          frequency_mhz: Number(center.toFixed(4)),
+                          bandwidth_mhz: Number(bw.toFixed(4)),
+                          n_channels: null,
+                          channel_width_mhz: prev.config.observation.channel_width_mhz ?? 0.05,
+                        },
+                      },
+                    }));
+                  }}
+                >
+                  Match cube ({activeCube.name})
+                </button>
+              )}
+              </>
             )}
 
             <div className="field-row">

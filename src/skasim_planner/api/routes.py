@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import shlex
+import threading
+from collections import OrderedDict
 from typing import Annotated, Any
 
 import numpy as np
@@ -13,14 +15,17 @@ from pydantic import ValidationError
 
 from .. import __version__
 from ..estimate import (
-    compute_psf_detail,
+    _sensitivity,
     compute_uv_detail,
     estimate_observation,
-    render_preview,
 )
+from ..estimate.preview import render_sky_preview
 from ..estimate.projection import off_deg
+from ..estimate.psf import PSFDetail, compute_psf
 from ..estimate.sensitivity import solve_time_for_rms
 from ..estimate.smearing import apparent_spectrum, model_offsets
+from ..estimate.uv import UVSamples, compute_uv_samples
+from ..estimate.weighting import Weights, compute_weights
 from ..export import (
     build_summary_dict,
     deserialize_planner_session,
@@ -57,6 +62,56 @@ from .session import SessionStore, StoredModel
 
 def _store(request: Request) -> SessionStore:
     return request.app.state.session_store
+
+
+_PSF_CACHE_LOCK = threading.Lock()
+_PSF_CACHE: OrderedDict[tuple[Any, ...], tuple[UVSamples, Weights, PSFDetail]] = OrderedDict()
+_PSF_CACHE_MAX = 16
+
+
+def _cached_uv_weights_psf(
+    run: ResolvedRun,
+    tag: str,
+    gridding: str,
+    exact: bool,
+) -> tuple[UVSamples, Weights, PSFDetail]:
+    """LRU cache for pure geometry/weighting/PSF results (no user sky-model state)."""
+    obs = run.config.observation
+    blk = next(b for b in run.config.imaging if b.tag == tag)
+    geo = run.geometries[tag]
+    key = (
+        run.array.name,
+        round(float(run.center.dec.deg), 5),
+        obs.frequency_mhz,
+        run.grid.bandwidth_mhz,
+        run.grid.n_channels,
+        obs.observation_time_s,
+        round(run.hour_angle_start_rad, 6),
+        round(run.hour_angle_end_rad, 6),
+        run.config.noise_injection.enabled,
+        None if run.sefd is None else (float(run.sefd.value[0]), float(run.sefd.value[-1])),
+        blk.imager,
+        blk.robust,
+        blk.wsclean_command,
+        geo.effective_fov_deg,
+        geo.effective_pixels,
+        gridding,
+        exact,
+    )
+    with _PSF_CACHE_LOCK:
+        hit = _PSF_CACHE.get(key)
+        if hit is not None:
+            _PSF_CACHE.move_to_end(key)
+            return hit
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, tag, exact=exact)
+    psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
+    with _PSF_CACHE_LOCK:
+        _PSF_CACHE[key] = (uv, weights, psf)
+        _PSF_CACHE.move_to_end(key)
+        while len(_PSF_CACHE) > _PSF_CACHE_MAX:
+            _PSF_CACHE.popitem(last=False)
+    return uv, weights, psf
 
 
 def _check_dict(check: Any) -> dict[str, Any]:
@@ -760,13 +815,8 @@ def build_router() -> APIRouter:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
-            psf = compute_psf_detail(
-                run,
-                tag=tag,
-                gridding=req.gridding,
-                exact=req.exact,
-            )
-        except ValueError as exc:
+            _, _, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+        except (ValueError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         # Crop central 256x256 around peak for crisp fast browser canvas rendering.
         full_n = psf.image.shape[0]
@@ -824,10 +874,15 @@ def build_router() -> APIRouter:
         run, stored = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
-            psf = compute_psf_detail(run, tag=tag, gridding=req.gridding, exact=req.exact)
-            prev = render_preview(
+            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
+            prev = render_sky_preview(
                 run,
-                tag=tag,
+                tag,
+                psf,
+                weights,
+                cont_rms,
+                channel_rms_jy=chan_rms,
                 gridding=req.gridding,
                 exact=req.exact,
                 size=req.size,
@@ -839,7 +894,7 @@ def build_router() -> APIRouter:
                 noise=req.noise,
                 seed=req.seed,
             )
-        except ValueError as exc:
+        except (ValueError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         arr = np.ascontiguousarray(prev.image, dtype=np.float32)

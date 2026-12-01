@@ -156,6 +156,21 @@ export function App() {
     };
   }, [state, channel, sessionId, enabledModelIds]);
 
+  // Clamp selected channel if spectral grid shrinks (e.g. switching from 500 ch MID to 64 ch LOW)
+  useEffect(() => {
+    const nch = estimate?.grid.n_channels;
+    if (channel !== null && nch != null && channel >= nch) {
+      setChannel(Math.max(0, Math.floor(nch / 2)));
+    }
+  }, [channel, estimate?.grid.n_channels]);
+
+  // Reset sky pan/zoom when switching telescope or active imaging pass
+  useEffect(() => {
+    setZoom(1.0);
+    setCenterL(0.0);
+    setCenterM(0.0);
+  }, [state?.config.telescope, state?.active_tag]);
+
   // Debounced /api/estimate on state or model changes
   useEffect(() => {
     if (!baseRequest) return;
