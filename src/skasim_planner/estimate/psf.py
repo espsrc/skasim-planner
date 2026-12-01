@@ -1,0 +1,217 @@
+"""Convolution gridding and first-half-power ellipse measurements."""
+
+from dataclasses import dataclass
+from typing import Literal
+
+import numpy as np
+
+from ..provenance import Provenance
+from .uv import ARCSEC, dump_count, uv_chunks, uv_subband_freqs
+
+Gridding = Literal["kaiser_bessel", "nearest"]
+# Tabulate fractional cell offsets on an eightfold grid. Accumulate each visibility
+# once, then apply the two separable four-cell convolutions on the summed grid.
+_OVERSAMPLE = 8
+_BETA = 8.6
+_WIDTH = 4
+
+
+class VisibilityGrid:
+    def __init__(self, n, mode: Gridding):
+        if mode not in ("nearest", "kaiser_bessel"):
+            raise ValueError(f"Unknown gridding kernel {mode!r}")
+        self.scale = 1 if mode == "nearest" else min(_OVERSAMPLE, 4096 // n)
+        self.n = n
+        self.data = np.zeros((n * self.scale, n * self.scale))
+
+    def add(self, x, y, weights):
+        n = len(self.data)
+        a = np.floor(x * self.scale + 0.5).astype(int)
+        b = np.floor(y * self.scale + 0.5).astype(int)
+        if n & (n - 1):
+            a %= n
+            b %= n
+        else:
+            a &= n - 1
+            b &= n - 1
+        np.add.at(self.data.ravel(), (b * n + a).ravel(), weights.ravel())
+
+    def finish(self):
+        grid = self.data
+        s = self.scale
+        if s > 1:
+            offsets = np.arange(-_WIDTH * s // 2, _WIDTH * s // 2 + 1)
+            kernel = np.i0(_BETA * np.sqrt(1 - (2 * offsets / (_WIDTH * s)) ** 2))
+            # Unit integral for every fractional phase, including integer cells.
+            kernel /= np.bincount(offsets % s, kernel)[offsets % s]
+            for _ in range(2):
+                phases = grid.reshape(grid.shape[0], self.n, s)
+                out = np.zeros(phases.shape[:2])
+                for shift in np.unique(offsets // s):
+                    group = offsets // s == shift
+                    taps = np.zeros(s)
+                    taps[offsets[group] % s] = kernel[group]
+                    column = np.einsum("ijk,k->ij", phases, taps)
+                    out += np.roll(column, -int(shift), axis=1)
+                grid = np.ascontiguousarray(out.T)
+        return grid + np.roll(grid[::-1, ::-1], (1, 1), axis=(0, 1))
+
+
+def gridding_response(k, mode):
+    if mode == "nearest":
+        return np.ones_like(k)
+    # Fourier transform of I0(beta sqrt(1-(2x/W)^2)), normalized at DC.
+    z2 = _BETA**2 - (np.pi * _WIDTH * k) ** 2
+    z = np.sqrt(abs(z2))
+    return (
+        np.where(z2 >= 0, np.sinh(z) / np.maximum(z, 1e-15), np.sinc(z / np.pi))
+        * _BETA
+        / np.sinh(_BETA)
+    )
+
+
+def grid_visibilities(
+    run, weights, n, cell_rad, gridding, exact, *, noise=False, clip=False, imaging=True
+):
+    grid = VisibilityGrid(n, gridding) if imaging else None
+    noise_grid = VisibilityGrid(n, gridding) if noise else None
+    sw = sn = 0.0
+    nt = dump_count(run, exact, 3_000_000)
+    for _, u, v in uv_chunks(run, nt, uv_subband_freqs(run)):
+        gain = weights.sample_gain(u, v)
+        wt = weights.density.natural * gain
+        sw += 2 * wt.sum()
+        x, y = u * (n * cell_rad), v * (n * cell_rad)
+        keep = (
+            (abs(np.floor(x + 0.5)) < n / 2) & (abs(np.floor(y + 0.5)) < n / 2)
+            if clip
+            else slice(None)
+        )
+        x, y = x[keep], y[keep]
+        if imaging:
+            grid.add(x, y, wt[keep])
+        if noise:
+            power = wt * gain
+            sn += 2 * power.sum()
+            noise_grid.add(x, y, power[keep])
+    if not sw:
+        raise ValueError("No weighted visibilities on the PSF track")
+    return grid.finish() if imaging else None, sw, noise_grid.finish() if noise else None, sn, nt
+
+
+@dataclass
+class PSFDetail:
+    image: np.ndarray
+    cell_arcsec: float
+    maj_arcsec: float
+    min_arcsec: float
+    pa_deg: float
+    max_sidelobe: float | None
+    major_cut: np.ndarray
+    minor_cut: np.ndarray
+    n_timesteps: int
+    uv_edges: np.ndarray
+    weight_histogram: np.ndarray
+    provenance: Provenance = Provenance.ESTIMATE
+
+
+def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact=False):
+    n = 512
+    h = n // 2
+    umax = uv.umax
+    if gridding == "kaiser_bessel":
+        # A giant array's plot can omit its outer sub-bands. Keep them inside
+        # the PSF Nyquist limit even when only the band centre is plotted.
+        umax *= uv_subband_freqs(run).max() / uv.frequencies_mhz.max()
+    cell = 1 / (2.2 * umax)
+    grid, sw, _, _, nt = grid_visibilities(run, weights, n, cell, gridding, exact)
+    coords = np.arange(-h, h)
+    response = gridding_response(coords / n, gridding)
+    img = np.fft.fftshift(np.fft.fft2(grid).real) / sw / np.outer(response, response)
+    y, x = np.nonzero(grid)
+    mass = grid[y, x] / sw
+    u, v = (np.fft.fftfreq(n)[a] * 2 * np.pi for a in (x, y))
+
+    def profile(phi, radii):
+        dx, dy = np.sin(phi), np.cos(phi)
+        xp, yp = np.clip(h - radii * dx, 0, n - 1.001), np.clip(h - radii * dy, 0, n - 1.001)
+        i, j = xp.astype(int), yp.astype(int)
+        a, b = xp - i, yp - j
+        return (
+            (1 - a) * (1 - b) * img[j, i]
+            + a * (1 - b) * img[j, i + 1]
+            + (1 - a) * b * img[j + 1, i]
+            + a * b * img[j + 1, i + 1]
+        )
+
+    def direct(phi):
+        dx, dy = np.sin(phi), np.cos(phi)
+        phase = dx * u + dy * v
+
+        def value(r):
+            correction = gridding_response(r * dx / n, gridding) * gridding_response(
+                r * dy / n, gridding
+            )
+            return np.sum(mass * np.cos(phase * r)) / correction
+
+        return value
+
+    angles = np.arange(12) * np.pi / 12
+    scan = np.arange(0.25, h, 0.25)
+    radii = []
+    for phi in angles:
+        crossings = np.flatnonzero(profile(phi, scan) <= 0.5)
+        if not len(crossings):
+            raise ValueError("Half-power crossing outside the PSF grid")
+        r = scan[crossings[0]]
+        lo, hi = max(0, r - 2), r + 2
+        ev = direct(phi)
+        if ev(lo) < 0.5:
+            lo = 0.0
+        while hi < h and ev(hi) > 0.5:
+            hi += 1
+        for _ in range(9):
+            mid = (lo + hi) / 2
+            if ev(mid) > 0.5:
+                lo = mid
+            else:
+                hi = mid
+        radii.append((lo + hi) / 2)
+    inv = 1 / np.square(radii)
+    a, b, c = (
+        inv.mean(),
+        2 * np.mean(inv * np.cos(2 * angles)),
+        2 * np.mean(inv * np.sin(2 * angles)),
+    )
+    amp = np.hypot(b, c)
+    if amp >= a:
+        raise ValueError("Half-power contour has no bounded ellipse fit")
+    maj, mn = 2 / np.sqrt([a - amp, a + amp])
+    pa = np.rad2deg((np.arctan2(c, b) + np.pi) / 2)
+    if pa > 90:
+        pa -= 180
+    r = np.linspace(0, 2.5 * maj, 61)
+
+    def cut(phi):
+        if maj < 10:
+            ev = direct(phi)
+            values = [ev(x) for x in r]
+        else:
+            values = profile(phi, r)
+        return np.column_stack((r * cell * ARCSEC, values))
+
+    outside = np.hypot(coords[:, None], coords) > 1.5 * maj
+    side = img[outside].max() if outside.any() else None
+    return PSFDetail(
+        img.astype("f4"),
+        cell * ARCSEC,
+        maj * cell * ARCSEC,
+        mn * cell * ARCSEC,
+        pa,
+        side,
+        cut(np.deg2rad(pa)),
+        cut(np.deg2rad(pa + 90)),
+        nt,
+        weights.uv_edges,
+        weights.weight_histogram,
+    )

@@ -1,0 +1,258 @@
+"""Public observation estimates. Pass a SKASim config, mapping, or resolved run."""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+import numpy as np
+
+from ..provenance import DiagnosticCheck, Provenance
+from ..registry import station_sefds
+from ..skasim_adapter import ResolvedRun, SimConfig, resolve_run
+from .preview import SkyPreview, render_sky_preview
+from .psf import Gridding, PSFDetail, compute_psf
+from .sensitivity import brightness_temp_k, range_rms_jy, sigma_natural_jy, weighted_rms
+from .smearing import Detectability, fidelity_checks, model_detectability, ms_size_bytes, smearing
+from .track import ElevationTrack, compute_elevation_track
+from .uv import UVSamples, compute_uv_samples
+from .weighting import compute_weights
+
+ObservationInput = ResolvedRun | SimConfig | Mapping[str, Any]
+
+
+@dataclass
+class ObservationEstimate:
+    tag: str
+    maj_arcsec: float
+    min_arcsec: float
+    pa_deg: float
+    max_sidelobe: float | None
+    weighting_factor: float
+    natural_rms_jy: float
+    continuum_rms_jy: float
+    channel_rms_jy: float
+    brightness_temp_k: float
+    pb_fwhm_deg: float
+    las_arcsec: float
+    shadow_fraction: float
+    ms_size_bytes: int
+    n_timesteps: int
+    density_timesteps: int
+    psf_timesteps: int
+    super_weight: float
+    dropped_fraction: float
+    track: ElevationTrack
+    smearing: dict[str, tuple[float, float]]
+    detectability: tuple[Detectability, ...]
+    checks: tuple[DiagnosticCheck, ...]
+    sensitivity_provenance: Provenance
+    provenance: Provenance = Provenance.ESTIMATE
+
+
+def _resolve(config, options):
+    if isinstance(config, ResolvedRun):
+        if options:
+            raise ValueError("Apply resolution options when constructing the ResolvedRun")
+        return config
+    return resolve_run(config, **options)
+
+
+def _details(config, tag, gridding, exact, options):
+    run = _resolve(config, options)
+    if run.sefd is None:
+        raise ValueError("Sensitivity unavailable outside receiver coverage")
+    tag = tag or run.config.imaging[0].tag
+    if tag not in run.geometries:
+        raise ValueError(f"No resolved geometry for imaging pass {tag!r}")
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, tag, exact=exact)
+    psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)
+    return run, tag, weights, psf
+
+
+def _sensitivity(run, weights, channel=None):
+    cfg = run.config
+    natural = sigma_natural_jy(
+        run.sefd,
+        cfg.observation.observation_time_s,
+        run.grid.bandwidth_mhz * 1e6,
+        cfg.noise_injection.eta_c,
+    )
+    if cfg.noise_rms_start is not None:
+        natural = range_rms_jy(
+            cfg.noise_rms_start,
+            cfg.noise_rms_end if cfg.noise_rms_end is not None else cfg.noise_rms_start,
+            len(weights.density.natural),
+            run.n_timesteps,
+            run.grid.n_channels,
+        )
+    continuum, channel_rms = weighted_rms(natural, weights.penalty, run.grid.n_channels)
+    if channel is not None and not 0 <= channel < run.grid.n_channels:
+        raise ValueError("Channel outside the observed band")
+    if run.array.instrument == "LOW" and run.sefd.formula and cfg.noise_rms_start is None:
+        # The registry's inverse-square band mean applies only to the continuum.
+        frequency = (
+            cfg.observation.frequency_mhz
+            if channel is None
+            else run.channel_frequencies_mhz[channel]
+        )
+        sefd = station_sefds(run.array, frequency, run.grid.channel_width_mhz)
+        channel_rms = weights.penalty * sigma_natural_jy(
+            sefd,
+            cfg.observation.observation_time_s,
+            run.grid.channel_width_mhz * 1e6,
+            cfg.noise_injection.eta_c,
+        )
+    return natural, continuum, channel_rms
+
+
+def compute_uv_detail(config: ObservationInput, **resolve_options) -> UVSamples:
+    """Return display uv samples in wavelengths, ordered by dump, sub-band and baseline."""
+    return compute_uv_samples(_resolve(config, resolve_options))
+
+
+def compute_psf_detail(
+    config: ObservationInput,
+    tag=None,
+    *,
+    gridding: Gridding = "kaiser_bessel",
+    exact=False,
+    **resolve_options,
+) -> PSFDetail:
+    """Return the unit-peak beam, fitted ellipse, principal-axis cuts and weight histogram."""
+    return _details(config, tag, gridding, exact, resolve_options)[3]
+
+
+def estimate_observation(
+    config: ObservationInput,
+    tag=None,
+    *,
+    gridding: Gridding = "kaiser_bessel",
+    exact=False,
+    min_el_deg=15.0,
+    channel=None,
+    **resolve_options,
+) -> ObservationEstimate:
+    """Estimate the selected imaging pass (the first pass by default)."""
+    run, tag, wt, psf = _details(config, tag, gridding, exact, resolve_options)
+    nat, cont, chan = _sensitivity(run, wt, channel)
+    obs = run.config.observation
+    f = obs.frequency_mhz
+    pb = run.beam.power_fwhm_deg(f * 1e6)
+    track = compute_elevation_track(
+        run.array.lat_deg,
+        run.center.dec.deg,
+        obs.observation_time_s,
+        run.track_mode,
+        min_el_deg,
+        ha_start_rad=run.hour_angle_start_rad,
+    )
+    checks = [*run.checks, *track.checks, *fidelity_checks(run, tag)]
+    if wt.shadow_fraction > 0.001:
+        checks.append(
+            DiagnosticCheck(
+                severity="warning",
+                code="shadowing",
+                source="Planner",
+                message=f"{wt.shadow_fraction:.2%} of natural weight has projected spacing "
+                "below one dish or station diameter.",
+            )
+        )
+    radii = {"primary_beam_half_power": pb * 1800}
+    radii.update({f"image_edge_{t}": g.effective_fov_deg * 1800 for t, g in run.geometries.items()})
+    beam = np.sqrt(psf.maj_arcsec * psf.min_arcsec)
+    smear = {k: smearing(r, beam, run.grid.channel_width_mhz, f) for k, r in radii.items()}
+    for location, (bw_peak, time_peak) in smear.items():
+        if min(bw_peak, time_peak) < 0.95:
+            checks.append(
+                DiagnosticCheck(
+                    severity="warning",
+                    code="smearing",
+                    source="Planner",
+                    message=f"{location}: bandwidth and time averaging retain {bw_peak:.1%} "
+                    f"and {time_peak:.1%} of the peak, respectively.",
+                )
+            )
+    models = tuple(
+        model_detectability(m, run, tag, psf, wt.las_arcsec, cont, chan) for m in run.models
+    )
+    images = any(m.kind != "component_sky_model" for m in run.models) or any(
+        m.type != "component_sky_model" for m in run.config.models
+    )
+    size = ms_size_bytes(len(wt.density.natural), run.n_timesteps, run.grid.n_channels, images)
+    return ObservationEstimate(
+        tag,
+        psf.maj_arcsec,
+        psf.min_arcsec,
+        psf.pa_deg,
+        psf.max_sidelobe,
+        wt.penalty,
+        nat,
+        cont,
+        chan,
+        brightness_temp_k(
+            chan if run.spectral_modes[tag] == "cube" else cont,
+            f * 1e6,
+            psf.maj_arcsec,
+            psf.min_arcsec,
+        ),
+        pb,
+        wt.las_arcsec,
+        wt.shadow_fraction,
+        size,
+        run.n_timesteps,
+        wt.density.n_timesteps,
+        psf.n_timesteps,
+        wt.density.super_weight,
+        wt.density.dropped_fraction,
+        track,
+        smear,
+        models,
+        tuple(checks),
+        Provenance.PLACEHOLDER
+        if run.sefd.provenance == Provenance.PLACEHOLDER and run.config.noise_rms_start is None
+        else Provenance.ESTIMATE,
+    )
+
+
+def render_preview(
+    config: ObservationInput,
+    tag=None,
+    *,
+    gridding: Gridding = "kaiser_bessel",
+    exact=False,
+    legacy_half_channel_offset=False,
+    low_model="braun2019_anchored",
+    track_mode="centred",
+    models=None,
+    base_dir=".",
+    **view_options,
+) -> SkyPreview:
+    """Render a float32 sky image. View offsets are SIN offsets in degrees."""
+    options = (
+        {}
+        if isinstance(config, ResolvedRun)
+        else dict(
+            legacy_half_channel_offset=legacy_half_channel_offset,
+            low_model=low_model,
+            track_mode=track_mode,
+            models=models or (),
+            base_dir=base_dir,
+        )
+    )
+    run, tag, wt, psf = _details(config, tag, gridding, exact, options)
+    _, rms, channel_rms = _sensitivity(run, wt, view_options.get("channel"))
+    return render_sky_preview(
+        run,
+        tag,
+        psf,
+        wt,
+        rms,
+        exact=exact,
+        gridding=gridding,
+        channel_rms_jy=channel_rms,
+        models=models
+        if isinstance(config, ResolvedRun) or models is not None and not run.models
+        else None,
+        **view_options,
+    )

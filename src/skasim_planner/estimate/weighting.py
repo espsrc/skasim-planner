@@ -1,0 +1,162 @@
+"""Briggs visibility density, Gaussian uv taper, and projected baseline statistics."""
+
+from dataclasses import dataclass
+
+import numpy as np
+
+from ..flags import extra_from_import, parse_extra
+from ..registry import C_M_S
+from .uv import ARCSEC, dump_count, uv_chunks, uv_subband_freqs
+
+
+def visibility_natural_weights(array, sefds, noise_mode):
+    i, j = np.triu_indices(array.n_stations, 1)
+    if noise_mode != "inject":
+        return np.ones(len(i))
+    values = np.asarray(getattr(sefds, "value", sefds), dtype=float)
+    w = 1 / (values[i] * values[j])
+    return w / w.max()
+
+
+@dataclass
+class DensityGrid:
+    grid: np.ndarray
+    du: float
+    natural: np.ndarray
+    minuv: float
+    maxuv: float
+    n_timesteps: int
+    dropped_fraction: float
+    super_weight: float
+    subband_cells: list[tuple[np.ndarray, np.ndarray]]
+
+    def cells(self, u, v):
+        n = len(self.grid)
+        x = (u / self.du + (n // 2 + 0.5)).astype(np.intp)
+        y = (v / self.du + (n // 2 + 0.5)).astype(np.intp)
+        inside = (x > 0) & (x < n) & (y > 0) & (y < n)
+        keep = inside
+        if self.minuv or self.maxuv:
+            r2 = u * u + v * v
+            keep = inside & (r2 >= self.minuv**2)
+            if self.maxuv:
+                keep &= r2 <= self.maxuv**2
+        return y * n + x, keep, inside
+
+
+def compute_density_grid(run, uv, tag, *, exact=False):
+    geo = run.geometries[tag]
+    block = next(b for b in run.config.imaging if b.tag == tag)
+    flags = parse_extra(extra_from_import(block).extra if block.imager == "wsclean" else "")
+    nt = dump_count(run, exact, 16_000_000)
+    lim = ARCSEC / (2 * geo.effective_cell_size_arcsec)
+    step = uv.umax * (run.hour_angle_end_rad - run.hour_angle_start_rad) / nt
+    n = min(geo.effective_pixels, 2048)
+    if nt < run.n_timesteps:
+        n = min(n, max(128, int(3 * lim / max(step, 1e-9))))
+    n = max(2, n - n % 2)
+    grid = np.zeros((n, n))
+    natural = visibility_natural_weights(
+        run.array, run.sefd, "inject" if run.config.noise_injection.enabled else "none"
+    )
+    d = DensityGrid(
+        grid, 2 * lim / n, natural, flags.minuv, flags.maxuv, nt, 0, geo.effective_pixels / n, []
+    )
+    drop = 0.0
+    fr = uv_subband_freqs(run)
+    # Count each sub-band separately on the same lattice. Retain its occupied cells
+    # to integrate the final Briggs gain without projecting the track a second time.
+    band = np.zeros_like(grid) if len(fr) > 1 else grid
+    for frequency in fr:
+        band.fill(0)
+        for _, u, v in uv_chunks(run, nt, (frequency,)):
+            idx, keep, inside = d.cells(u, v)
+            w = np.broadcast_to(natural, u.shape)
+            if keep.all():
+                np.add.at(band.ravel(), idx.ravel(), w.ravel())
+            else:
+                drop += w[~inside].sum()
+                np.add.at(band.ravel(), idx[keep], w[keep])
+        if len(fr) > 1:
+            occupied = np.flatnonzero(band)
+            d.subband_cells.append((occupied, band.ravel()[occupied]))
+            grid += band
+    grid[1:, 1:] += grid[:0:-1, :0:-1].copy()
+    d.dropped_fraction = drop / (natural.sum() * nt * len(fr))
+    return d
+
+
+@dataclass
+class Weights:
+    density: DensityGrid
+    gain: np.ndarray
+    penalty: float
+    las_arcsec: float
+    shadow_fraction: float
+    frequencies_mhz: np.ndarray
+    subband_shares: np.ndarray
+    uv_edges: np.ndarray
+    weight_histogram: np.ndarray
+
+    def sample_gain(self, u, v):
+        idx, keep, _ = self.density.cells(u, v)
+        if keep.all():
+            return self.gain.ravel()[idx]
+        out = np.zeros(u.shape)
+        out[keep] = self.gain.ravel()[idx[keep]]
+        return out
+
+
+def compute_weights(run, uv, tag, *, exact=False):
+    d = compute_density_grid(run, uv, tag, exact=exact)
+    block = next(b for b in run.config.imaging if b.tag == tag)
+    flags = parse_extra(extra_from_import(block).extra)
+    y, x = np.nonzero(d.grid)
+    w = d.grid[y, x]
+    if not len(w):
+        raise ValueError(f"No visibilities inside the image uv limits for {tag!r}")
+    f2 = (
+        (5 * 10 ** (-block.robust)) ** 2 * w.sum() / np.sum(w * w)
+        if block.imager == "wsclean" and block.robust < 5
+        else 0
+    )
+    g = 1 / (1 + w * f2)
+    if block.imager == "wsclean" and flags.taper:
+        half = len(d.grid) // 2
+        g *= np.exp(
+            -((np.pi * flags.taper * d.du / ARCSEC) ** 2)
+            * ((x - half) ** 2 + (y - half) ** 2)
+            / (4 * np.log(2))
+        )
+    gain = np.zeros(d.grid.shape, dtype=np.float32)
+    gain[y, x] = g
+    sg = np.sum(w * g)
+    if sg <= 0:
+        raise ValueError("The taper removed all visibility weight")
+    pen = np.sqrt(w.sum() * np.sum(w * g * g)) / sg
+    freq = run.config.observation.frequency_mhz
+    edges = np.geomspace(max(1, run.array.bmin_m * freq * 1e6 / C_M_S * 0.05), uv.umax * 1.5, 201)
+    q = np.hypot(uv.u, uv.v)
+    natural = np.broadcast_to(d.natural, q.shape)
+    # The bins are uniform in log(length), so counting needs no sort.
+    bins = np.floor(
+        np.log(np.maximum(q, 1) / edges[0]) / np.log(edges[-1] / edges[0]) * 200
+    ).astype(int)
+    valid = (bins >= 0) & (bins < 200)
+    hist = np.bincount(bins[valid], natural[valid], minlength=200)
+    k = np.searchsorted(np.cumsum(hist), hist.sum() * 0.05)
+    las = 0.983 * ARCSEC / np.sqrt(edges[k] * edges[k + 1])
+    shadow = (
+        np.sum(
+            natural
+            * (q < (run.array.dish_diameter_m * 1e6 / C_M_S * uv.frequencies_mhz[None, :, None]))
+        )
+        / natural.sum()
+    )
+    result = Weights(d, gain, pen, las, shadow, uv.frequencies_mhz, np.empty(0), edges, np.empty(0))
+    wt = natural * result.sample_gain(uv.u, uv.v)
+    result.weight_histogram = np.bincount(bins[valid], wt[valid], minlength=200)
+    result.frequencies_mhz = uv_subband_freqs(run)
+    shares = np.array([np.sum(mass * gain.ravel()[cells]) for cells, mass in d.subband_cells])
+    result.subband_shares = shares / shares.sum() if shares.size else np.ones(1)
+    return result

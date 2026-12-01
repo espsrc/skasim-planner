@@ -1,0 +1,198 @@
+"""Image-domain validation against point sources, direct Fourier sums and sky noise."""
+
+import time
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from test_estimate_physics import reference
+
+from skasim_planner.estimate import estimate_observation, render_preview
+from skasim_planner.estimate.preview import model_plane, render_sky_preview, white_noise
+from skasim_planner.estimate.projection import off_deg, pix_sky, sky_pix
+from skasim_planner.estimate.psf import VisibilityGrid, compute_psf, gridding_response
+from skasim_planner.estimate.smearing import apparent_spectrum, spectral_plane
+from skasim_planner.estimate.uv import compute_uv_samples, enu_to_xyz, uvw
+from skasim_planner.estimate.weighting import compute_weights
+from skasim_planner.models import build_inline_catalogue, demo_frii, demo_hi
+
+
+@pytest.fixture(scope="module")
+def field():
+    run = reference(duration=600)
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    psf = compute_psf(run, uv, weights)
+    return run, "cont", psf, weights, 4.66e-6
+
+
+def point(east=0):
+    return build_inline_catalogue(
+        [dict(flux_jy=1, spectral_index=0, east_offset_arcsec=east)], 150, -30, "point"
+    )
+
+
+@pytest.mark.parametrize("view", ["dirty", "restored"])
+@pytest.mark.parametrize("gridding", ["nearest", "kaiser_bessel"])
+def test_point_response(field, view, gridding):
+    peaks = []
+    for zoom in (32, 64):
+        p = render_sky_preview(
+            *field, zoom=zoom, models=[point()], noise=False, gridding=gridding, view=view
+        )
+        assert np.unravel_index(p.image.argmax(), p.image.shape) == (128, 128)
+        peaks.append(p.image.max())
+        assert p.image.dtype == np.float32
+        assert p.sigma_jy == 0
+    assert 0.95 < peaks[0] < peaks[1] <= 1.0001
+
+
+def test_noise_and_pixel_averaging():
+    run = reference()
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    field = run, "cont", compute_psf(run, uv, weights), weights, 4.66e-6
+    views = [render_sky_preview(*field, zoom=z, models=[], seed=31) for z in (1, 4, 32)]
+    for p in views:
+        assert p.sigma_jy == pytest.approx(p.image.std(), rel=0.03)
+        assert p.expected_sigma_jy == pytest.approx(p.image.std(), rel=0.03)
+    assert views[0].pixel_averaged and not views[-1].pixel_averaged
+    assert views[-1].sigma_jy == pytest.approx(field[-1], rel=0.08)
+    assert views[0].sigma_jy < views[1].sigma_jy < views[-1].sigma_jy
+    centre = views[0].image[96:160, 96:160]
+    block = views[1].image.reshape(64, 4, 64, 4).mean(axis=(1, 3))
+    assert np.corrcoef(centre.ravel(), block.ravel())[0, 1] > 0.7
+
+
+def test_noise_seed_pan_and_quadtree():
+    coarse = white_noise(32, 1 / 32, 1, 0, 0, 7)
+    # First four pixels of ui.js whiteNoise, evaluated with the same seed.
+    assert coarse[0, :4] == pytest.approx(
+        [-9.286276304464934, -10.744255621947314, -4.098769735279964, -3.8695953310834525],
+        abs=1e-12,
+    )
+    fine = white_noise(32, 1 / 64, 1, 0, 0, 7)
+    assert fine.reshape(32, 2, 32, 2).sum(axis=(1, 3)) == pytest.approx(coarse[16:48, 16:48])
+    pan = white_noise(32, 1 / 32, 1, 5 / 32, 0, 7)
+    assert pan[:, 5:] == pytest.approx(coarse[:, :-5])
+
+
+def test_positions_across_zoom(field):
+    for zoom in (1, 4):
+        cs = 0.7 * 3600 / 256
+        p = render_sky_preview(
+            *field, zoom=zoom, models=[point(3 * cs)], view="model", center_l_deg=cs / 3600
+        )
+        assert np.unravel_index(p.image.argmax(), p.image.shape) == (128, 128 - 2 * zoom)
+        assert p.image.sum() == pytest.approx(1)
+
+
+def test_geometry_and_pa():
+    lat = np.deg2rad(-30.0)
+    xyz = enu_to_xyz(*np.eye(3), np.rad2deg(lat))
+    # At zenith and transit the east, north and up axes map to u, v and w.
+    np.testing.assert_allclose(uvw(xyz, 0, lat), np.eye(3), atol=1e-14)
+    # A uv ellipse extended along PA 30 degrees gives a beam along PA -60.
+    run = reference(duration=8)
+    rng = np.random.default_rng(42)
+    short, long = rng.normal(size=(2, 100)) * np.array([[200.0], [1000.0]])
+    pa = np.deg2rad(30)
+    e, n = long * np.sin(pa) + short * np.cos(pa), long * np.cos(pa) - short * np.sin(pa)
+    array = replace(run.array, e=e, n=n, u=np.zeros(100), n_stations=100, lat_deg=-30)
+    run = replace(run, array=array, sefd=run.sefd.model_copy(update={"value": np.ones(100)}))
+    uv = compute_uv_samples(run)
+    psf = compute_psf(run, uv, compute_weights(run, uv, "cont"))
+    assert psf.pa_deg == pytest.approx(-60, abs=5)
+    assert psf.maj_arcsec > 2 * psf.min_arcsec
+
+
+def test_kaiser_gridding_against_direct_sums():
+    rng = np.random.default_rng(18)
+    u, v = rng.uniform(-20, 20, (2, 100))
+    k = np.arange(25) / 64
+    truth = np.cos(2 * np.pi * u[:, None] * k).mean(axis=0)
+    errors = []
+    for mode in ("nearest", "kaiser_bessel"):
+        g = VisibilityGrid(64, mode)
+        g.add(u, v, np.ones_like(u))
+        psf = np.fft.fft2(g.finish()).real[0, :25] / (2 * len(u)) / gridding_response(k, mode)
+        assert psf[0] == pytest.approx(1)
+        errors.append(np.linalg.norm(psf - truth))
+    assert errors[1] < 0.3 * errors[0]
+
+
+@pytest.mark.parametrize("proj", ["SIN", "TAN"])
+def test_projection(proj):
+    w = dict(
+        crpix1=3.0, crpix2=7.0, cdelt1=-0.1, cdelt2=0.2, crval1=359.0, crval2=65.0, ctype1=proj
+    )
+    x, y = np.array([2, 10, -10]), np.array([6, 3, -8])
+    ra, dec = pix_sky(w, x, y)
+    assert (ra[0], dec[0]) == pytest.approx((359, 65))
+    np.testing.assert_allclose(sky_pix(w, ra, dec), [x, y], atol=1e-12)
+
+
+def test_fits_flux_conservation(field):
+    run = field[0]
+    m = demo_frii()
+    east, north = off_deg(*m.wcs.wcs.crval, 150, -30)
+    for cs in (0.25 / 3600, 1 / 3600):
+        plane = model_plane(run, [m], [1400], [1], 512, cs, east, north, False)
+        assert plane.sum() == pytest.approx(0.12, rel=0.002)
+    static = replace(m, kind="static_stokes_maps")
+    spec = apparent_spectrum(static, run, [1200, 1500])
+    assert 0 < spec[1] < spec[0] < 0.12
+    cube = demo_hi()
+    k = 20
+    f = cube.frequency_edges_hz[k + 1]
+    expected = (cube.data[k].astype(float) + cube.data[k + 1]) / 2
+    np.testing.assert_allclose(spectral_plane(cube, f, 25000), expected, rtol=1e-6)
+
+
+def test_default_mid_runtime():
+    run = reference()
+    start = time.perf_counter()
+    e = estimate_observation(run)
+    assert time.perf_counter() - start < 3
+    assert e.psf_timesteps == e.density_timesteps == e.n_timesteps
+
+
+def test_public_preview(field):
+    p = render_preview(field[0], models=[point()], size=64, view="apparent", channel=0)
+    assert p.image.sum() == pytest.approx(1)
+    assert len(p.frequencies_mhz) == 1
+
+
+def test_mfs_shares_and_gaussian_flux(field):
+    from skasim_planner.estimate.preview import spec_freqs
+
+    run = reference(low=True, duration=8)
+    weights = replace(
+        field[3],
+        frequencies_mhz=np.linspace(80, 320, 5),
+        subband_shares=np.array([0.1, 0.2, 0.3, 0.25, 0.15]),
+    )
+    frequencies, shares = spec_freqs(run, weights)
+    groups = abs(frequencies[:, None] - weights.frequencies_mhz).argmin(axis=1)
+    assert np.bincount(groups, shares) == pytest.approx(weights.subband_shares)
+    model = build_inline_catalogue(
+        [
+            dict(
+                flux_jy=1,
+                spectral_index=-1,
+                major_axis_arcsec=8,
+                minor_axis_arcsec=3,
+                pa_deg=45,
+                reference_frequency_hz=200e6,
+            )
+        ],
+        150,
+        -30,
+        "gaussian",
+    )
+    plane = model_plane(run, [model], frequencies, shares, 128, 1 / 3600, 0, 0, True)
+    assert plane.sum() == pytest.approx(np.sum(shares * 200 / frequencies))
+    y, x = np.indices(plane.shape) - 64
+    assert np.sum((x + y) ** 2 * plane) / np.sum((x - y) ** 2 * plane) == pytest.approx(
+        (8 / 3) ** 2, rel=0.01
+    )
