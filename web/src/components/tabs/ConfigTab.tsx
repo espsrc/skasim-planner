@@ -1,0 +1,229 @@
+import { useEffect, useState } from "react";
+import {
+  api,
+  type DiagnosticCheck,
+  type EstimateResponse,
+  type PlannerState,
+} from "../../api/client";
+import { downloadTextFile } from "../../utils/canvasExport";
+import { ProvenanceBadge } from "../ProvenanceBadge";
+
+interface Props {
+  state: PlannerState;
+  estimate: EstimateResponse | null;
+  onChange: (updater: (prev: PlannerState) => PlannerState) => void;
+  onImportConfig: (rawJson: string) => Promise<DiagnosticCheck[]>;
+  onExportSummaryMd: () => void;
+  onExportSummaryJson: () => void;
+  onExportSession: () => void;
+}
+
+export function ConfigTab({
+  state,
+  estimate,
+  onChange,
+  onImportConfig,
+  onExportSummaryMd,
+  onExportSummaryJson,
+  onExportSession,
+}: Props) {
+  const [exportedJson, setExportedJson] = useState("");
+  const [exportErr, setExportErr] = useState<string | null>(null);
+  const [importText, setImportText] = useState("");
+  const [importChecks, setImportChecks] = useState<DiagnosticCheck[]>([]);
+  const [importErr, setImportErr] = useState<string | null>(null);
+  const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .exportConfig(state.config, state.extra_flags)
+      .then((res) => {
+        if (!active) return;
+        setExportedJson(res.json);
+        setExportErr(null);
+      })
+      .catch((e) => {
+        if (!active) return;
+        setExportErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [state.config, state.extra_flags]);
+
+  const handleImport = async (raw: string) => {
+    setImportErr(null);
+    try {
+      const checks = await onImportConfig(raw);
+      setImportChecks(checks);
+    } catch (e) {
+      setImportErr(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+      <div className="plot-grid-2">
+        {/* Generated SKASim JSON */}
+        <div className="plot-card">
+          <div className="plot-card-head">
+            <span>Generated SKASim Configuration</span>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button
+                className="btn btn-sm"
+                onClick={async () => {
+                  await navigator.clipboard.writeText(exportedJson);
+                  setCopied(true);
+                  setTimeout(() => setCopied(false), 1200);
+                }}
+                disabled={!exportedJson}
+              >
+                {copied ? "Copied!" : "Copy"}
+              </button>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={!exportedJson}
+                onClick={() => downloadTextFile(exportedJson, "skasim-plan.json", "application/json")}
+              >
+                Download .json
+              </button>
+            </div>
+          </div>
+
+          <div className="field-row">
+            <div className="field">
+              <label>Output directory</label>
+              <input
+                value={state.config.output_dir ?? "skasim_output"}
+                onChange={(e) =>
+                  onChange((prev) => ({
+                    ...prev,
+                    config: { ...prev.config, output_dir: e.target.value },
+                  }))
+                }
+              />
+            </div>
+            <div className="field">
+              <label>Random seed (SKASim fix/open-issues)</label>
+              <input
+                type="number"
+                value={state.config.seed ?? ""}
+                placeholder="optional"
+                onChange={(e) =>
+                  onChange((prev) => ({
+                    ...prev,
+                    config: {
+                      ...prev.config,
+                      seed: e.target.value === "" ? null : Number(e.target.value),
+                    },
+                  }))
+                }
+              />
+            </div>
+          </div>
+
+          {exportErr ? (
+            <div className="badge-err">{exportErr}</div>
+          ) : (
+            <pre className="json-box mono">{exportedJson || "Generating…"}</pre>
+          )}
+        </div>
+
+        {/* Right column: Import + Standalone Reports + Full SKASim run */}
+        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+          <div className="plot-card">
+            <div className="plot-card-head">
+              <span>Standalone Exports &amp; Sessions</span>
+            </div>
+            <div className="toolbar">
+              <button className="btn btn-sm" onClick={onExportSummaryMd}>
+                Markdown summary (.md)
+              </button>
+              <button className="btn btn-sm" onClick={onExportSummaryJson}>
+                JSON summary (.json)
+              </button>
+              <button className="btn btn-sm" onClick={onExportSession}>
+                Save session (.json)
+              </button>
+            </div>
+          </div>
+
+          <div className="plot-card">
+            <div className="plot-card-head">
+              <span>Load Existing SKASim Config</span>
+              <label className="btn btn-sm">
+                Upload .json
+                <input
+                  type="file"
+                  accept=".json"
+                  style={{ display: "none" }}
+                  onChange={async (e) => {
+                    const f = e.target.files?.[0];
+                    if (!f) return;
+                    const txt = await f.text();
+                    setImportText(txt);
+                    await handleImport(txt);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
+            </div>
+            <textarea
+              className="mono"
+              rows={5}
+              value={importText}
+              onChange={(e) => setImportText(e.target.value)}
+              placeholder="Paste SKASim JSON here and click Validate &amp; Load…"
+              style={{
+                width: "100%",
+                border: "1px solid var(--border)",
+                borderRadius: 4,
+                padding: 6,
+                background: "var(--bg)",
+                color: "var(--ink)",
+                fontSize: 11.5,
+              }}
+            />
+            <div>
+              <button
+                className="btn btn-sm btn-primary"
+                disabled={!importText.trim()}
+                onClick={() => void handleImport(importText)}
+              >
+                Validate &amp; Load
+              </button>
+            </div>
+            {importErr && <div className="badge-err">{importErr}</div>}
+            {importChecks.length > 0 && (
+              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                {importChecks.map((c, i) => (
+                  <div key={i} style={{ fontSize: 11.5 }}>
+                    <strong>[{c.severity.toUpperCase()}]</strong> {c.message}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          <div className="plot-card">
+            <div className="plot-card-head">
+              <span>Full SKASim Run</span>
+              <ProvenanceBadge provenance="full_sim_needed" showText />
+            </div>
+            <p style={{ margin: 0, fontSize: 12, color: "var(--ink-muted)" }}>
+              Run the exported config on any machine with <code>skasim[sim]</code> (Karabo, OSKAR,
+              WSClean):{" "}
+              <code className="mono">skasim --config skasim-plan.json</code>
+            </p>
+            <ul style={{ margin: "4px 0 0 16px", padding: 0, fontSize: 11.5, color: "var(--ink-muted)" }}>
+              {(estimate?.full_sim_needed ?? []).map((item, i) => (
+                <li key={i}>{item}</li>
+              ))}
+            </ul>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

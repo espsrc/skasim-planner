@@ -1,0 +1,70 @@
+/* Concise astronomy unit formatting helpers (tabular-friendly). */
+
+export function fmtJy(val: number | null | undefined, suffix = ""): string {
+  if (val == null || !Number.isFinite(val)) return "—";
+  const a = Math.abs(val);
+  if (a === 0) return `0 Jy${suffix}`;
+  if (a < 1e-6) return `${(val * 1e9).toPrecision(3)} nJy${suffix}`;
+  if (a < 1e-3) return `${(val * 1e6).toPrecision(3)} µJy${suffix}`;
+  if (a < 1) return `${(val * 1e3).toPrecision(3)} mJy${suffix}`;
+  return `${val.toPrecision(3)} Jy${suffix}`;
+}
+
+export function fmtAngleArcsec(arcsec: number | null | undefined): string {
+  if (arcsec == null || !Number.isFinite(arcsec)) return "—";
+  const a = Math.abs(arcsec);
+  if (a >= 3600) return `${(arcsec / 3600).toPrecision(3)}°`;
+  if (a >= 60) return `${(arcsec / 60).toPrecision(3)}′`;
+  return `${arcsec.toPrecision(3)}″`;
+}
+
+export function fmtDeg(deg: number | null | undefined): string {
+  if (deg == null || !Number.isFinite(deg)) return "—";
+  return fmtAngleArcsec(deg * 3600);
+}
+
+export function fmtBytes(bytes: number | null | undefined): string {
+  if (bytes == null || !Number.isFinite(bytes)) return "—";
+  if (bytes >= 1e12) return `${(bytes / 1e12).toPrecision(3)} TB`;
+  if (bytes >= 1e9) return `${(bytes / 1e9).toPrecision(3)} GB`;
+  if (bytes >= 1e6) return `${(bytes / 1e6).toPrecision(3)} MB`;
+  return `${(bytes / 1e3).toPrecision(3)} KB`;
+}
+
+export function fmtDuration(seconds: number): string {
+  if (seconds < 120) return `${Math.round(seconds)} s`;
+  if (seconds < 7200) return `${(seconds / 60).toFixed(1)} min`;
+  return `${(seconds / 3600).toFixed(2)} h`;
+}
+
+export function fmtFreq(mhz: number): string {
+  if (mhz >= 1000) return `${(mhz / 1000).toFixed(3)} GHz`;
+  return `${mhz.toFixed(2)} MHz`;
+}
+
+export function fmtRaDec(raDeg: number, decDeg: number): string {
+  const raH = ((raDeg % 360) + 360) % 360 / 15;
+  const h = Math.floor(raH);
+  const m = Math.floor((raH - h) * 60);
+  const s = ((raH - h) * 60 - m) * 60;
+  const sign = decDeg < 0 ? "−" : "+";
+  const ad = Math.abs(decDeg);
+  const d = Math.floor(ad);
+  const dm = Math.floor((ad - d) * 60);
+  const ds = ((ad - d) * 60 - dm) * 60;
+  const pad = (n: number, w = 2) => String(n).padStart(w, "0");
+  return `${pad(h)}h${pad(m)}m${s.toFixed(1).padStart(4, "0")}s ${sign}${pad(d)}°${pad(dm)}′${ds.toFixed(0).padStart(2, "0")}″`;
+}
+
+export const MODEL_COLORS = [
+  "#38bdf8",
+  "#f472b6",
+  "#4ade80",
+  "#fbbf24",
+  "#a78bfa",
+  "#fb7185",
+];
+
+export function modelColor(index: number): string {
+  return MODEL_COLORS[((index % MODEL_COLORS.length) + MODEL_COLORS.length) % MODEL_COLORS.length];
+}

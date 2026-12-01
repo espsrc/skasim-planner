@@ -1,0 +1,501 @@
+/* Typed API client for skasim-planner FastAPI backend with AbortController support. */
+
+export type Provenance = "skasim_rule" | "estimate" | "placeholder" | "full_sim_needed";
+export type CheckSeverity = "error" | "warning" | "info";
+export type TrackMode = "centred" | "skasim_culmination_start" | "explicit_start";
+export type GriddingMode = "kaiser_bessel" | "nearest";
+export type PreviewView = "restored" | "dirty" | "apparent" | "model";
+
+export interface HealthInfo {
+  status: string;
+  version: string;
+  allow_local_paths: boolean;
+  max_upload_mb: number;
+}
+
+export interface TelescopeInfo {
+  name: string;
+  label: string;
+  instrument: "MID" | "LOW";
+  telescope_version: string | null;
+  lon_deg: number;
+  lat_deg: number;
+  dish_diameter_m: number;
+  freq_range_mhz: [number, number];
+  n_stations: number;
+  bmin_m: number;
+  bmax_m: number;
+  station_types: string | null;
+  e: number[];
+  n: number[];
+  u: number[];
+}
+
+export interface ReceiverBand {
+  id: string;
+  lo_mhz: number;
+  hi_mhz: number;
+  center_mhz: number;
+}
+
+export interface TelescopesResponse {
+  telescopes: TelescopeInfo[];
+  bands: Record<"MID" | "LOW", ReceiverBand[]>;
+}
+
+export interface DiagnosticCheck {
+  severity: CheckSeverity;
+  source: string;
+  code: string | null;
+  field: string | null;
+  message: string;
+}
+
+export interface TaggedMetric<T = number> {
+  value: T;
+  unit: string | null;
+  provenance: Provenance;
+  formula?: string;
+}
+
+export interface InlineSourceInput {
+  ra_deg?: number | null;
+  dec_deg?: number | null;
+  east_offset_arcsec: number;
+  north_offset_arcsec: number;
+  flux_jy: number;
+  reference_frequency_hz: number;
+  spectral_index: number;
+  major_axis_arcsec: number;
+  minor_axis_arcsec: number;
+  pa_deg: number;
+}
+
+export interface StoredModelInfo {
+  model_id: string;
+  name: string;
+  kind: string;
+  enabled: boolean;
+  color_index: number;
+  demo: boolean;
+  size_token: string;
+  bunit: string;
+  has_alpha: boolean;
+  reference_frequency_mhz: number | null;
+  freq_range_mhz: [number, number] | null;
+  n_sources: number | null;
+  footprint_radius_deg: number | null;
+  inline_sources: InlineSourceInput[] | null;
+  checks: DiagnosticCheck[];
+}
+
+export interface ImagingPassConfig {
+  tag: string;
+  imager: "wsclean" | "oskar-dirty";
+  spectral_mode: "continuum" | "cube" | null;
+  fov_deg?: number | null;
+  pixels?: number | null;
+  cell_size_arcsec?: number | null;
+  robust?: number;
+  clean_iterations?: number;
+  wsclean_command?: string;
+  local_rms?: boolean | null;
+  join_channels?: boolean | null;
+}
+
+export interface SimConfigPayload {
+  telescope: string;
+  telescope_version?: string | null;
+  center: string;
+  output_dir?: string;
+  seed?: number | null;
+  uv_coverage_plot?: boolean;
+  observation: {
+    frequency_mhz: number;
+    bandwidth_mhz?: number | null;
+    n_channels?: number | null;
+    channel_width_mhz?: number | null;
+    observation_time_s: number;
+    start_time?: string | null;
+  };
+  noise_injection?: {
+    enabled: boolean;
+    sefd_file?: string | null;
+    eta_c: number;
+  };
+  rms?: boolean;
+  noise_rms_start?: number | null;
+  noise_rms_end?: number | null;
+  imaging: ImagingPassConfig[];
+  models?: Record<string, unknown>[];
+}
+
+export interface PlannerState {
+  title: string;
+  track_mode: TrackMode;
+  low_model: "braun2019_anchored" | "skasim_flat" | "poc_v21";
+  gridding: GriddingMode;
+  exact: boolean;
+  min_el_deg: number;
+  active_tag: string;
+  extra_flags: Record<string, string>;
+  config: SimConfigPayload;
+}
+
+export interface PresetsResponse {
+  continuum: Record<"MID" | "LOW", Record<string, { freq_mhz: number; bandwidth_mhz: number }>>;
+  lines: Array<{ name: string; freq_mhz: number }>;
+  zoom_widths_mhz: number[];
+  channel_widths_khz: number[];
+  targets: Array<{ name: string; aliases: string[]; center: string }>;
+  default_state: PlannerState;
+}
+
+export interface EstimateResponse {
+  active_tag: string;
+  spectral_mode: string;
+  center_ra_deg: number;
+  center_dec_deg: number;
+  grid: {
+    bandwidth_mhz: number;
+    n_channels: number;
+    channel_width_mhz: number;
+    band_edges_mhz: [number, number];
+    mean_freq_mhz: number;
+  };
+  geometry: {
+    effective_fov_deg: number;
+    effective_pixels: number;
+    effective_cell_size_arcsec: number;
+    pixels_per_beam: number;
+    diffraction_fov_deg: number;
+    simulation_fov_deg: number;
+  };
+  kpis: {
+    continuum_rms_jy: TaggedMetric;
+    channel_rms_jy: TaggedMetric;
+    natural_rms_jy: TaggedMetric;
+    weighting_factor: TaggedMetric;
+    psf_maj_arcsec: TaggedMetric;
+    psf_min_arcsec: TaggedMetric;
+    psf_pa_deg: TaggedMetric;
+    max_sidelobe: TaggedMetric<number | null>;
+    brightness_temp_k: TaggedMetric;
+    pb_fwhm_deg: TaggedMetric;
+    las_arcsec: TaggedMetric;
+    shadow_fraction: TaggedMetric;
+    ms_size_bytes: TaggedMetric;
+  };
+  sampling: {
+    n_timesteps: number;
+    density_timesteps: number;
+    psf_timesteps: number;
+    super_weight: number;
+    dropped_fraction: number;
+    exact: boolean;
+    gridding: GriddingMode;
+  };
+  sefd: {
+    band: string;
+    median_jy: number;
+    note: string;
+    skasim_file: string | null;
+    provenance: Provenance;
+  } | null;
+  track: {
+    ha_hours: number[];
+    elevation_deg: number[];
+    transit_deg: number;
+    fraction_below_limit: number;
+    min_el_deg: number;
+    track_mode: string;
+  };
+  primary_beam_curve: {
+    theta_deg: number[];
+    power: number[];
+  };
+  smearing: Record<string, { bandwidth_peak: number; time_peak: number }>;
+  detectability: Array<{
+    name: string;
+    apparent_flux_jy: number;
+    peak_jy_per_beam: number;
+    peak_snr: number | null;
+    above_5sigma: number | null;
+    larger_than_las: boolean;
+  }>;
+  model_spectra: Array<{
+    model_id: string;
+    name: string;
+    kind: string;
+    color_index: number;
+    freq_mhz: number[];
+    flux_jy: number[];
+  }>;
+  checks: DiagnosticCheck[];
+  full_sim_needed: string[];
+}
+
+export interface PsfResponse {
+  size: number;
+  cell_arcsec: number;
+  maj_arcsec: number;
+  min_arcsec: number;
+  pa_deg: number;
+  max_sidelobe: number | null;
+  n_timesteps: number;
+  cut_maj: Array<[number, number]>;
+  cut_min: Array<[number, number]>;
+  uv_edges: number[];
+  weight_histogram: number[];
+  image_b64: string;
+  provenance: Provenance;
+}
+
+export interface UvResponse {
+  u: number[];
+  v: number[];
+  n_total: number;
+  n_returned: number;
+  n_timesteps: number;
+  subband_freqs_mhz: number[];
+  umax_lambda: number;
+  provenance: Provenance;
+}
+
+export interface PreviewFootprint {
+  model_id: string;
+  name: string;
+  color_index: number;
+  kind: "catalogue" | "image";
+  corners_lm?: Array<[number, number]>;
+  min_l_deg: number;
+  max_l_deg: number;
+  min_m_deg: number;
+  max_m_deg: number;
+}
+
+export interface PreviewMeta {
+  size: number;
+  sigma_jy: number;
+  expected_sigma_jy: number;
+  pixel_averaged: boolean;
+  cell_arcsec: number;
+  center_l_deg: number;
+  center_m_deg: number;
+  fov_deg: number;
+  active_fov_deg: number;
+  active_tag: string;
+  pb_fwhm_deg: number;
+  simulation_fov_deg: number;
+  center_ra_deg: number;
+  center_dec_deg: number;
+  psf_maj_arcsec: number;
+  psf_min_arcsec: number;
+  psf_pa_deg: number;
+  unit: string;
+  view: PreviewView;
+  gridding: GriddingMode;
+  channel: number | null;
+  vmin: number;
+  vmax: number;
+  footprints: PreviewFootprint[];
+  provenance: Provenance;
+}
+
+export interface PreviewResult {
+  data: Float32Array;
+  meta: PreviewMeta;
+}
+
+async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, init);
+  if (!res.ok) {
+    const text = await res.text();
+    let msg = text;
+    try {
+      const parsed = JSON.parse(text);
+      msg = parsed.detail || text;
+    } catch {
+      // plain text error
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as T;
+}
+
+export const api = {
+  health: () => jsonReq<HealthInfo>("/api/health"),
+  telescopes: () => jsonReq<TelescopesResponse>("/api/telescopes"),
+  presets: () => jsonReq<PresetsResponse>("/api/presets"),
+  resolveName: (q: string, online = true) =>
+    jsonReq<{
+      resolved: boolean;
+      ra_deg?: number;
+      dec_deg?: number;
+      source?: string;
+      name?: string;
+      formatted?: string;
+    }>(`/api/resolve-name?q=${encodeURIComponent(q)}&online=${online}`),
+
+  loadDemos: (sessionId: string | null, centerRa = 150, centerDec = -30) =>
+    jsonReq<{ session_id: string; models: StoredModelInfo[] }>("/api/models/demos", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        session_id: sessionId,
+        center_ra_deg: centerRa,
+        center_dec_deg: centerDec,
+      }),
+    }),
+
+  uploadModel: async (
+    file: File,
+    opts: {
+      sessionId: string | null;
+      kind?: string;
+      attachToModelId?: string;
+      centerRaDeg?: number;
+      centerDecDeg?: number;
+    },
+  ) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    if (opts.sessionId) fd.append("session_id", opts.sessionId);
+    if (opts.kind) fd.append("kind", opts.kind);
+    if (opts.attachToModelId) fd.append("attach_to_model_id", opts.attachToModelId);
+    if (opts.centerRaDeg != null) fd.append("center_ra_deg", String(opts.centerRaDeg));
+    if (opts.centerDecDeg != null) fd.append("center_dec_deg", String(opts.centerDecDeg));
+    return jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
+  attachLocalModel: (body: {
+    session_id: string | null;
+    path: string;
+    kind?: string;
+    attach_to_model_id?: string | null;
+  }) =>
+    jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models/local", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  upsertBuilderModel: (body: {
+    session_id: string | null;
+    model_id?: string | null;
+    name: string;
+    center_ra_deg: number;
+    center_dec_deg: number;
+    sources: InlineSourceInput[];
+  }) =>
+    jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models/builder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
+
+  toggleModel: (modelId: string, sessionId: string, enabled: boolean) =>
+    jsonReq<{ session_id: string; model: StoredModelInfo }>(`/api/models/${modelId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sessionId, enabled }),
+    }),
+
+  deleteModel: (modelId: string, sessionId: string) =>
+    jsonReq<{ deleted: string }>(
+      `/api/models/${modelId}?session_id=${encodeURIComponent(sessionId)}`,
+      { method: "DELETE" },
+    ),
+
+  estimate: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    jsonReq<EstimateResponse>("/api/estimate", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
+  solveTime: (body: Record<string, unknown>) =>
+    jsonReq<{ duration_s: number; current_rms_jy: number; target_rms_jy: number }>(
+      "/api/solve-time",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    ),
+
+  psf: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    jsonReq<PsfResponse>("/api/psf", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
+  uv: (body: Record<string, unknown>, signal?: AbortSignal) =>
+    jsonReq<UvResponse>("/api/uv", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    }),
+
+  preview: async (body: Record<string, unknown>, signal?: AbortSignal): Promise<PreviewResult> => {
+    const res = await fetch("/api/preview", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal,
+    });
+    if (!res.ok) {
+      throw new Error(await res.text());
+    }
+    const metaHeader = res.headers.get("X-Preview-Meta");
+    if (!metaHeader) throw new Error("Missing X-Preview-Meta header");
+    const meta = JSON.parse(metaHeader) as PreviewMeta;
+    const buf = await res.arrayBuffer();
+    return { data: new Float32Array(buf), meta };
+  },
+
+  exportConfig: (config: SimConfigPayload, extra_flags: Record<string, string>) =>
+    jsonReq<{ json: string; parsed: Record<string, unknown> }>("/api/config/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ config, extra_flags }),
+    }),
+
+  importConfig: (raw_json: string) =>
+    jsonReq<{ config: SimConfigPayload; checks: DiagnosticCheck[] }>("/api/config/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ raw_json }),
+    }),
+
+  exportSummary: async (body: Record<string, unknown>): Promise<string> => {
+    const res = await fetch("/api/export/summary", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(await res.text());
+    return res.text();
+  },
+
+  exportSession: (state: Record<string, unknown>) =>
+    jsonReq<{ json: string }>("/api/session/export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ state }),
+    }),
+
+  importSession: (raw_json: string) =>
+    jsonReq<{ state: PlannerState }>("/api/session/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ raw_json }),
+    }),
+};
