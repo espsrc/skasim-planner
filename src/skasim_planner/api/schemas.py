@@ -1,0 +1,93 @@
+"""Pydantic request and response schemas for the skasim-planner REST API."""
+
+from __future__ import annotations
+
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field
+
+from ..models import InlineSourceInput
+
+
+class ObservationRequest(BaseModel):
+    """Common planner payload shared by /resolve, /estimate, /psf, /uv, /preview."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    config: dict[str, Any]
+    active_tag: str | None = None
+    track_mode: Literal["centred", "skasim_culmination_start", "explicit_start"] = "centred"
+    low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
+    gridding: Literal["kaiser_bessel", "nearest"] = "kaiser_bessel"
+    exact: bool = False
+    min_el_deg: float = Field(default=15.0, ge=0.0, lt=90.0)
+    channel: int | None = None
+    session_id: str | None = None
+    model_ids: list[str] | None = None
+    extra_flags: dict[str, str] | None = None
+    title: str = "SKA Observation Plan"
+
+
+class PreviewRequest(ObservationRequest):
+    view: Literal["restored", "dirty", "apparent", "model"] = "restored"
+    size: int = Field(default=256, ge=64, le=512)
+    zoom: float = Field(default=1.0, gt=0.0, le=64.0)
+    center_l_deg: float = 0.0
+    center_m_deg: float = 0.0
+    seed: int = 1
+    noise: bool | None = None
+
+
+class SolveTimeRequest(ObservationRequest):
+    target_rms_jy: float = Field(gt=0.0)
+    mode: Literal["continuum", "channel"] = "continuum"
+
+
+class LocalModelRequest(BaseModel):
+    session_id: str | None = None
+    path: str
+    kind: Literal["auto", "catalogue", "static_stokes_maps", "spectral_cube", "alpha"] = "auto"
+    reference_frequency_hz: float | None = Field(default=None, gt=0.0)
+    attach_to_model_id: str | None = None
+
+
+class InlineBuilderRequest(BaseModel):
+    session_id: str | None = None
+    model_id: str | None = None
+    name: str = "Custom sources"
+    center_ra_deg: float = Field(ge=0.0, lt=360.0)
+    center_dec_deg: float = Field(ge=-90.0, le=90.0)
+    sources: list[InlineSourceInput] = Field(min_length=1)
+
+
+class DemoLoadRequest(BaseModel):
+    session_id: str | None = None
+    center_ra_deg: float = 150.0
+    center_dec_deg: float = -30.0
+    hi_freq_mhz: float = 1393.24
+
+
+class ModelToggleRequest(BaseModel):
+    session_id: str
+    enabled: bool
+
+
+class ConfigExportRequest(BaseModel):
+    config: dict[str, Any]
+    extra_flags: dict[str, str] | None = None
+
+
+class ConfigImportRequest(BaseModel):
+    raw_json: str
+
+
+class SummaryExportRequest(ObservationRequest):
+    format: Literal["markdown", "json"] = "markdown"
+
+
+class SessionExportRequest(BaseModel):
+    state: dict[str, Any]
+
+
+class SessionImportRequest(BaseModel):
+    raw_json: str

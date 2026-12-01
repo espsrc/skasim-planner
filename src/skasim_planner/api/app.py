@@ -1,0 +1,75 @@
+"""FastAPI application factory for skasim-planner."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI
+from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.staticfiles import StaticFiles
+
+from .. import __version__
+from .routes import build_router
+from .session import SessionStore
+
+_DEFAULT_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+
+def create_app(
+    *,
+    allow_local_paths: bool = False,
+    max_upload_bytes: int = 256 * 1024 * 1024,
+    session_ttl_seconds: float = 3600.0,
+    static_dir: Path | None = None,
+) -> FastAPI:
+    """Create a configured FastAPI application instance."""
+    store = SessionStore(
+        max_upload_bytes=max_upload_bytes,
+        ttl_seconds=session_ttl_seconds,
+        allow_local_paths=allow_local_paths,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            store.close()
+
+    app = FastAPI(
+        title="SKASim Planner API",
+        version=__version__,
+        lifespan=lifespan,
+    )
+    app.state.session_store = store
+    app.include_router(build_router())
+
+    sdir = Path(static_dir) if static_dir is not None else _DEFAULT_STATIC_DIR
+    assets_dir = sdir / "assets"
+    if assets_dir.is_dir():
+        app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
+
+    index_file = sdir / "index.html"
+
+    @app.get("/", include_in_schema=False)
+    def root() -> HTMLResponse:
+        if index_file.is_file():
+            return FileResponse(index_file)  # type: ignore[return-value]
+        return HTMLResponse(
+            "<h1>SKASim Planner</h1>"
+            "<p>API is running. Build the web interface with "
+            "<code>cd web && npm run build</code> to serve the UI here.</p>"
+        )
+
+    @app.get("/{full_path:path}", include_in_schema=False)
+    def spa_fallback(full_path: str) -> HTMLResponse:
+        candidate = (sdir / full_path).resolve()
+        if candidate.is_file() and sdir.resolve() in candidate.parents:
+            return FileResponse(candidate)  # type: ignore[return-value]
+        if index_file.is_file():
+            return FileResponse(index_file)  # type: ignore[return-value]
+        return HTMLResponse("Not found", status_code=404)
+
+    return app

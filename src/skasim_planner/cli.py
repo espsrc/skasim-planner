@@ -1,0 +1,244 @@
+"""Command-line interface for skasim-planner."""
+
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import socket
+import sys
+import threading
+import webbrowser
+from collections.abc import Sequence
+from pathlib import Path
+
+import uvicorn
+
+from . import __version__
+from .api import create_app
+from .estimate import estimate_observation
+from .export import build_summary_dict, render_summary_markdown
+from .skasim_adapter import import_skasim_config, resolve_run
+
+
+def _is_loopback_host(host: str) -> bool:
+    if host.lower() == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _pick_free_port(host: str) -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind((host, 0))
+        return int(sock.getsockname()[1])
+
+
+def _cmd_serve(args: argparse.Namespace) -> int:
+    host = args.host
+    port = args.port if args.port > 0 else _pick_free_port(host)
+    allow_local = _is_loopback_host(host) and not args.disable_local_paths
+    app = create_app(
+        allow_local_paths=allow_local,
+        max_upload_bytes=int(args.max_upload_mb * 1024 * 1024),
+        session_ttl_seconds=float(args.session_ttl),
+    )
+    display_host = "127.0.0.1" if host == "0.0.0.0" else host
+    url = f"http://{display_host}:{port}"
+    print(f"skasim-planner v{__version__} listening on {url}", flush=True)
+    if not args.no_browser and _is_loopback_host(host):
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
+    return 0
+
+
+def _cmd_validate(args: argparse.Namespace) -> int:
+    path = Path(args.config)
+    if not path.is_file():
+        print(f"Error: config file not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        cfg, import_checks = import_skasim_config(
+            path.read_text(encoding="utf-8"), base_dir=path.parent
+        )
+        run = resolve_run(
+            cfg, track_mode=args.track_mode, low_model=args.low_model, base_dir=path.parent
+        )
+    except Exception as exc:
+        if args.json:
+            print(json.dumps({"valid": False, "error": str(exc)}, indent=2))
+        else:
+            print(f"Validation error: {exc}", file=sys.stderr)
+        return 1
+
+    all_checks = [*import_checks, *run.checks]
+    has_errors = any(
+        (c.severity.value if hasattr(c.severity, "value") else str(c.severity)) == "error"
+        for c in all_checks
+    )
+    if args.json:
+        payload = {
+            "valid": not has_errors,
+            "telescope": run.array.name,
+            "n_timesteps": run.n_timesteps,
+            "checks": [
+                {
+                    "severity": c.severity.value
+                    if hasattr(c.severity, "value")
+                    else str(c.severity),
+                    "source": c.source,
+                    "code": c.code,
+                    "field": c.field,
+                    "message": c.message,
+                }
+                for c in all_checks
+            ],
+        }
+        print(json.dumps(payload, indent=2))
+    else:
+        status = "INVALID" if has_errors else "OK"
+        print(
+            f"[{status}] {run.array.name} | {run.config.observation.frequency_mhz:g} MHz "
+            f"(BW {run.grid.bandwidth_mhz:g} MHz, {run.grid.n_channels} ch) | "
+            f"{run.n_timesteps} dumps"
+        )
+        for c in all_checks:
+            sev = c.severity.value if hasattr(c.severity, "value") else str(c.severity)
+            print(f"  [{sev.upper()}] ({c.source}) {c.message}")
+    return 1 if has_errors else 0
+
+
+def _cmd_estimate(args: argparse.Namespace) -> int:
+    path = Path(args.config)
+    if not path.is_file():
+        print(f"Error: config file not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
+        run = resolve_run(
+            cfg, track_mode=args.track_mode, low_model=args.low_model, base_dir=path.parent
+        )
+        est = estimate_observation(
+            run,
+            tag=args.imaging_pass,
+            gridding=args.gridding,
+            exact=args.exact,
+            min_el_deg=args.min_el,
+        )
+    except Exception as exc:
+        print(f"Estimate error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.json:
+        summary = build_summary_dict(
+            run, est, title=path.stem, exact=args.exact, gridding=args.gridding
+        )
+        print(json.dumps(summary, indent=2))
+    elif args.markdown:
+        print(
+            render_summary_markdown(
+                run, est, title=path.stem, exact=args.exact, gridding=args.gridding
+            )
+        )
+    else:
+        print(
+            f"{run.array.name} | pass={est.tag} | "
+            f'PSF {est.maj_arcsec:.2f}" x {est.min_arcsec:.2f}" (PA {est.pa_deg:.1f} deg) | '
+            f"factor x{est.weighting_factor:.2f}"
+        )
+        print(
+            f"  Natural rms: {est.natural_rms_jy * 1e6:.3g} uJy/beam | "
+            f"Continuum rms: {est.continuum_rms_jy * 1e6:.3g} uJy/beam | "
+            f"Channel rms: {est.channel_rms_jy * 1e6:.3g} uJy/beam"
+        )
+        print(
+            f"  PB FWHM: {est.pb_fwhm_deg * 60:.2f}' | "
+            f"LAS: {est.las_arcsec / 60:.2f}' | "
+            f"MS size: {est.ms_size_bytes / 1e9:.3g} GB | "
+            f"Dumps: {est.n_timesteps}"
+        )
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="skasim-planner",
+        description="Fast radio interferometry observation planner and SKASim configuration tool.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    p_serve = sub.add_parser("serve", help="Start the local web server and open the UI.")
+    p_serve.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1).")
+    p_serve.add_argument("--port", type=int, default=0, help="Bind port (0 picks a free port).")
+    p_serve.add_argument("--no-browser", action="store_true", help="Do not open a browser window.")
+    p_serve.add_argument(
+        "--disable-local-paths",
+        action="store_true",
+        help="Disable local filesystem model loading even on localhost.",
+    )
+    p_serve.add_argument("--max-upload-mb", type=float, default=256.0)
+    p_serve.add_argument("--session-ttl", type=float, default=3600.0)
+    p_serve.add_argument("--log-level", default="warning")
+    p_serve.set_defaults(func=_cmd_serve)
+
+    p_val = sub.add_parser("validate", help="Validate a SKASim JSON configuration.")
+    p_val.add_argument("config", help="Path to SKASim JSON config.")
+    p_val.add_argument("--json", action="store_true", help="Emit JSON output.")
+    p_val.add_argument(
+        "--track-mode",
+        default="centred",
+        choices=("centred", "skasim_culmination_start", "explicit_start"),
+    )
+    p_val.add_argument(
+        "--low-model",
+        default="braun2019_anchored",
+        choices=("braun2019_anchored", "skasim_flat", "poc_v21"),
+    )
+    p_val.set_defaults(func=_cmd_validate)
+
+    p_est = sub.add_parser(
+        "estimate", help="Compute sensitivity, PSF, and diagnostics for a config."
+    )
+    p_est.add_argument("config", help="Path to SKASim JSON config.")
+    p_est.add_argument("--pass", dest="imaging_pass", default=None, help="Imaging pass tag.")
+    p_est.add_argument("--exact", action="store_true", help="Compute over every time dump.")
+    p_est.add_argument(
+        "--gridding",
+        default="kaiser_bessel",
+        choices=("kaiser_bessel", "nearest"),
+    )
+    p_est.add_argument("--min-el", type=float, default=15.0)
+    p_est.add_argument(
+        "--track-mode",
+        default="centred",
+        choices=("centred", "skasim_culmination_start", "explicit_start"),
+    )
+    p_est.add_argument(
+        "--low-model",
+        default="braun2019_anchored",
+        choices=("braun2019_anchored", "skasim_flat", "poc_v21"),
+    )
+    p_est.add_argument("--json", action="store_true", help="Emit structured JSON summary.")
+    p_est.add_argument("--markdown", action="store_true", help="Emit Markdown summary report.")
+    p_est.set_defaults(func=_cmd_estimate)
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Default subcommand to `serve` when invoked with no subcommand (and no --help/--version).
+    if not raw_argv or (
+        raw_argv[0].startswith("-") and raw_argv[0] not in ("-h", "--help", "--version")
+    ):
+        raw_argv = ["serve", *raw_argv]
+    args = parser.parse_args(raw_argv)
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,960 @@
+"""FastAPI route definitions for skasim-planner."""
+
+from __future__ import annotations
+
+import base64
+import json
+import shlex
+from typing import Annotated, Any
+
+import numpy as np
+from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
+from pydantic import ValidationError
+
+from .. import __version__
+from ..estimate import (
+    compute_psf_detail,
+    compute_uv_detail,
+    estimate_observation,
+    render_preview,
+)
+from ..estimate.projection import off_deg
+from ..estimate.sensitivity import solve_time_for_rms
+from ..estimate.smearing import apparent_spectrum, model_offsets
+from ..export import (
+    build_summary_dict,
+    deserialize_planner_session,
+    render_summary_markdown,
+    serialize_planner_session,
+)
+from ..flags import parse_extra
+from ..models import SkyModelDescriptor, footprint_radius_deg
+from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
+from ..provenance import Provenance
+from ..registry import BANDS, list_telescopes
+from ..skasim_adapter import (
+    ResolvedRun,
+    export_skasim_config,
+    import_skasim_config,
+    resolve_run,
+)
+from .schemas import (
+    ConfigExportRequest,
+    ConfigImportRequest,
+    DemoLoadRequest,
+    InlineBuilderRequest,
+    LocalModelRequest,
+    ModelToggleRequest,
+    ObservationRequest,
+    PreviewRequest,
+    SessionExportRequest,
+    SessionImportRequest,
+    SolveTimeRequest,
+    SummaryExportRequest,
+)
+from .session import SessionStore, StoredModel
+
+
+def _store(request: Request) -> SessionStore:
+    return request.app.state.session_store
+
+
+def _check_dict(check: Any) -> dict[str, Any]:
+    sev = check.severity.value if hasattr(check.severity, "value") else str(check.severity)
+    return {
+        "severity": sev,
+        "source": check.source,
+        "code": check.code,
+        "field": check.field,
+        "message": check.message,
+    }
+
+
+def _model_footprint(
+    model: SkyModelDescriptor,
+    center_ra_deg: float,
+    center_dec_deg: float,
+) -> dict[str, Any] | None:
+    if model.kind == "component_sky_model":
+        if not model.sources:
+            return None
+        ra = np.array([s.ra for s in model.sources], dtype=float)
+        dec = np.array([s.dec for s in model.sources], dtype=float)
+        l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+        return {
+            "kind": "catalogue",
+            "min_l_deg": float(np.min(l_deg)),
+            "max_l_deg": float(np.max(l_deg)),
+            "min_m_deg": float(np.min(m_deg)),
+            "max_m_deg": float(np.max(m_deg)),
+            "n_sources": len(model.sources),
+        }
+    if model.wcs is not None and model.spatial_shape is not None:
+        ny, nx = model.spatial_shape
+        cx = np.array([0, nx - 1, nx - 1, 0], dtype=float)
+        cy = np.array([0, 0, ny - 1, ny - 1], dtype=float)
+        ra, dec = model.wcs.pixel_to_world_values(cx, cy)
+        l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+        return {
+            "kind": "image",
+            "corners_lm": [[float(lv), float(mv)] for lv, mv in zip(l_deg, m_deg, strict=True)],
+            "min_l_deg": float(np.min(l_deg)),
+            "max_l_deg": float(np.max(l_deg)),
+            "min_m_deg": float(np.min(m_deg)),
+            "max_m_deg": float(np.max(m_deg)),
+        }
+    return None
+
+
+def _serialize_stored_model(
+    entry: StoredModel,
+    *,
+    center_ra_deg: float | None = None,
+    center_dec_deg: float | None = None,
+) -> dict[str, Any]:
+    d = entry.descriptor
+    size_token = ""
+    if d.kind == "component_sky_model":
+        size_token = f"{len(d.sources)} src"
+    elif d.data is not None:
+        size_token = "×".join(str(x) for x in d.data.shape)
+    freq_range_mhz: list[float] | None = None
+    if d.frequencies_hz is not None and len(d.frequencies_hz) > 0:
+        freq_range_mhz = [
+            float(np.min(d.frequencies_hz) / 1e6),
+            float(np.max(d.frequencies_hz) / 1e6),
+        ]
+    footprint = (
+        _model_footprint(d, center_ra_deg, center_dec_deg)
+        if center_ra_deg is not None and center_dec_deg is not None
+        else None
+    )
+    radius_deg = None
+    if center_ra_deg is not None and center_dec_deg is not None:
+        if d.wcs is not None and d.spatial_shape is not None:
+            from astropy.coordinates import SkyCoord
+
+            radius_deg = float(
+                footprint_radius_deg(d, SkyCoord(center_ra_deg, center_dec_deg, unit="deg"))
+            )
+        elif d.kind == "component_sky_model" and d.sources:
+            ra = np.array([s.ra for s in d.sources], dtype=float)
+            dec = np.array([s.dec for s in d.sources], dtype=float)
+            l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+            radius_deg = float(np.max(np.hypot(l_deg, m_deg)))
+    return {
+        "model_id": entry.model_id,
+        "name": d.name,
+        "kind": d.kind,
+        "enabled": entry.enabled,
+        "color_index": entry.color_index,
+        "demo": d.demo,
+        "size_token": size_token,
+        "bunit": d.bunit,
+        "has_alpha": d.alpha is not None,
+        "reference_frequency_mhz": (
+            None if d.reference_frequency_hz is None else float(d.reference_frequency_hz / 1e6)
+        ),
+        "freq_range_mhz": freq_range_mhz,
+        "n_sources": len(d.sources) if d.kind == "component_sky_model" else None,
+        "footprint_radius_deg": radius_deg,
+        "footprint": footprint,
+        "inline_sources": entry.inline_sources,
+        "checks": [_check_dict(c) for c in d.checks],
+    }
+
+
+def _apply_extra_flags(
+    config: dict[str, Any], extra_flags: dict[str, str] | None
+) -> dict[str, Any]:
+    if not extra_flags:
+        return config
+    cfg = json.loads(json.dumps(config))
+    imaging = cfg.get("imaging")
+    if not isinstance(imaging, list):
+        return cfg
+    for block in imaging:
+        if not isinstance(block, dict):
+            continue
+        tag = block.get("tag")
+        extra = extra_flags.get(tag, "") if tag else ""
+        if not extra or block.get("imager", "wsclean") != "wsclean":
+            continue
+        parsed = parse_extra(extra)
+        if not parsed.bad:
+            block.update(parsed.fields)
+            base_cmd = block.get("wsclean_command") or "wsclean"
+            if parsed.passthrough:
+                block["wsclean_command"] = shlex.join([*shlex.split(base_cmd), *parsed.passthrough])
+    return cfg
+
+
+def _resolve_from_request(
+    req: ObservationRequest, store: SessionStore
+) -> tuple[ResolvedRun, list[StoredModel]]:
+    cfg = _apply_extra_flags(req.config, req.extra_flags)
+    bucket = store.get(req.session_id)
+    stored: list[StoredModel] = []
+    if bucket is not None:
+        if req.model_ids is None:
+            stored = [m for m in bucket.models.values() if m.enabled]
+        else:
+            stored = [
+                bucket.models[mid]
+                for mid in req.model_ids
+                if mid in bucket.models and bucket.models[mid].enabled
+            ]
+    descriptors = tuple(m.descriptor for m in stored)
+    try:
+        run = resolve_run(
+            cfg,
+            track_mode=req.track_mode,
+            low_model=req.low_model,
+            models=descriptors,
+        )
+    except (ValidationError, ValueError, KeyError) as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return run, stored
+
+
+def _default_worked_example() -> dict[str, Any]:
+    """Default v2.1 worked example: SKA-MID AA*, HI at z=0.0195, 4 h centred."""
+    return {
+        "title": "SKA-MID AA* — HI deep field (z = 0.0195)",
+        "track_mode": "centred",
+        "low_model": "braun2019_anchored",
+        "gridding": "kaiser_bessel",
+        "exact": False,
+        "min_el_deg": 15.0,
+        "active_tag": "cont",
+        "extra_flags": {"cont": "", "hi": "-taper-gaussian 6asec"},
+        "config": {
+            "telescope": "SKA-MID-AAstar",
+            "telescope_version": "ska-ost-array-config-2.3.1",
+            "center": "10h00m00.00s -30d00m00.0s",
+            "observation": {
+                "frequency_mhz": 1393.24,
+                "bandwidth_mhz": 25.0,
+                "channel_width_mhz": 0.05,
+                "observation_time_s": 14400,
+            },
+            "noise_injection": {
+                "enabled": True,
+                "sefd_file": "data/sefd/ska-mid-aastar-band2-sefd.json",
+                "eta_c": 0.88,
+            },
+            "imaging": [
+                {
+                    "tag": "cont",
+                    "imager": "wsclean",
+                    "spectral_mode": "continuum",
+                    "fov_deg": 0.7,
+                    "pixels": 8192,
+                    "robust": 0.0,
+                    "clean_iterations": 10000,
+                },
+                {
+                    "tag": "hi",
+                    "imager": "wsclean",
+                    "spectral_mode": "cube",
+                    "fov_deg": 0.07,
+                    "pixels": 512,
+                    "robust": 0.5,
+                    "clean_iterations": 1000,
+                },
+            ],
+        },
+    }
+
+
+def build_router() -> APIRouter:
+    router = APIRouter(prefix="/api")
+
+    @router.get("/health")
+    def health(request: Request) -> dict[str, Any]:
+        store = _store(request)
+        return {
+            "status": "ok",
+            "version": __version__,
+            "allow_local_paths": store.allow_local_paths,
+            "max_upload_mb": round(store.max_upload_bytes / (1024 * 1024), 1),
+        }
+
+    @router.get("/telescopes")
+    def get_telescopes() -> dict[str, Any]:
+        arrays = []
+        for arr in list_telescopes():
+            arrays.append(
+                {
+                    "name": arr.name,
+                    "label": arr.label,
+                    "instrument": arr.instrument,
+                    "telescope_version": arr.telescope_version,
+                    "lon_deg": arr.lon_deg,
+                    "lat_deg": arr.lat_deg,
+                    "dish_diameter_m": arr.dish_diameter_m,
+                    "freq_range_mhz": list(arr.freq_range_mhz),
+                    "n_stations": arr.n_stations,
+                    "bmin_m": arr.bmin_m,
+                    "bmax_m": arr.bmax_m,
+                    "station_types": arr.station_types,
+                    "e": arr.e.tolist(),
+                    "n": arr.n.tolist(),
+                    "u": arr.u.tolist(),
+                }
+            )
+        bands = {
+            inst: [
+                {"id": b.id, "lo_mhz": b.lo_mhz, "hi_mhz": b.hi_mhz, "center_mhz": b.center_mhz}
+                for b in blist
+            ]
+            for inst, blist in BANDS.items()
+        }
+        return {"telescopes": arrays, "bands": bands}
+
+    @router.get("/presets")
+    def get_presets() -> dict[str, Any]:
+        return {
+            "continuum": {
+                inst: {k: {"freq_mhz": v[0], "bandwidth_mhz": v[1]} for k, v in table.items()}
+                for inst, table in CONT.items()
+            },
+            "lines": [{"name": name, "freq_mhz": freq} for name, freq in LINEF.items()],
+            "zoom_widths_mhz": list(ZOOMW),
+            "channel_widths_khz": list(CHW),
+            "targets": [
+                {"name": name, "aliases": list(aliases), "center": center}
+                for name, aliases, center in TARGETS
+            ],
+            "default_state": _default_worked_example(),
+        }
+
+    @router.get("/resolve-name")
+    def resolve_name(
+        q: str = Query(..., min_length=1),
+        online: bool = Query(default=True),
+    ) -> dict[str, Any]:
+        res = resolve_target_name(q, allow_online=online)
+        if res is None:
+            return {"resolved": False, "query": q}
+        from astropy.coordinates import SkyCoord
+
+        sc = SkyCoord(res.ra_deg, res.dec_deg, unit="deg")
+        formatted = sc.to_string("hmsdms", precision=2)
+        return {
+            "resolved": True,
+            "query": q,
+            "ra_deg": res.ra_deg,
+            "dec_deg": res.dec_deg,
+            "source": res.source,
+            "name": res.name,
+            "formatted": formatted,
+        }
+
+    @router.post("/models/demos")
+    def load_demos(req: DemoLoadRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        sid, models = store.load_demos(
+            req.session_id,
+            center_ra_deg=req.center_ra_deg,
+            center_dec_deg=req.center_dec_deg,
+            hi_freq_mhz=req.hi_freq_mhz,
+        )
+        return {
+            "session_id": sid,
+            "models": [
+                _serialize_stored_model(
+                    m, center_ra_deg=req.center_ra_deg, center_dec_deg=req.center_dec_deg
+                )
+                for m in models
+            ],
+        }
+
+    @router.post("/models")
+    async def upload_model(
+        request: Request,
+        file: Annotated[UploadFile, File(...)],
+        session_id: Annotated[str | None, Form()] = None,
+        kind: Annotated[str, Form()] = "auto",
+        reference_frequency_hz: Annotated[float | None, Form()] = None,
+        attach_to_model_id: Annotated[str | None, Form()] = None,
+        center_ra_deg: Annotated[float | None, Form()] = None,
+        center_dec_deg: Annotated[float | None, Form()] = None,
+    ) -> dict[str, Any]:
+        store = _store(request)
+        content = await file.read()
+        try:
+            sid, entry = store.add_uploaded_file(
+                session_id,
+                filename=file.filename or "upload.dat",
+                content=content,
+                kind=kind,
+                reference_frequency_hz=reference_frequency_hz,
+                attach_to_model_id=attach_to_model_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "session_id": sid,
+            "model": _serialize_stored_model(
+                entry, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
+            ),
+        }
+
+    @router.post("/models/local")
+    def attach_local_model(req: LocalModelRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        try:
+            sid, entry = store.add_local_path(
+                req.session_id,
+                path_str=req.path,
+                kind=req.kind,
+                reference_frequency_hz=req.reference_frequency_hz,
+                attach_to_model_id=req.attach_to_model_id,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {"session_id": sid, "model": _serialize_stored_model(entry)}
+
+    @router.post("/models/builder")
+    def upsert_builder_model(req: InlineBuilderRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        try:
+            sid, entry = store.upsert_inline_catalogue(
+                req.session_id,
+                name=req.name,
+                sources=req.sources,
+                center_ra_deg=req.center_ra_deg,
+                center_dec_deg=req.center_dec_deg,
+                model_id=req.model_id,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "session_id": sid,
+            "model": _serialize_stored_model(
+                entry, center_ra_deg=req.center_ra_deg, center_dec_deg=req.center_dec_deg
+            ),
+        }
+
+    @router.patch("/models/{model_id}")
+    def toggle_model(model_id: str, req: ModelToggleRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        try:
+            entry = store.set_enabled(req.session_id, model_id, req.enabled)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"session_id": req.session_id, "model": _serialize_stored_model(entry)}
+
+    @router.delete("/models/{model_id}")
+    def remove_model(
+        model_id: str,
+        request: Request,
+        session_id: str = Query(...),
+    ) -> dict[str, Any]:
+        store = _store(request)
+        try:
+            store.delete_model(session_id, model_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": model_id, "session_id": session_id}
+
+    @router.post("/resolve")
+    def api_resolve(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        run, _ = _resolve_from_request(req, store)
+        freq = run.config.observation.frequency_mhz
+        return {
+            "telescope": run.array.name,
+            "instrument": run.array.instrument,
+            "center_ra_deg": float(run.center.ra.deg),
+            "center_dec_deg": float(run.center.dec.deg),
+            "grid": {
+                "bandwidth_mhz": run.grid.bandwidth_mhz,
+                "n_channels": run.grid.n_channels,
+                "channel_width_mhz": run.grid.channel_width_mhz,
+                "band_edges_mhz": list(run.band_edges_mhz),
+                "mean_freq_mhz": float(run.channel_frequencies_mhz.mean()),
+                "provenance": Provenance.SKASIM_RULE.value,
+            },
+            "n_timesteps": run.n_timesteps,
+            "track_mode": run.track_mode,
+            "diffraction_fov_deg": run.diffraction_fov_deg,
+            "simulation_fov_deg": run.simulation_fov_deg,
+            "pb_fwhm_deg": run.beam.power_fwhm_deg(freq * 1e6),
+            "geometries": {
+                tag: {
+                    "effective_fov_deg": g.effective_fov_deg,
+                    "effective_pixels": g.effective_pixels,
+                    "effective_cell_size_arcsec": g.effective_cell_size_arcsec,
+                    "pixels_per_beam": g.pixels_per_beam,
+                    "spectral_mode": run.spectral_modes[tag],
+                    "provenance": Provenance.SKASIM_RULE.value,
+                }
+                for tag, g in run.geometries.items()
+            },
+            "sefd": None
+            if run.sefd is None
+            else {
+                "band": run.sefd.band.id,
+                "median_jy": float(np.median(run.sefd.value)),
+                "note": run.sefd.note,
+                "skasim_file": run.sefd.skasim_file,
+                "provenance": run.sefd.provenance.value,
+            },
+            "checks": [_check_dict(c) for c in run.checks],
+        }
+
+    @router.post("/estimate")
+    def api_estimate(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        run, stored = _resolve_from_request(req, store)
+        tag = req.active_tag or run.config.imaging[0].tag
+        try:
+            est = estimate_observation(
+                run,
+                tag=tag,
+                gridding=req.gridding,
+                exact=req.exact,
+                min_el_deg=req.min_el_deg,
+                channel=req.channel,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        freq_mhz = run.config.observation.frequency_mhz
+        geo = run.geometries[est.tag]
+        # Primary beam curve out to 1.6 * simulation_fov_deg (or at least 1.5 * pb_fwhm).
+        max_theta = max(est.pb_fwhm_deg * 1.5, geo.effective_fov_deg * 0.75, 0.05)
+        theta_grid = np.linspace(0.0, max_theta, 81)
+        pb_power = run.beam.power_response(np.deg2rad(theta_grid), freq_mhz * 1e6)
+
+        # Apparent model spectra across instrument coverage for Spectrum tab.
+        cov_lo, cov_hi = run.array.freq_range_mhz
+        spec_freqs = np.geomspace(cov_lo, cov_hi, 64)
+        model_spectra = []
+        for entry in stored:
+            d = entry.descriptor
+            if d.kind == "spectral_cube" and d.frequencies_hz is not None:
+                cube_f = d.frequencies_hz / 1e6
+                vals = apparent_spectrum(d, run, cube_f)
+                model_spectra.append(
+                    {
+                        "model_id": entry.model_id,
+                        "name": d.name,
+                        "kind": d.kind,
+                        "color_index": entry.color_index,
+                        "freq_mhz": cube_f.tolist(),
+                        "flux_jy": vals.tolist(),
+                    }
+                )
+            else:
+                vals = apparent_spectrum(d, run, spec_freqs)
+                model_spectra.append(
+                    {
+                        "model_id": entry.model_id,
+                        "name": d.name,
+                        "kind": d.kind,
+                        "color_index": entry.color_index,
+                        "freq_mhz": spec_freqs.tolist(),
+                        "flux_jy": vals.tolist(),
+                    }
+                )
+
+        return {
+            "active_tag": est.tag,
+            "spectral_mode": run.spectral_modes[est.tag],
+            "center_ra_deg": float(run.center.ra.deg),
+            "center_dec_deg": float(run.center.dec.deg),
+            "grid": {
+                "bandwidth_mhz": run.grid.bandwidth_mhz,
+                "n_channels": run.grid.n_channels,
+                "channel_width_mhz": run.grid.channel_width_mhz,
+                "band_edges_mhz": list(run.band_edges_mhz),
+                "mean_freq_mhz": float(run.channel_frequencies_mhz.mean()),
+            },
+            "geometry": {
+                "effective_fov_deg": geo.effective_fov_deg,
+                "effective_pixels": geo.effective_pixels,
+                "effective_cell_size_arcsec": geo.effective_cell_size_arcsec,
+                "pixels_per_beam": geo.pixels_per_beam,
+                "diffraction_fov_deg": run.diffraction_fov_deg,
+                "simulation_fov_deg": run.simulation_fov_deg,
+            },
+            "kpis": {
+                "continuum_rms_jy": {
+                    "value": est.continuum_rms_jy,
+                    "unit": "Jy/beam",
+                    "provenance": est.sensitivity_provenance.value,
+                    "formula": "sigma_nat * weighting_factor",
+                },
+                "channel_rms_jy": {
+                    "value": est.channel_rms_jy,
+                    "unit": "Jy/beam",
+                    "provenance": est.sensitivity_provenance.value,
+                    "formula": (
+                        "sigma_nat * sqrt(n_channels) * weighting_factor (per-channel SEFD on LOW)"
+                    ),
+                },
+                "natural_rms_jy": {
+                    "value": est.natural_rms_jy,
+                    "unit": "Jy/beam",
+                    "provenance": est.sensitivity_provenance.value,
+                    "formula": "1 / (2 * eta_c * sqrt(T * BW * sum(1/(SEFD_i * SEFD_j))))",
+                },
+                "weighting_factor": {
+                    "value": est.weighting_factor,
+                    "unit": None,
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "sqrt(sum(W) * sum(g^2 * W)) / sum(g * W)",
+                },
+                "psf_maj_arcsec": {
+                    "value": est.maj_arcsec,
+                    "unit": "arcsec",
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "12-PA first half-power crossing ellipse fit",
+                },
+                "psf_min_arcsec": {
+                    "value": est.min_arcsec,
+                    "unit": "arcsec",
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "12-PA first half-power crossing ellipse fit",
+                },
+                "psf_pa_deg": {
+                    "value": est.pa_deg,
+                    "unit": "deg",
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "Position angle north through east in (-90, 90]",
+                },
+                "max_sidelobe": {
+                    "value": None if est.max_sidelobe is None else float(est.max_sidelobe),
+                    "unit": None,
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "Max PSF value outside 1.5 * theta_maj",
+                },
+                "brightness_temp_k": {
+                    "value": est.brightness_temp_k,
+                    "unit": "K",
+                    "provenance": est.sensitivity_provenance.value,
+                    "formula": "sigma * 1e-26 * lambda^2 / (2 * k_B * Omega_b)",
+                },
+                "pb_fwhm_deg": {
+                    "value": est.pb_fwhm_deg,
+                    "unit": "deg",
+                    "provenance": Provenance.SKASIM_RULE.value,
+                    "formula": "OSKAR Gaussian station beam power FWHM = 2*asin(sigma*sqrt(ln 2))",
+                },
+                "las_arcsec": {
+                    "value": est.las_arcsec,
+                    "unit": "arcsec",
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "0.983 / L5 (5th percentile projected baseline)",
+                },
+                "shadow_fraction": {
+                    "value": est.shadow_fraction,
+                    "unit": None,
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "Natural weight fraction with projected baseline < D",
+                },
+                "ms_size_bytes": {
+                    "value": est.ms_size_bytes,
+                    "unit": "bytes",
+                    "provenance": Provenance.ESTIMATE.value,
+                    "formula": "N_b * N_t * (N_ch * (48 + 32*has_images) + 120)",
+                },
+            },
+            "sampling": {
+                "n_timesteps": est.n_timesteps,
+                "density_timesteps": est.density_timesteps,
+                "psf_timesteps": est.psf_timesteps,
+                "super_weight": est.super_weight,
+                "dropped_fraction": est.dropped_fraction,
+                "exact": req.exact,
+                "gridding": req.gridding,
+            },
+            "sefd": None
+            if run.sefd is None
+            else {
+                "band": run.sefd.band.id,
+                "median_jy": float(np.median(run.sefd.value)),
+                "note": run.sefd.note,
+                "skasim_file": run.sefd.skasim_file,
+                "provenance": run.sefd.provenance.value,
+            },
+            "track": {
+                "ha_hours": (est.track.ha_rad * 12.0 / np.pi).tolist(),
+                "elevation_deg": est.track.elevation_deg.tolist(),
+                "transit_deg": est.track.transit_deg,
+                "fraction_below_limit": est.track.fraction_below_limit,
+                "min_el_deg": req.min_el_deg,
+                "track_mode": run.track_mode,
+            },
+            "primary_beam_curve": {
+                "theta_deg": theta_grid.tolist(),
+                "power": pb_power.tolist(),
+            },
+            "smearing": {
+                loc: {"bandwidth_peak": float(bw), "time_peak": float(tm)}
+                for loc, (bw, tm) in est.smearing.items()
+            },
+            "detectability": [
+                {
+                    "name": d.name,
+                    "apparent_flux_jy": float(d.apparent_flux_jy),
+                    "peak_jy_per_beam": float(d.peak_jy_per_beam),
+                    "peak_snr": None if d.peak_snr is None else float(d.peak_snr),
+                    "above_5sigma": d.above_5sigma,
+                    "larger_than_las": bool(d.larger_than_las),
+                }
+                for d in est.detectability
+            ],
+            "model_spectra": model_spectra,
+            "checks": [_check_dict(c) for c in est.checks],
+            "full_sim_needed": [
+                "Iterative CLEAN deconvolution residuals & dynamic range limits",
+                "Direction-dependent primary-beam rotation & ionospheric/tropospheric corruption",
+                "Exact baseline-dependent calibration & self-calibration convergence",
+                "Full visibility-level wide-field w-projection & spectral Taylor imaging",
+            ],
+        }
+
+    @router.post("/solve-time")
+    def api_solve_time(req: SolveTimeRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        run, _ = _resolve_from_request(req, store)
+        tag = req.active_tag or run.config.imaging[0].tag
+        try:
+            est = estimate_observation(
+                run,
+                tag=tag,
+                gridding=req.gridding,
+                exact=req.exact,
+                min_el_deg=req.min_el_deg,
+                channel=req.channel,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        current_rms = est.channel_rms_jy if req.mode == "channel" else est.continuum_rms_jy
+        solved_s = solve_time_for_rms(
+            run.config.observation.observation_time_s,
+            current_rms,
+            req.target_rms_jy,
+        )
+        return {
+            "duration_s": int(round(solved_s)),
+            "current_rms_jy": current_rms,
+            "target_rms_jy": req.target_rms_jy,
+            "mode": req.mode,
+            "provenance": est.sensitivity_provenance.value,
+        }
+
+    @router.post("/psf")
+    def api_psf(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        run, _ = _resolve_from_request(req, store)
+        tag = req.active_tag or run.config.imaging[0].tag
+        try:
+            psf = compute_psf_detail(
+                run,
+                tag=tag,
+                gridding=req.gridding,
+                exact=req.exact,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        # Crop central 256x256 around peak for crisp fast browser canvas rendering.
+        full_n = psf.image.shape[0]
+        crop_n = min(256, full_n)
+        s0 = (full_n - crop_n) // 2
+        patch = np.ascontiguousarray(
+            psf.image[s0 : s0 + crop_n, s0 : s0 + crop_n], dtype=np.float32
+        )
+        return {
+            "size": crop_n,
+            "cell_arcsec": float(psf.cell_arcsec),
+            "maj_arcsec": float(psf.maj_arcsec),
+            "min_arcsec": float(psf.min_arcsec),
+            "pa_deg": float(psf.pa_deg),
+            "max_sidelobe": None if psf.max_sidelobe is None else float(psf.max_sidelobe),
+            "n_timesteps": int(psf.n_timesteps),
+            "cut_maj": psf.major_cut.tolist(),
+            "cut_min": psf.minor_cut.tolist(),
+            "uv_edges": psf.uv_edges.tolist(),
+            "weight_histogram": psf.weight_histogram.tolist(),
+            "image_b64": base64.b64encode(patch.tobytes()).decode("ascii"),
+            "provenance": Provenance.ESTIMATE.value,
+        }
+
+    @router.post("/uv")
+    def api_uv(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        run, _ = _resolve_from_request(req, store)
+        uv = compute_uv_detail(run)
+        u_flat = np.asarray(uv.u, dtype=np.float32).ravel()
+        v_flat = np.asarray(uv.v, dtype=np.float32).ravel()
+        n_total = len(u_flat)
+        max_points = 36_000
+        if n_total > max_points:
+            idx = np.linspace(0, n_total - 1, max_points, dtype=int)
+            u_pts = u_flat[idx]
+            v_pts = v_flat[idx]
+        else:
+            u_pts = u_flat
+            v_pts = v_flat
+        return {
+            "u": u_pts.tolist(),
+            "v": v_pts.tolist(),
+            "n_total": int(n_total),
+            "n_returned": int(len(u_pts)),
+            "n_timesteps": int(uv.n_timesteps),
+            "subband_freqs_mhz": uv.frequencies_mhz.tolist(),
+            "umax_lambda": float(uv.umax),
+            "provenance": Provenance.ESTIMATE.value,
+        }
+
+    @router.post("/preview")
+    def api_preview(req: PreviewRequest, request: Request) -> Response:
+        store = _store(request)
+        run, stored = _resolve_from_request(req, store)
+        tag = req.active_tag or run.config.imaging[0].tag
+        try:
+            psf = compute_psf_detail(run, tag=tag, gridding=req.gridding, exact=req.exact)
+            prev = render_preview(
+                run,
+                tag=tag,
+                gridding=req.gridding,
+                exact=req.exact,
+                size=req.size,
+                zoom=req.zoom,
+                center_l_deg=req.center_l_deg,
+                center_m_deg=req.center_m_deg,
+                view=req.view,
+                channel=req.channel,
+                noise=req.noise,
+                seed=req.seed,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        arr = np.ascontiguousarray(prev.image, dtype=np.float32)
+        freq_hz = run.config.observation.frequency_mhz * 1e6
+        geo = run.geometries[tag]
+        footprints = []
+        for entry in stored:
+            fp = _model_footprint(
+                entry.descriptor, float(run.center.ra.deg), float(run.center.dec.deg)
+            )
+            if fp is not None:
+                footprints.append(
+                    {
+                        "model_id": entry.model_id,
+                        "name": entry.descriptor.name,
+                        "color_index": entry.color_index,
+                        **fp,
+                    }
+                )
+        meta = {
+            "size": int(arr.shape[0]),
+            "sigma_jy": float(prev.sigma_jy),
+            "expected_sigma_jy": float(prev.expected_sigma_jy),
+            "pixel_averaged": bool(prev.pixel_averaged),
+            "cell_arcsec": float(prev.cell_arcsec),
+            "center_l_deg": float(prev.center_l_deg),
+            "center_m_deg": float(prev.center_m_deg),
+            "fov_deg": float(prev.fov_deg),
+            "active_fov_deg": float(geo.effective_fov_deg),
+            "active_tag": tag,
+            "pb_fwhm_deg": float(run.beam.power_fwhm_deg(freq_hz)),
+            "simulation_fov_deg": float(run.simulation_fov_deg),
+            "center_ra_deg": float(run.center.ra.deg),
+            "center_dec_deg": float(run.center.dec.deg),
+            "psf_maj_arcsec": float(psf.maj_arcsec),
+            "psf_min_arcsec": float(psf.min_arcsec),
+            "psf_pa_deg": float(psf.pa_deg),
+            "unit": prev.unit,
+            "view": prev.view,
+            "gridding": prev.gridding,
+            "channel": prev.channel,
+            "vmin": float(np.nanmin(arr)) if arr.size else 0.0,
+            "vmax": float(np.nanmax(arr)) if arr.size else 0.0,
+            "footprints": footprints,
+            "provenance": Provenance.ESTIMATE.value,
+        }
+        return Response(
+            content=arr.tobytes(),
+            media_type="application/octet-stream",
+            headers={
+                "X-Preview-Meta": json.dumps(meta),
+                "Access-Control-Expose-Headers": "X-Preview-Meta",
+            },
+        )
+
+    @router.post("/config/export")
+    def api_config_export(req: ConfigExportRequest) -> dict[str, Any]:
+        try:
+            text = export_skasim_config(req.config, extra_flags=req.extra_flags)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"json": text, "parsed": json.loads(text)}
+
+    @router.post("/config/import")
+    def api_config_import(req: ConfigImportRequest) -> dict[str, Any]:
+        try:
+            cfg, checks = import_skasim_config(req.raw_json)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "config": cfg.model_dump(mode="json", exclude_none=True),
+            "checks": [_check_dict(c) for c in checks],
+        }
+
+    @router.post("/export/summary")
+    def api_export_summary(req: SummaryExportRequest, request: Request) -> Response:
+        store = _store(request)
+        run, _ = _resolve_from_request(req, store)
+        tag = req.active_tag or run.config.imaging[0].tag
+        try:
+            est = estimate_observation(
+                run,
+                tag=tag,
+                gridding=req.gridding,
+                exact=req.exact,
+                min_el_deg=req.min_el_deg,
+                channel=req.channel,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if req.format == "json":
+            data = build_summary_dict(
+                run, est, title=req.title, exact=req.exact, gridding=req.gridding
+            )
+            return Response(
+                content=json.dumps(data, indent=2),
+                media_type="application/json",
+            )
+        md = render_summary_markdown(
+            run, est, title=req.title, exact=req.exact, gridding=req.gridding
+        )
+        return Response(content=md, media_type="text/markdown; charset=utf-8")
+
+    @router.post("/session/export")
+    def api_session_export(req: SessionExportRequest) -> dict[str, Any]:
+        return {"json": serialize_planner_session(req.state)}
+
+    @router.post("/session/import")
+    def api_session_import(req: SessionImportRequest) -> dict[str, Any]:
+        try:
+            state = deserialize_planner_session(req.raw_json)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {"state": state}
+
+    # Keep model_offsets imported/used cleanly if needed later
+    _ = model_offsets
+    return router
