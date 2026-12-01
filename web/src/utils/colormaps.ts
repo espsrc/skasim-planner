@@ -55,8 +55,7 @@ export function renderFloat32ToImageData(
 ): ImageData {
   const out = new Uint8ClampedArray(size * size * 4);
   for (let y = 0; y < size; y++) {
-    // Flip vertically so north (high y index in numpy) draws at top of canvas.
-    const srcRow = (size - 1 - y) * size;
+    const srcRow = y * size;
     const dstRow = y * size;
     for (let x = 0; x < size; x++) {
       const idx = Math.min(

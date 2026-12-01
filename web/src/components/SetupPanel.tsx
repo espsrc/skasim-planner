@@ -1,13 +1,22 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { api } from "../api/client";
 import type {
   EstimateResponse,
   ImagingPassConfig,
   PlannerState,
   PresetsResponse,
+  ReceiverBand,
+  SimConfigPayload,
   StoredModelInfo,
   TelescopeInfo,
 } from "../api/client";
+import { downloadTextFile } from "../utils/canvasExport";
+import { bundledSefd, receiverBand, spectralGrid, spectralPair, type SpectralPair } from "../utils/planner";
 import { fmtDuration, fmtFreq, fmtJy, modelColor } from "../utils/format";
+
+export type SetupSection = "telescope" | "observation" | "center" | "models" | "imaging" | "noise";
+type GeometryPair = "fov-pixels" | "fov-cell" | "pixels-cell";
+type Observation = SimConfigPayload["observation"];
 
 interface Props {
   state: PlannerState;
@@ -16,7 +25,13 @@ interface Props {
   estimate: EstimateResponse | null;
   models: StoredModelInfo[];
   allowLocalPaths: boolean;
-  focusedSection: string | null;
+  focusRequest: { section: SetupSection; field: string } | null;
+  bands: Record<"MID" | "LOW", ReceiverBand[]>;
+  lineName: string;
+  onLineNameChange: (name: string) => void;
+  onReceiverChange: Props["onChange"];
+  sessionId: string | null;
+  demosOffTarget: boolean;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   onResolveTarget: (query: string) => Promise<void>;
   onSolveTime: (targetRmsJy: number, mode: "continuum" | "channel") => Promise<void>;
@@ -36,7 +51,13 @@ export function SetupPanel({
   estimate,
   models,
   allowLocalPaths,
-  focusedSection,
+  focusRequest,
+  bands,
+  lineName,
+  onLineNameChange,
+  onReceiverChange,
+  sessionId,
+  demosOffTarget,
   onChange,
   onResolveTarget,
   onSolveTime,
@@ -50,15 +71,36 @@ export function SetupPanel({
 }: Props) {
   const [open, setOpen] = useState<Record<string, boolean>>({
     telescope: true,
-    spectral: true,
-    target: true,
+    observation: true,
+    center: true,
     models: true,
     imaging: true,
     noise: false,
   });
   const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("line");
-  const [lineName, setLineName] = useState("HI 21 cm");
-  const [targetInput, setTargetInput] = useState(state.config.center);
+  const panelRef = useRef<HTMLElement>(null);
+  const [sefdBusy, setSefdBusy] = useState(false);
+  const [sefdError, setSefdError] = useState<string | null>(null);
+  const [modelError, setModelError] = useState<string | null>(null);
+  const [demosBusy, setDemosBusy] = useState(false);
+  const focusedSection = focusRequest?.section;
+  useEffect(() => {
+    if (!focusRequest) return;
+    setOpen((prev) => ({ ...prev, [focusRequest.section]: true }));
+    const frame = requestAnimationFrame(() => {
+      const section = panelRef.current?.querySelector<HTMLElement>(`[data-section="${focusRequest.section}"]`);
+      section?.scrollIntoView({ block: "nearest" });
+      if (!focusRequest.field.endsWith("start_time")) {
+        const key = focusRequest.field.split(".").at(-1);
+        const field = [...(section?.querySelectorAll<HTMLElement>("[data-field]") ?? [])]
+          .find((element) => element.dataset.field === key);
+        const input = field ?? section?.querySelector<HTMLElement>(".section-body input:not([type=hidden]), .section-body select");
+        (input ?? section?.querySelector<HTMLElement>(".section-head"))?.focus({ preventScroll: true });
+      }
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [focusRequest]);
+  const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
   const [rmsInput, setRmsInput] = useState("5");
   const [rmsMode, setRmsMode] = useState<"continuum" | "channel">("continuum");
@@ -68,7 +110,7 @@ export function SetupPanel({
 
   // Keep target input box synced when state changes externally (config import, session load, presets).
   useEffect(() => {
-    setTargetInput(state.config.center);
+    setTargetInput(state.config.center ?? "");
   }, [state.config.center]);
 
   const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
@@ -76,6 +118,17 @@ export function SetupPanel({
   const instrument = currentTel?.instrument ?? "MID";
   const instArrays = telescopes.filter((t) => t.instrument === instrument);
   const obs = state.config.observation;
+  const grid = spectralGrid(obs);
+  const gridPair = spectralPair(obs);
+  const setObservation = (patch: Partial<Observation>) => onReceiverChange((prev) => ({
+    ...prev,
+    config: { ...prev.config, observation: { ...prev.config.observation, ...patch } },
+  }));
+  const setGridPair = (pair: SpectralPair) => setObservation({
+    bandwidth_mhz: pair === "n-width" ? null : grid.bandwidth,
+    n_channels: pair === "bw-width" ? null : grid.channels,
+    channel_width_mhz: pair === "bw-n" ? null : grid.channelWidth,
+  });
   const activePass =
     state.config.imaging.find((p) => p.tag === state.active_tag) ?? state.config.imaging[0];
   const activeCube = models.find((m) => m.enabled && m.kind === "spectral_cube" && m.freq_range_mhz);
@@ -95,12 +148,46 @@ export function SetupPanel({
     }));
   };
 
+  const geometry = estimate?.active_tag === activePass?.tag ? estimate?.geometry : undefined;
+  const geometryPair: GeometryPair = activePass?.cell_size_arcsec != null
+    ? activePass.fov_deg == null && activePass.pixels != null ? "pixels-cell" : "fov-cell"
+    : "fov-pixels";
+  const requiredPixels = activePass?.fov_deg != null && activePass.cell_size_arcsec != null
+    ? activePass.fov_deg * 3600 / activePass.cell_size_arcsec : null;
+  const roundedPixels = requiredPixels == null ? null : 2 ** Math.max(6, Math.ceil(Math.log2(requiredPixels)));
+  const pixels = activePass?.pixels ?? (roundedPixels != null && roundedPixels <= 16384 ? roundedPixels : null)
+    ?? geometry?.effective_pixels ?? 512;
+  const fov = activePass?.fov_deg ?? (activePass?.cell_size_arcsec != null && activePass.pixels != null
+    ? activePass.cell_size_arcsec * activePass.pixels / 3600 : geometry?.effective_fov_deg ?? 0.5);
+  const cell = activePass?.cell_size_arcsec ?? fov * 3600 / pixels;
+  const setGeometry = (pair: GeometryPair, values: { fov: number; pixels: number; cell: number }) => {
+    updatePass({
+      fov_deg: pair === "pixels-cell" ? undefined : values.fov,
+      pixels: pair === "fov-cell" ? undefined : values.pixels,
+      cell_size_arcsec: pair === "fov-pixels" ? undefined : values.cell,
+    });
+  };
+
+  const suggestPass = () => {
+    if (!estimate || !geometry) return;
+    const cube = estimate.spectral_mode === "cube";
+    const cell = estimate.kpis.psf_min_arcsec.value / (cube ? 3 : 4);
+    if (!Number.isFinite(cell) || cell <= 0) return;
+    const suggestedFov = cube
+      ? (activeCube?.footprint_radius_deg ? 2.6 * activeCube.footprint_radius_deg : estimate.kpis.pb_fwhm_deg.value / 4)
+      : Math.min(estimate.kpis.pb_fwhm_deg.value, geometry.diffraction_fov_deg * 0.98);
+    const pixels = Math.min(16384, 2 ** Math.max(6, Math.ceil(Math.log2(suggestedFov * 3600 / cell))));
+    setGeometry("fov-pixels", { fov: Math.min(suggestedFov, pixels * cell / 3600), pixels, cell });
+  };
+
   const switchInstrument = (inst: "MID" | "LOW") => {
+    if (inst === instrument) return;
     const targetName = inst === "MID" ? "SKA-MID-AAstar" : "SKA-LOW-AAstar";
     const arr = telescopes.find((t) => t.name === targetName);
-    onChange((prev) => ({
+    onReceiverChange((prev) => ({
       ...prev,
-      active_tag: prev.config.imaging[0]?.tag ?? "cont",
+      active_tag: inst === "LOW" ? "cont" : prev.active_tag,
+      extra_flags: inst === "LOW" ? {} : prev.extra_flags,
       config: {
         ...prev.config,
         telescope: targetName,
@@ -121,14 +208,6 @@ export function SetupPanel({
                 n_channels: null,
                 channel_width_mhz: 0.05,
               },
-        noise_injection: {
-          enabled: true,
-          sefd_file:
-            inst === "LOW"
-              ? "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json"
-              : "data/sefd/ska-mid-aastar-band2-sefd.json",
-          eta_c: 0.88,
-        },
         imaging:
           inst === "LOW"
             ? [
@@ -148,7 +227,9 @@ export function SetupPanel({
   };
 
   const addPass = () => {
-    const base = `pass${state.config.imaging.length + 1}`;
+    let index = state.config.imaging.length + 1;
+    while (state.config.imaging.some((pass) => pass.tag === `pass${index}`)) index++;
+    const base = `pass${index}`;
     const newPass: ImagingPassConfig = {
       tag: base,
       imager: "wsclean",
@@ -170,8 +251,11 @@ export function SetupPanel({
     if (state.config.imaging.length <= 1) return;
     onChange((prev) => {
       const next = prev.config.imaging.filter((p) => p.tag !== tag);
+      const extra_flags = { ...prev.extra_flags };
+      delete extra_flags[tag];
       return {
         ...prev,
+        extra_flags,
         active_tag: next[0].tag,
         config: { ...prev.config, imaging: next },
       };
@@ -196,8 +280,81 @@ export function SetupPanel({
         ? "oskar"
         : "none";
 
+  const changeNoiseMode = (mode: string, file?: string) => {
+    onChange((prev) => ({
+      ...prev,
+      config: {
+        ...prev.config,
+        noise_injection: {
+          enabled: mode === "inject",
+          sefd_file: file ?? prev.config.noise_injection?.sefd_file ?? null,
+          eta_c: prev.config.noise_injection?.eta_c ?? 0.88,
+        },
+        rms: mode === "oskar",
+        noise_rms_start: mode === "range" ? 0.5 : null,
+        noise_rms_end: mode === "range" ? 0.5 : null,
+      },
+    }));
+  };
+
+  const generateSefd = async (enable = false) => {
+    const telescope = state.config.telescope;
+    const low_model = state.low_model;
+    const frequency_mhz = obs.frequency_mhz;
+    setSefdError(null);
+    setSefdBusy(true);
+    try {
+      const res = await api.generateSefd({ telescope, frequency_mhz, bandwidth_mhz: grid.bandwidth, low_model });
+      downloadTextFile(res.json, res.filename, "application/json");
+      onChange((prev) => {
+        if (prev.config.telescope !== telescope || prev.config.observation.frequency_mhz !== frequency_mhz ||
+            spectralGrid(prev.config.observation).bandwidth !== grid.bandwidth || prev.low_model !== low_model) return prev;
+        return {
+          ...prev,
+          config: {
+            ...prev.config,
+            noise_injection: {
+              enabled: enable || !!prev.config.noise_injection?.enabled,
+              sefd_file: res.filename,
+              eta_c: prev.config.noise_injection?.eta_c ?? 0.88,
+            },
+            ...(enable ? { rms: false, noise_rms_start: null, noise_rms_end: null } : {}),
+          },
+        };
+      });
+    } catch (e) {
+      setSefdError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSefdBusy(false);
+    }
+  };
+
+  const refreshDemos = async () => {
+    setModelError(null);
+    setDemosBusy(true);
+    try {
+      await onLoadDemos();
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDemosBusy(false);
+    }
+  };
+
+  const downloadCatalogue = async (model: StoredModelInfo) => {
+    if (!sessionId) return;
+    setModelError(null);
+    try {
+      const json = await api.downloadCatalogue(model.model_id, sessionId);
+      const filename = model.name.replace(/\.[^.]+$/, "").replace(/[^a-zA-Z0-9._-]+/g, "-") || "catalogue";
+      downloadTextFile(json, `${filename}.json`, "application/json");
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   return (
-    <aside className="setup-panel">
+    <aside className="setup-panel" ref={panelRef}>
       {/* One-click starter presets for fast exploration */}
       <div className="chip-row" style={{ padding: "2px 2px 4px" }}>
         <span style={{ fontSize: 10.5, color: "var(--ink-muted)", alignSelf: "center" }}>
@@ -215,7 +372,7 @@ export function SetupPanel({
       </div>
 
       {/* 1. Telescope */}
-      <section className={`card-section ${focusedSection === "telescope" ? "focused" : ""}`}>
+      <section data-section="telescope" className={`card-section ${focusedSection === "telescope" ? "focused" : ""}`}>
         <button className="section-head" onClick={() => toggle("telescope")}>
           <span className="section-title">1. Telescope</span>
           <span className="section-summary">
@@ -242,18 +399,20 @@ export function SetupPanel({
               <label>Array assembly</label>
               <select
                 value={state.config.telescope}
+                data-field="telescope"
                 onChange={(e) => {
                   const arr = telescopes.find((t) => t.name === e.target.value);
-                  onChange((prev) => ({
+                  onReceiverChange((prev) => ({
                     ...prev,
                     config: {
                       ...prev.config,
-                      telescope: e.target.value,
+                      telescope: arr?.name ?? prev.config.telescope,
                       telescope_version: arr?.telescope_version ?? null,
                     },
                   }));
                 }}
               >
+                {!currentTel && <option value={state.config.telescope}>{state.config.telescope}</option>}
                 {instArrays.map((a) => (
                   <option key={a.name} value={a.name}>
                     {a.label} — {a.n_stations} st · Bmax {(a.bmax_m / 1000).toFixed(1)} km
@@ -266,14 +425,14 @@ export function SetupPanel({
       </section>
 
       {/* 2. Spectral setup */}
-      <section className={`card-section ${focusedSection === "observation" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("spectral")}>
+      <section data-section="observation" className={`card-section ${focusedSection === "observation" ? "focused" : ""}`}>
+        <button className="section-head" onClick={() => toggle("observation")}>
           <span className="section-title">2. Spectral setup</span>
           <span className="section-summary">
             {fmtFreq(obs.frequency_mhz)} · {estimate?.grid.bandwidth_mhz.toFixed(1) ?? "—"} MHz
           </span>
         </button>
-        {open.spectral && (
+        {open.observation && (
           <div className="section-body">
             <div className="seg" style={{ alignSelf: "flex-start" }}>
               {(["continuum", "zoom", "line"] as const).map((m) => (
@@ -290,7 +449,7 @@ export function SetupPanel({
                     key={id}
                     className="chip"
                     onClick={() =>
-                      onChange((prev) => ({
+                      onReceiverChange((prev) => ({
                         ...prev,
                         config: {
                           ...prev.config,
@@ -318,7 +477,7 @@ export function SetupPanel({
                     key={w}
                     className={`chip ${Math.abs((obs.bandwidth_mhz ?? 0) - w) < 1e-4 ? "active" : ""}`}
                     onClick={() =>
-                      onChange((prev) => ({
+                      onReceiverChange((prev) => ({
                         ...prev,
                         config: {
                           ...prev.config,
@@ -347,9 +506,9 @@ export function SetupPanel({
                     value={lineName}
                     onChange={(e) => {
                       const next = e.target.value;
-                      setLineName(next);
+                      onLineNameChange(next);
                       const f = presets.lines.find((l) => l.name === next)?.freq_mhz ?? 1420.405752;
-                      onChange((prev) => ({
+                      onReceiverChange((prev) => ({
                         ...prev,
                         config: {
                           ...prev.config,
@@ -377,7 +536,7 @@ export function SetupPanel({
                     value={Number(redshift.toFixed(4))}
                     onChange={(e) => {
                       const z = Math.max(0, Number(e.target.value));
-                      onChange((prev) => ({
+                      onReceiverChange((prev) => ({
                         ...prev,
                         config: {
                           ...prev.config,
@@ -399,7 +558,7 @@ export function SetupPanel({
                     const [lo, hi] = activeCube.freq_range_mhz!;
                     const center = (lo + hi) / 2;
                     const bw = Math.max(0.5, (hi - lo) * 1.15);
-                    onChange((prev) => ({
+                    onReceiverChange((prev) => ({
                       ...prev,
                       config: {
                         ...prev.config,
@@ -420,117 +579,83 @@ export function SetupPanel({
               </>
             )}
 
+            <label className="field">
+              Centre frequency (MHz)
+              <input
+                type="number"
+                min="1"
+                step="any"
+                value={obs.frequency_mhz}
+                data-field="frequency_mhz"
+                onChange={(e) => setObservation({ frequency_mhz: Math.max(1, Number(e.target.value)) })}
+              />
+            </label>
+            <label className="field">
+              Spectral grid inputs
+              <select value={gridPair} onChange={(e) => setGridPair(e.target.value as SpectralPair)}>
+                <option value="bw-n">BW + N_ch</option>
+                <option value="bw-width">BW + Δν</option>
+                <option value="n-width">N_ch + Δν</option>
+              </select>
+            </label>
             <div className="field-row">
-              <div className="field">
-                <label>Centre freq (MHz)</label>
-                <input
-                  type="number"
-                  step="1"
-                  value={obs.frequency_mhz}
-                  onChange={(e) =>
-                    onChange((prev) => ({
-                      ...prev,
-                      config: {
-                        ...prev.config,
-                        observation: {
-                          ...prev.config.observation,
-                          frequency_mhz: Math.max(1, Number(e.target.value)),
-                        },
-                      },
-                    }))
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>Bandwidth (MHz)</label>
-                <input
-                  type="number"
-                  step="1"
-                  value={obs.bandwidth_mhz ?? estimate?.grid.bandwidth_mhz ?? 25}
-                  onChange={(e) =>
-                    onChange((prev) => ({
-                      ...prev,
-                      config: {
-                        ...prev.config,
-                        observation: {
-                          ...prev.config.observation,
-                          bandwidth_mhz: Math.max(0.001, Number(e.target.value)),
-                          n_channels:
-                            prev.config.observation.channel_width_mhz != null
-                              ? null
-                              : (prev.config.observation.n_channels ?? 64),
-                        },
-                      },
-                    }))
-                  }
-                />
-              </div>
+              {gridPair !== "n-width" && (
+                <label className="field">
+                  Bandwidth (MHz)
+                  <input type="number" step="any" min="0.001" value={obs.bandwidth_mhz ?? grid.bandwidth}
+                    onChange={(e) => setObservation({
+                      bandwidth_mhz: Math.max(0.001, Number(e.target.value)),
+                      n_channels: gridPair === "bw-n" ? grid.channels : null,
+                      channel_width_mhz: gridPair === "bw-width" ? grid.channelWidth : null,
+                    })} />
+                </label>
+              )}
+              {gridPair !== "bw-width" && (
+                <label className="field">
+                  Channels
+                  <input type="number" step="1" min="1" value={grid.channels}
+                    onChange={(e) => setObservation({
+                      n_channels: Math.max(1, Math.round(Number(e.target.value))),
+                      bandwidth_mhz: gridPair === "bw-n" ? (obs.bandwidth_mhz ?? grid.bandwidth) : null,
+                      channel_width_mhz: gridPair === "n-width" ? grid.channelWidth : null,
+                    })} />
+                </label>
+              )}
+              {gridPair !== "bw-n" && (
+                <label className="field">
+                  Channel width (kHz)
+                  <input type="number" step="any" min="0.01" value={Number((grid.channelWidth * 1000).toPrecision(10))}
+                    onChange={(e) => setObservation({
+                      channel_width_mhz: Math.max(1e-5, Number(e.target.value) / 1000),
+                      bandwidth_mhz: gridPair === "bw-width" ? (obs.bandwidth_mhz ?? grid.bandwidth) : null,
+                      n_channels: gridPair === "n-width" ? grid.channels : null,
+                    })} />
+                </label>
+              )}
             </div>
-
-            <div className="field-row">
-              <div className="field">
-                <label>Channels (derived if Δν set)</label>
-                <input
-                  type="number"
-                  min="1"
-                  step="1"
-                  value={obs.n_channels ?? estimate?.grid.n_channels ?? 64}
-                  onChange={(e) =>
-                    onChange((prev) => ({
-                      ...prev,
-                      config: {
-                        ...prev.config,
-                        observation: {
-                          ...prev.config.observation,
-                          n_channels: Math.max(1, Math.round(Number(e.target.value))),
-                          channel_width_mhz: null,
-                        },
-                      },
-                    }))
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>Chan width (kHz)</label>
-                <input
-                  type="number"
-                  step="1"
-                  value={Number(
-                    ((obs.channel_width_mhz ?? estimate?.grid.channel_width_mhz ?? 0.05) * 1000).toPrecision(5),
-                  )}
-                  onChange={(e) =>
-                    onChange((prev) => ({
-                      ...prev,
-                      config: {
-                        ...prev.config,
-                        observation: {
-                          ...prev.config.observation,
-                          channel_width_mhz: Math.max(1e-5, Number(e.target.value) / 1000),
-                          n_channels: null,
-                        },
-                      },
-                    }))
-                  }
-                />
-              </div>
-            </div>
+            <output className="derived-value">
+              {gridPair === "bw-n" && `Derived channel width ${(grid.channelWidth * 1000).toPrecision(5)} kHz`}
+              {gridPair === "bw-width" && `Derived ${grid.channels} channels · effective BW ${Number(grid.bandwidth.toPrecision(6))} MHz`}
+              {gridPair === "n-width" && `Derived bandwidth ${Number(grid.bandwidth.toPrecision(6))} MHz`}
+            </output>
           </div>
         )}
       </section>
 
       {/* 3. Target & time */}
-      <section className={`card-section ${focusedSection === "center" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("target")}>
+      <section data-section="center" className={`card-section ${focusedSection === "center" ? "focused" : ""}`}>
+        <button className="section-head" onClick={() => toggle("center")}>
           <span className="section-title">3. Target &amp; time</span>
           <span className="section-summary">{fmtDuration(obs.observation_time_s)}</span>
         </button>
-        {open.target && (
+        {open.center && (
           <div className="section-body">
             <div className="field">
               <label>Target name or RA/Dec</label>
               <div style={{ display: "flex", gap: 4 }}>
                 <input
                   value={targetInput}
+                  data-field="center"
                   onChange={(e) => setTargetInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleTargetLookup()}
                   placeholder="e.g. COSMOS, M87, 10h00m -30d00m"
@@ -607,6 +732,7 @@ export function SetupPanel({
                   onChange={(e) => setRmsMode(e.target.value as "continuum" | "channel")}
                   style={{ width: 95 }}
                 >
+                  <option value="auto">Auto</option>
                   <option value="continuum">Continuum</option>
                   <option value="channel">Channel</option>
                 </select>
@@ -623,7 +749,7 @@ export function SetupPanel({
       </section>
 
       {/* 4. Sky models */}
-      <section className={`card-section ${focusedSection === "models" ? "focused" : ""}`}>
+      <section data-section="models" className={`card-section ${focusedSection === "models" ? "focused" : ""}`}>
         <button className="section-head" onClick={() => toggle("models")}>
           <span className="section-title">4. Sky models</span>
           <span className="section-summary">
@@ -665,8 +791,9 @@ export function SetupPanel({
               <button className="btn btn-sm btn-primary" onClick={() => onOpenBuilder()}>
                 + Build sources
               </button>
-              <button className="btn btn-sm" onClick={() => void onLoadDemos()}>
-                Reset demos
+              <button className={`btn btn-sm ${demosOffTarget ? "btn-primary" : ""}`} disabled={demosBusy}
+                onClick={() => void refreshDemos()}>
+                {demosBusy ? "Loading demos…" : demosOffTarget ? "Re-centre demos on target" : "Reset demos"}
               </button>
             </div>
 
@@ -699,6 +826,7 @@ export function SetupPanel({
               </div>
             )}
 
+            {modelError && <div role="alert" className="badge-err">{modelError}</div>}
             {models.map((m) => {
               const det = estimate?.detectability.find((d) => d.name === m.name);
               const isExp = expandedModel === m.model_id;
@@ -730,6 +858,12 @@ export function SetupPanel({
                       {m.name}
                     </button>
                     <span className="section-summary">{m.size_token}</span>
+                    {m.kind === "component_sky_model" && (
+                      <button className="btn btn-sm" title="Download SKASim catalogue JSON"
+                        disabled={!sessionId} onClick={() => void downloadCatalogue(m)}>
+                        JSON
+                      </button>
+                    )}
                     {m.inline_sources && (
                       <button
                         className="btn btn-sm"
@@ -789,7 +923,7 @@ export function SetupPanel({
       </section>
 
       {/* 5. Imaging passes */}
-      <section className={`card-section ${focusedSection === "imaging" ? "focused" : ""}`}>
+      <section data-section="imaging" className={`card-section ${focusedSection === "imaging" ? "focused" : ""}`}>
         <button className="section-head" onClick={() => toggle("imaging")}>
           <span className="section-title">5. Imaging passes</span>
           <span className="section-summary">
@@ -811,6 +945,9 @@ export function SetupPanel({
               <button className="chip" onClick={addPass}>
                 + Add
               </button>
+              <button className="chip" onClick={suggestPass} disabled={!geometry} title="Suggest FoV and pixels for this pass">
+                Defaults
+              </button>
               {state.config.imaging.length > 1 && (
                 <button className="chip btn-danger" onClick={() => removePass(activePass.tag)}>
                   − Remove
@@ -823,9 +960,12 @@ export function SetupPanel({
                 <label>Imager</label>
                 <select
                   value={activePass.imager}
-                  onChange={(e) =>
-                    updatePass({ imager: e.target.value as "wsclean" | "oskar-dirty" })
-                  }
+                  data-field="imager"
+                  onChange={(e) => {
+                    const imager = e.target.value as ImagingPassConfig["imager"];
+                    updatePass({ imager, spectral_mode: imager === "oskar-dirty" && activePass.spectral_mode === "cube"
+                      ? "auto" : (activePass.spectral_mode ?? "auto") });
+                  }}
                 >
                   <option value="wsclean">WSClean</option>
                   <option value="oskar-dirty">OSKAR dirty</option>
@@ -834,64 +974,64 @@ export function SetupPanel({
               <div className="field">
                 <label>Spectral mode</label>
                 <select
-                  value={activePass.spectral_mode ?? "continuum"}
+                  value={activePass.spectral_mode ?? "auto"}
                   onChange={(e) =>
-                    updatePass({ spectral_mode: e.target.value as "continuum" | "cube" })
+                    updatePass({ spectral_mode: e.target.value as ImagingPassConfig["spectral_mode"] })
                   }
                 >
                   <option value="continuum">Continuum (MFS)</option>
-                  <option value="cube">Spectral cube</option>
+                  <option value="cube" disabled={activePass.imager === "oskar-dirty"}>Spectral cube</option>
                 </select>
               </div>
             </div>
 
-            <div className="field-row-3">
-              <div className="field">
-                <label>FoV (°)</label>
-                <input
-                  type="number"
-                  step="0.05"
-                  min="0.005"
-                  value={activePass.fov_deg ?? estimate?.geometry.effective_fov_deg ?? 0.5}
-                  onChange={(e) =>
-                    updatePass({ fov_deg: Math.max(0.001, Number(e.target.value)), cell_size_arcsec: null })
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>Pixels</label>
-                <input
-                  type="number"
-                  step="256"
-                  min="64"
-                  max="16384"
-                  value={activePass.pixels ?? estimate?.geometry.effective_pixels ?? 1024}
-                  onChange={(e) =>
-                    updatePass({
-                      pixels: Math.max(64, Math.min(16384, Math.round(Number(e.target.value)))),
-                      cell_size_arcsec: null,
-                    })
-                  }
-                />
-              </div>
-              <div className="field">
-                <label>Cell (″)</label>
-                <input
-                  type="number"
-                  step="0.1"
-                  value={Number(
-                    (
-                      activePass.cell_size_arcsec ??
-                      estimate?.geometry.effective_cell_size_arcsec ??
-                      1
-                    ).toPrecision(3),
-                  )}
-                  onChange={(e) =>
-                    updatePass({ cell_size_arcsec: Math.max(0.001, Number(e.target.value)), pixels: null })
-                  }
-                />
-              </div>
+            <label className="field">
+              Image geometry inputs
+              <select value={geometryPair}
+                onChange={(e) => setGeometry(e.target.value as GeometryPair, { fov, pixels, cell })}>
+                <option value="fov-pixels">FoV + Pixels</option>
+                <option value="fov-cell">FoV + Cell</option>
+                <option value="pixels-cell">Pixels + Cell</option>
+              </select>
+            </label>
+            <div className="field-row">
+              {geometryPair !== "pixels-cell" && (
+                <label className="field">
+                  FoV (°)
+                  <input type="number" step="any" min="0.001" value={fov}
+                    onChange={(e) => setGeometry(geometryPair, { fov: Math.max(0.001, Number(e.target.value)), pixels, cell })} />
+                </label>
+              )}
+              {geometryPair !== "fov-cell" && (
+                <label className="field">
+                  Pixels
+                  <input type="number" step="1" min="64" max="16384" value={pixels}
+                    onChange={(e) => setGeometry(geometryPair, {
+                      fov, pixels: Math.max(64, Math.min(16384, Math.round(Number(e.target.value)))), cell,
+                    })} />
+                </label>
+              )}
+              {geometryPair !== "fov-pixels" && (
+                <label className="field">
+                  Cell (″)
+                  <input type="number" step="any" min="0.001" value={Number(cell.toPrecision(8))}
+                    onChange={(e) => setGeometry(geometryPair, { fov, pixels, cell: Math.max(0.001, Number(e.target.value)) })} />
+                </label>
+              )}
             </div>
+            <output className="derived-value">
+              {geometryPair === "fov-pixels" && `Derived cell ${(fov * 3600 / pixels).toPrecision(4)}″`}
+              {geometryPair === "fov-cell" && (roundedPixels != null && roundedPixels > 16384
+                ? "Derived image exceeds 16384 pixels"
+                : `Derived pixels ${pixels} (rounded up to a power of two) · effective FoV ${(pixels * cell / 3600).toPrecision(4)}°`)}
+              {geometryPair === "pixels-cell" && `Derived FoV ${(pixels * cell / 3600).toPrecision(4)}°`}
+            </output>
+            <label className="field">
+              CLEAN iterations
+              <input type="number" step="1" min="0" value={activePass.clean_iterations ?? 5000}
+                disabled={activePass.imager === "oskar-dirty"}
+                onChange={(e) => updatePass({ clean_iterations: Math.max(0, Math.round(Number(e.target.value))) })} />
+            </label>
 
             <div className="field">
               <label>
@@ -904,6 +1044,7 @@ export function SetupPanel({
                 step={0.1}
                 disabled={activePass.imager === "oskar-dirty"}
                 value={activePass.robust ?? 0}
+                data-field="robust"
                 onChange={(e) => updatePass({ robust: Number(e.target.value) })}
               />
             </div>
@@ -928,7 +1069,7 @@ export function SetupPanel({
       </section>
 
       {/* 6. Noise & Engine */}
-      <section className={`card-section ${focusedSection === "noise" ? "focused" : ""}`}>
+      <section data-section="noise" className={`card-section ${focusedSection === "noise" ? "focused" : ""}`}>
         <button className="section-head" onClick={() => toggle("noise")}>
           <span className="section-title">6. Noise &amp; Engine</span>
           <span className="section-summary">
@@ -941,22 +1082,13 @@ export function SetupPanel({
               <label>Thermal noise mode</label>
               <select
                 value={noiseMode}
+                disabled={sefdBusy}
                 onChange={(e) => {
-                  const m = e.target.value;
-                  onChange((prev) => ({
-                    ...prev,
-                    config: {
-                      ...prev.config,
-                      noise_injection: {
-                        enabled: m === "inject",
-                        sefd_file: prev.config.noise_injection?.sefd_file ?? null,
-                        eta_c: prev.config.noise_injection?.eta_c ?? 0.88,
-                      },
-                      rms: m === "oskar",
-                      noise_rms_start: m === "range" ? 0.5 : null,
-                      noise_rms_end: m === "range" ? 0.5 : null,
-                    },
-                  }));
+                  const mode = e.target.value;
+                  const file = state.config.noise_injection?.sefd_file?.trim() ||
+                    bundledSefd(state.config.telescope, receiverBand(bands[instrument], obs.frequency_mhz));
+                  if (mode === "inject" && !file) void generateSefd(true);
+                  else changeNoiseMode(mode, file ?? undefined);
                 }}
               >
                 <option value="inject">SEFD injection (SKASim)</option>
@@ -965,6 +1097,43 @@ export function SetupPanel({
                 <option value="none">Noiseless</option>
               </select>
             </div>
+
+            {instrument === "LOW" && (
+              <label className="field">
+                LOW SEFD model
+                <select value={state.low_model} onChange={(e) => {
+                  const low_model = e.target.value as PlannerState["low_model"];
+                  onReceiverChange((prev) => ({ ...prev, low_model }));
+                }}>
+                  <option value="braun2019_anchored">Braun 2019 (anchored)</option>
+                  <option value="skasim_flat">SKASim flat 5283 Jy</option>
+                  {state.low_model === "poc_v21" && <option value="poc_v21">PoC v2.1 (legacy)</option>}
+                </select>
+              </label>
+            )}
+            <label className="field">
+              SEFD file
+              <input className="mono" data-field="sefd_file" value={state.config.noise_injection?.sefd_file ?? ""}
+                disabled={sefdBusy}
+                placeholder="Path to station SEFD JSON"
+                onChange={(e) => {
+                  const sefd_file = e.target.value;
+                  onChange((prev) => {
+                    const noise = prev.config.noise_injection;
+                    return {
+                      ...prev,
+                      config: {
+                        ...prev.config,
+                        noise_injection: { enabled: !!noise?.enabled && !!sefd_file.trim(), sefd_file: sefd_file || null, eta_c: noise?.eta_c ?? 0.88 },
+                      },
+                    };
+                  });
+                }} />
+            </label>
+            <button className="btn btn-sm" disabled={sefdBusy} onClick={() => void generateSefd()}>
+              {sefdBusy ? "Generating SEFD…" : "Generate SEFD JSON"}
+            </button>
+            {sefdError && <div role="alert" className="badge-err">{sefdError}</div>}
 
             {noiseMode === "inject" && (
               <div className="field">
@@ -1000,6 +1169,7 @@ export function SetupPanel({
                     type="number"
                     step="0.05"
                     value={state.config.noise_rms_start ?? 0.5}
+                    data-field="noise_rms_start"
                     onChange={(e) =>
                       onChange((prev) => ({
                         ...prev,
@@ -1014,6 +1184,7 @@ export function SetupPanel({
                     type="number"
                     step="0.05"
                     value={state.config.noise_rms_end ?? 0.5}
+                    data-field="noise_rms_end"
                     onChange={(e) =>
                       onChange((prev) => ({
                         ...prev,

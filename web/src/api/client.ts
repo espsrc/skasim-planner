@@ -92,7 +92,7 @@ export interface StoredModelInfo {
 export interface ImagingPassConfig {
   tag: string;
   imager: "wsclean" | "oskar-dirty";
-  spectral_mode: "continuum" | "cube" | null;
+  spectral_mode?: "auto" | "continuum" | "cube";
   fov_deg?: number | null;
   pixels?: number | null;
   cell_size_arcsec?: number | null;
@@ -106,10 +106,10 @@ export interface ImagingPassConfig {
 export interface SimConfigPayload {
   telescope: string;
   telescope_version?: string | null;
-  center: string;
+  center: string | null;
   output_dir?: string;
   seed?: number | null;
-  uv_coverage_plot?: boolean;
+  uv_coverage?: boolean;
   observation: {
     frequency_mhz: number;
     bandwidth_mhz?: number | null;
@@ -130,12 +130,18 @@ export interface SimConfigPayload {
   models?: Record<string, unknown>[];
 }
 
+export type ImportedSimConfig = Omit<Partial<SimConfigPayload>, "imaging" | "observation"> & {
+  observation?: Partial<SimConfigPayload["observation"]>;
+  imaging?: Partial<ImagingPassConfig>[];
+};
+
 export interface PlannerState {
   title: string;
   track_mode: TrackMode;
   low_model: "braun2019_anchored" | "skasim_flat" | "poc_v21";
   gridding: GriddingMode;
   exact: boolean;
+  legacy_half_channel_offset?: boolean;
   min_el_deg: number;
   active_tag: string;
   extra_flags: Record<string, string>;
@@ -172,15 +178,15 @@ export interface EstimateResponse {
     simulation_fov_deg: number;
   };
   kpis: {
-    continuum_rms_jy: TaggedMetric;
-    channel_rms_jy: TaggedMetric;
-    natural_rms_jy: TaggedMetric;
+    continuum_rms_jy: TaggedMetric<number | null>;
+    channel_rms_jy: TaggedMetric<number | null>;
+    natural_rms_jy: TaggedMetric<number | null>;
     weighting_factor: TaggedMetric;
     psf_maj_arcsec: TaggedMetric;
     psf_min_arcsec: TaggedMetric;
     psf_pa_deg: TaggedMetric;
     max_sidelobe: TaggedMetric<number | null>;
-    brightness_temp_k: TaggedMetric;
+    brightness_temp_k: TaggedMetric<number | null>;
     pb_fwhm_deg: TaggedMetric;
     las_arcsec: TaggedMetric;
     shadow_fraction: TaggedMetric;
@@ -213,6 +219,7 @@ export interface EstimateResponse {
   primary_beam_curve: {
     theta_deg: number[];
     power: number[];
+    dish_ref_power?: number[];
   };
   smearing: Record<string, { bandwidth_peak: number; time_peak: number }>;
   detectability: Array<{
@@ -247,6 +254,7 @@ export interface PsfResponse {
   cut_min: Array<[number, number]>;
   uv_edges: number[];
   weight_histogram: number[];
+  natural_weight_histogram?: number[];
   image_b64: string;
   provenance: Provenance;
 }
@@ -296,6 +304,7 @@ export interface PreviewMeta {
   view: PreviewView;
   gridding: GriddingMode;
   channel: number | null;
+  channel_freq_mhz?: number | null;
   vmin: number;
   vmax: number;
   footprints: PreviewFootprint[];
@@ -461,15 +470,39 @@ export const api = {
     return { data: new Float32Array(buf), meta };
   },
 
-  exportConfig: (config: SimConfigPayload, extra_flags: Record<string, string>) =>
+  generateSefd: (body: {
+    telescope: string;
+    frequency_mhz: number;
+    bandwidth_mhz?: number;
+    low_model?: PlannerState["low_model"];
+  }) =>
+    jsonReq<{ filename: string; json: string; n_stations: number; band: string; provenance: Provenance }>(
+      "/api/sefd/generate",
+      { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) },
+    ),
+
+  downloadCatalogue: async (modelId: string, sessionId: string): Promise<string> => {
+    const res = await fetch(
+      `/api/models/${encodeURIComponent(modelId)}/catalogue?session_id=${encodeURIComponent(sessionId)}`,
+    );
+    if (!res.ok) throw new Error(await res.text());
+    return res.text();
+  },
+
+  exportConfig: (
+    config: SimConfigPayload,
+    extra_flags: Record<string, string>,
+    session_id?: string | null,
+    model_ids?: string[],
+  ) =>
     jsonReq<{ json: string; parsed: Record<string, unknown> }>("/api/config/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ config, extra_flags }),
+      body: JSON.stringify({ config, extra_flags, session_id, model_ids }),
     }),
 
   importConfig: (raw_json: string) =>
-    jsonReq<{ config: SimConfigPayload; checks: DiagnosticCheck[] }>("/api/config/import", {
+    jsonReq<{ config: ImportedSimConfig; extra_flags: Record<string, string>; checks: DiagnosticCheck[] }>("/api/config/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ raw_json }),

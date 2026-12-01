@@ -117,7 +117,7 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
         <div className="kv-row">
           <span>Brightness temp. rms</span>
           <span className="kv-val">
-            {k.brightness_temp_k.value.toPrecision(3)} K
+            {k.brightness_temp_k.value == null ? "—" : `${k.brightness_temp_k.value.toPrecision(3)} K`}
             <ProvenanceBadge
               provenance={k.brightness_temp_k.provenance}
               formula={k.brightness_temp_k.formula}

@@ -145,7 +145,8 @@ export function ArrayPsfTab({
     // Draw FWHM ellipse
     const pxPerArcsec = side / (psf.size * psf.cell_arcsec);
     ctx.save();
-    ctx.translate(W / 2, H / 2);
+    const peakOffset = (Math.floor(psf.size / 2) + 0.5) * side / psf.size;
+    ctx.translate(x0 + peakOffset, y0 + peakOffset);
     ctx.rotate((-psf.pa_deg * Math.PI) / 180);
     ctx.strokeStyle = "#4ade80";
     ctx.lineWidth = 1.5;
@@ -222,21 +223,55 @@ export function ArrayPsfTab({
     ctx.font = "10px sans-serif";
     ctx.fillText("PSF cuts (major cyan, minor pink)", padL + 4, yTop + 12);
 
-    // Bottom half: Weight vs |uv| histogram
-    const hTop = 146;
-    const hBot = H - 22;
-    ctx.strokeStyle = "rgba(152,164,188,0.2)";
+    const hTop = 151;
+    const hBot = H - 31;
+    const natural = psf.natural_weight_histogram ?? [];
+    const imaging = psf.weight_histogram;
+    const weightFraction = (bins: number[]) => {
+      const total = bins.reduce((sum, weight) => sum + weight, 0);
+      return bins.map((weight) => total > 0 ? weight / total : 0);
+    };
+    const naturalFraction = weightFraction(natural);
+    const imagingFraction = weightFraction(imaging);
+    const maxH = Math.max(...naturalFraction, ...imagingFraction, 1e-12);
+    const bw = plotW / Math.max(1, imaging.length);
+    const drawBars = (bins: number[], color: string, width: number) => {
+      ctx.fillStyle = color;
+      bins.forEach((v, i) => {
+        const bh = v / maxH * (hBot - hTop);
+        ctx.fillRect(padL + (i + 0.5) * bw - width / 2, hBot - bh, width, bh);
+      });
+    };
+    drawBars(naturalFraction, "rgba(152,164,188,0.42)", bw);
+    drawBars(imagingFraction, "rgba(116,142,255,0.9)", bw * 0.65);
+    ctx.strokeStyle = "rgba(152,164,188,0.35)";
+    ctx.lineWidth = 1;
     ctx.strokeRect(padL, hTop, plotW, hBot - hTop);
-    const hist = psf.weight_histogram;
-    const maxH = Math.max(...hist, 1e-12);
-    const bw = plotW / Math.max(1, hist.length);
-    ctx.fillStyle = "rgba(91,124,250,0.75)";
-    hist.forEach((v, i) => {
-      const bh = (v / maxH) * (hBot - hTop - 6);
-      ctx.fillRect(padL + i * bw, hBot - bh, Math.max(1, bw - 1), bh);
-    });
-    ctx.fillStyle = "#e7ecf5";
-    ctx.fillText("Imaging weight vs log |uv|", padL + 4, hTop + 12);
+    ctx.fillStyle = "#a9b8ff";
+    ctx.fillText("■ Imaging", padL, hTop - 5);
+    if (natural.length) {
+      ctx.fillStyle = "#98a4bc";
+      ctx.fillText("■ Natural", padL + 65, hTop - 5);
+    }
+    ctx.fillStyle = "#98a4bc";
+    ctx.textAlign = "right";
+    ctx.fillText("Fraction of total weight", padL + plotW, hTop - 5);
+    const lo = psf.uv_edges[0] / 1000;
+    const hi = psf.uv_edges[psf.uv_edges.length - 1] / 1000;
+    if (lo > 0 && hi > lo) {
+      const logLo = Math.log10(lo);
+      const logHi = Math.log10(hi);
+      ctx.textAlign = "center";
+      for (let power = Math.ceil(logLo); power <= logHi; power++) {
+        const x = padL + (power - logLo) / (logHi - logLo) * plotW;
+        ctx.beginPath();
+        ctx.moveTo(x, hBot);
+        ctx.lineTo(x, hBot + 4);
+        ctx.stroke();
+        ctx.fillText(String(Number((10 ** power).toPrecision(2))), x, hBot + 15);
+      }
+      ctx.fillText("Baseline length |uv| (kλ, log scale)", padL + plotW / 2, H - 4);
+    }
   }, [psf]);
 
   return (

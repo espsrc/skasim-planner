@@ -380,7 +380,9 @@ body,
   flex-direction: column;
   gap: 2px;
 }
-.field label {
+.field label,
+label.field,
+.derived-value {
   font-size: 11px;
   color: var(--ink-muted);
   font-weight: 600;

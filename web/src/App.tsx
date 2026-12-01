@@ -7,6 +7,7 @@ import {
   type PresetsResponse,
   type PreviewResult,
   type PreviewView,
+  type ReceiverBand,
   type PsfResponse,
   type StoredModelInfo,
   type TelescopeInfo,
@@ -14,7 +15,7 @@ import {
 } from "./api/client";
 import { DetailsDrawer } from "./components/DetailsDrawer";
 import { Header } from "./components/Header";
-import { SetupPanel } from "./components/SetupPanel";
+import { SetupPanel, type SetupSection } from "./components/SetupPanel";
 import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
@@ -22,6 +23,8 @@ import { ConfigTab } from "./components/tabs/ConfigTab";
 import { SkyPreviewTab } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadTextFile } from "./utils/canvasExport";
+import { editableConfig, spectralGrid, updateSefdForReceiver } from "./utils/planner";
+import { skySeparationDeg } from "./utils/skyProjection";
 
 type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
 
@@ -33,16 +36,25 @@ const TABS: Array<{ id: TabId; label: string }> = [
   { id: "config", label: "SKASim config" },
 ];
 
+const checkSections: Partial<Record<string, SetupSection>> = {
+  noise_injection: "noise", rms: "noise", noise_rms_start: "noise", noise_rms_end: "noise",
+  telescope: "telescope", telescope_version: "telescope",
+  observation: "observation", frequency_mhz: "observation", start_time: "observation",
+  imaging: "imaging", models: "models", sky_file: "models", catalog: "models", fits_image: "models",
+  center: "center",
+};
+
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">("light");
   const [drawerOpen, setDrawerOpen] = useState(() => window.innerWidth >= 1680);
   const [showProvText, setShowProvText] = useState(false);
   const [tab, setTab] = useState<TabId>("sky");
-  const [focusedSection, setFocusedSection] = useState<string | null>(null);
+  const [focusedSection, setFocusedSection] = useState<{ section: SetupSection; field: string } | null>(null);
+  const focusTimer = useRef<number | undefined>(undefined);
 
   const [allowLocalPaths, setAllowLocalPaths] = useState(false);
   const [telescopes, setTelescopes] = useState<TelescopeInfo[]>([]);
-  const [bands, setBands] = useState<Record<"MID" | "LOW", Array<{ id: string; lo_mhz: number; hi_mhz: number; center_mhz: number }>>>({
+  const [bands, setBands] = useState<Record<"MID" | "LOW", ReceiverBand[]>>({
     MID: [],
     LOW: [],
   });
@@ -51,6 +63,7 @@ export function App() {
 
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [models, setModels] = useState<StoredModelInfo[]>([]);
+  const [demoCenter, setDemoCenter] = useState<[number, number]>([150, -30]);
   const [builderTarget, setBuilderTarget] = useState<StoredModelInfo | null | "new">(null);
 
   const [estimate, setEstimate] = useState<EstimateResponse | null>(null);
@@ -69,6 +82,7 @@ export function App() {
   const [zoom, setZoom] = useState(1.0);
   const [centerL, setCenterL] = useState(0.0);
   const [centerM, setCenterM] = useState(0.0);
+  const [lineName, setLineName] = useState("HI 21 cm");
   const [noiseSeed, setNoiseSeed] = useState(1);
 
   const estAbort = useRef<AbortController | null>(null);
@@ -138,38 +152,37 @@ export function App() {
     [models],
   );
 
+  const nChannels = state ? spectralGrid(state.config.observation).channels : 1;
+  const activeChannel = channel == null ? null : Math.min(channel, nChannels - 1);
   const baseRequest = useMemo(() => {
     if (!state) return null;
     return {
       config: state.config,
       active_tag: state.active_tag,
-      track_mode: state.track_mode,
+      track_mode: state.track_mode === "explicit_start" ? "centred" : state.track_mode,
       low_model: state.low_model,
       gridding: state.gridding,
       exact: state.exact,
       min_el_deg: state.min_el_deg,
-      channel,
+      legacy_half_channel_offset: state.legacy_half_channel_offset,
+      channel: activeChannel,
       session_id: sessionId,
       model_ids: enabledModelIds,
       extra_flags: state.extra_flags,
       title: state.title,
     };
-  }, [state, channel, sessionId, enabledModelIds]);
+  }, [state, activeChannel, sessionId, enabledModelIds]);
 
-  // Clamp selected channel if spectral grid shrinks (e.g. switching from 500 ch MID to 64 ch LOW)
   useEffect(() => {
-    const nch = estimate?.grid.n_channels;
-    if (channel !== null && nch != null && channel >= nch) {
-      setChannel(Math.max(0, Math.floor(nch / 2)));
-    }
-  }, [channel, estimate?.grid.n_channels]);
+    if (channel !== activeChannel) setChannel(activeChannel);
+  }, [channel, activeChannel]);
 
   // Reset sky pan/zoom when switching telescope or active imaging pass
   useEffect(() => {
     setZoom(1.0);
     setCenterL(0.0);
     setCenterM(0.0);
-  }, [state?.config.telescope, state?.active_tag]);
+  }, [state?.config.telescope, state?.config.center, state?.active_tag]);
 
   // Debounced /api/estimate on state or model changes
   useEffect(() => {
@@ -255,6 +268,10 @@ export function App() {
     setState((prev) => (prev ? updater(prev) : prev));
   }, []);
 
+  const updateReceiver = useCallback((updater: (prev: PlannerState) => PlannerState) => {
+    updateState((prev) => updateSefdForReceiver(prev, updater(prev), bands));
+  }, [updateState, bands]);
+
   const currentTel = useMemo(
     () => (state ? telescopes.find((t) => t.name === state.config.telescope) ?? null : null),
     [state, telescopes],
@@ -332,8 +349,12 @@ export function App() {
 
   const handleExportConfig = async () => {
     if (!state) return;
-    const res = await api.exportConfig(state.config, state.extra_flags);
-    downloadTextFile(res.json, "skasim-plan.json", "application/json");
+    try {
+      const res = await api.exportConfig(state.config, state.extra_flags, sessionId, enabledModelIds);
+      downloadTextFile(res.json, "skasim-plan.json", "application/json");
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleExportSummary = async (format: "markdown" | "json") => {
@@ -356,7 +377,13 @@ export function App() {
     try {
       const txt = await file.text();
       const res = await api.importSession(txt);
-      setState(res.state);
+      const config = editableConfig(res.state.config);
+      setState({
+        ...res.state,
+        config,
+        active_tag: config.imaging.some((pass) => pass.tag === res.state.active_tag)
+          ? res.state.active_tag : config.imaging[0].tag,
+      });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
@@ -389,9 +416,12 @@ export function App() {
             channel_width_mhz: null,
             observation_time_s: 7200,
           },
+          rms: false,
+          noise_rms_start: null,
+          noise_rms_end: null,
           noise_injection: {
-            enabled: true,
-            sefd_file: "data/sefd/ska-mid-aastar-band2-sefd.json",
+            enabled: false,
+            sefd_file: null,
             eta_c: 0.88,
           },
           imaging: [
@@ -411,6 +441,7 @@ export function App() {
     }
     updateState((prev) => ({
       ...prev,
+      low_model: "skasim_flat",
       title: "SKA-LOW AA* — Full Band 50–350 MHz",
       active_tag: "cont",
       extra_flags: { cont: "" },
@@ -425,6 +456,9 @@ export function App() {
           channel_width_mhz: null,
           observation_time_s: 14400,
         },
+        rms: false,
+        noise_rms_start: null,
+        noise_rms_end: null,
         noise_injection: {
           enabled: true,
           sefd_file: "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
@@ -485,18 +519,33 @@ export function App() {
           estimate={estimate}
           models={models}
           allowLocalPaths={allowLocalPaths}
-          focusedSection={focusedSection}
+          focusRequest={focusedSection}
+          bands={bands}
+          lineName={lineName}
+          onLineNameChange={setLineName}
+          onReceiverChange={updateReceiver}
+          sessionId={sessionId}
+          demosOffTarget={!!estimate && (
+            skySeparationDeg(estimate.center_ra_deg, estimate.center_dec_deg, ...demoCenter) >
+              estimate.geometry.effective_fov_deg / 2
+          )}
           onChange={updateState}
           onResolveTarget={handleResolveTarget}
           onSolveTime={handleSolveTime}
           onUploadFile={handleUploadFile}
           onAttachLocalPath={handleAttachLocalPath}
           onLoadDemos={async () => {
-            const res = await api.loadDemos(
-              sessionId,
-              estimate?.center_ra_deg ?? 150,
-              estimate?.center_dec_deg ?? -30,
-            );
+            const configCenter = state.config.center;
+            const target = configCenter ? await api.resolveName(configCenter, false) : {
+              resolved: !!estimate,
+              ra_deg: estimate?.center_ra_deg,
+              dec_deg: estimate?.center_dec_deg,
+            };
+            if (!target.resolved || target.ra_deg == null || target.dec_deg == null) {
+              throw new Error("Resolve the target before re-centring demos.");
+            }
+            const res = await api.loadDemos(sessionId, target.ra_deg, target.dec_deg);
+            setDemoCenter([target.ra_deg, target.dec_deg]);
             setSessionId(res.session_id);
             setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
           }}
@@ -552,8 +601,8 @@ export function App() {
                 busy={busyPreview}
                 view={view}
                 onViewChange={setView}
-                channel={channel}
-                nChannels={estimate?.grid.n_channels ?? 1}
+                channel={activeChannel}
+                nChannels={nChannels}
                 onChannelChange={setChannel}
                 size={previewSize}
                 onSizeChange={setPreviewSize}
@@ -575,8 +624,10 @@ export function App() {
                 bands={bands[currentTel?.instrument ?? "MID"] ?? []}
                 freqRange={currentTel?.freq_range_mhz ?? [350, 15400]}
                 presets={presets}
+                lineName={lineName}
+                frequencyMhz={state.config.observation.frequency_mhz}
                 onRetuneFreq={(f) =>
-                  updateState((prev) => ({
+                  updateReceiver((prev) => ({
                     ...prev,
                     config: {
                       ...prev.config,
@@ -614,7 +665,17 @@ export function App() {
                 estimate={estimate}
                 trackMode={state.track_mode}
                 minElDeg={state.min_el_deg}
-                onTrackModeChange={(m) => updateState((prev) => ({ ...prev, track_mode: m }))}
+                startTime={state.config.observation.start_time}
+                focusStartTime={focusedSection?.field === "start_time" || focusedSection?.field === "observation.start_time"}
+                onStartTimeChange={(start_time) => updateState((prev) => ({
+                  ...prev,
+                  config: { ...prev.config, observation: { ...prev.config.observation, start_time } },
+                }))}
+                onTrackModeChange={(m) => updateState((prev) => ({
+                  ...prev,
+                  track_mode: m,
+                  config: { ...prev.config, observation: { ...prev.config.observation, start_time: null } },
+                }))}
                 onMinElChange={(minEl) => updateState((prev) => ({ ...prev, min_el_deg: minEl }))}
               />
             )}
@@ -623,13 +684,17 @@ export function App() {
               <ConfigTab
                 state={state}
                 estimate={estimate}
+                sessionId={sessionId}
+                modelIds={enabledModelIds}
                 onChange={updateState}
                 onImportConfig={async (raw) => {
                   const res = await api.importConfig(raw);
+                  const config = editableConfig(res.config);
                   updateState((prev) => ({
                     ...prev,
-                    active_tag: res.config.imaging?.[0]?.tag ?? prev.active_tag,
-                    config: res.config,
+                    active_tag: config.imaging[0].tag,
+                    config,
+                    extra_flags: res.extra_flags,
                   }));
                   return res.checks;
                 }}
@@ -647,9 +712,18 @@ export function App() {
             showProvText={showProvText}
             onFocusField={(field) => {
               if (!field) return;
-              const root = field.split(".")[0].split("[")[0];
-              setFocusedSection(root);
-              window.setTimeout(() => setFocusedSection(null), 1800);
+              const root = field.split(/[.\[]/, 1)[0];
+              const section = checkSections[root];
+              if (!section) return;
+              if (field === "start_time" || field === "observation.start_time") setTab("beam");
+              const passIndex = field.match(/^imaging\[(\d+)\]/)?.[1];
+              if (passIndex != null) {
+                const tag = state.config.imaging[Number(passIndex)]?.tag;
+                if (tag) updateState((prev) => ({ ...prev, active_tag: tag }));
+              }
+              setFocusedSection({ section, field });
+              window.clearTimeout(focusTimer.current);
+              focusTimer.current = window.setTimeout(() => setFocusedSection(null), 1800);
             }}
           />
         )}

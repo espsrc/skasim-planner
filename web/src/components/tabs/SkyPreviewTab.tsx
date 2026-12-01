@@ -7,7 +7,9 @@ import {
   renderFloat32ToImageData,
   type StretchMode,
 } from "../../utils/colormaps";
-import { fmtAngleArcsec, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
+import { traceContour } from "../../utils/contours";
+import { lmToRadec, sinRadiusDeg } from "../../utils/skyProjection";
+import { fmtAngleArcsec, fmtFreq, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
 
 interface Props {
   preview: PreviewResult | null;
@@ -55,7 +57,7 @@ export function SkyPreviewTab({
   const [showContours, setShowContours] = useState(true);
   const [showBeam, setShowBeam] = useState(true);
   const [hoverInfo, setHoverInfo] = useState<string>("Hover over sky image for coordinates & flux");
-  const draggingBar = useRef(false);
+
 
   // Keep sky canvas strictly square at any viewport size.
   useEffect(() => {
@@ -118,55 +120,34 @@ export function SkyPreviewTab({
       boxPx / 2 - (mDeg - meta.center_m_deg) / degPerPx,
     ];
 
-    // 3/5/10 sigma contours (restored view only, fast marching threshold dots/segments)
-    if (showContours && view === "restored" && meta.sigma_jy > 0) {
-      const levels = [3, 5, 10].map((k) => k * meta.sigma_jy);
-      const scale = boxPx / imgSize;
+    if (showContours && meta.view === "restored" && meta.sigma_jy > 0) {
+      const colors = ["rgba(56,189,248,0.65)", "rgba(251,191,36,0.75)", "rgba(255,255,255,0.9)"];
       ctx.lineWidth = 1;
-      for (let li = 0; li < levels.length; li++) {
-        const thr = levels[li];
-        ctx.strokeStyle = li === 0 ? "rgba(56,189,248,0.65)" : li === 1 ? "rgba(251,191,36,0.75)" : "rgba(255,255,255,0.9)";
+      ctx.lineCap = "round";
+      [3, 5, 10].forEach((sigma, index) => {
+        ctx.strokeStyle = colors[index];
         ctx.beginPath();
-        for (let y = 0; y < imgSize - 1; y++) {
-          const row = y * imgSize;
-          const nextRow = (y + 1) * imgSize;
-          const cy = (imgSize - 1 - y) * scale;
-          for (let x = 0; x < imgSize - 1; x++) {
-            const v00 = data[row + x];
-            const v10 = data[row + x + 1];
-            const v01 = data[nextRow + x];
-            if ((v00 >= thr) !== (v10 >= thr)) {
-              const t = (thr - v00) / (v10 - v00);
-              const px = (x + t) * scale;
-              ctx.moveTo(px, cy);
-              ctx.lineTo(px, cy - scale);
-            }
-            if ((v00 >= thr) !== (v01 >= thr)) {
-              const t = (thr - v00) / (v01 - v00);
-              const py = (imgSize - 1 - (y + t)) * scale;
-              ctx.moveTo(x * scale, py);
-              ctx.lineTo((x + 1) * scale, py);
-            }
-          }
-        }
+        traceContour(ctx, data, imgSize, boxPx / imgSize, sigma * meta.sigma_jy);
         ctx.stroke();
-      }
+      });
     }
 
-    // Primary beam FWHM ring
     if (showPb && meta.pb_fwhm_deg > 0) {
       const [cx, cy] = lmToCanvas(0, 0);
-      const rPx = (meta.pb_fwhm_deg / 2) / degPerPx;
+      const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
       ctx.save();
       ctx.strokeStyle = "rgba(255,255,255,0.65)";
-      ctx.setLineDash([6, 4]);
-      ctx.lineWidth = 1.2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
-      ctx.stroke();
       ctx.fillStyle = "rgba(255,255,255,0.85)";
       ctx.font = "11px sans-serif";
-      ctx.fillText("PB 50%", cx + rPx * 0.72, cy - rPx * 0.72);
+      for (const power of [0.5, 0.1]) {
+        const rPx = halfPowerRadius * Math.sqrt(Math.log2(1 / power)) / degPerPx;
+        ctx.setLineDash(power === 0.5 ? [6, 4] : [1, 3]);
+        ctx.lineWidth = power === 0.5 ? 1.2 : 0.8;
+        ctx.beginPath();
+        ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.fillText(`PB ${power * 100}%`, cx + rPx * 0.72, cy - rPx * 0.72);
+      }
       ctx.restore();
     }
 
@@ -268,7 +249,7 @@ export function SkyPreviewTab({
         ctx.restore();
       }
     }
-  }, [preview, boxPx, stretch, range.vmin, range.vmax, showPb, showFov, showFootprints, showContours, showBeam, view]);
+  }, [preview, boxPx, stretch, range.vmin, range.vmax, showPb, showFov, showFootprints, showContours, showBeam]);
 
   // Draw vertical colour bar
   useEffect(() => {
@@ -306,46 +287,47 @@ export function SkyPreviewTab({
     const ix = Math.min(meta.size - 1, Math.max(0, Math.floor((x / rect.width) * meta.size)));
     const iy = Math.min(
       meta.size - 1,
-      Math.max(0, meta.size - 1 - Math.floor((y / rect.height) * meta.size)),
+      Math.max(0, Math.floor((y / rect.height) * meta.size)),
     );
     const val = data[iy * meta.size + ix];
     const degPerPx = meta.fov_deg / rect.width;
     const lDeg = meta.center_l_deg - (x - rect.width / 2) * degPerPx;
     const mDeg = meta.center_m_deg - (y - rect.height / 2) * degPerPx;
-    const dec = meta.center_dec_deg + mDeg;
-    const ra = meta.center_ra_deg + lDeg / Math.max(0.05, Math.cos((meta.center_dec_deg * Math.PI) / 180));
-    const sepDeg = Math.hypot(lDeg, mDeg);
-    const pbSigma = meta.pb_fwhm_deg / (2 * Math.sqrt(Math.LN2));
-    const pbGain = pbSigma > 0 ? Math.exp(-(sepDeg * sepDeg) / (pbSigma * pbSigma)) : 1;
-    const snr = meta.sigma_jy > 0 ? ` (${(val / meta.sigma_jy).toFixed(1)}σ)` : "";
-    setHoverInfo(
-      `${fmtRaDec(ra, dec)} · ${fmtJy(val, meta.unit === "Jy/beam" ? "/b" : "/px")}${snr} · PB ${(pbGain * 100).toFixed(0)}%`,
-    );
-  };
-
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
-    if (!preview || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const factor = e.deltaY < 0 ? 1.5 : 1 / 1.5;
-    const nextZoom = Math.max(1, Math.min(32, zoom * factor));
-    if (nextZoom <= 1.01) {
-      onZoomPan(1, 0, 0);
+    const coords = lmToRadec(lDeg, mDeg, meta.center_ra_deg, meta.center_dec_deg);
+    if (!coords) {
+      setHoverInfo("Outside the SIN projection");
       return;
     }
-    const degPerPx = preview.meta.fov_deg / rect.width;
-    const cursorL = preview.meta.center_l_deg - (e.clientX - rect.left - rect.width / 2) * degPerPx;
-    const cursorM = preview.meta.center_m_deg - (e.clientY - rect.top - rect.height / 2) * degPerPx;
-    const blend = 1 - zoom / nextZoom;
-    onZoomPan(
-      Number(nextZoom.toFixed(2)),
-      centerL + (cursorL - centerL) * blend,
-      centerM + (cursorM - centerM) * blend,
+    const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
+    const pbGain = halfPowerRadius > 0 ? 2 ** (-((Math.hypot(lDeg, mDeg) / halfPowerRadius) ** 2)) : 1;
+    const snr = meta.sigma_jy > 0 ? ` (${(val / meta.sigma_jy).toFixed(1)}σ)` : "";
+    setHoverInfo(
+      `${fmtRaDec(...coords)} · ${fmtJy(val, meta.unit === "Jy/beam" ? "/b" : "/px")}${snr} · PB ${(pbGain * 100).toFixed(0)}%`,
     );
   };
 
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !preview) return;
+    const handleWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      if (e.deltaY === 0) return;
+      const step = Math.round(Math.log2(zoom)) + (e.deltaY < 0 ? 1 : -1);
+      const nextZoom = 2 ** Math.max(0, Math.min(5, step));
+      if (nextZoom === zoom) return;
+      const rect = canvas.getBoundingClientRect();
+      const fov = preview.meta.active_fov_deg / zoom;
+      const deltaL = (0.5 - (e.clientX - rect.left) / rect.width) * fov;
+      const deltaM = (0.5 - (e.clientY - rect.top) / rect.height) * fov;
+      const blend = 1 - zoom / nextZoom;
+      onZoomPan(nextZoom, centerL + deltaL * blend, centerM + deltaM * blend);
+    };
+    canvas.addEventListener("wheel", handleWheel, { passive: false });
+    return () => canvas.removeEventListener("wheel", handleWheel);
+  }, [preview, zoom, centerL, centerM, onZoomPan]);
+
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!preview || !canvasRef.current || zoom <= 1.01) return;
+    if (!preview || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
     const degPerPx = preview.meta.fov_deg / rect.width;
     const lDeg = preview.meta.center_l_deg - (e.clientX - rect.left - rect.width / 2) * degPerPx;
@@ -397,7 +379,7 @@ export function SkyPreviewTab({
               style={{ width: 100 }}
             />
             <span className="mono" style={{ fontSize: 11 }}>
-              ch {channel}/{nChannels}
+              ch {channel + 1}/{nChannels}{preview?.meta.channel === channel && preview.meta.channel_freq_mhz != null && ` · ${fmtFreq(preview.meta.channel_freq_mhz)}`}
             </span>
           </div>
         )}
@@ -406,7 +388,7 @@ export function SkyPreviewTab({
           <button onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}>
             −
           </button>
-          <button onClick={() => onZoomPan(1, 0, 0)}>{zoom.toFixed(1)}×</button>
+          <button onClick={() => onZoomPan(1, 0, 0)}>{zoom.toFixed(0)}×</button>
           <button onClick={() => onZoomPan(Math.min(32, zoom * 2), centerL, centerM)}>+</button>
         </div>
 
@@ -431,6 +413,27 @@ export function SkyPreviewTab({
           <option value={512}>512 px</option>
         </select>
 
+        <select
+          className="btn"
+          aria-label="Centre on model"
+          value=""
+          disabled={!preview?.meta.footprints.length}
+          onChange={(e) => {
+            const meta = preview?.meta;
+            const model = meta?.footprints.find((fp) => fp.model_id === e.target.value);
+            if (!meta || !model) return;
+            const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
+            const fit = extent > 0 ? meta.active_fov_deg / (1.25 * extent) : 32;
+            const nextZoom = 2 ** Math.max(0, Math.min(5, Math.floor(Math.log2(fit))));
+            onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
+          }}
+        >
+          <option value="">Centre on model…</option>
+          {preview?.meta.footprints.map((fp) => (
+            <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
+          ))}
+        </select>
+
         <button className="btn btn-sm" onClick={onNewNoise} title="Generate new sky noise seed">
           New noise
         </button>
@@ -444,7 +447,7 @@ export function SkyPreviewTab({
 
       {/* Overlay toggles */}
       <div className="toolbar" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-        <label><input type="checkbox" checked={showPb} onChange={(e) => setShowPb(e.target.checked)} /> PB ring</label>
+        <label><input type="checkbox" checked={showPb} onChange={(e) => setShowPb(e.target.checked)} /> PB rings</label>
         <label><input type="checkbox" checked={showFov} onChange={(e) => setShowFov(e.target.checked)} /> Active FoV</label>
         <label><input type="checkbox" checked={showFootprints} onChange={(e) => setShowFootprints(e.target.checked)} /> Models</label>
         <label><input type="checkbox" checked={showContours} onChange={(e) => setShowContours(e.target.checked)} /> 3/5/10σ contours</label>
@@ -460,9 +463,8 @@ export function SkyPreviewTab({
         <div className="sky-canvas-wrap" style={{ width: boxPx, height: boxPx }}>
           <canvas
             ref={canvasRef}
-            style={{ width: boxPx, height: boxPx, display: "block", cursor: zoom > 1 ? "crosshair" : "default" }}
+            style={{ width: boxPx, height: boxPx, display: "block", cursor: preview ? "crosshair" : "default" }}
             onMouseMove={handleMouseMove}
-            onWheel={handleWheel}
             onClick={handleClick}
           />
           {preview?.meta.pixel_averaged && (
@@ -501,21 +503,19 @@ export function SkyPreviewTab({
               borderRadius: 3,
               border: "1px solid var(--border)",
               cursor: "ns-resize",
+              touchAction: "none",
             }}
-            onMouseDown={() => {
-              draggingBar.current = true;
-            }}
-            onMouseMove={(e) => {
-              if (!draggingBar.current) return;
+            onPointerDown={(e) => {
+              e.currentTarget.setPointerCapture(e.pointerId);
               const rect = e.currentTarget.getBoundingClientRect();
-              const frac = Math.max(0.05, Math.min(2.5, (rect.bottom - e.clientY) / rect.height * 1.6));
-              setVmaxScale(frac);
+              const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / rect.height));
+              setVmaxScale(10 ** (-3 + 3.7 * frac));
             }}
-            onMouseUp={() => {
-              draggingBar.current = false;
-            }}
-            onMouseLeave={() => {
-              draggingBar.current = false;
+            onPointerMove={(e) => {
+              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / rect.height));
+              setVmaxScale(10 ** (-3 + 3.7 * frac));
             }}
           />
           <span className="mono" style={{ fontSize: 10 }}>

@@ -11,6 +11,8 @@ import { ProvenanceBadge } from "../ProvenanceBadge";
 interface Props {
   state: PlannerState;
   estimate: EstimateResponse | null;
+  sessionId: string | null;
+  modelIds: string[];
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   onImportConfig: (rawJson: string) => Promise<DiagnosticCheck[]>;
   onExportSummaryMd: () => void;
@@ -21,6 +23,8 @@ interface Props {
 export function ConfigTab({
   state,
   estimate,
+  sessionId,
+  modelIds,
   onChange,
   onImportConfig,
   onExportSummaryMd,
@@ -36,8 +40,10 @@ export function ConfigTab({
 
   useEffect(() => {
     let active = true;
+    setExportedJson("");
+    setExportErr(null);
     api
-      .exportConfig(state.config, state.extra_flags)
+      .exportConfig(state.config, state.extra_flags, sessionId, modelIds)
       .then((res) => {
         if (!active) return;
         setExportedJson(res.json);
@@ -50,7 +56,7 @@ export function ConfigTab({
     return () => {
       active = false;
     };
-  }, [state.config, state.extra_flags]);
+  }, [state.config, state.extra_flags, sessionId, modelIds]);
 
   const handleImport = async (raw: string) => {
     setImportErr(null);
@@ -122,6 +128,18 @@ export function ConfigTab({
               />
             </div>
           </div>
+
+          <label>
+            <input
+              type="checkbox"
+              checked={state.config.uv_coverage ?? true}
+              onChange={(e) => {
+                const uv_coverage = e.target.checked;
+                onChange((prev) => ({ ...prev, config: { ...prev.config, uv_coverage } }));
+              }}
+            />
+            Save uv coverage plot
+          </label>
 
           {exportErr ? (
             <div className="badge-err">{exportErr}</div>

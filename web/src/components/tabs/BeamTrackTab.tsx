@@ -6,6 +6,9 @@ import { fmtDeg } from "../../utils/format";
 interface Props {
   estimate: EstimateResponse | null;
   trackMode: TrackMode;
+  startTime?: string | null;
+  focusStartTime: boolean;
+  onStartTimeChange: (utc: string | null) => void;
   minElDeg: number;
   onTrackModeChange: (m: TrackMode) => void;
   onMinElChange: (deg: number) => void;
@@ -14,12 +17,24 @@ interface Props {
 export function BeamTrackTab({
   estimate,
   trackMode,
+  startTime,
+  focusStartTime,
+  onStartTimeChange,
   minElDeg,
   onTrackModeChange,
   onMinElChange,
 }: Props) {
   const pbCanvas = useRef<HTMLCanvasElement>(null);
   const elCanvas = useRef<HTMLCanvasElement>(null);
+
+  const startTimeRef = useRef<HTMLInputElement>(null);
+  const utcDate = startTime
+    ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(startTime) ? startTime : `${startTime}Z`)
+    : null;
+  const utcInput = utcDate && Number.isFinite(utcDate.getTime()) ? utcDate.toISOString().slice(0, 19) : "";
+  useEffect(() => {
+    if (focusStartTime) startTimeRef.current?.focus();
+  }, [focusStartTime]);
 
   // Primary beam power curve
   useEffect(() => {
@@ -38,44 +53,94 @@ export function BeamTrackTab({
 
     const padL = 42;
     const padR = 16;
-    const padT = 16;
-    const padB = 30;
+    const padT = 46;
+    const padB = 31;
     const pw = W - padL - padR;
     const ph = H - padT - padB;
-    const xs = estimate.primary_beam_curve.theta_deg;
-    const ys = estimate.primary_beam_curve.power;
-    const maxX = Math.max(...xs, 0.01);
+    const { theta_deg: xs, power, dish_ref_power: dishPower } = estimate.primary_beam_curve;
+    const halfPower = estimate.kpis.pb_fwhm_deg.value / 2;
+    const passEdge = estimate.geometry.effective_fov_deg / 2;
+    const maxX = Math.max(xs[xs.length - 1] ?? 0, halfPower * 1.05, passEdge * 1.05, 0.01);
+    const xOf = (theta: number) => padL + theta / maxX * pw;
+    const yOf = (p: number) => padT + (1 - p) * ph;
+    const stroke = (x1: number, y1: number, x2: number, y2: number) => {
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    };
+    ctx.fillStyle = "rgba(56,189,248,0.14)";
+    const [low, high] = estimate.grid.band_edges_mhz;
+    const center = (low + high) / 2;
+    const rad = Math.PI / 180;
+    const bandEdgePower = (theta: number, freq: number) => {
+      const field = Math.min(90, estimate.geometry.simulation_fov_deg * center / freq) * rad;
+      return Math.exp(-8 * Math.LN2 * (Math.sin(theta * rad) / Math.sin(field)) ** 2);
+    };
+    if (low > 0 && high > low && xs.length) {
+      ctx.beginPath();
+      xs.forEach((theta, i) => {
+        const y = yOf(bandEdgePower(theta, low));
+        if (i === 0) ctx.moveTo(xOf(theta), y);
+        else ctx.lineTo(xOf(theta), y);
+      });
+      for (let i = xs.length - 1; i >= 0; i--) {
+        ctx.lineTo(xOf(xs[i]), yOf(bandEdgePower(xs[i], high)));
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
 
-    ctx.strokeStyle = "rgba(152,164,188,0.25)";
-    ctx.strokeRect(padL, padT, pw, ph);
-
-    // 50% power line
-    const y50 = padT + ph * 0.5;
-    ctx.setLineDash([4, 3]);
-    ctx.strokeStyle = "rgba(251,191,36,0.5)";
-    ctx.beginPath();
-    ctx.moveTo(padL, y50);
-    ctx.lineTo(padL + pw, y50);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.strokeStyle = "#38bdf8";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    xs.forEach((x, i) => {
-      const px = padL + (x / maxX) * pw;
-      const py = padT + (1 - ys[i]) * ph;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.stroke();
-
-    ctx.fillStyle = "#e7ecf5";
-    ctx.font = "11px monospace";
-    ctx.fillText(`PB FWHM: ${fmtDeg(estimate.kpis.pb_fwhm_deg.value)}`, padL + 8, padT + 16);
+    ctx.font = "10px sans-serif";
     ctx.fillStyle = "#98a4bc";
-    ctx.fillText("0°", padL, H - 10);
-    ctx.fillText(`${maxX.toFixed(2)}°`, W - 46, H - 10);
+    ctx.textAlign = "right";
+    for (const p of [0, 0.5, 1]) {
+      const py = yOf(p);
+      ctx.strokeStyle = "rgba(152,164,188,0.25)";
+      stroke(padL, py, padL + pw, py);
+      ctx.fillText(`${p * 100}%`, padL - 5, py + 4);
+    }
+    const drawCurve = (ys: number[], color: string, dash: number[]) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 1.8;
+      ctx.setLineDash(dash);
+      ctx.beginPath();
+      xs.forEach((theta, i) => {
+        if (i === 0) ctx.moveTo(xOf(theta), yOf(ys[i]));
+        else ctx.lineTo(xOf(theta), yOf(ys[i]));
+      });
+      ctx.stroke();
+    };
+    drawCurve(power, "#38bdf8", []);
+    if (dishPower?.length === xs.length) drawCurve(dishPower, "#fbbf24", [6, 4]);
+
+    ctx.textAlign = "left";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([2, 3]);
+    const markers = [
+      { radius: halfPower, color: "#7dd3fc", label: "Half-power radius", x: padL },
+      { radius: passEdge, color: "#c4b5fd", label: `${estimate.active_tag} pass edge`, x: padL + 156 },
+    ];
+    markers.forEach(({ radius, color, label, x }) => {
+      ctx.strokeStyle = color;
+      stroke(xOf(radius), padT, xOf(radius), padT + ph);
+      ctx.fillStyle = color;
+      ctx.fillText(`┆ ${label} ${fmtDeg(radius)}`, x, 34);
+    });
+    ctx.setLineDash([]);
+    ctx.fillStyle = "#38bdf8";
+    ctx.fillText("― SKASim Gaussian", padL, 17);
+    if (dishPower?.length) {
+      ctx.fillStyle = "#fbbf24";
+      ctx.fillText("┄ 1.2 λ/D reference", padL + 116, 17);
+    }
+    ctx.fillStyle = "#98a4bc";
+    ctx.fillText("■ Band-edge range", padL + 240, 17);
+    ctx.textAlign = "center";
+    for (let i = 0; i <= 4; i++) {
+      const theta = maxX * i / 4;
+      ctx.fillText(theta === 0 ? "0°" : fmtDeg(theta), xOf(theta), H - 11);
+    }
   }, [estimate]);
 
   // Elevation vs hour angle
@@ -144,18 +209,25 @@ export function BeamTrackTab({
       <div className="toolbar">
         <div className="seg">
           <button
-            className={trackMode === "centred" ? "active" : ""}
+            className={!startTime && trackMode !== "skasim_culmination_start" ? "active" : ""}
             onClick={() => onTrackModeChange("centred")}
           >
             Centred on culmination (default)
           </button>
           <button
-            className={trackMode === "skasim_culmination_start" ? "active" : ""}
+            className={!startTime && trackMode === "skasim_culmination_start" ? "active" : ""}
             onClick={() => onTrackModeChange("skasim_culmination_start")}
           >
             From culmination (SKASim 0.5)
           </button>
         </div>
+
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+          Start time (UTC)
+          <input ref={startTimeRef} type="datetime-local" step={1} value={utcInput}
+            onChange={(e) => onStartTimeChange(e.target.value ? `${e.target.value}Z` : null)} />
+        </label>
+        {startTime && <button className="btn btn-sm" onClick={() => onStartTimeChange(null)}>Clear start time</button>}
 
         <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
           Min elevation (°):
