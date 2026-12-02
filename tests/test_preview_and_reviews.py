@@ -320,3 +320,95 @@ def test_pixel_integrated_beam(a, b):
     assert kernel.sum() == pytest.approx(area)
     expected_peak = area * erf(0.5 / (np.sqrt(2) * a)) * erf(0.5 / (np.sqrt(2) * b))
     assert kernel[0, 0] == pytest.approx(expected_peak, rel=1e-6)
+
+
+def test_large_catalogue_and_fits_preview_throughput(field):
+    import time
+
+    from astropy.wcs import WCS
+
+    from skasim_planner.estimate.smearing import apparent_spectrum, model_detectability
+    from skasim_planner.models.schemas import CatalogSource, SkyModelDescriptor
+
+    run, tag, psf, weights, rms = field
+    rng = np.random.default_rng(7)
+    sources = tuple(
+        CatalogSource(
+            ra=float(r),
+            dec=float(d),
+            I=float(fl),
+            Q=0,
+            U=0,
+            V=0,
+            ref_freq=1.4e9,
+            spec_index=float(al),
+            rot_meas=0,
+            major_axis=0.0,
+            minor_axis=0.0,
+            pa=0.0,
+            true_redshift=0,
+            obs_redshift=0,
+        )
+        for r, d, fl, al in zip(
+            150.0 + rng.uniform(-0.4, 0.4, 20_000),
+            -30.0 + rng.uniform(-0.4, 0.4, 20_000),
+            10 ** rng.uniform(-5, -2, 20_000),
+            rng.normal(-0.7, 0.2, 20_000),
+            strict=True,
+        )
+    )
+    cat = SkyModelDescriptor(kind="component_sky_model", name="cat20k", sources=sources)
+
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    wcs.wcs.crval = [150.0, -30.0]
+    wcs.wcs.crpix = [1024.5, 1024.5]
+    wcs.wcs.cdelt = [-0.6 / 2048, 0.6 / 2048]
+    img = np.zeros((2048, 2048), dtype=np.float32)
+    img[1024, 1024] = 0.05
+    fits_model = SkyModelDescriptor(
+        kind="static_stokes_maps", name="img2k", data=img, wcs=wcs, bunit="Jy/pixel"
+    )
+
+    t0 = time.perf_counter()
+    spec_cat = apparent_spectrum(cat, run, np.geomspace(400, 2000, 64))
+    spec_img = apparent_spectrum(fits_model, run, np.geomspace(400, 2000, 64))
+    det_cat = model_detectability(cat, run, tag, psf, 60.0, rms, rms)
+    det_img = model_detectability(fits_model, run, tag, psf, 60.0, rms, rms)
+    prev = render_sky_preview(
+        run, tag, psf, weights, rms, size=256, zoom=1.0, models=[cat, fits_model], noise=False
+    )
+    elapsed = time.perf_counter() - t0
+    assert spec_cat.shape == (64,) and np.all(spec_cat > 0)
+    assert spec_img.shape == (64,) and np.all(spec_img == pytest.approx(0.05, rel=1e-3))
+    assert det_cat.peak_jy_per_beam > 0 and det_img.peak_jy_per_beam > 0
+    assert np.isfinite(prev.image).all() and prev.image.max() > 0
+    assert elapsed < 3.0
+
+
+def test_empty_session_models_has_no_phantom_center_source():
+    from fastapi.testclient import TestClient
+
+    from skasim_planner.api import create_app
+
+    cfg = {
+        "telescope": "SKA-MID-AAstar",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {
+            "frequency_mhz": 1393.24,
+            "bandwidth_mhz": 25.0,
+            "channel_width_mhz": 0.05,
+            "observation_time_s": 3600,
+        },
+        "noise_injection": {"enabled": False},
+        "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 0.7, "pixels": 512}],
+    }
+    with TestClient(create_app()) as client:
+        session_id = client.post("/api/models/demos", json={}).json()["session_id"]
+        resp = client.post(
+            "/api/preview",
+            json={"config": cfg, "session_id": session_id, "model_ids": [], "size": 64},
+        )
+        assert resp.status_code == 200
+        img = np.frombuffer(resp.content, dtype=np.float32)
+        assert float(np.max(np.abs(img))) == 0.0

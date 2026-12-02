@@ -221,18 +221,16 @@ export function App() {
   // Initial bootstrap: health, telescopes, presets, default state + 3 demo models
   useEffect(() => {
     let active = true;
-    Promise.all([api.health(), api.telescopes(), api.presets()])
-      .then(async ([health, tel, pre]) => {
+    Promise.all([api.health(), api.telescopes(), api.presets(), api.loadDemos(null, 150.0, -30.0)])
+      .then(([health, tel, pre, demoRes]) => {
         if (!active) return;
         setAllowLocalPaths(health.allow_local_paths);
         setTelescopes(tel.telescopes);
         setBands(tel.bands);
         setPresets(pre);
-        setState(pre.default_state);
-        const demoRes = await api.loadDemos(null, 150.0, -30.0);
-        if (!active) return;
         setSessionId(demoRes.session_id);
         setModels(demoRes.models);
+        setState(pre.default_state);
       })
       .catch((e) => {
         if (active) setErrorBanner(e instanceof Error ? e.message : String(e));

@@ -8,7 +8,7 @@ import numpy as np
 from ..provenance import Provenance
 from .projection import lm_to_radec, off_deg
 from .psf import grid_visibilities, gridding_response
-from .smearing import catalogue_flux, model_offsets, primary_beam, spectral_plane
+from .smearing import _block_reduce, catalogue_flux, primary_beam
 from .uv import ARCSEC
 
 FWHM_TO_SIGMA = 1 / np.sqrt(8 * np.log(2))
@@ -119,47 +119,235 @@ def _neighbors(x, y, nx, ny):
 
 def _splat(out, x, y, flux):
     x, y, flux = np.broadcast_arrays(x, y, flux)
-    for i, j, keep, w in _neighbors(x, y, out.shape[1], out.shape[0]):
-        np.add.at(out, (j, i), flux[keep] * w)
+    nz = (flux != 0) & np.isfinite(x) & np.isfinite(y)
+    if not nz.any():
+        return
+    x, y, flux = x[nz], y[nz], flux[nz]
+    ny, nx = out.shape
+    flat = out.ravel()
+    for i, j, keep, w in _neighbors(x, y, nx, ny):
+        if not len(i):
+            continue
+        idx = j * nx + i
+        weights = flux[keep] * w
+        if len(idx) > 256:
+            flat += np.bincount(idx, weights=weights, minlength=ny * nx)
+        else:
+            np.add.at(flat, idx, weights)
 
 
-@lru_cache(maxsize=4)
+def _bilerp_grid(g, ux, uy):
+    ix = np.clip(ux.astype(int), 0, g.shape[1] - 2)
+    iy = np.clip(uy.astype(int), 0, g.shape[0] - 2)
+    fx = (ux - ix)[None, :]
+    fy = (uy - iy)[:, None]
+    r0 = g[:, ix] * (1.0 - fx) + g[:, ix + 1] * fx
+    return r0[iy, :] * (1.0 - fy) + r0[iy + 1, :] * fy
+
+
+def _fast_primary_beam(run, east, north, f_hz):
+    ny, nx = east.shape
+    if ny > 65 and nx > 65:
+        gy = np.linspace(0, ny - 1, 65).astype(int)
+        gx = np.linspace(0, nx - 1, 65).astype(int)
+        eg = east[np.ix_(gy, gx)]
+        ng = north[np.ix_(gy, gx)]
+        if np.all(np.isfinite(eg)) and np.all(np.isfinite(ng)):
+            pbg = primary_beam(run, eg, ng, f_hz)
+            ux = np.arange(nx, dtype=np.float64) * (64.0 / (nx - 1))
+            uy = np.arange(ny, dtype=np.float64) * (64.0 / (ny - 1))
+            return _bilerp_grid(pbg, ux, uy)
+    return primary_beam(run, east, north, f_hz)
+
+
+@lru_cache(maxsize=8)
 def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
     """Reuse the inverse sky projection across channels of a loaded FITS model."""
     offsets = (np.arange(n) - n // 2) * cs
-    east, north = cl - offsets, cm - offsets[:, None]
+    east = cl - offsets[None, :]
+    north = cm - offsets[:, None]
+    if n > 65:
+        t = np.linspace(0, n - 1, 65)
+        off_t = (t - n // 2) * cs
+        eg = cl - off_t[None, :]
+        ng = cm - off_t[:, None]
+        ra_g, dec_g = lm_to_radec(eg, ng, ra_deg, dec_deg)
+        xg, yg = wcs.world_to_pixel_values(ra_g, dec_g)
+        if np.all(np.isfinite(xg)) and np.all(np.isfinite(yg)):
+            u = np.arange(n, dtype=np.float64) * (64.0 / (n - 1))
+            return (
+                np.broadcast_to(east, (n, n)),
+                np.broadcast_to(north, (n, n)),
+                _bilerp_grid(xg, u, u),
+                _bilerp_grid(yg, u, u),
+            )
     ra, dec = lm_to_radec(east, north, ra_deg, dec_deg)
-    return east, north, *wcs.world_to_pixel_values(ra, dec)
+    return (
+        np.broadcast_to(east, (n, n)),
+        np.broadcast_to(north, (n, n)),
+        *wcs.world_to_pixel_values(ra, dec),
+    )
+
+
+@lru_cache(maxsize=16)
+def _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg):
+    cols = (
+        np.arange(x0, x1, dtype=np.float64)
+        if stride == 1
+        else np.minimum(x1 - 1.0, np.arange(x0, x1, stride, dtype=np.float64) + (stride - 1) / 2.0)
+    )
+    rows = (
+        np.arange(y0, y1, dtype=np.float64)
+        if stride == 1
+        else np.minimum(y1 - 1.0, np.arange(y0, y1, stride, dtype=np.float64) + (stride - 1) / 2.0)
+    )
+    if len(cols) > 65 and len(rows) > 65:
+        gx = np.linspace(cols[0] - 0.5, cols[-1] + 0.5, 65)
+        gy = np.linspace(rows[0] - 0.5, rows[-1] + 0.5, 65)
+        ra_g, dec_g = wcs.pixel_to_world_values(gx[None, :], gy[:, None])
+        eg, ng = off_deg(ra_g, dec_g, ra_deg, dec_deg)
+        if np.all(np.isfinite(eg)) and np.all(np.isfinite(ng)):
+            return ("grid", gx[0], gx[-1] - gx[0], gy[0], gy[-1] - gy[0], cols, rows, eg, ng)
+    ra, dec = wcs.pixel_to_world_values(cols[None, :], rows[:, None])
+    e, n = off_deg(ra, dec, ra_deg, dec_deg)
+    return ("exact", cols, rows, e, n)
+
+
+def _subgrid_offsets(wcs, x0, x1, y0, y1, stride, dx, dy, ra_deg, dec_deg):
+    base = _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg)
+    if base[0] == "grid":
+        _, x_min, x_span, y_min, y_span, cols, rows, eg, ng = base
+        ux = (cols + dx - x_min) * (64.0 / max(x_span, 1e-12))
+        uy = (rows + dy - y_min) * (64.0 / max(y_span, 1e-12))
+        return _bilerp_grid(eg, ux, uy), _bilerp_grid(ng, ux, uy)
+    if dx == 0.0 and dy == 0.0:
+        return base[3], base[4]
+    _, cols, rows, _, _ = base
+    ra, dec = wcs.pixel_to_world_values((cols + dx)[None, :], (rows + dy)[:, None])
+    return off_deg(ra, dec, ra_deg, dec_deg)
+
+
+def _spectral_plane_slice(model, f_hz, width_hz, ys, xs):
+    if model.kind == "spectral_cube":
+        edges = model.frequency_edges_hz
+        lo, hi = np.minimum(edges[:-1], edges[1:]), np.maximum(edges[:-1], edges[1:])
+        overlap = np.maximum(
+            0, np.minimum(hi, f_hz + width_hz / 2) - np.maximum(lo, f_hz - width_hz / 2)
+        )
+        ny = ys.stop - ys.start
+        nx = xs.stop - xs.start
+        plane = np.zeros((ny, nx), dtype=np.float64)
+        for k in np.flatnonzero(overlap):
+            plane += model.data[k, ys, xs] * (overlap[k] / width_hz)
+        return plane
+    if model.kind == "continuum_i_alpha":
+        return (
+            model.data[ys, xs] * (f_hz / model.reference_frequency_hz) ** model.alpha.data[ys, xs]
+        )
+    if model.kind == "static_stokes_maps":
+        return model.data[ys, xs]
+    raise ValueError(f"No preview for model kind {model.kind!r}")
+
+
+def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
+    ny, nx = model.spatial_shape
+    if max(ny, nx) <= 512:
+        return 0, nx, 0, ny
+    t = np.linspace(-32.0, n + 32.0, 9)
+    e_grid = cl - (t - n // 2) * cs
+    n_grid = cm - (t[:, None] - n // 2) * cs
+    ra, dec = lm_to_radec(e_grid, n_grid, ra_deg, dec_deg)
+    fx, fy = model.wcs.world_to_pixel_values(ra, dec)
+    if not (np.all(np.isfinite(fx)) and np.all(np.isfinite(fy))):
+        return 0, nx, 0, ny
+    pad = max(16, int(np.ceil(0.05 * max(ny, nx))))
+    x0 = max(0, int(np.floor(fx.min())) - pad)
+    x1 = min(nx, int(np.ceil(fx.max())) + pad + 1)
+    y0 = max(0, int(np.floor(fy.min())) - pad)
+    y1 = min(ny, int(np.ceil(fy.max())) + pad + 1)
+    if x1 <= x0 or y1 <= y0:
+        return 0, 0, 0, 0
+    return x0, x1, y0, y1
 
 
 def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
     out = np.zeros((n, n))
+    ra0 = float(run.center.ra.deg)
+    dec0 = float(run.center.dec.deg)
 
     def pixel(east, north):
         return n // 2 - (east - cl) / cs, n // 2 - (north - cm) / cs
 
     for m in models:
         if m.kind == "component_sky_model":
-            for s in m.sources:
-                east, north = off_deg(s.ra, s.dec, run.center.ra.deg, run.center.dec.deg)
-                x, y = pixel(east, north)
-                if not np.isfinite(east) or min(x, y) < -30 or max(x, y) > n + 30:
-                    continue
-                flux = sum(
-                    w * catalogue_flux(s, run, east, north, f * 1e6, pb)
-                    for f, w in zip(freqs, shares, strict=True)
-                )
-                major = s.major_axis / (3600 * cs)
-                if major < 1.2:
+            cols = getattr(m, "source_columns", None)
+            if cols is None:
+                for s in m.sources:
+                    east, north = off_deg(s.ra, s.dec, ra0, dec0)
+                    x, y = pixel(east, north)
+                    if not np.isfinite(east) or min(x, y) < -30 or max(x, y) > n + 30:
+                        continue
+                    flux = sum(
+                        w * catalogue_flux(s, run, east, north, f * 1e6, pb)
+                        for f, w in zip(freqs, shares, strict=True)
+                    )
                     _splat(out, x, y, flux)
-                    continue
-                a, b = major * FWHM_TO_SIGMA, max(0.5, s.minor_axis / (3600 * cs)) * FWHM_TO_SIGMA
+                continue
+            east_all, north_all = off_deg(cols.ra, cols.dec, ra0, dec0)
+            x_all, y_all = pixel(east_all, north_all)
+            keep = (
+                np.isfinite(east_all)
+                & np.isfinite(north_all)
+                & (np.minimum(x_all, y_all) >= -30)
+                & (np.maximum(x_all, y_all) <= n + 30)
+            )
+            if not keep.any():
+                continue
+            xk, yk = x_all[keep], y_all[keep]
+            ek, nk = east_all[keep], north_all[keep]
+            ik = cols.flux_i[keep]
+            rfk = cols.ref_freq[keep]
+            alk = cols.spec_index[keep]
+            majk = cols.major_axis[keep]
+            mink = cols.minor_axis[keep]
+            pak = cols.pa[keep]
+
+            f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
+            sh = np.asarray(shares, dtype=np.float64)
+            r2 = np.deg2rad(ek) ** 2 + np.deg2rad(nk) ** 2
+            sigma2 = (
+                np.array([run.beam.sigma_rad(fh) ** 2 for fh in f_hz], dtype=np.float64)
+                if pb
+                else None
+            )
+            flux_vis = np.zeros(len(xk), dtype=np.float64)
+            step = 8192
+            for s0 in range(0, len(xk), step):
+                sl = slice(s0, s0 + step)
+                ref_b = rfk[sl]
+                safe_ref = np.where(ref_b > 0, ref_b, 1.0)
+                ratio = np.where(ref_b > 0, f_hz[:, None] / safe_ref, 1.0)
+                spec = ik[sl] * (ratio ** alk[sl])
+                if sigma2 is not None:
+                    spec *= np.exp(-r2[sl][None, :] / sigma2[:, None])
+                flux_vis[sl] = sh @ spec
+
+            major_px = majk / (3600 * cs)
+            compact = major_px < 1.2
+            if compact.any():
+                _splat(out, xk[compact], yk[compact], flux_vis[compact])
+            for idx in np.flatnonzero(~compact):
+                x, y, flux = float(xk[idx]), float(yk[idx]), float(flux_vis[idx])
+                a = float(major_px[idx]) * FWHM_TO_SIGMA
+                b = max(0.5, float(mink[idx]) / (3600 * cs)) * FWHM_TO_SIGMA
                 radius = int(np.ceil(4 * a))
                 ix, iy = round(x), round(y)
                 xs = np.arange(max(0, ix - radius), min(n, ix + radius + 1))
                 ys = np.arange(max(0, iy - radius), min(n, iy + radius + 1))
+                if not (len(xs) and len(ys)):
+                    continue
                 dx, dy = xs[None, :] - x, ys[:, None] - y
-                pa = np.deg2rad(s.pa)
+                pa = np.deg2rad(float(pak[idx]))
                 p = dx * np.sin(pa) + dy * np.cos(pa)
                 q = dx * np.cos(pa) - dy * np.sin(pa)
                 g = np.exp(-0.5 * ((p / a) ** 2 + (q / b) ** 2))
@@ -169,36 +357,152 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
                 if norm:
                     out[np.ix_(ys, xs)] += flux * g / norm
             continue
+
         area = abs(np.linalg.det(m.wcs.pixel_scale_matrix))
         width = run.grid.channel_width_mhz * 1e6
         if np.sqrt(area) > 1.5 * cs:
             east, north, x, y = _fits_preview_pixels(
-                m.wcs, n, float(cs), float(cl), float(cm), run.center.ra.deg, run.center.dec.deg
+                m.wcs, n, float(cs), float(cl), float(cm), ra0, dec0
             )
-            neighbors = list(_neighbors(x, y, *m.spatial_shape[::-1]))
-            for f, w in zip(freqs, shares, strict=True):
-                plane = spectral_plane(m, f * 1e6, width)
+            ny_m, nx_m = m.spatial_shape
+            neighbors = list(_neighbors(x, y, nx_m, ny_m))
+            if not any(len(i) for i, _, _, _ in neighbors):
+                continue
+            imin = min(int(i.min()) for i, _, _, _ in neighbors if len(i))
+            imax = max(int(i.max()) for i, _, _, _ in neighbors if len(i)) + 1
+            jmin = min(int(j.min()) for _, j, _, _ in neighbors if len(j))
+            jmax = max(int(j.max()) for _, j, _, _ in neighbors if len(j)) + 1
+            ys, xs = slice(jmin, jmax), slice(imin, imax)
+            if m.kind == "static_stokes_maps":
+                plane = _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs)
                 values = np.zeros_like(out)
                 for i, j, keep, coeff in neighbors:
-                    values[keep] += plane[j, i] * coeff
-                out += (
-                    w
-                    * values
-                    * (cs**2 / area)
-                    * (primary_beam(run, east, north, f * 1e6) if pb else 1)
+                    if len(i):
+                        values[keep] += plane[j - jmin, i - imin] * coeff
+                pb_eff = (
+                    sum(
+                        w * _fast_primary_beam(run, east, north, f * 1e6)
+                        for f, w in zip(freqs, shares, strict=True)
+                    )
+                    if pb
+                    else 1.0
                 )
+                out += values * (cs**2 / area) * pb_eff
+            else:
+                for f, w in zip(freqs, shares, strict=True):
+                    plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                    values = np.zeros_like(out)
+                    for i, j, keep, coeff in neighbors:
+                        if len(i):
+                            values[keep] += plane[j - jmin, i - imin] * coeff
+                    out += (
+                        w
+                        * values
+                        * (cs**2 / area)
+                        * (_fast_primary_beam(run, east, north, f * 1e6) if pb else 1)
+                    )
         else:
-            k = min(6, max(1, int(np.ceil(1.5 * np.sqrt(area) / cs))))
-            y, x = np.indices(m.spatial_shape)
-            for f, w in zip(freqs, shares, strict=True):
-                plane = spectral_plane(m, f * 1e6, width)
-                if not plane.any():
-                    continue
-                for dy in (np.arange(k) + 0.5) / k - 0.5:
-                    for dx in (np.arange(k) + 0.5) / k - 0.5:
-                        east, north = model_offsets(m, run, x + dx, y + dy)
-                        flux = plane * (primary_beam(run, east, north, f * 1e6) if pb else 1)
-                        _splat(out, *pixel(east, north), flux * (w / k**2))
+            x0, x1, y0, y1 = _visible_fits_window(m, n, float(cs), float(cl), float(cm), ra0, dec0)
+            if x1 <= x0 or y1 <= y0:
+                continue
+            ys, xs = slice(y0, y1), slice(x0, x1)
+            sub_max = max(y1 - y0, x1 - x0)
+            stride = (
+                min(max(1, sub_max // 512), max(1, int(cs / (2 * np.sqrt(area)))))
+                if sub_max > 512 and cs >= 2 * np.sqrt(area)
+                else 1
+            )
+            if stride > 1:
+                east, north = _subgrid_offsets(m.wcs, x0, x1, y0, y1, stride, 0.0, 0.0, ra0, dec0)
+                if m.kind == "static_stokes_maps":
+                    binned = _block_reduce(
+                        _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs), stride, np.add
+                    )
+                    if binned.any():
+                        pb_eff = (
+                            sum(
+                                w * _fast_primary_beam(run, east, north, f * 1e6)
+                                for f, w in zip(freqs, shares, strict=True)
+                            )
+                            if pb
+                            else 1.0
+                        )
+                        _splat(out, *pixel(east, north), binned * pb_eff)
+                else:
+                    acc = np.zeros(east.shape, dtype=np.float64)
+                    for f, w in zip(freqs, shares, strict=True):
+                        plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                        if not plane.any():
+                            continue
+                        binned = _block_reduce(plane, stride, np.add)
+                        acc += (
+                            w
+                            * binned
+                            * (_fast_primary_beam(run, east, north, f * 1e6) if pb else 1)
+                        )
+                    if acc.any():
+                        _splat(out, *pixel(east, north), acc)
+            else:
+                k = (
+                    1
+                    if np.sqrt(area) <= cs
+                    else min(6, max(1, int(np.ceil(1.5 * np.sqrt(area) / cs))))
+                )
+                shifts = (np.arange(k) + 0.5) / k - 0.5
+                if max(y1 - y0, x1 - x0) > 65:
+                    east0, north0 = _subgrid_offsets(m.wcs, x0, x1, y0, y1, 1, 0.0, 0.0, ra0, dec0)
+                    if m.kind == "static_stokes_maps":
+                        plane0 = _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs)
+                        if not plane0.any():
+                            continue
+                        pb_eff = (
+                            sum(
+                                w * _fast_primary_beam(run, east0, north0, f * 1e6)
+                                for f, w in zip(freqs, shares, strict=True)
+                            )
+                            if pb
+                            else 1.0
+                        )
+                        acc_base = (plane0 * pb_eff) / k**2
+                    else:
+                        acc_base = np.zeros((y1 - y0, x1 - x0), dtype=np.float64)
+                        for f, w in zip(freqs, shares, strict=True):
+                            plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                            if plane.any():
+                                acc_base += (
+                                    (w / k**2)
+                                    * plane
+                                    * (_fast_primary_beam(run, east0, north0, f * 1e6) if pb else 1)
+                                )
+                        if not acc_base.any():
+                            continue
+                    for dy in shifts:
+                        for dx in shifts:
+                            east, north = _subgrid_offsets(
+                                m.wcs, x0, x1, y0, y1, 1, float(dx), float(dy), ra0, dec0
+                            )
+                            _splat(out, *pixel(east, north), acc_base)
+                else:
+                    planes = []
+                    for f, w in zip(freqs, shares, strict=True):
+                        plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                        if plane.any():
+                            planes.append((w / k**2, plane, f * 1e6))
+                    if not planes:
+                        continue
+                    for dy in shifts:
+                        for dx in shifts:
+                            east, north = _subgrid_offsets(
+                                m.wcs, x0, x1, y0, y1, 1, float(dx), float(dy), ra0, dec0
+                            )
+                            acc = np.zeros((y1 - y0, x1 - x0), dtype=np.float64)
+                            for w_sub, plane, f_hz in planes:
+                                acc += (
+                                    w_sub
+                                    * plane
+                                    * (primary_beam(run, east, north, f_hz) if pb else 1)
+                                )
+                            _splat(out, *pixel(east, north), acc)
     return out
 
 

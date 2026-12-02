@@ -1,6 +1,7 @@
 """Off-axis attenuation, apparent model spectra and image detectability."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from math import erf
 
 import numpy as np
@@ -45,7 +46,12 @@ def fidelity_checks(run, tag):
         )
     if run.spectral_modes[tag] == "continuum" and run.grid.bandwidth_mhz / f > 0.25:
         spectral = any(
-            m.kind == "continuum_i_alpha" or any(s.spec_index for s in m.sources)
+            m.kind == "continuum_i_alpha"
+            or (
+                m.source_columns.has_spectral_index
+                if getattr(m, "source_columns", None) is not None
+                else any(s.spec_index for s in m.sources)
+            )
             for m in run.models
         ) or any(m.type == "continuum_i_alpha" for m in run.config.models)
         warn(
@@ -94,8 +100,78 @@ def model_offsets(model, run, x, y):
     return off_deg(ra, dec, run.center.ra.deg, run.center.dec.deg)
 
 
-def _apparent_cube_batches(model, run, frequencies, east, north):
+@lru_cache(maxsize=16)
+def _cached_strided_offsets(wcs, shape, stride, ra_deg, dec_deg):
+    ny, nx = shape
+    rows = (
+        np.arange(ny, dtype=np.float64)
+        if stride == 1
+        else np.minimum(ny - 1.0, np.arange(0, ny, stride, dtype=np.float64) + (stride - 1) / 2.0)
+    )
+    cols = (
+        np.arange(nx, dtype=np.float64)
+        if stride == 1
+        else np.minimum(nx - 1.0, np.arange(0, nx, stride, dtype=np.float64) + (stride - 1) / 2.0)
+    )
+    if len(rows) > 65 and len(cols) > 65:
+        gx = np.linspace(cols[0], cols[-1], 65)
+        gy = np.linspace(rows[0], rows[-1], 65)
+        ra_g, dec_g = wcs.pixel_to_world_values(gx[None, :], gy[:, None])
+        eg, ng = off_deg(ra_g, dec_g, ra_deg, dec_deg)
+        if np.all(np.isfinite(eg)) and np.all(np.isfinite(ng)):
+            ux = (cols - cols[0]) * (64.0 / max(cols[-1] - cols[0], 1e-12))
+            uy = (rows - rows[0]) * (64.0 / max(rows[-1] - rows[0], 1e-12))
+            ix = np.clip(ux.astype(int), 0, 63)
+            iy = np.clip(uy.astype(int), 0, 63)
+            fx = (ux - ix).astype(np.float32)[None, :]
+            fy = (uy - iy).astype(np.float32)[:, None]
+
+            def _bilerp(g):
+                g32 = g.astype(np.float32)
+                r0 = g32[:, ix] * (1.0 - fx) + g32[:, ix + 1] * fx
+                return r0[iy, :] * (1.0 - fy) + r0[iy + 1, :] * fy
+
+            return _bilerp(eg), _bilerp(ng)
+    ra, dec = wcs.pixel_to_world_values(cols[None, :], rows[:, None])
+    return off_deg(ra, dec, ra_deg, dec_deg)
+
+
+def _block_reduce(arr, stride, ufunc):
+    if stride <= 1:
+        return arr
+    is_sum = ufunc is np.add
+    *lead, ny, nx = arr.shape
+    ny0 = (ny // stride) * stride
+    nx0 = (nx // stride) * stride
+    nb_y = (ny + stride - 1) // stride
+    nb_x = (nx + stride - 1) // stride
+    if ny0 == ny and nx0 == nx:
+        reshaped = arr.reshape(*lead, nb_y, stride, nb_x, stride)
+        return reshaped.sum(axis=(-3, -1)) if is_sum else reshaped.max(axis=(-3, -1))
+    fill = 0.0 if is_sum else -np.inf
+    out = np.full((*lead, nb_y, nb_x), fill, dtype=np.float64 if is_sum else arr.dtype)
+    if ny0 and nx0:
+        core = arr[..., :ny0, :nx0].reshape(*lead, ny0 // stride, stride, nx0 // stride, stride)
+        out[..., : ny0 // stride, : nx0 // stride] = (
+            core.sum(axis=(-3, -1)) if is_sum else core.max(axis=(-3, -1))
+        )
+    if ny > ny0 and nx0:
+        bot = arr[..., ny0:, :nx0].reshape(*lead, ny - ny0, nx0 // stride, stride)
+        out[..., -1, : nx0 // stride] = bot.sum(axis=(-3, -1)) if is_sum else bot.max(axis=(-3, -1))
+    if nx > nx0 and ny0:
+        right = arr[..., :ny0, nx0:].reshape(*lead, ny0 // stride, stride, nx - nx0)
+        out[..., : ny0 // stride, -1] = (
+            right.sum(axis=(-2, -1)) if is_sum else right.max(axis=(-2, -1))
+        )
+    if ny > ny0 and nx > nx0:
+        corner = arr[..., ny0:, nx0:]
+        out[..., -1, -1] = corner.sum(axis=(-2, -1)) if is_sum else corner.max(axis=(-2, -1))
+    return out
+
+
+def _apparent_cube_batches(model, run, frequencies, east, north, *, data=None):
     """Average overlapping native planes, then apply the beam at each output frequency."""
+    cube_data = model.data if data is None else data
     edges = model.frequency_edges_hz
     lo, hi = np.minimum(edges[:-1], edges[1:]), np.maximum(edges[:-1], edges[1:])
     width = run.grid.channel_width_mhz * 1e6
@@ -118,7 +194,7 @@ def _apparent_cube_batches(model, run, frequencies, east, north):
         for k in range(counts.max(initial=0)):
             out = np.flatnonzero(counts > k)
             idx = native[offsets[out] + k]
-            planes[out] += model.data[idx] * overlap[out, idx, None, None]
+            planes[out] += cube_data[idx] * overlap[out, idx, None, None]
         sigma2 = np.array([run.beam.sigma_rad(freq) ** 2 for freq in f])
         planes *= np.exp(-radius2 / sigma2[:, None, None])
         yield planes
@@ -127,28 +203,84 @@ def _apparent_cube_batches(model, run, frequencies, east, north):
 def apparent_spectrum(model, run, frequencies_mhz):
     freqs = np.atleast_1d(frequencies_mhz) * 1e6
     if model.kind == "component_sky_model":
-        total = np.zeros(len(freqs))
-        for source in model.sources:
-            east, north = off_deg(source.ra, source.dec, run.center.ra.deg, run.center.dec.deg)
-            total += [catalogue_flux(source, run, east, north, f) for f in freqs]
+        cols = getattr(model, "source_columns", None)
+        if cols is None:
+            if not model.sources:
+                return np.zeros(len(freqs))
+            total = np.zeros(len(freqs))
+            for source in model.sources:
+                east, north = off_deg(source.ra, source.dec, run.center.ra.deg, run.center.dec.deg)
+                total += [catalogue_flux(source, run, east, north, f) for f in freqs]
+            return total
+        east, north = off_deg(cols.ra, cols.dec, run.center.ra.deg, run.center.dec.deg)
+        radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
+        valid = np.isfinite(radius2)
+        if not valid.any():
+            return np.zeros(len(freqs))
+        r2 = radius2[valid]
+        flux_i = cols.flux_i[valid]
+        ref = cols.ref_freq[valid]
+        alpha = cols.spec_index[valid]
+        sigma2 = np.array([run.beam.sigma_rad(f) ** 2 for f in freqs], dtype=np.float64)
+        total = np.zeros(len(freqs), dtype=np.float64)
+        step = 8192
+        for s0 in range(0, len(r2), step):
+            sl = slice(s0, s0 + step)
+            ref_b = ref[sl]
+            safe_ref = np.where(ref_b > 0, ref_b, 1.0)
+            ratio = np.where(ref_b > 0, freqs[:, None] / safe_ref, 1.0)
+            spec = flux_i[sl] * (ratio ** alpha[sl])
+            pb = np.exp(-r2[sl][None, :] / sigma2[:, None])
+            total += np.sum(spec * pb, axis=1)
         return total
-    y, x = np.indices(model.spatial_shape)
-    east, north = model_offsets(model, run, x, y)
+
+    shape = model.spatial_shape
+    stride = max(1, (max(shape) + 511) // 512)
+    east, north = _cached_strided_offsets(
+        model.wcs, shape, stride, float(run.center.ra.deg), float(run.center.dec.deg)
+    )
     if model.kind == "spectral_cube":
+        reduced = _block_reduce(model.data, stride, np.add)
         return np.fromiter(
             (
                 value
-                for batch in _apparent_cube_batches(model, run, freqs, east, north)
+                for batch in _apparent_cube_batches(model, run, freqs, east, north, data=reduced)
                 for value in batch.sum(axis=(1, 2))
             ),
             dtype=float,
             count=len(freqs),
         )
+    radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
+    radius2 = np.where(np.isfinite(radius2), radius2, np.inf)
+    if stride == 1:
+        width_hz = run.grid.channel_width_mhz * 1e6
+        return np.array(
+            [
+                np.sum(
+                    spectral_plane(model, f, width_hz)
+                    * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2)
+                )
+                for f in freqs
+            ]
+        )
+    i_sum = _block_reduce(model.data, stride, np.add)
+    if model.kind == "static_stokes_maps":
+        return np.array(
+            [float(np.sum(i_sum * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2))) for f in freqs]
+        )
+    alpha_eff = np.divide(
+        _block_reduce(model.data * model.alpha.data, stride, np.add),
+        i_sum,
+        out=np.zeros_like(i_sum, dtype=np.float64),
+        where=i_sum != 0,
+    )
+    f0 = model.reference_frequency_hz
     return np.array(
         [
-            np.sum(
-                spectral_plane(model, f, run.grid.channel_width_mhz * 1e6)
-                * primary_beam(run, east, north, f)
+            float(
+                np.sum(
+                    i_sum * ((f / f0) ** alpha_eff) * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2)
+                )
             )
             for f in freqs
         ]
@@ -173,35 +305,74 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
     rms = channel_rms if run.spectral_modes[tag] == "cube" else continuum_rms
     if model.kind == "component_sky_model":
         count = 0
-        for s in model.sources:
-            east, north = off_deg(s.ra, s.dec, run.center.ra.deg, run.center.dec.deg)
-            if (
-                not np.isfinite(east)
-                or max(abs(east), abs(north)) > run.geometries[tag].effective_fov_deg / 2
-            ):
-                continue
-            # In beam principal axes, common FWHM-to-sigma factors cancel.
-            angle = np.deg2rad(s.pa - psf.pa_deg)
-            major2, minor2 = s.major_axis**2, s.minor_axis**2
-            c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
-            det = (
-                area**2
-                + major2 * minor2
-                + psf.maj_arcsec**2 * (major2 * s2 + minor2 * c2)
-                + psf.min_arcsec**2 * (major2 * c2 + minor2 * s2)
+        cols = getattr(model, "source_columns", None)
+        if cols is not None:
+            east, north = off_deg(cols.ra, cols.dec, run.center.ra.deg, run.center.dec.deg)
+            half_fov = run.geometries[tag].effective_fov_deg / 2
+            keep = (
+                np.isfinite(east)
+                & np.isfinite(north)
+                & (np.maximum(np.abs(east), np.abs(north)) <= half_fov)
             )
-            value = catalogue_flux(s, run, east, north, f) * area / np.sqrt(det)
-            peak = max(peak, value)
-            if rms:
-                count += int(value >= 5 * rms)
-            extent = max(extent, s.major_axis)
+            if keep.any():
+                ek, nk = east[keep], north[keep]
+                maj = cols.major_axis[keep]
+                mn = cols.minor_axis[keep]
+                angle = np.deg2rad(cols.pa[keep] - psf.pa_deg)
+                major2, minor2 = maj**2, mn**2
+                c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
+                det = (
+                    area**2
+                    + major2 * minor2
+                    + psf.maj_arcsec**2 * (major2 * s2 + minor2 * c2)
+                    + psf.min_arcsec**2 * (major2 * c2 + minor2 * s2)
+                )
+                ref = cols.ref_freq[keep]
+                safe_ref = np.where(ref > 0, ref, f)
+                r2 = np.deg2rad(ek) ** 2 + np.deg2rad(nk) ** 2
+                pb = np.exp(-r2 / run.beam.sigma_rad(f) ** 2)
+                values = (
+                    cols.flux_i[keep]
+                    * ((f / safe_ref) ** cols.spec_index[keep])
+                    * pb
+                    * (area / np.sqrt(det))
+                )
+                peak = float(np.max(values))
+                if rms:
+                    count = int(np.count_nonzero(values >= 5 * rms))
+                extent = float(np.max(maj))
+        else:
+            for s in model.sources:
+                east, north = off_deg(s.ra, s.dec, run.center.ra.deg, run.center.dec.deg)
+                if (
+                    not np.isfinite(east)
+                    or max(abs(east), abs(north)) > run.geometries[tag].effective_fov_deg / 2
+                ):
+                    continue
+                angle = np.deg2rad(s.pa - psf.pa_deg)
+                major2, minor2 = s.major_axis**2, s.minor_axis**2
+                c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
+                det = (
+                    area**2
+                    + major2 * minor2
+                    + psf.maj_arcsec**2 * (major2 * s2 + minor2 * c2)
+                    + psf.min_arcsec**2 * (major2 * c2 + minor2 * s2)
+                )
+                value = catalogue_flux(s, run, east, north, f) * area / np.sqrt(det)
+                peak = max(peak, value)
+                if rms:
+                    count += int(value >= 5 * rms)
+                extent = max(extent, s.major_axis)
     else:
-        y, x = np.indices(model.spatial_shape)
-        east, north = model_offsets(model, run, x, y)
+        shape = model.spatial_shape
+        stride = max(1, (max(shape) + 511) // 512)
+        east, north = _cached_strided_offsets(
+            model.wcs, shape, stride, float(run.center.ra.deg), float(run.center.dec.deg)
+        )
         pixel_area = abs(np.linalg.det(model.wcs.pixel_scale_matrix)) * 3600**2
         visible = np.isfinite(east) & np.isfinite(north)
         if visible.any():
-            extent = max(np.ptp(east[visible]), np.ptp(north[visible])) * 3600
+            extent = float(max(np.ptp(east[visible]), np.ptp(north[visible])) * 3600)
         factor = max(1, np.pi * area / (4 * np.log(2) * pixel_area))
         if model.kind == "spectral_cube":
             rms = channel_rms
@@ -209,11 +380,32 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
             width = run.grid.channel_width_mhz * 1e6
             channels = run.channel_frequencies_mhz * 1e6
             freqs = channels[(channels + width / 2 > lo) & (channels - width / 2 < hi)]
-            for batch in _apparent_cube_batches(model, run, freqs, east, north):
-                peak = max(peak, batch.max() * factor)
+            reduced_max = _block_reduce(model.data, stride, np.maximum)
+            for batch in _apparent_cube_batches(model, run, freqs, east, north, data=reduced_max):
+                peak = max(peak, float(batch.max()) * factor)
         else:
-            plane = spectral_plane(model, f, run.grid.channel_width_mhz * 1e6)
-            peak = max(peak, np.max(plane * primary_beam(run, east, north, f)) * factor)
+            pb = primary_beam(run, east, north, f)
+            if stride == 1:
+                plane = spectral_plane(model, f, run.grid.channel_width_mhz * 1e6)
+                peak = max(peak, float(np.max(plane * pb)) * factor)
+            elif model.kind == "static_stokes_maps":
+                peak = max(
+                    peak, float(np.max(_block_reduce(model.data, stride, np.maximum) * pb)) * factor
+                )
+            else:
+                # Tile in 512-row strips so peak is exact without full-image allocation.
+                ny, nx = shape
+                ratio = f / model.reference_frequency_hz
+                for y0 in range(0, ny, 512):
+                    y1 = min(ny, y0 + 512)
+                    strip = model.data[y0:y1] * (ratio ** model.alpha.data[y0:y1])
+                    b_rows = np.arange(0, y1 - y0, stride)
+                    b_cols = np.arange(0, nx, stride)
+                    strip_max = np.maximum.reduceat(
+                        np.maximum.reduceat(strip, b_rows, axis=0), b_cols, axis=1
+                    )
+                    pb_strip = pb[y0 // stride : y0 // stride + strip_max.shape[0]]
+                    peak = max(peak, float(np.max(strip_max * pb_strip)) * factor)
     has_noise = (
         run.config.noise_injection.enabled
         or run.config.rms

@@ -358,18 +358,29 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
     }
     if not {"ra", "dec", "I"} <= columns.keys():
         raise ValueError("CSV requires RA, Dec, and I (or flux) columns in degrees and Jy.")
-    sources = []
-    for index, row in enumerate(rows, start=2):
-        fields = dict.fromkeys(CatalogSource.model_fields, 0.0)
-        fields.update(ref_freq=1.4e9, spec_index=-0.7)
+    raw_rows = list(rows)
+    defaults = dict.fromkeys(CatalogSource.model_fields, 0.0)
+    defaults.update(ref_freq=1.4e9, spec_index=-0.7)
+    parsed_dicts = []
+    for index, row in enumerate(raw_rows, start=2):
+        fields = defaults.copy()
         try:
-            for field, column in columns.items():
-                fields[field] = float(row[column])
-            sources.append(CatalogSource.model_validate(fields))
+            for field_name, column in columns.items():
+                fields[field_name] = float(row[column])
         except (ValueError, IndexError) as exc:
             raise ValueError(f"Invalid catalogue row {index}. {exc}") from exc
-    if not sources:
+        parsed_dicts.append(fields)
+    if not parsed_dicts:
         raise ValueError("A component catalogue requires at least one source.")
+    try:
+        sources = _CATALOGUE.validate_python(parsed_dicts)
+    except Exception:
+        sources = []
+        for index, fields in enumerate(parsed_dicts, start=2):
+            try:
+                sources.append(CatalogSource.model_validate(fields))
+            except ValueError as exc:
+                raise ValueError(f"Invalid catalogue row {index}. {exc}") from exc
     model = SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
     return replace(
         model,
@@ -467,7 +478,8 @@ def validate_models(
                         )
                     )
         if frequency_mhz is not None:
-            references = {source.ref_freq for source in model.sources}
+            cols = model.source_columns
+            references = set(cols.unique_ref_freqs) if cols is not None else set()
             if model.reference_frequency_hz:
                 references.add(model.reference_frequency_hz)
             for ref in sorted(references):

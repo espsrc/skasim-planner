@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any, Literal, Self
 
 import numpy as np
@@ -76,6 +76,22 @@ class InlineSourceInput(BaseModel):
         return self
 
 
+@dataclass(frozen=True)
+class SourceColumns:
+    """Vectorized column arrays cached for fast NumPy projection and splatting."""
+
+    ra: NDArray[np.float64]
+    dec: NDArray[np.float64]
+    flux_i: NDArray[np.float64]
+    ref_freq: NDArray[np.float64]
+    spec_index: NDArray[np.float64]
+    major_axis: NDArray[np.float64]
+    minor_axis: NDArray[np.float64]
+    pa: NDArray[np.float64]
+    unique_ref_freqs: tuple[float, ...]
+    has_spectral_index: bool
+
+
 @dataclass(frozen=True, eq=False)
 class SkyModelDescriptor:
     """A model and its loaded arrays, with spatial axes ordered (y, x)."""
@@ -94,6 +110,40 @@ class SkyModelDescriptor:
     specsys: str | None = None
     checks: tuple[DiagnosticCheck, ...] = ()
     demo: bool = False
+    _source_columns: SourceColumns | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
+
+    @property
+    def source_columns(self) -> SourceColumns | None:
+        if not self.sources:
+            return None
+        cols = self._source_columns
+        if cols is not None:
+            return cols
+        src = self.sources
+        ra = np.fromiter((s.ra for s in src), dtype=np.float64, count=len(src))
+        dec = np.fromiter((s.dec for s in src), dtype=np.float64, count=len(src))
+        flux_i = np.fromiter((s.I for s in src), dtype=np.float64, count=len(src))
+        ref_freq = np.fromiter((s.ref_freq for s in src), dtype=np.float64, count=len(src))
+        spec_index = np.fromiter((s.spec_index for s in src), dtype=np.float64, count=len(src))
+        major_axis = np.fromiter((s.major_axis for s in src), dtype=np.float64, count=len(src))
+        minor_axis = np.fromiter((s.minor_axis for s in src), dtype=np.float64, count=len(src))
+        pa = np.fromiter((s.pa for s in src), dtype=np.float64, count=len(src))
+        cols = SourceColumns(
+            ra=ra,
+            dec=dec,
+            flux_i=flux_i,
+            ref_freq=ref_freq,
+            spec_index=spec_index,
+            major_axis=major_axis,
+            minor_axis=minor_axis,
+            pa=pa,
+            unique_ref_freqs=tuple(float(v) for v in np.unique(ref_freq)),
+            has_spectral_index=bool(np.any(spec_index != 0)),
+        )
+        object.__setattr__(self, "_source_columns", cols)
+        return cols
 
     @property
     def spatial_shape(self) -> tuple[int, int] | None:

@@ -8,6 +8,7 @@ import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Self
 
@@ -783,6 +784,35 @@ def _config_checks(
     return checks
 
 
+@lru_cache(maxsize=16)
+def _cached_external_model(
+    kind: str,
+    primary_path: str,
+    primary_mtime_ns: int,
+    primary_size: int,
+    secondary_path: str = "",
+    secondary_mtime_ns: int = 0,
+    secondary_size: int = 0,
+    reference_frequency_hz: float = 0.0,
+) -> SkyModelDescriptor:
+    del primary_mtime_ns, primary_size, secondary_mtime_ns, secondary_size
+    if kind == "component_sky_model":
+        return load_catalogue(primary_path)
+    if kind == "continuum_i_alpha":
+        return load_continuum_i_alpha(primary_path, secondary_path, reference_frequency_hz)
+    if kind == "spectral_cube":
+        return load_spectral_cube(primary_path)
+    if kind == "static_stokes_maps":
+        return load_stokes_i_fits(primary_path)
+    raise ValueError(f"Unsupported cached model kind {kind!r}")
+
+
+def _stat_signature(path: Path) -> tuple[str, int, int]:
+    resolved = str(path.resolve())
+    st = path.stat()
+    return resolved, st.st_mtime_ns, st.st_size
+
+
 def _load_external_models(
     config: SimConfig,
     base_dir: Path,
@@ -804,19 +834,28 @@ def _load_external_models(
             if isinstance(entry, ComponentSkyModelEntry):
                 path = local["path"]
                 if entry.sky_format == "json" or path.suffix.lower() in {".json", ".csv", ".txt"}:
-                    models.append(load_catalogue(path))
+                    models.append(
+                        _cached_external_model("component_sky_model", *_stat_signature(path))
+                    )
             elif isinstance(entry, ContinuumIAlphaModelEntry):
                 models.append(
-                    load_continuum_i_alpha(
-                        local["stokes_i"],
-                        local["alpha"],
-                        entry.reference_frequency_hz,
+                    _cached_external_model(
+                        "continuum_i_alpha",
+                        *_stat_signature(local["stokes_i"]),
+                        *_stat_signature(local["alpha"]),
+                        float(entry.reference_frequency_hz),
                     )
                 )
             elif isinstance(entry, SpectralCubeModelEntry):
-                models.append(load_spectral_cube(local["cube"]))
+                models.append(
+                    _cached_external_model("spectral_cube", *_stat_signature(local["cube"]))
+                )
             elif isinstance(entry, StaticStokesMapsModelEntry):
-                models.append(load_stokes_i_fits(local["stokes_i"]))
+                models.append(
+                    _cached_external_model(
+                        "static_stokes_maps", *_stat_signature(local["stokes_i"])
+                    )
+                )
         except (OSError, ValueError, WcsError) as exc:
             checks.append(
                 _diagnostic(
@@ -834,10 +873,11 @@ def _phase_center(config: SimConfig, models: Sequence[SkyModelDescriptor]) -> Sk
     if config.center is not None:
         return _config_center(config.center)
     for model in models:
-        if model.sources:
+        cols = model.source_columns
+        if cols is not None:
             return SkyCoord(
-                np.mean([source.ra % 360 for source in model.sources]),
-                np.mean([source.dec for source in model.sources]),
+                float(np.mean(cols.ra % 360)),
+                float(np.mean(cols.dec)),
                 unit="deg",
             )
     for model in models:

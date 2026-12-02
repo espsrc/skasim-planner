@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import threading
@@ -12,6 +13,7 @@ from typing import Annotated, Any
 import numpy as np
 from astropy.coordinates import SkyCoord
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from pydantic import ValidationError
 
 from .. import __version__
@@ -68,22 +70,38 @@ def _store(request: Request) -> SessionStore:
 
 _PSF_CACHE_LOCK = threading.Lock()
 _PSF_CACHE: OrderedDict[tuple[Any, ...], tuple[UVSamples, Weights, PSFDetail]] = OrderedDict()
+_PSF_INFLIGHT: dict[tuple[Any, ...], threading.Lock] = {}
 _PSF_CACHE_MAX = 16
 
 
 _PREVIEW_GRIDS: OrderedDict = OrderedDict()
+_PREVIEW_INFLIGHT: dict[tuple[Any, ...], threading.Lock] = {}
 _PREVIEW_GRID_LOCK = threading.Lock()
 
 
 def _cached_preview_grid(geometry, sampling, build):
     key = (geometry, sampling)
     with _PREVIEW_GRID_LOCK:
-        if key not in _PREVIEW_GRIDS:
-            _PREVIEW_GRIDS[key] = build()
-            if len(_PREVIEW_GRIDS) > 8:
+        if key in _PREVIEW_GRIDS:
+            _PREVIEW_GRIDS.move_to_end(key)
+            return _PREVIEW_GRIDS[key]
+        key_lock = _PREVIEW_INFLIGHT.setdefault(key, threading.Lock())
+    with key_lock:
+        with _PREVIEW_GRID_LOCK:
+            if key in _PREVIEW_GRIDS:
+                _PREVIEW_GRIDS.move_to_end(key)
+                return _PREVIEW_GRIDS[key]
+        try:
+            built = build()
+        finally:
+            with _PREVIEW_GRID_LOCK:
+                _PREVIEW_INFLIGHT.pop(key, None)
+        with _PREVIEW_GRID_LOCK:
+            _PREVIEW_GRIDS[key] = built
+            _PREVIEW_GRIDS.move_to_end(key)
+            while len(_PREVIEW_GRIDS) > 8:
                 _PREVIEW_GRIDS.popitem(last=False)
-        _PREVIEW_GRIDS.move_to_end(key)
-        return _PREVIEW_GRIDS[key]
+            return built
 
 
 def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
@@ -135,13 +153,25 @@ def _cached_uv_weights_psf(
         if hit is not None:
             _PSF_CACHE.move_to_end(key)
             return hit
-        uv = compute_uv_samples(run)
-        weights = compute_weights(run, uv, tag, exact=exact)
-        psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
-        _PSF_CACHE[key] = (uv, weights, psf)
-        _PSF_CACHE.move_to_end(key)
-        while len(_PSF_CACHE) > _PSF_CACHE_MAX:
-            _PSF_CACHE.popitem(last=False)
+        key_lock = _PSF_INFLIGHT.setdefault(key, threading.Lock())
+    with key_lock:
+        with _PSF_CACHE_LOCK:
+            hit = _PSF_CACHE.get(key)
+            if hit is not None:
+                _PSF_CACHE.move_to_end(key)
+                return hit
+        try:
+            uv = compute_uv_samples(run)
+            weights = compute_weights(run, uv, tag, exact=exact)
+            psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
+        finally:
+            with _PSF_CACHE_LOCK:
+                _PSF_INFLIGHT.pop(key, None)
+        with _PSF_CACHE_LOCK:
+            _PSF_CACHE[key] = (uv, weights, psf)
+            _PSF_CACHE.move_to_end(key)
+            while len(_PSF_CACHE) > _PSF_CACHE_MAX:
+                _PSF_CACHE.popitem(last=False)
     return uv, weights, psf
 
 
@@ -162,11 +192,10 @@ def _model_footprint(
     center_dec_deg: float,
 ) -> dict[str, Any] | None:
     if model.kind == "component_sky_model":
-        if not model.sources:
+        cols = model.source_columns
+        if cols is None:
             return None
-        ra = np.array([s.ra for s in model.sources], dtype=float)
-        dec = np.array([s.dec for s in model.sources], dtype=float)
-        l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+        l_deg, m_deg = off_deg(cols.ra, cols.dec, center_ra_deg, center_dec_deg)
         valid = np.isfinite(l_deg) & np.isfinite(m_deg)
         if not valid.any():
             return None
@@ -226,9 +255,10 @@ def _model_intrinsic_geometry(
                 half_span = float(max(np.max(np.abs(l_deg[valid])), np.max(np.abs(m_deg[valid]))))
                 if half_span > 0:
                     fov_deg = float(np.clip(2.0 * half_span * 1.02, 0.001, 180.0))
-    elif d.kind == "component_sky_model" and d.sources:
-        ra_arr = np.array([s.ra % 360.0 for s in d.sources], dtype=float)
-        dec_arr = np.array([s.dec for s in d.sources], dtype=float)
+    elif d.kind == "component_sky_model" and d.source_columns is not None:
+        cols = d.source_columns
+        ra_arr = cols.ra % 360.0
+        dec_arr = cols.dec
         ra_rad = np.deg2rad(ra_arr)
         dec_rad = np.deg2rad(dec_arr)
         vx = float(np.mean(np.cos(dec_rad) * np.cos(ra_rad)))
@@ -242,7 +272,7 @@ def _model_intrinsic_geometry(
             ra_deg = float(ra_arr[0])
             dec_deg = float(dec_arr[0])
         l_deg, m_deg = off_deg(ra_arr, dec_arr, ra_deg, dec_deg)
-        maj_deg = np.array([s.major_axis for s in d.sources], dtype=float) / 3600.0
+        maj_deg = cols.major_axis / 3600.0
         valid = np.isfinite(l_deg) & np.isfinite(m_deg)
         if valid.any():
             half_span = float(
@@ -288,10 +318,9 @@ def _serialize_stored_model(
             radius_deg = float(
                 footprint_radius_deg(d, SkyCoord(center_ra_deg, center_dec_deg, unit="deg"))
             )
-        elif d.kind == "component_sky_model" and d.sources:
-            ra = np.array([s.ra for s in d.sources], dtype=float)
-            dec = np.array([s.dec for s in d.sources], dtype=float)
-            l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
+        elif d.kind == "component_sky_model" and d.source_columns is not None:
+            cols = d.source_columns
+            l_deg, m_deg = off_deg(cols.ra, cols.dec, center_ra_deg, center_dec_deg)
             if np.any(np.isfinite(l_deg)):
                 radius_deg = float(np.nanmax(np.hypot(l_deg, m_deg)))
     m_ra, m_dec, m_center_str, m_fov_deg = _model_intrinsic_geometry(d)
@@ -421,6 +450,14 @@ def _default_worked_example() -> dict[str, Any]:
 
 def build_router() -> APIRouter:
     router = APIRouter(prefix="/api")
+
+    def _compute_semaphore(request: Request) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        state = request.app.state
+        if getattr(state, "_compute_sem_loop", None) is not loop:
+            state._compute_sem_loop = loop
+            state._compute_sem = asyncio.Semaphore(2)
+        return state._compute_sem
 
     @router.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -686,9 +723,7 @@ def build_router() -> APIRouter:
             "checks": [_check_dict(c) for c in run.checks],
         }
 
-    @router.post("/estimate")
-    def api_estimate(req: ObservationRequest, request: Request) -> dict[str, Any]:
-        store = _store(request)
+    def _sync_estimate(req: ObservationRequest, store: SessionStore) -> dict[str, Any]:
         run, stored = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
@@ -917,6 +952,14 @@ def build_router() -> APIRouter:
             ],
         }
 
+    @router.post("/estimate")
+    async def api_estimate(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return {}
+            return await run_in_threadpool(_sync_estimate, req, store)
+
     @router.post("/solve-time")
     def api_solve_time(req: SolveTimeRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
@@ -1032,11 +1075,11 @@ def build_router() -> APIRouter:
             "provenance": Provenance.ESTIMATE.value,
         }
 
-    @router.post("/preview")
-    def api_preview(req: PreviewRequest, request: Request) -> Response:
-        store = _store(request)
+    def _sync_preview(req: PreviewRequest, store: SessionStore) -> Response:
         run, stored = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
+        explicit_flux = req.config.get("source_flux_jy") is not None
+        session_managed = req.session_id is not None or req.model_ids is not None
         try:
             _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
             _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
@@ -1057,6 +1100,7 @@ def build_router() -> APIRouter:
                 channel=req.channel,
                 noise=req.noise,
                 seed=req.seed,
+                models=run.models if (session_managed and not explicit_flux) else None,
                 uv_grid_cache=partial(
                     _cached_preview_grid, _geometry_key(run, tag, req.gridding, req.exact)
                 ),
@@ -1119,6 +1163,14 @@ def build_router() -> APIRouter:
                 "Access-Control-Expose-Headers": "X-Preview-Meta",
             },
         )
+
+    @router.post("/preview")
+    async def api_preview(req: PreviewRequest, request: Request) -> Response:
+        store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return Response(status_code=499)
+            return await run_in_threadpool(_sync_preview, req, store)
 
     @router.get("/models/{model_id}/catalogue")
     def catalogue(model_id: str, session_id: str, request: Request):
