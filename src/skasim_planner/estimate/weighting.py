@@ -99,6 +99,8 @@ class Weights:
     natural_weight_histogram: np.ndarray
     weight_histogram: np.ndarray
 
+    taper_arcsec: float = 0.0
+
     def sample_gain(self, u, v):
         idx, keep, _ = self.density.cells(u, v)
         if keep.all():
@@ -156,7 +158,17 @@ def compute_weights(run, uv, tag, *, exact=False):
         / natural.sum()
     )
     result = Weights(
-        d, gain, pen, las, shadow, uv.frequencies_mhz, np.empty(0), edges, hist, np.empty(0)
+        d,
+        gain,
+        pen,
+        las,
+        shadow,
+        uv.frequencies_mhz,
+        np.empty(0),
+        edges,
+        hist,
+        np.empty(0),
+        taper_arcsec=flags.taper if block.imager == "wsclean" else 0.0,
     )
     wt = natural * result.sample_gain(uv.u, uv.v)
     result.weight_histogram = np.bincount(bins[valid], wt[valid], minlength=200)

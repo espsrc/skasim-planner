@@ -220,3 +220,106 @@ def test_spa_static_serving_and_api_404():
 
         missing_api = client.get("/api/does-not-exist")
         assert missing_api.status_code == 404
+
+
+def test_channel_preview_grid_reuse(monkeypatch):
+    from time import perf_counter
+    from unittest.mock import Mock
+
+    from skasim_planner.estimate import preview
+
+    grid = Mock(wraps=preview.grid_visibilities)
+    monkeypatch.setattr(preview, "grid_visibilities", grid)
+    with TestClient(create_app()) as client:
+        payload = _default_payload(client)
+        payload["config"]["observation"]["observation_time_s"] = 240
+        demos = client.post("/api/models/demos", json={}).json()
+        cube = next(m for m in demos["models"] if m["kind"] == "spectral_cube")
+        payload.update(
+            session_id=demos["session_id"],
+            model_ids=[cube["model_id"]],
+            size=256,
+            active_tag="hi",
+            center_l_deg=-5 / 60,
+            center_m_deg=-4 / 60,
+        )
+
+        def channel(k, **options):
+            result = client.post("/api/preview", json={**payload, "channel": k, **options})
+            assert result.status_code == 200, result.text
+            return result.content
+
+        first = channel(249)
+        start = perf_counter()
+        second = channel(250)
+        assert perf_counter() - start < 0.15
+        assert grid.call_count == 1
+        assert grid.call_args.kwargs["frequencies_mhz"] == (1393.24,)
+        assert first != second
+        assert channel(249, noise=False) != channel(250, noise=False)
+        assert channel(250) == second
+        channel(250, flagged_stations=[0])
+        assert grid.call_count == 2
+        payload["config"]["observation"]["bandwidth_mhz"] = 100
+        channel(249)
+        channel(250)
+        assert grid.call_count == 4
+
+
+def test_flagged_station_cache_and_validation(monkeypatch):
+    from unittest.mock import Mock
+
+    from skasim_planner.api import routes
+    from skasim_planner.registry import get_array
+
+    psf = Mock(wraps=routes.compute_psf)
+    monkeypatch.setattr(routes, "compute_psf", psf)
+    with TestClient(create_app()) as client:
+        req = _default_payload(client)
+        req["config"]["observation"]["observation_time_s"] = 48
+        req.update(gridding="nearest", size=64, zoom=256, noise=False)
+        n = get_array(req["config"]["telescope"]).n_stations
+        for flagged in ([], [0, 1], [1, 0, 1], [2, 3]):
+            result = client.post("/api/preview", json={**req, "flagged_stations": flagged})
+            assert result.status_code == 200, result.text
+        assert psf.call_count == 3
+        for invalid in ([-1], [n], list(range(n - 1))):
+            result = client.post("/api/resolve", json={**req, "flagged_stations": invalid})
+            assert result.status_code == 422
+
+
+def test_custom_dump_time_affects_smearing_and_ms_size():
+    with TestClient(create_app()) as client:
+        req = _default_payload(client)
+        req["config"]["observation"]["observation_time_s"] = 3600
+
+        base = client.post("/api/estimate", json={**req, "dump_time_s": 7.997})
+        assert base.status_code == 200, base.text
+        base_data = base.json()
+        assert base_data["sampling"]["dump_time_s"] == 7.997
+        assert base_data["sampling"]["n_timesteps"] == int(3600 / 7.997)
+        assert not any(c["code"] == "custom_dump_time" for c in base_data["checks"])
+
+        fast = client.post("/api/estimate", json={**req, "dump_time_s": 1.0})
+        assert fast.status_code == 200, fast.text
+        fast_data = fast.json()
+        assert fast_data["sampling"]["dump_time_s"] == 1.0
+        assert fast_data["sampling"]["n_timesteps"] == 3600
+        assert (
+            fast_data["kpis"]["ms_size_bytes"]["value"]
+            > base_data["kpis"]["ms_size_bytes"]["value"]
+        )
+        assert any(c["code"] == "custom_dump_time" for c in fast_data["checks"])
+
+        slow = client.post("/api/estimate", json={**req, "dump_time_s": 60.0})
+        assert slow.status_code == 200, slow.text
+        slow_data = slow.json()
+        assert slow_data["sampling"]["n_timesteps"] == 60
+        assert (
+            slow_data["smearing"]["primary_beam_half_power"]["time_peak"]
+            < base_data["smearing"]["primary_beam_half_power"]["time_peak"]
+            < fast_data["smearing"]["primary_beam_half_power"]["time_peak"]
+        )
+
+        bad = client.post("/api/estimate", json={**req, "dump_time_s": 0.0})
+        assert bad.status_code == 422

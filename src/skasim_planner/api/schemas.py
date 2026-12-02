@@ -15,6 +15,8 @@ class ObservationRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     config: dict[str, Any]
+    flagged_stations: list[int] = Field(default_factory=list)
+    dump_time_s: float = Field(default=7.997, gt=0.0, le=3600.0)
     active_tag: str | None = None
     track_mode: Literal["centred", "skasim_culmination_start"] = "centred"
     low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
@@ -32,7 +34,7 @@ class ObservationRequest(BaseModel):
 class PreviewRequest(ObservationRequest):
     view: Literal["restored", "dirty", "apparent", "model"] = "restored"
     size: int = Field(default=256, ge=64, le=512)
-    zoom: float = Field(default=1.0, gt=0.0, le=64.0)
+    zoom: float = Field(default=1.0, gt=0.0, le=256.0)
     center_l_deg: float = 0.0
     center_m_deg: float = 0.0
     seed: int = 1

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+from collections.abc import Sequence
+from dataclasses import dataclass, replace
 from functools import cache
 from importlib.resources import files
 from math import isfinite, pi
@@ -101,6 +102,35 @@ def _data_file(name: str) -> str:
     return files("skasim_planner").joinpath("data", name).read_text(encoding="utf-8")
 
 
+def _baseline_limits(e, n, u):
+    positions = np.column_stack((e, n, u))
+    i, j = np.triu_indices(len(e), k=1)
+    lengths = np.linalg.norm(positions[j] - positions[i], axis=1)
+    return float(lengths.min()), float(lengths.max())
+
+
+def filter_array(array: TelescopeArray, flagged_stations: Sequence[int]) -> TelescopeArray:
+    flagged = set(flagged_stations)
+    if not flagged:
+        return array
+    if any(not isinstance(i, (int, np.integer)) or not 0 <= i < array.n_stations for i in flagged):
+        raise ValueError(f"Station indices must be integers in [0, {array.n_stations})")
+    keep = np.ones(array.n_stations, dtype=bool)
+    keep[np.array(list(flagged), dtype=int)] = False
+    if keep.sum() < 2:
+        raise ValueError("At least two active stations are required")
+    e, n, u = (axis[keep] for axis in (array.e, array.n, array.u))
+    for axis in (e, n, u):
+        axis.setflags(write=False)
+    types = array.station_types
+    if types is not None:
+        types = "".join(types[i] for i in np.flatnonzero(keep))
+    bmin, bmax = _baseline_limits(e, n, u)
+    return replace(
+        array, n_stations=len(e), e=e, n=n, u=u, station_types=types, bmin_m=bmin, bmax_m=bmax
+    )
+
+
 @cache
 def _arrays() -> dict[str, TelescopeArray]:
     arrays = {}
@@ -111,9 +141,6 @@ def _arrays() -> dict[str, TelescopeArray]:
             ("AA*" if suffix == "star" else f"AA{suffix}") if suffix else (f"{name} (legacy model)")
         )
         e, n, u = (np.array(data[key], dtype=np.float64) for key in ("e", "nn", "u"))
-        positions = np.column_stack((e, n, u))
-        i, j = np.triu_indices(data["n"], k=1)
-        lengths = np.linalg.norm(positions[j] - positions[i], axis=1)
         for axis in (e, n, u):
             axis.setflags(write=False)
         arrays[name] = TelescopeArray(
@@ -130,8 +157,7 @@ def _arrays() -> dict[str, TelescopeArray]:
             n,
             u,
             data["types"],
-            float(lengths.min()),
-            float(lengths.max()),
+            *_baseline_limits(e, n, u),
         )
     return arrays
 

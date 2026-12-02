@@ -24,7 +24,7 @@ _FIELDS = {
 }
 _KEPT = ("multiscale", "local_rms", "join_channels", "channels_out", "wsclean_predict_command")
 _FLAG = re.compile(r"^-{1,2}[a-z]", re.IGNORECASE)
-_ANGLE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(asec|arcsec|amin|arcmin|deg)?", re.IGNORECASE)
+_ANGLE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(asec|arcsec|amin|arcmin|deg|[\"'])?", re.IGNORECASE)
 FlagValue = float | int | list[int]
 
 
@@ -62,7 +62,7 @@ def _angle_arcsec(value: str) -> float:
     if match is None:
         raise ValueError("Expected an angle in arcsec, arcmin, or degrees")
     number, unit = match.groups()
-    scale = {"deg": 3600, "amin": 60, "arcmin": 60}.get((unit or "").lower(), 1)
+    scale = {"deg": 3600, "amin": 60, "arcmin": 60, "'": 60}.get((unit or "").lower(), 1)
     return _number(number) * scale
 
 
@@ -77,13 +77,23 @@ def _field_value(flag: str, value: str) -> FlagValue:
     return _number(value)
 
 
+def split_wsclean_command(command: str) -> list[str]:
+    # Accept a bare angular suffix in the planner input before shell tokenization.
+    command = re.sub(
+        r"""(?<!\S)(-taper-gaussian\s+(?:\d+(?:\.\d*)?|\.\d+))(["'])(?=\s|$)""",
+        lambda m: m[1] + ("asec" if m[2] == '"' else "amin"),
+        command,
+    )
+    return shlex.split(command)
+
+
 def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
     """Parse flags, preserving tokens intended for the external command."""
     result = ParsedExtra()
     if isinstance(extra, Mapping):
         extra = extra.get("extra")
     try:
-        tokens = shlex.split(extra or "")
+        tokens = split_wsclean_command(extra or "")
     except ValueError as exc:
         result.bad.append(str(exc))
         return result
@@ -131,7 +141,7 @@ def extra_from_import(imaging: Mapping[str, Any] | BaseModel) -> ImportedExtra:
     data = _mapping(imaging)
     command = data.get("wsclean_command") or "wsclean"
     try:
-        tokens = shlex.split(command)
+        tokens = split_wsclean_command(command)
     except ValueError:
         # Keep malformed command text so parse_extra can report its quoting error.
         tokens = []

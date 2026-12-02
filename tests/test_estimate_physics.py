@@ -236,3 +236,71 @@ def test_cube_batch_reductions_match_scalar_planes():
         )
         det = model_detectability(model, run, "cont", psf, 1, 1, 1)
         assert det.peak_jy_per_beam == pytest.approx(np.max(planes), rel=1e-6)
+
+
+@pytest.mark.parametrize(
+    "flag,minimum_beam",
+    [(v, 90) for v in ("-taper-gaussian 100", "-taper-gaussian 100asec", '-taper-gaussian 100"')]
+    + [("-taper-gaussian 5amin", 250), ("-taper-gaussian 5'", 250), ("-maxuv-l 1000", 60)],
+)
+def test_mid_broad_psf_and_solve_time(flag, minimum_beam):
+    from fastapi.testclient import TestClient
+
+    from skasim_planner.api import create_app
+
+    cfg = reference(duration=40).config.model_dump(mode="json")
+    payload = dict(config=cfg, extra_flags={"cont": flag}, target_rms_jy=1e-4)
+    with TestClient(create_app()) as client:
+        response = client.post("/api/psf", json=payload)
+        assert response.status_code == 200, response.text
+        beam = response.json()
+        assert minimum_beam < beam["min_arcsec"] <= beam["maj_arcsec"] < 512 * beam["cell_arcsec"]
+        solved = client.post("/api/solve-time", json=payload)
+        assert solved.status_code == 200, solved.text
+        assert solved.json()["duration_s"] > 0
+
+
+def test_flagged_station_layout_and_sensitivity():
+    run = reference(duration=40)
+    flagged = list(range(0, run.array.n_stations, 2))
+    active = resolve_run(run.config, flagged_stations=flagged)
+    arr = active.array
+    assert arr.station_types == run.array.station_types[1::2]
+    assert arr.n_stations == run.array.n_stations // 2
+    for axis in ("e", "n", "u"):
+        np.testing.assert_array_equal(getattr(arr, axis), getattr(run.array, axis)[1::2])
+    xyz = np.column_stack((arr.e, arr.n, arr.u))
+    distances = np.linalg.norm(xyz[:, None] - xyz, axis=2)
+    assert arr.bmin_m == pytest.approx(distances[distances > 0].min())
+    assert arr.bmax_m == pytest.approx(distances.max())
+    check = next(c for c in active.checks if c.code == "flagged_stations")
+    assert check.severity == "info" and str(len(flagged)) in check.message
+    full, subset = [estimate_observation(r, gridding="nearest") for r in (run, active)]
+    assert subset.continuum_rms_jy > full.continuum_rms_jy
+    assert subset.maj_arcsec != pytest.approx(full.maj_arcsec)
+
+
+def test_psf_regrids_when_one_axis_has_no_crossing(monkeypatch):
+    from skasim_planner.estimate import psf
+    from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+
+    run = reference(duration=8)
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    cells = []
+    original = psf.grid_visibilities
+
+    def grid(run, weights, n, cell, gridding, exact):
+        cells.append(cell)
+        if len(cells) < 4:
+            # A single north-south baseline never reaches half power on the east-west cut.
+            g = np.zeros((n, n))
+            g[[10, -10], 0] = 1
+            return g, 2, None, 0, 1
+        return original(run, weights, n, cell, gridding, exact)
+
+    monkeypatch.setattr(psf, "grid_visibilities", grid)
+    detail = psf.compute_psf(run, uv, weights, gridding="nearest")
+    assert cells == pytest.approx(cells[0] * np.array([1, 2, 4, 8]))
+    assert detail.cell_arcsec == pytest.approx(cells[-1] * ARCSEC)

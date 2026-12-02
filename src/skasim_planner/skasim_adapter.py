@@ -20,7 +20,7 @@ from astropy.wcs import WcsError
 from numpy.typing import ArrayLike, NDArray
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .flags import extra_checks, parse_extra
+from .flags import extra_checks, parse_extra, split_wsclean_command
 from .models import (
     SkyModelDescriptor,
     load_catalogue,
@@ -39,6 +39,7 @@ from .registry import (
     LowModel,
     StationSEFDs,
     TelescopeArray,
+    filter_array,
     get_array,
     station_sefds,
 )
@@ -561,6 +562,8 @@ class ResolvedRun:
     checks: tuple[DiagnosticCheck, ...]
     low_model: LowModel
     legacy_half_channel_offset: bool
+    flagged_stations: tuple[int, ...] = ()
+    dump_time_s: float = DUMP_TIME_S
 
 
 def _diagnostic(
@@ -904,6 +907,8 @@ def resolve_run(
     track_mode: Literal["centred", "skasim_culmination_start"] = "centred",
     legacy_half_channel_offset: bool = False,
     low_model: LowModel = "braun2019_anchored",
+    flagged_stations: Sequence[int] = (),
+    dump_time_s: float = DUMP_TIME_S,
     models: Sequence[SkyModelDescriptor] = (),
     extra_flags: Mapping[str, str] | None = None,
     base_dir: str | Path = ".",
@@ -920,11 +925,12 @@ def resolve_run(
         ) from exc
     if track_mode not in ("centred", "skasim_culmination_start"):
         raise ValueError(f"Unknown track mode {track_mode!r}.")
+    _positive("dump_time_s", dump_time_s)
     obs = config.observation
     freq = obs.frequency_mhz
     grid = resolve_grid(obs.bandwidth_mhz, obs.n_channels, obs.channel_width_mhz)
     bw, n, df = grid
-    times = max(1, int(obs.observation_time_s / DUMP_TIME_S))
+    times = max(1, int(obs.observation_time_s / dump_time_s))
     lo, hi = freq - bw / 2, freq + bw / 2
     channels = channel_frequencies(
         freq, n, df, legacy_half_channel_offset=legacy_half_channel_offset
@@ -934,6 +940,17 @@ def resolve_run(
     def add(severity: Severity, source: str, code: str, field: str, message: str) -> None:
         checks.append(_diagnostic(severity, source, code, field, message))
 
+    array = filter_array(array, flagged_stations)
+    flagged = tuple(sorted(set(flagged_stations)))
+    if flagged:
+        add(
+            Severity.INFO,
+            "Planner",
+            "flagged_stations",
+            "flagged_stations",
+            f"Flagged {len(flagged)} stations. SKASim simulates the full array unless "
+            "its .tm layout is modified.",
+        )
     loaded = (
         _load_external_models(config, Path(base_dir), models, checks)
         if allow_external_paths
@@ -961,13 +978,23 @@ def resolve_run(
             "The planner centres the track on culmination. With start_time=None, SKASim "
             "starts at culmination. An explicit UTC start time can align the tracks.",
         )
-    if obs.observation_time_s < DUMP_TIME_S:
+    if obs.observation_time_s < dump_time_s:
         add(
             Severity.WARNING,
             "Planner",
             "short_observation",
             "observation.observation_time_s",
-            f"An observation shorter than {DUMP_TIME_S} s still produces one time step.",
+            f"An observation shorter than the {dump_time_s:g} s dump time "
+            "still produces one time step.",
+        )
+    if not math.isclose(dump_time_s, DUMP_TIME_S, rel_tol=1e-6, abs_tol=1e-6):
+        add(
+            Severity.INFO,
+            "SKASim runtime",
+            "custom_dump_time",
+            "observation.dump_time_s",
+            f"Correlator dump time is set to {dump_time_s:g} s for planning "
+            f"(time smearing and MS size). SKASim 0.5 fixes OSKAR dumps at {DUMP_TIME_S} s.",
         )
     if legacy_half_channel_offset:
         add(
@@ -1156,6 +1183,8 @@ def resolve_run(
     return ResolvedRun(
         config=config,
         array=array,
+        flagged_stations=flagged,
+        dump_time_s=float(dump_time_s),
         grid=grid,
         channel_frequencies_mhz=channels,
         band_edges_mhz=(lo, hi),
@@ -1232,7 +1261,7 @@ def export_skasim_config(
             if flags.passthrough:
                 imaging["wsclean_command"] = shlex.join(
                     [
-                        *shlex.split(block.wsclean_command),
+                        *split_wsclean_command(block.wsclean_command),
                         *flags.passthrough,
                     ]
                 )

@@ -7,6 +7,7 @@ import json
 import shlex
 import threading
 from collections import OrderedDict
+from functools import partial
 from typing import Annotated, Any
 
 import numpy as np
@@ -31,7 +32,7 @@ from ..export import (
     render_summary_markdown,
     serialize_planner_session,
 )
-from ..flags import extra_from_import, parse_extra
+from ..flags import extra_from_import, parse_extra, split_wsclean_command
 from ..models import SkyModelDescriptor, footprint_radius_deg
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import Provenance
@@ -69,20 +70,30 @@ _PSF_CACHE: OrderedDict[tuple[Any, ...], tuple[UVSamples, Weights, PSFDetail]] =
 _PSF_CACHE_MAX = 16
 
 
-def _cached_uv_weights_psf(
-    run: ResolvedRun,
-    tag: str,
-    gridding: str,
-    exact: bool,
-) -> tuple[UVSamples, Weights, PSFDetail]:
-    """LRU cache for pure geometry/weighting/PSF results (no user sky-model state)."""
+_PREVIEW_GRIDS: OrderedDict = OrderedDict()
+_PREVIEW_GRID_LOCK = threading.Lock()
+
+
+def _cached_preview_grid(geometry, sampling, build):
+    key = (geometry, sampling)
+    with _PREVIEW_GRID_LOCK:
+        if key not in _PREVIEW_GRIDS:
+            _PREVIEW_GRIDS[key] = build()
+            if len(_PREVIEW_GRIDS) > 8:
+                _PREVIEW_GRIDS.popitem(last=False)
+        _PREVIEW_GRIDS.move_to_end(key)
+        return _PREVIEW_GRIDS[key]
+
+
+def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
     if run.sefd is None:
         raise ValueError("Sensitivity unavailable outside receiver coverage")
     obs = run.config.observation
     blk = next(b for b in run.config.imaging if b.tag == tag)
     geo = run.geometries[tag]
-    key = (
+    return (
         run.array.name,
+        run.flagged_stations,
         float(run.center.dec.deg),
         obs.frequency_mhz,
         run.grid.bandwidth_mhz,
@@ -91,6 +102,7 @@ def _cached_uv_weights_psf(
         run.low_model,
         run.legacy_half_channel_offset,
         obs.observation_time_s,
+        run.dump_time_s,
         run.hour_angle_start_rad,
         run.hour_angle_end_rad,
         run.config.noise_injection.enabled,
@@ -103,6 +115,16 @@ def _cached_uv_weights_psf(
         gridding,
         exact,
     )
+
+
+def _cached_uv_weights_psf(
+    run: ResolvedRun,
+    tag: str,
+    gridding: str,
+    exact: bool,
+) -> tuple[UVSamples, Weights, PSFDetail]:
+    """LRU cache for pure geometry/weighting/PSF results (no user sky-model state)."""
+    key = _geometry_key(run, tag, gridding, exact)
     with _PSF_CACHE_LOCK:
         hit = _PSF_CACHE.get(key)
         if hit is not None:
@@ -255,7 +277,9 @@ def _apply_extra_flags(
             block.update(parsed.fields)
             base_cmd = block.get("wsclean_command") or "wsclean"
             if parsed.passthrough:
-                block["wsclean_command"] = shlex.join([*shlex.split(base_cmd), *parsed.passthrough])
+                block["wsclean_command"] = shlex.join(
+                    [*split_wsclean_command(base_cmd), *parsed.passthrough]
+                )
     return cfg
 
 
@@ -269,6 +293,8 @@ def _resolve_from_request(
         run = resolve_run(
             cfg,
             track_mode=req.track_mode,
+            flagged_stations=req.flagged_stations,
+            dump_time_s=req.dump_time_s,
             low_model=req.low_model,
             models=descriptors,
             allow_external_paths=store.allow_local_paths,
@@ -285,6 +311,7 @@ def _default_worked_example() -> dict[str, Any]:
     return {
         "title": "SKA-MID AA* — HI deep field (z = 0.0195)",
         "track_mode": "centred",
+        "dump_time_s": 7.997,
         "low_model": "braun2019_anchored",
         "gridding": "kaiser_bessel",
         "exact": False,
@@ -560,6 +587,7 @@ def build_router() -> APIRouter:
                 "provenance": Provenance.SKASIM_RULE.value,
             },
             "n_timesteps": run.n_timesteps,
+            "dump_time_s": run.dump_time_s,
             "track_mode": run.track_mode,
             "diffraction_fov_deg": run.diffraction_fov_deg,
             "simulation_fov_deg": run.simulation_fov_deg,
@@ -748,6 +776,7 @@ def build_router() -> APIRouter:
             },
             "sampling": {
                 "n_timesteps": est.n_timesteps,
+                "dump_time_s": run.dump_time_s,
                 "density_timesteps": est.density_timesteps,
                 "psf_timesteps": est.psf_timesteps,
                 "super_weight": est.super_weight,
@@ -941,6 +970,9 @@ def build_router() -> APIRouter:
                 channel=req.channel,
                 noise=req.noise,
                 seed=req.seed,
+                uv_grid_cache=partial(
+                    _cached_preview_grid, _geometry_key(run, tag, req.gridding, req.exact)
+                ),
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -78,6 +78,7 @@ def build_summary_dict(
             "n_channels": run.grid.n_channels,
             "channel_width_mhz": run.grid.channel_width_mhz,
             "duration_s": obs.observation_time_s,
+            "dump_time_s": run.dump_time_s,
             "n_timesteps": run.n_timesteps,
             "track_mode": run.track_mode,
             "provenance": Provenance.SKASIM_RULE.value,
@@ -213,7 +214,8 @@ def render_summary_markdown(
         f"| Spectral grid | {obs['frequency_mhz']:g} MHz, BW {obs['bandwidth_mhz']:g} MHz, "
         f"{obs['n_channels']} ch × {obs['channel_width_mhz'] * 1000:g} kHz | SKASim rule |",
         f"| Integration | {obs['duration_s']} s ({obs['duration_s'] / 3600:.2f} h, "
-        f"{obs['n_timesteps']} dumps, track: {obs['track_mode']}) | SKASim rule |",
+        f"dump {obs['dump_time_s']:g} s, {obs['n_timesteps']} dumps, "
+        f"track: {obs['track_mode']}) | SKASim rule |",
         f"| Active imaging pass | `{ap['tag']}` ({ap['spectral_mode']}, "
         f"FoV {ap['fov_deg']:.4g}°, {ap['pixels']} px, cell {ap['cell_arcsec']:.3g}″) "
         "| SKASim rule |",

@@ -8,7 +8,7 @@ import numpy as np
 
 from ..provenance import DiagnosticCheck, Provenance
 from ..registry import station_sefds
-from ..skasim_adapter import ResolvedRun, SimConfig, resolve_run
+from ..skasim_adapter import DUMP_TIME_S, ResolvedRun, SimConfig, resolve_run
 from .preview import SkyPreview, render_sky_preview
 from .psf import Gridding, PSFDetail, compute_psf
 from .sensitivity import brightness_temp_k, range_rms_jy, sigma_natural_jy, weighted_rms
@@ -169,7 +169,10 @@ def estimate_observation(
     radii = {"primary_beam_half_power": pb * 1800}
     radii.update({f"image_edge_{t}": g.effective_fov_deg * 1800 for t, g in run.geometries.items()})
     beam = np.sqrt(psf.maj_arcsec * psf.min_arcsec)
-    smear = {k: smearing(r, beam, run.grid.channel_width_mhz, f) for k, r in radii.items()}
+    smear = {
+        k: smearing(r, beam, run.grid.channel_width_mhz, f, dump_s=run.dump_time_s)
+        for k, r in radii.items()
+    }
     for location, (bw_peak, time_peak) in smear.items():
         if min(bw_peak, time_peak) < 0.95:
             checks.append(
@@ -239,6 +242,7 @@ def render_preview(
     legacy_half_channel_offset=False,
     low_model="braun2019_anchored",
     track_mode="centred",
+    dump_time_s=DUMP_TIME_S,
     models=None,
     base_dir=".",
     **view_options,
@@ -251,6 +255,7 @@ def render_preview(
             legacy_half_channel_offset=legacy_half_channel_offset,
             low_model=low_model,
             track_mode=track_mode,
+            dump_time_s=dump_time_s,
             models=models or (),
             base_dir=base_dir,
         )

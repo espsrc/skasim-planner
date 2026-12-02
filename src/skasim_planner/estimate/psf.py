@@ -129,12 +129,26 @@ class PSFDetail:
 
 
 def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact=False):
-    n = 512
-    h = n // 2
     umax = uv.umax
     # The display sample can omit the outer sub-bands on large arrays.
     umax *= uv_subband_freqs(run).max() / uv.frequencies_mhz.max()
-    cell = 1 / (2.2 * umax)
+    if 0 < weights.density.maxuv < np.inf:
+        umax = min(umax, weights.density.maxuv)
+    taper_rad = weights.taper_arcsec / ARCSEC
+    if taper_rad > 0:
+        umax = min(umax, 2.2 / taper_rad)
+    cell = max(1 / (2.2 * umax), taper_rad / 48)
+    for _ in range(4):
+        detail = _measure_psf(run, weights, cell, gridding, exact)
+        if detail is not None:
+            return detail
+        cell *= 2
+    raise ValueError("Half-power crossing outside the PSF grid")
+
+
+def _measure_psf(run, weights, cell, gridding, exact):
+    n = 512
+    h = n // 2
     grid, sw, _, _, nt = grid_visibilities(run, weights, n, cell, gridding, exact)
     coords = np.arange(-h, h)
     response = gridding_response(coords / n, gridding)
@@ -173,14 +187,16 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
     for phi in angles:
         crossings = np.flatnonzero(profile(phi, scan) <= 0.5)
         if not len(crossings):
-            raise ValueError("Half-power crossing outside the PSF grid")
+            return None
         r = scan[crossings[0]]
-        lo, hi = max(0, r - 2), r + 2
+        lo, hi = max(0, r - 2), min(h, r + 2)
         ev = direct(phi)
         if ev(lo) < 0.5:
             lo = 0.0
         while hi < h and ev(hi) > 0.5:
-            hi += 1
+            hi = min(h, hi + 1)
+        if hi == h and ev(hi) > 0.5:
+            return None
         for _ in range(9):
             mid = (lo + hi) / 2
             if ev(mid) > 0.5:

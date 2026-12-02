@@ -1,6 +1,7 @@
 """Sky-anchored noise and flux-conserving previews in the phase-centre SIN plane."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -122,6 +123,15 @@ def _splat(out, x, y, flux):
         np.add.at(out, (j, i), flux[keep] * w)
 
 
+@lru_cache(maxsize=4)
+def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
+    """Reuse the inverse sky projection across channels of a loaded FITS model."""
+    offsets = (np.arange(n) - n // 2) * cs
+    east, north = cl - offsets, cm - offsets[:, None]
+    ra, dec = lm_to_radec(east, north, ra_deg, dec_deg)
+    return east, north, *wcs.world_to_pixel_values(ra, dec)
+
+
 def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
     out = np.zeros((n, n))
 
@@ -162,10 +172,9 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
         area = abs(np.linalg.det(m.wcs.pixel_scale_matrix))
         width = run.grid.channel_width_mhz * 1e6
         if np.sqrt(area) > 1.5 * cs:
-            y, x = np.indices(out.shape)
-            east, north = cl - (x - n // 2) * cs, cm - (y - n // 2) * cs
-            ra, dec = lm_to_radec(east, north, run.center.ra.deg, run.center.dec.deg)
-            x, y = m.wcs.world_to_pixel_values(ra, dec)
+            east, north, x, y = _fits_preview_pixels(
+                m.wcs, n, float(cs), float(cl), float(cm), run.center.ra.deg, run.center.dec.deg
+            )
             neighbors = list(_neighbors(x, y, *m.spatial_shape[::-1]))
             for f, w in zip(freqs, shares, strict=True):
                 plane = spectral_plane(m, f * 1e6, width)
@@ -191,6 +200,26 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
                         flux = plane * (primary_beam(run, east, north, f * 1e6) if pb else 1)
                         _splat(out, *pixel(east, north), flux * (w / k**2))
     return out
+
+
+def _restoring_kernel(n, a, b, pa):
+    """Integrate the unit-peak restoring beam over each pixel, in FFT order."""
+    radius = min(n // 2 - 1, max(3, int(np.ceil(5.5 * max(a, b))) + 1))
+    offsets = np.arange(-radius, radius + 1)
+    nodes, weights = np.polynomial.legendre.leggauss(9 if max(a, b) < 0.8 else 5)
+    patch = np.zeros((len(offsets), len(offsets)))
+    sin_pa, cos_pa = np.sin(pa), np.cos(pa)
+    for dy, wy in zip(nodes / 2, weights / 2, strict=True):
+        y = offsets[:, None] + dy
+        for dx, wx in zip(nodes / 2, weights / 2, strict=True):
+            x = offsets + dx
+            major = (x * sin_pa + y * cos_pa) / a
+            minor = (x * cos_pa - y * sin_pa) / b
+            patch += wx * wy * np.exp(-0.5 * (major**2 + minor**2))
+    kernel = np.zeros((n, n))
+    region = slice(n // 2 - radius, n // 2 + radius + 1)
+    kernel[region, region] = patch * (2 * np.pi * a * b / patch.sum())
+    return np.fft.ifftshift(kernel)
 
 
 @dataclass
@@ -231,7 +260,9 @@ def render_sky_preview(
     models=None,
     gridding="kaiser_bessel",
     exact=False,
+    uv_grid_cache=None,
 ):
+    """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid)."""
     if not 2 <= size <= 512 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
         raise ValueError("Invalid preview size, zoom or view")
     ef = run.geometries[tag].effective_fov_deg
@@ -257,18 +288,34 @@ def render_sky_preview(
         k = np.fft.fftfreq(n)
         box = np.outer(np.sinc(k), np.sinc(k))
         if view == "dirty" or noise:
-            g, sw, g2, sn, _ = grid_visibilities(
-                run,
-                weights,
-                n,
-                cs * 3600 / ARCSEC,
-                gridding,
-                exact,
-                noise=noise,
-                clip=True,
-                imaging=view == "dirty",
-                frequencies_mhz=tuple(freqs) if channel is not None else None,
-            )
+            grid_freqs = None
+            if channel is not None:
+                if (
+                    view == "restored"
+                    and run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz
+                ):
+                    grid_freqs = (run.channel_frequencies_mhz.mean(),)
+                else:
+                    grid_freqs = tuple(freqs)
+
+            def build_grid():
+                return grid_visibilities(
+                    run,
+                    weights,
+                    n,
+                    cs * 3600 / ARCSEC,
+                    gridding,
+                    exact,
+                    noise=noise,
+                    clip=True,
+                    imaging=view == "dirty",
+                    frequencies_mhz=grid_freqs,
+                )[:4]
+
+            if uv_grid_cache is None:
+                g, sw, g2, sn = build_grid()
+            else:
+                g, sw, g2, sn = uv_grid_cache((view, n, cs, noise, grid_freqs), build_grid)
         if view == "dirty":
             transfer = g * (n * n / sw)
             if gridding != "nearest":
@@ -285,11 +332,7 @@ def render_sky_preview(
                 / (cs * 3600)
             )
             pa = np.deg2rad(psf.pa_deg)
-            p = k * np.sin(pa) + k[:, None] * np.cos(pa)
-            q = k * np.cos(pa) - k[:, None] * np.sin(pa)
-            transfer = (
-                2 * np.pi * a * b * np.exp(-2 * np.pi**2 * ((a * p) ** 2 + (b * q) ** 2)) * box
-            )
+            transfer = np.fft.fft2(_restoring_kernel(n, a, b, pa)).real
         crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
         plane = np.fft.ifft2(np.fft.fft2(plane) * transfer).real[crop, crop]
         if noise:

@@ -291,3 +291,32 @@ def test_channel_preview_uv_and_beam(monkeypatch):
     assert widths[0] / widths[1] == pytest.approx(
         run.channel_frequencies_mhz[-1] / run.channel_frequencies_mhz[0], rel=0.02
     )
+
+
+@pytest.mark.parametrize("zoom", [1, 4, 32, 64])
+def test_restored_point_flux_and_axis_ringing(field, zoom):
+    model = build_inline_catalogue([dict(flux_jy=0.040, spectral_index=0)], 150, -30, "point")
+    p = render_sky_preview(*field, zoom=zoom, models=[model], noise=False)
+    psf = field[2]
+    beam_area = np.pi * psf.maj_arcsec * psf.min_arcsec / (4 * np.log(2) * p.cell_arcsec**2)
+    assert p.image.sum() == pytest.approx(0.040 * beam_area)
+    if zoom == 1:
+        assert p.pixel_averaged
+        c = len(p.image) // 2
+        far = abs(np.arange(len(p.image)) - c) >= 4
+        axes = np.r_[p.image[c, far], p.image[far, c]]
+        assert np.max(abs(axes)) < 1e-6 * p.image.max()
+
+
+@pytest.mark.parametrize("a,b", [(0.095, 0.075), (0.65, 0.3), (3.0, 1.2)])
+def test_pixel_integrated_beam(a, b):
+    from math import erf
+
+    from skasim_planner.estimate.preview import _restoring_kernel
+
+    kernel = _restoring_kernel(128, a, b, 0)
+    area = 2 * np.pi * a * b
+    assert np.min(kernel) >= 0
+    assert kernel.sum() == pytest.approx(area)
+    expected_peak = area * erf(0.5 / (np.sqrt(2) * a)) * erf(0.5 / (np.sqrt(2) * b))
+    assert kernel[0, 0] == pytest.approx(expected_peak, rel=1e-6)

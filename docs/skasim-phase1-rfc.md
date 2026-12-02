@@ -61,4 +61,8 @@ Ship the JSON Schema generated from `SimConfig` and add a top-level `schema_vers
 - Document that WSClean adds `-local-rms` unless `local_rms` is explicitly false.
 - Align the README spectral-cube rule with `validate_spectral_cube`. The current validator requires the cube to lie within the observing band and allows each edge to extend by up to 1% of the observing bandwidth.
 
+### I. Make correlator dump / integration time configurable
+
+`pipeline.py:787` currently hardcodes `7.997 s` per OSKAR visibility dump (`n_timesteps = max(1, int(observation_time_s / 7.997))`). Expose an optional `dump_time_s` (or `integration_time_s`) field on `ObsConfig` defaulting to `7.997` so wide-field / long-baseline simulations can control time-averaging smearing and Measurement Set size without editing pipeline code.
+
 Phase 1 is complete when a clean core install exposes the config schema, shared resolver and packaged registry, and SKASim's test suite passes with the pipeline using that resolver.
