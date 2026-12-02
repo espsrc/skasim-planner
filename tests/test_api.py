@@ -79,6 +79,19 @@ def test_resolve_estimate_psf_uv_and_binary_preview():
         )
         assert st.status_code == 200
         assert st.json()["duration_s"] == 7200
+        assert st.json()["mode"] == "continuum"
+
+        st_hi = client.post(
+            "/api/solve-time",
+            json={
+                **req,
+                "active_tag": "hi",
+                "mode": "auto",
+                "target_rms_jy": ebody["kpis"]["channel_rms_jy"]["value"] / 2,
+            },
+        )
+        assert st_hi.status_code == 200
+        assert st_hi.json()["mode"] == "channel"
 
         psf = client.post("/api/psf", json=req)
         assert psf.status_code == 200

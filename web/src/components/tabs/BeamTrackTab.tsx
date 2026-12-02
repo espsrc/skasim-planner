@@ -1,31 +1,55 @@
 import { useEffect, useRef } from "react";
-import type { EstimateResponse, TrackMode } from "../../api/client";
+import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { fmtDeg } from "../../utils/format";
+import {
+  crisp,
+  drawFrame,
+  drawLegend,
+  drawXAxis,
+  drawYAxis,
+  fmtTick,
+  font,
+  line,
+  niceStep,
+  niceTicks,
+  plotTheme,
+  setupCanvas,
+  useElementWidth,
+  type Box,
+  type Theme,
+} from "../../utils/plot";
 
 interface Props {
   estimate: EstimateResponse | null;
-  trackMode: TrackMode;
+  telescope: TelescopeInfo | null;
   startTime?: string | null;
   focusStartTime: boolean;
   onStartTimeChange: (utc: string | null) => void;
   minElDeg: number;
-  onTrackModeChange: (m: TrackMode) => void;
   onMinElChange: (deg: number) => void;
+  theme: Theme;
 }
+
+const RAD = Math.PI / 180;
 
 export function BeamTrackTab({
   estimate,
-  trackMode,
+  telescope,
   startTime,
   focusStartTime,
   onStartTimeChange,
   minElDeg,
-  onTrackModeChange,
   onMinElChange,
+  theme,
 }: Props) {
   const pbCanvas = useRef<HTMLCanvasElement>(null);
   const elCanvas = useRef<HTMLCanvasElement>(null);
+  const pbWrap = useRef<HTMLDivElement>(null);
+  const elWrap = useRef<HTMLDivElement>(null);
+  const pbW = useElementWidth(pbWrap, 460);
+  const elW = useElementWidth(elWrap, 460);
+  const th = plotTheme(theme);
 
   const startTimeRef = useRef<HTMLInputElement>(null);
   const utcDate = startTime
@@ -40,235 +64,274 @@ export function BeamTrackTab({
   useEffect(() => {
     const c = pbCanvas.current;
     if (!c || !estimate) return;
-    const W = 420;
-    const H = 250;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = W * dpr;
-    c.height = H * dpr;
-    const ctx = c.getContext("2d");
+    const W = pbW;
+    const H = Math.round(Math.max(260, W * 0.68));
+    const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#0e1320";
-    ctx.fillRect(0, 0, W, H);
+    const box: Box = { x: 60, y: 12, w: W - 60 - 16, h: H - 12 - 48 };
 
-    const padL = 42;
-    const padR = 16;
-    const padT = 46;
-    const padB = 31;
-    const pw = W - padL - padR;
-    const ph = H - padT - padB;
     const { theta_deg: xs, power, dish_ref_power: dishPower } = estimate.primary_beam_curve;
     const halfPower = estimate.kpis.pb_fwhm_deg.value / 2;
     const passEdge = estimate.geometry.effective_fov_deg / 2;
     const maxX = Math.max(xs[xs.length - 1] ?? 0, halfPower * 1.05, passEdge * 1.05, 0.01);
-    const xOf = (theta: number) => padL + theta / maxX * pw;
-    const yOf = (p: number) => padT + (1 - p) * ph;
-    const stroke = (x1: number, y1: number, x2: number, y2: number) => {
-      ctx.beginPath();
-      ctx.moveTo(x1, y1);
-      ctx.lineTo(x2, y2);
-      ctx.stroke();
-    };
-    ctx.fillStyle = "rgba(56,189,248,0.14)";
+    const arcmin = maxX * 60 < 150;
+    const u = arcmin ? 60 : 1;
+    const xOf = (theta: number) => box.x + (theta / maxX) * box.w;
+    const yOf = (p: number) => box.y + (1 - p / 1.05) * box.h;
+
+    const xStep = niceStep(maxX * u, 5);
+    drawXAxis(ctx, box, niceTicks(0, maxX * u, 5).map((v) => ({ pos: xOf(v / u), label: fmtTick(v, xStep) })), th, {
+      title: `Offset from pointing centre (${arcmin ? "arcmin" : "deg"})`,
+    });
+    drawYAxis(ctx, box, [0, 0.2, 0.4, 0.6, 0.8, 1].map((p) => ({ pos: yOf(p), label: fmtTick(p, 0.2) })), th, {
+      title: "Relative power response",
+    });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box.x, box.y, box.w, box.h);
+    ctx.clip();
+    // band-edge range of the Gaussian beam
     const [low, high] = estimate.grid.band_edges_mhz;
     const center = (low + high) / 2;
-    const rad = Math.PI / 180;
     const bandEdgePower = (theta: number, freq: number) => {
-      const field = Math.min(90, estimate.geometry.simulation_fov_deg * center / freq) * rad;
-      return Math.exp(-8 * Math.LN2 * (Math.sin(theta * rad) / Math.sin(field)) ** 2);
+      const field = Math.min(90, estimate.geometry.simulation_fov_deg * center / freq) * RAD;
+      return Math.exp(-8 * Math.LN2 * (Math.sin(theta * RAD) / Math.sin(field)) ** 2);
     };
     if (low > 0 && high > low && xs.length) {
+      ctx.fillStyle = th.primaryFill;
       ctx.beginPath();
-      xs.forEach((theta, i) => {
-        const y = yOf(bandEdgePower(theta, low));
-        if (i === 0) ctx.moveTo(xOf(theta), y);
-        else ctx.lineTo(xOf(theta), y);
-      });
-      for (let i = xs.length - 1; i >= 0; i--) {
-        ctx.lineTo(xOf(xs[i]), yOf(bandEdgePower(xs[i], high)));
-      }
+      xs.forEach((theta, i) => (i ? ctx.lineTo(xOf(theta), yOf(bandEdgePower(theta, low))) : ctx.moveTo(xOf(theta), yOf(bandEdgePower(theta, low)))));
+      for (let i = xs.length - 1; i >= 0; i--) ctx.lineTo(xOf(xs[i]), yOf(bandEdgePower(xs[i], high)));
       ctx.closePath();
       ctx.fill();
     }
+    // 50% level
+    ctx.strokeStyle = th.green;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 3]);
+    line(ctx, box.x, crisp(yOf(0.5)), box.x + box.w, crisp(yOf(0.5)));
+    ctx.setLineDash([1.5, 2.5]);
+    line(ctx, crisp(xOf(halfPower)), yOf(0.5), crisp(xOf(halfPower)), box.y + box.h);
+    // active pass FoV edge
+    ctx.strokeStyle = th.tertiary;
+    ctx.lineWidth = 1.4;
+    ctx.setLineDash([6, 3]);
+    line(ctx, crisp(xOf(passEdge)), box.y, crisp(xOf(passEdge)), box.y + box.h);
+    ctx.setLineDash([]);
 
-    ctx.font = "10px sans-serif";
-    ctx.fillStyle = "#98a4bc";
-    ctx.textAlign = "right";
-    for (const p of [0, 0.5, 1]) {
-      const py = yOf(p);
-      ctx.strokeStyle = "rgba(152,164,188,0.25)";
-      stroke(padL, py, padL + pw, py);
-      ctx.fillText(`${p * 100}%`, padL - 5, py + 4);
-    }
-    const drawCurve = (ys: number[], color: string, dash: number[]) => {
+    const drawCurve = (ys: number[], color: string, width: number, dash: number[]) => {
       ctx.strokeStyle = color;
-      ctx.lineWidth = 1.8;
+      ctx.lineWidth = width;
       ctx.setLineDash(dash);
       ctx.beginPath();
-      xs.forEach((theta, i) => {
-        if (i === 0) ctx.moveTo(xOf(theta), yOf(ys[i]));
-        else ctx.lineTo(xOf(theta), yOf(ys[i]));
-      });
+      xs.forEach((theta, i) => (i ? ctx.lineTo(xOf(theta), yOf(ys[i])) : ctx.moveTo(xOf(theta), yOf(ys[i]))));
       ctx.stroke();
+      ctx.setLineDash([]);
     };
-    drawCurve(power, "#38bdf8", []);
-    if (dishPower?.length === xs.length) drawCurve(dishPower, "#fbbf24", [6, 4]);
+    if (dishPower?.length === xs.length) drawCurve(dishPower, th.amber, 1.6, [6, 4]);
+    drawCurve(power, th.primary, 2.2, []);
 
+    // HWHM dot + annotations
+    ctx.fillStyle = th.green;
+    ctx.beginPath();
+    ctx.arc(xOf(halfPower), yOf(0.5), 3.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.font = font(10.5, 600);
+    ctx.textBaseline = "bottom";
     ctx.textAlign = "left";
-    ctx.lineWidth = 1;
-    ctx.setLineDash([2, 3]);
-    const markers = [
-      { radius: halfPower, color: "#7dd3fc", label: "Half-power radius", x: padL },
-      { radius: passEdge, color: "#c4b5fd", label: `${estimate.active_tag} pass edge`, x: padL + 156 },
-    ];
-    markers.forEach(({ radius, color, label, x }) => {
-      ctx.strokeStyle = color;
-      stroke(xOf(radius), padT, xOf(radius), padT + ph);
-      ctx.fillStyle = color;
-      ctx.fillText(`┆ ${label} ${fmtDeg(radius)}`, x, 34);
-    });
-    ctx.setLineDash([]);
-    ctx.fillStyle = "#38bdf8";
-    ctx.fillText("― SKASim Gaussian", padL, 17);
-    if (dishPower?.length) {
-      ctx.fillStyle = "#fbbf24";
-      ctx.fillText("┄ 1.2 λ/D reference", padL + 116, 17);
-    }
-    ctx.fillStyle = "#98a4bc";
-    ctx.fillText("■ Band-edge range", padL + 240, 17);
-    ctx.textAlign = "center";
-    for (let i = 0; i <= 4; i++) {
-      const theta = maxX * i / 4;
-      ctx.fillText(theta === 0 ? "0°" : fmtDeg(theta), xOf(theta), H - 11);
-    }
-  }, [estimate]);
+    const hLabel = `HWHM ${fmtDeg(halfPower)}`;
+    ctx.fillText(hLabel, Math.min(xOf(halfPower) + 6, box.x + box.w - ctx.measureText(hLabel).width - 4), yOf(0.5) - 4);
+    ctx.fillStyle = th.tertiary;
+    const pLabel = `image "${estimate.active_tag}" edge ${fmtDeg(passEdge)}`;
+    const pw = ctx.measureText(pLabel).width;
+    const px = xOf(passEdge) + 6 + pw < box.x + box.w ? xOf(passEdge) + 6 : xOf(passEdge) - 6 - pw;
+    ctx.fillText(pLabel, px, box.y + box.h - 6);
+    ctx.restore();
+    drawFrame(ctx, box, th);
+    drawLegend(
+      ctx,
+      box,
+      [
+        { label: "SKASim Gaussian beam", color: th.primary, kind: "line" },
+        ...(dishPower?.length ? [{ label: "1.2 λ/D physical dish", color: th.amber, kind: "dash" as const }] : []),
+        { label: `Band-edge range (${low.toFixed(0)}–${high.toFixed(0)} MHz)`, color: th.primary, kind: "box" as const, fill: th.primaryFill },
+        { label: "50% (FWHM)", color: th.green, kind: "dash" },
+        { label: "Active pass FoV edge", color: th.tertiary, kind: "dash" },
+      ],
+      th,
+      "tr",
+    );
+  }, [estimate, pbW, th]);
 
   // Elevation vs hour angle
   useEffect(() => {
     const c = elCanvas.current;
     if (!c || !estimate) return;
-    const W = 420;
-    const H = 250;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = W * dpr;
-    c.height = H * dpr;
-    const ctx = c.getContext("2d");
+    const W = elW;
+    const H = Math.round(Math.max(260, W * 0.68));
+    const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.fillStyle = "#0e1320";
-    ctx.fillRect(0, 0, W, H);
+    const box: Box = { x: 60, y: 12, w: W - 60 - 16, h: H - 12 - 48 };
+    const elLo = -10;
+    const elHi = 92;
+    const xOf = (h: number) => box.x + ((h + 12) / 24) * box.w;
+    const yOf = (el: number) => box.y + (1 - (el - elLo) / (elHi - elLo)) * box.h;
 
-    const padL = 42;
-    const padR = 16;
-    const padT = 16;
-    const padB = 30;
-    const pw = W - padL - padR;
-    const ph = H - padT - padB;
+    drawXAxis(ctx, box, [-12, -9, -6, -3, 0, 3, 6, 9, 12].map((h) => ({ pos: xOf(h), label: `${h > 0 ? "+" : h < 0 ? "−" : ""}${Math.abs(h)} h` })), th, {
+      title: "Hour angle (h)",
+    });
+    drawYAxis(ctx, box, [0, 15, 30, 45, 60, 75, 90].map((e) => ({ pos: yOf(e), label: `${e}°` })), th, { title: "Elevation (°)" });
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box.x, box.y, box.w, box.h);
+    ctx.clip();
+    // shaded elevation limit
+    ctx.fillStyle = th.redFill;
+    ctx.fillRect(box.x, yOf(minElDeg), box.w, box.y + box.h - yOf(minElDeg));
+    ctx.strokeStyle = th.red;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 3]);
+    line(ctx, box.x, crisp(yOf(minElDeg)), box.x + box.w, crisp(yOf(minElDeg)));
+    ctx.setLineDash([]);
+    ctx.strokeStyle = th.muted;
+    line(ctx, box.x, crisp(yOf(0)), box.x + box.w, crisp(yOf(0)));
+    ctx.fillStyle = th.red;
+    ctx.font = font(10.5, 600);
+    ctx.textAlign = "right";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(`min elevation ${minElDeg}°`, box.x + box.w - 6, yOf(minElDeg) - 3);
+
+    // full-day curve from site latitude and target declination
+    const lat = (telescope?.lat_deg ?? -30.71) * RAD;
+    const dec = estimate.center_dec_deg * RAD;
+    const elAt = (h: number) =>
+      Math.asin(Math.max(-1, Math.min(1, Math.sin(lat) * Math.sin(dec) + Math.cos(lat) * Math.cos(dec) * Math.cos(h * 15 * RAD)))) / RAD;
+    ctx.strokeStyle = th.muted;
+    ctx.lineWidth = 1.1;
+    ctx.beginPath();
+    for (let i = 0; i <= 240; i++) {
+      const h = -12 + (i / 240) * 24;
+      if (i) ctx.lineTo(xOf(h), yOf(elAt(h)));
+      else ctx.moveTo(xOf(h), yOf(elAt(h)));
+    }
+    ctx.stroke();
+
+    // observed track (wrapped into −12…+12 h)
     const ha = estimate.track.ha_hours;
     const el = estimate.track.elevation_deg;
-    const minH = Math.min(...ha, -1);
-    const maxH = Math.max(...ha, 1);
-    const yOf = (deg: number) => padT + (1 - Math.max(0, Math.min(90, deg)) / 90) * ph;
-
-    // Shade below min elevation
-    const limY = yOf(minElDeg);
-    ctx.fillStyle = "rgba(156,51,51,0.22)";
-    ctx.fillRect(padL, limY, pw, padT + ph - limY);
-    ctx.strokeStyle = "rgba(248,113,113,0.7)";
-    ctx.setLineDash([4, 3]);
+    ctx.strokeStyle = th.primary;
+    ctx.lineWidth = 3.2;
+    ctx.lineCap = "round";
     ctx.beginPath();
-    ctx.moveTo(padL, limY);
-    ctx.lineTo(padL + pw, limY);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    ctx.strokeStyle = "rgba(152,164,188,0.25)";
-    ctx.strokeRect(padL, padT, pw, ph);
-
-    ctx.strokeStyle = "#4ade80";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
+    let prev: number | null = null;
     ha.forEach((h, i) => {
-      const px = padL + ((h - minH) / Math.max(0.01, maxH - minH)) * pw;
-      const py = yOf(el[i]);
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
+      const w = ((((h + 12) % 24) + 24) % 24) - 12;
+      if (prev == null || Math.abs(w - prev) > 6) ctx.moveTo(xOf(w), yOf(el[i]));
+      else ctx.lineTo(xOf(w), yOf(el[i]));
+      prev = w;
     });
     ctx.stroke();
+    ctx.lineCap = "butt";
 
-    ctx.fillStyle = "#e7ecf5";
-    ctx.font = "11px monospace";
-    ctx.fillText(`Transit: ${estimate.track.transit_deg.toFixed(1)}°`, padL + 8, padT + 16);
-    ctx.fillStyle = "#98a4bc";
-    ctx.fillText(`${minH.toFixed(1)}h`, padL, H - 10);
-    ctx.fillText(`${maxH.toFixed(1)}h`, W - 44, H - 10);
-  }, [estimate, minElDeg]);
+    // transit peak
+    const transit = estimate.track.transit_deg;
+    if (transit > elLo) {
+      ctx.fillStyle = th.secondary;
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(xOf(0), yOf(transit), 4.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.fillStyle = th.ink;
+      ctx.font = font(10.5, 600);
+      ctx.textAlign = "left";
+      ctx.textBaseline = transit > 80 ? "top" : "bottom";
+      ctx.fillText(`transit ${transit.toFixed(1)}°`, xOf(0) + 8, yOf(transit) + (transit > 80 ? 4 : -4));
+    }
+    ctx.restore();
+    drawFrame(ctx, box, th);
+    const spanH = ha.length ? ha[ha.length - 1] - ha[0] : 0;
+    drawLegend(
+      ctx,
+      box,
+      [
+        { label: "Target, full sidereal day", color: th.muted, kind: "line" },
+        { label: `Observed track (${spanH.toFixed(1)} h${spanH > 24 ? ", wraps" : ""})`, color: th.primary, kind: "line" },
+        { label: "Transit", color: th.secondary, kind: "marker" },
+        { label: "Below elevation limit", color: th.red, kind: "fill", fill: th.redFill },
+      ],
+      th,
+      "tl",
+    );
+  }, [estimate, elW, th, minElDeg, telescope]);
+
+  const below = estimate?.track.fraction_below_limit ?? 0;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div className="toolbar">
-        <div className="seg">
-          <button
-            className={!startTime && trackMode !== "skasim_culmination_start" ? "active" : ""}
-            onClick={() => onTrackModeChange("centred")}
-          >
-            Centred on culmination (default)
-          </button>
-          <button
-            className={!startTime && trackMode === "skasim_culmination_start" ? "active" : ""}
-            onClick={() => onTrackModeChange("skasim_culmination_start")}
-          >
-            From culmination (SKASim 0.5)
-          </button>
+      <div className="toolbar" style={{ justifyContent: "space-between" }}>
+        <div className="toolbar-group" style={{ gap: 12, flexWrap: "wrap" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 6 }} title="Optional: leave empty to centre the track on transit (default)">
+            Start time (UTC, optional)
+            <input ref={startTimeRef} type="datetime-local" step={1} value={utcInput}
+              onChange={(e) => onStartTimeChange(e.target.value ? `${e.target.value}Z` : null)} />
+          </label>
+          {startTime && <button className="btn btn-sm" onClick={() => onStartTimeChange(null)}>Clear (centre on transit)</button>}
+          <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            Min elevation (°)
+            <input
+              type="number"
+              min={0}
+              max={85}
+              step={5}
+              value={minElDeg}
+              onChange={(e) => onMinElChange(Math.max(0, Math.min(85, Number(e.target.value))))}
+              style={{ width: 58 }}
+            />
+          </label>
         </div>
-
-        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          Start time (UTC)
-          <input ref={startTimeRef} type="datetime-local" step={1} value={utcInput}
-            onChange={(e) => onStartTimeChange(e.target.value ? `${e.target.value}Z` : null)} />
-        </label>
-        {startTime && <button className="btn btn-sm" onClick={() => onStartTimeChange(null)}>Clear start time</button>}
-
-        <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
-          Min elevation (°):
-          <input
-            type="number"
-            min={0}
-            max={60}
-            step={5}
-            value={minElDeg}
-            onChange={(e) => onMinElChange(Math.max(0, Math.min(85, Number(e.target.value))))}
-            style={{ width: 58 }}
-          />
-        </label>
+        <span className="stats-line">
+          {telescope && <span>site lat <b className="mono">{telescope.lat_deg.toFixed(2)}°</b></span>}
+          {estimate && <span>{startTime ? "explicit UTC start" : "track centred on transit"}</span>}
+          {estimate && below > 0 && <span className="badge-warn">{(below * 100).toFixed(0)}% of track below {minElDeg}°</span>}
+        </span>
       </div>
 
       <div className="plot-grid-2">
         <div className="plot-card">
           <div className="plot-card-head">
-            <span>Primary beam power P(θ)</span>
-            <button className="btn btn-sm" onClick={() => downloadCanvasPng(pbCanvas.current, "skasim-primary-beam.png")}>
-              PNG
-            </button>
+            <span>
+              Primary beam power{" "}
+              {estimate && <span className="section-summary">FWHM {fmtDeg(estimate.kpis.pb_fwhm_deg.value)} at {estimate.grid.mean_freq_mhz.toFixed(1)} MHz</span>}
+            </span>
+            <button className="btn btn-sm" onClick={() => downloadCanvasPng(pbCanvas.current, "skasim-primary-beam.png")}>PNG</button>
           </div>
-          <canvas ref={pbCanvas} style={{ width: "100%", height: "auto", borderRadius: 4 }} />
+          <div className="plot-canvas-wrap" ref={pbWrap}>
+            <canvas ref={pbCanvas} aria-label="Primary beam power versus offset" />
+          </div>
         </div>
 
         <div className="plot-card">
           <div className="plot-card-head">
-            <span>Elevation vs Hour Angle</span>
-            <button className="btn btn-sm" onClick={() => downloadCanvasPng(elCanvas.current, "skasim-elevation.png")}>
-              PNG
-            </button>
+            <span>
+              Elevation{" "}
+              {estimate && <span className="section-summary">Dec {estimate.center_dec_deg.toFixed(2)}° · transit {estimate.track.transit_deg.toFixed(1)}°</span>}
+            </span>
+            <button className="btn btn-sm" onClick={() => downloadCanvasPng(elCanvas.current, "skasim-elevation.png")}>PNG</button>
           </div>
-          <canvas ref={elCanvas} style={{ width: "100%", height: "auto", borderRadius: 4 }} />
+          <div className="plot-canvas-wrap" ref={elWrap}>
+            <canvas ref={elCanvas} aria-label="Elevation versus hour angle" />
+          </div>
         </div>
       </div>
 
       {estimate && (
         <div className="plot-card">
           <div className="plot-card-head">
-            <span>Bandwidth &amp; Time Smearing (Bridle &amp; Schwab 1999)</span>
+            <span>Bandwidth &amp; time smearing (Bridle &amp; Schwab 1999)</span>
           </div>
           <table className="data-table">
             <thead>
@@ -282,12 +345,8 @@ export function BeamTrackTab({
               {Object.entries(estimate.smearing).map(([loc, v]) => (
                 <tr key={loc}>
                   <td className="mono">{loc}</td>
-                  <td className={v.bandwidth_peak < 0.95 ? "badge-warn" : ""}>
-                    {(v.bandwidth_peak * 100).toFixed(1)}%
-                  </td>
-                  <td className={v.time_peak < 0.95 ? "badge-warn" : ""}>
-                    {(v.time_peak * 100).toFixed(1)}%
-                  </td>
+                  <td className={v.bandwidth_peak < 0.95 ? "badge-warn" : ""}>{(v.bandwidth_peak * 100).toFixed(1)}%</td>
+                  <td className={v.time_peak < 0.95 ? "badge-warn" : ""}>{(v.time_peak * 100).toFixed(1)}%</td>
                 </tr>
               ))}
             </tbody>

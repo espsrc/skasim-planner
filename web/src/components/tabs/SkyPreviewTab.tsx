@@ -1,15 +1,60 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { PreviewResult, PreviewView } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import {
-  INFERNO_LUT,
-  mapValueToUnit,
+  noiseAnchoredBeta,
+  paintColorbar,
   renderFloat32ToImageData,
+  unitToValue,
+  valueToUnit,
+  type DisplayScale,
   type StretchMode,
 } from "../../utils/colormaps";
-import { traceContour } from "../../utils/contours";
+import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { lmToRadec, sinRadiusDeg } from "../../utils/skyProjection";
 import { fmtAngleArcsec, fmtFreq, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
+
+export type ScaleMode = "auto" | "faint" | "peak";
+
+/** Display state lifted to App so it survives tab switches and re-renders. */
+export interface SkyDisplay {
+  stretch: StretchMode;
+  scaleMode: ScaleMode;
+  /** multiplies the (vmax − vmin) span of the chosen scale mode; set by colour-bar drag */
+  gain: number;
+  /** frozen physical scale (Jy/beam) when "Lock scale" is on */
+  lock: { vmin: number; vmax: number; beta: number } | null;
+  showPb: boolean;
+  showFov: boolean;
+  showFootprints: boolean;
+  showContours: boolean;
+  showNegContour: boolean;
+  showBeam: boolean;
+}
+
+export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
+  stretch: "asinh",
+  scaleMode: "auto",
+  gain: 1,
+  lock: null,
+  showPb: true,
+  showFov: true,
+  showFootprints: true,
+  showContours: true,
+  showNegContour: false,
+  showBeam: true,
+};
+
+const CONTOURS: Array<{ k: number; color: string; dash: number[]; label: string }> = [
+  { k: 3, color: "#22d3ee", dash: [], label: "3σ" },
+  { k: 5, color: "#facc15", dash: [], label: "5σ" },
+  { k: 10, color: "#ffffff", dash: [], label: "10σ" },
+];
+const NEG_CONTOUR = { k: -3, color: "#67e8f9", dash: [4, 3], label: "−3σ" };
+
+const CBAR_W = 16;
+const GAIN_MIN = 1e-3;
+const GAIN_MAX = 10 ** 0.7;
 
 interface Props {
   preview: PreviewResult | null;
@@ -26,6 +71,16 @@ interface Props {
   centerM: number;
   onZoomPan: (zoom: number, l: number, m: number) => void;
   onNewNoise: () => void;
+  display: SkyDisplay;
+  onDisplayChange: (updater: (d: SkyDisplay) => SkyDisplay) => void;
+  onResetView: () => void;
+}
+
+/** Format several flux levels with a shared unit: "14.0, 23.3, 46.6 µJy/b". */
+function fmtJyList(values: number[], suffix = "/b"): string {
+  const ref = Math.max(...values.map(Math.abs));
+  const [f, u] = ref >= 1 ? [1, "Jy"] : ref >= 1e-3 ? [1e3, "mJy"] : ref >= 1e-6 ? [1e6, "µJy"] : [1e9, "nJy"];
+  return `${values.map((v) => (v * f).toPrecision(3).replace(/^-/, "−")).join(", ")} ${u}${suffix}`;
 }
 
 export function SkyPreviewTab({
@@ -43,30 +98,28 @@ export function SkyPreviewTab({
   centerM,
   onZoomPan,
   onNewNoise,
+  display,
+  onDisplayChange,
+  onResetView,
 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const cbarRef = useRef<HTMLCanvasElement>(null);
+  const dragRef = useRef<{ y: number; gain: number; lockVmax: number | null } | null>(null);
 
   const [boxPx, setBoxPx] = useState(520);
-  const [stretch, setStretch] = useState<StretchMode>("asinh");
-  const [vmaxScale, setVmaxScale] = useState(1.0);
-  const [showPb, setShowPb] = useState(true);
-  const [showFov, setShowFov] = useState(true);
-  const [showFootprints, setShowFootprints] = useState(true);
-  const [showContours, setShowContours] = useState(true);
-  const [showBeam, setShowBeam] = useState(true);
-  const [hoverInfo, setHoverInfo] = useState<string>("Hover over sky image for coordinates & flux");
+  const [hoverInfo, setHoverInfo] = useState<string>("Hover over the sky image for coordinates & flux · wheel to zoom · click to recentre");
+  const set = (patch: Partial<SkyDisplay>) => onDisplayChange((d) => ({ ...d, ...patch }));
+  const { stretch, scaleMode, gain, lock } = display;
 
-
-  // Keep sky canvas strictly square at any viewport size.
+  // Keep the sky canvas strictly square at any viewport size (room for the colour bar + ticks).
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
-        const side = Math.max(260, Math.floor(Math.min(width - 68, height - 8)));
+        const side = Math.max(260, Math.floor(Math.min(width - 140, height - 8)));
         setBoxPx(side);
       }
     });
@@ -74,22 +127,58 @@ export function SkyPreviewTab({
     return () => ro.disconnect();
   }, []);
 
-  // Compute display range from image data + draggable vmaxScale.
-  const range = (() => {
-    if (!preview) return { vmin: 0, vmax: 1 };
-    const { meta, data } = preview;
-    const sigma = meta.sigma_jy;
-    const baseMin = sigma > 0 ? -2.5 * sigma : Math.min(0, meta.vmin);
-    let baseMax = meta.vmax;
-    if (sigma > 0 && baseMax < 5 * sigma) baseMax = 5 * sigma;
-    if (!Number.isFinite(baseMax) || baseMax <= baseMin) {
-      let mx = 1e-6;
-      for (let i = 0; i < data.length; i++) if (data[i] > mx) mx = data[i];
-      baseMax = mx;
+  // Robust image statistics (peak, 99.97th percentile, min) for the scale presets.
+  const stats = useMemo(() => {
+    if (!preview) return null;
+    const { data } = preview;
+    const finite: number[] = [];
+    const stride = Math.max(1, Math.floor(data.length / 131072));
+    let peak = -Infinity;
+    let min = Infinity;
+    for (let i = 0; i < data.length; i++) {
+      const v = data[i];
+      if (!Number.isFinite(v)) continue;
+      if (v > peak) peak = v;
+      if (v < min) min = v;
+      if (i % stride === 0) finite.push(v);
     }
-    const vmax = baseMin + Math.max(1e-12, (baseMax - baseMin) * vmaxScale);
-    return { vmin: baseMin, vmax };
-  })();
+    if (!finite.length) return { peak: 1e-6, p9997: 1e-6, min: 0 };
+    const sorted = Float32Array.from(finite).sort();
+    const p9997 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9997))];
+    return { peak, p9997, min };
+  }, [preview]);
+
+  const sigma = preview?.meta.sigma_jy ?? 0;
+
+  /** Unlocked scale for a given preset mode and gain. */
+  const presetScale = (mode: ScaleMode, g: number): { vmin: number; vmax: number; beta: number } => {
+    if (!stats) return { vmin: 0, vmax: 1, beta: 1 / 300 };
+    const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, stats.min);
+    let base: number;
+    const robust = sigma > 0 ? Math.min(stats.peak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.peak);
+    if (mode === "peak") base = stats.peak;
+    else if (mode === "faint" && sigma > 0) base = 25 * sigma;
+    // Auto: the noise-anchored asinh already compresses bright cores, so it can
+    // span to the peak; sqrt/linear need a robust (99.97th percentile) clip.
+    else base = stretch === "asinh" ? stats.peak : robust;
+    if (!(base > vmin) || !Number.isFinite(base)) base = vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
+    const vmax = vmin + (base - vmin) * g;
+    return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
+  };
+
+  const auto = presetScale(scaleMode, gain);
+  const phys = lock ?? auto;
+  const scale: DisplayScale = { ...phys, stretch };
+
+  const applyPreset = (mode: ScaleMode) => {
+    onDisplayChange((d) => ({ ...d, scaleMode: mode, gain: 1, lock: d.lock ? presetScale(mode, 1) : null }));
+  };
+  const resetScale = () => applyPreset("auto");
+  const toggleLock = () => onDisplayChange((d) => ({ ...d, lock: d.lock ? null : { ...phys } }));
+
+  const contourLevels = sigma > 0 && (preview?.meta.view === "restored" || preview?.meta.view === "dirty")
+    ? [...CONTOURS, ...(display.showNegContour ? [NEG_CONTOUR] : [])]
+    : [];
 
   // Draw sky image + vector overlays at native DPR.
   useEffect(() => {
@@ -108,7 +197,7 @@ export function SkyPreviewTab({
     off.height = imgSize;
     const octx = off.getContext("2d");
     if (!octx) return;
-    octx.putImageData(renderFloat32ToImageData(data, imgSize, range.vmin, range.vmax, stretch), 0, 0);
+    octx.putImageData(renderFloat32ToImageData(data, imgSize, scale), 0, 0);
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.imageSmoothingEnabled = false;
@@ -120,19 +209,15 @@ export function SkyPreviewTab({
       boxPx / 2 - (mDeg - meta.center_m_deg) / degPerPx,
     ];
 
-    if (showContours && meta.view === "restored" && meta.sigma_jy > 0) {
-      const colors = ["rgba(56,189,248,0.65)", "rgba(251,191,36,0.75)", "rgba(255,255,255,0.9)"];
-      ctx.lineWidth = 1;
-      ctx.lineCap = "round";
-      [3, 5, 10].forEach((sigma, index) => {
-        ctx.strokeStyle = colors[index];
-        ctx.beginPath();
-        traceContour(ctx, data, imgSize, boxPx / imgSize, sigma * meta.sigma_jy);
-        ctx.stroke();
-      });
+    // σ contours, aligned to pixel centres (see utils/contours.ts)
+    if (display.showContours && contourLevels.length) {
+      for (const lv of contourLevels) {
+        const path = contourPath(data, imgSize, boxPx / imgSize, lv.k * meta.sigma_jy);
+        strokeWithHalo(ctx, path, lv.color, 1.2, lv.dash);
+      }
     }
 
-    if (showPb && meta.pb_fwhm_deg > 0) {
+    if (display.showPb && meta.pb_fwhm_deg > 0) {
       const [cx, cy] = lmToCanvas(0, 0);
       const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
       ctx.save();
@@ -152,7 +237,7 @@ export function SkyPreviewTab({
     }
 
     // Active imaging pass FoV box
-    if (showFov && meta.active_fov_deg > 0) {
+    if (display.showFov && meta.active_fov_deg > 0) {
       const half = meta.active_fov_deg / 2;
       const [x1, y1] = lmToCanvas(half, half);
       const [x2, y2] = lmToCanvas(-half, -half);
@@ -162,21 +247,24 @@ export function SkyPreviewTab({
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       ctx.fillStyle = "rgba(147,197,253,0.95)";
       ctx.font = "bold 11px sans-serif";
-      ctx.fillText(meta.active_tag, x1 + 5, y1 + 14);
+      ctx.fillText(`image "${meta.active_tag}"`, x1 + 5, y1 + 14);
       ctx.restore();
     }
 
     // Model footprints
-    if (showFootprints) {
+    if (display.showFootprints) {
       for (const fp of meta.footprints) {
         ctx.save();
         ctx.strokeStyle = modelColor(fp.color_index);
+        ctx.fillStyle = modelColor(fp.color_index);
         ctx.lineWidth = 1.1;
         ctx.setLineDash([3, 3]);
+        let labelAt: [number, number] | null = null;
         if (fp.corners_lm && fp.corners_lm.length === 4) {
           ctx.beginPath();
           fp.corners_lm.forEach(([l, m], idx) => {
             const [px, py] = lmToCanvas(l, m);
+            if (!labelAt || py < labelAt[1]) labelAt = [px, py];
             if (idx === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
           });
@@ -186,15 +274,21 @@ export function SkyPreviewTab({
           const [x1, y1] = lmToCanvas(fp.max_l_deg, fp.max_m_deg);
           const [x2, y2] = lmToCanvas(fp.min_l_deg, fp.min_m_deg);
           ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+          labelAt = [Math.min(x1, x2), Math.min(y1, y2)];
+        }
+        const at = fp.kind === "catalogue" ? null : (labelAt as [number, number] | null);
+        if (at && at[0] > 2 && at[0] < boxPx - 60 && at[1] > 14 && at[1] < boxPx) {
+          ctx.setLineDash([]);
+          ctx.font = "10.5px sans-serif";
+          ctx.fillText(fp.name.split(" (")[0], at[0], at[1] - 4);
         }
         ctx.restore();
       }
     }
 
     // Beam ellipse + scale bar + N/E compass
-    if (showBeam) {
+    if (display.showBeam) {
       ctx.save();
-      // Compass (top-right)
       const cx = boxPx - 26;
       const cy = 34;
       ctx.strokeStyle = "rgba(255,255,255,0.85)";
@@ -210,7 +304,7 @@ export function SkyPreviewTab({
       ctx.fillText("N", cx - 3, cy - 21);
       ctx.fillText("E", cx - 28, cy + 3);
 
-      // Synthesised beam ellipse (bottom-left)
+      // Synthesised beam ellipse (bottom-left); PA east of north
       const rx = Math.max(2, (meta.psf_maj_arcsec / 3600 / 2) / degPerPx);
       const ry = Math.max(2, (meta.psf_min_arcsec / 3600 / 2) / degPerPx);
       const bx = 22 + Math.max(rx, 8);
@@ -227,10 +321,8 @@ export function SkyPreviewTab({
 
       // Scale bar (bottom-right)
       const targetArcsec = meta.fov_deg * 3600 * 0.2;
-      const nice = [1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1800, 3600, 7200];
-      const barArcsec = nice.reduce((a, b) =>
-        Math.abs(b - targetArcsec) < Math.abs(a - targetArcsec) ? b : a,
-      );
+      const nice = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800];
+      const barArcsec = nice.reduce((a, b) => (Math.abs(b - targetArcsec) < Math.abs(a - targetArcsec) ? b : a));
       const barPx = (barArcsec / 3600) / degPerPx;
       if (barPx > 15 && barPx < boxPx * 0.45) {
         ctx.save();
@@ -249,34 +341,37 @@ export function SkyPreviewTab({
         ctx.restore();
       }
     }
-  }, [preview, boxPx, stretch, range.vmin, range.vmax, showPb, showFov, showFootprints, showContours, showBeam]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [preview, boxPx, stretch, scale.vmin, scale.vmax, scale.beta, display.showPb, display.showFov,
+    display.showFootprints, display.showContours, display.showNegContour, display.showBeam]);
 
-  // Draw vertical colour bar
+  // Colour bar: plain LUT gradient; ticks are placed with the exact same transfer t(v).
   useEffect(() => {
     const c = cbarRef.current;
     if (!c) return;
-    const h = boxPx;
-    c.width = 18;
-    c.height = h;
-    const ctx = c.getContext("2d");
-    if (!ctx) return;
-    const img = ctx.createImageData(18, h);
-    for (let y = 0; y < h; y++) {
-      const t = 1 - y / Math.max(1, h - 1);
-      const idx = Math.round(mapValueToUnit(t, 0, 1, stretch) * 255);
-      const r = INFERNO_LUT[idx * 3];
-      const g = INFERNO_LUT[idx * 3 + 1];
-      const b = INFERNO_LUT[idx * 3 + 2];
-      for (let x = 0; x < 18; x++) {
-        const p = (y * 18 + x) * 4;
-        img.data[p] = r;
-        img.data[p + 1] = g;
-        img.data[p + 2] = b;
-        img.data[p + 3] = 255;
+    paintColorbar(c, CBAR_W, boxPx);
+  }, [boxPx]);
+
+  const cbarTicks = useMemo(() => {
+    const major = [
+      { v: scale.vmax, t: 1, label: fmtJy(scale.vmax), cls: "major" },
+      { v: unitToValue(0.5, scale), t: 0.5, label: fmtJy(unitToValue(0.5, scale)), cls: "major" },
+      { v: scale.vmin, t: 0, label: fmtJy(scale.vmin), cls: "major" },
+    ];
+    const minor: typeof major = [];
+    if (sigma > 0) {
+      const ks = [0, 3, 10, 30, 100, 300, 1000, 3000, 10000, 30000, 100000];
+      for (const k of ks) {
+        const v = k * sigma;
+        if (v <= scale.vmin || v >= scale.vmax) continue;
+        minor.push({ v, t: valueToUnit(v, scale), label: k === 0 ? "0" : `${k}σ`, cls: "minor" });
       }
     }
-    ctx.putImageData(img, 0, 0);
-  }, [boxPx, stretch]);
+    const minGap = 13 / Math.max(1, boxPx);
+    const kept = [...major];
+    for (const m of minor) if (kept.every((k) => Math.abs(k.t - m.t) > minGap)) kept.push(m);
+    return kept;
+  }, [scale.vmin, scale.vmax, scale.beta, scale.stretch, sigma, boxPx]);
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || !canvasRef.current) return;
@@ -285,10 +380,7 @@ export function SkyPreviewTab({
     const y = e.clientY - rect.top;
     const { meta, data } = preview;
     const ix = Math.min(meta.size - 1, Math.max(0, Math.floor((x / rect.width) * meta.size)));
-    const iy = Math.min(
-      meta.size - 1,
-      Math.max(0, Math.floor((y / rect.height) * meta.size)),
-    );
+    const iy = Math.min(meta.size - 1, Math.max(0, Math.floor((y / rect.height) * meta.size)));
     const val = data[iy * meta.size + ix];
     const degPerPx = meta.fov_deg / rect.width;
     const lDeg = meta.center_l_deg - (x - rect.width / 2) * degPerPx;
@@ -335,8 +427,37 @@ export function SkyPreviewTab({
     onZoomPan(zoom, lDeg, mDeg);
   };
 
+  // Logarithmic colour-bar drag: up raises vmax, down lowers it (more contrast).
+  const onCbarDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = { y: e.clientY, gain, lockVmax: lock?.vmax ?? null };
+  };
+  const onCbarMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const d = dragRef.current;
+    if (!d || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    const factor = 10 ** ((d.y - e.clientY) / 120);
+    if (lock && d.lockVmax != null) {
+      const span = Math.max(1e-30, (d.lockVmax - lock.vmin) * Math.min(GAIN_MAX, Math.max(GAIN_MIN, factor)));
+      set({ lock: { ...lock, vmax: lock.vmin + span } });
+    } else {
+      set({ gain: Math.min(GAIN_MAX, Math.max(GAIN_MIN, d.gain * factor)) });
+    }
+  };
+  const onCbarUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
+  };
+
+  const meta = preview?.meta;
+  const pixelDilution = meta && meta.pixel_averaged && meta.psf_maj_arcsec > 0 && meta.psf_min_arcsec > 0
+    ? (meta.cell_arcsec ** 2) / (1.1331 * meta.psf_maj_arcsec * meta.psf_min_arcsec)
+    : null;
+  const atPhaseCentre = Math.abs(centerL) < 1e-9 && Math.abs(centerM) < 1e-9;
+  const betaInSigma = sigma > 0 ? scale.beta / sigma : null;
+
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%" }}>
+      {/* Row 1: image product, spectral selection, navigation */}
       <div className="toolbar">
         <div className="seg">
           {(
@@ -354,16 +475,10 @@ export function SkyPreviewTab({
         </div>
 
         <div className="seg">
-          <button
-            className={channel === null ? "active" : ""}
-            onClick={() => onChannelChange(null)}
-          >
+          <button className={channel === null ? "active" : ""} onClick={() => onChannelChange(null)}>
             Continuum
           </button>
-          <button
-            className={channel !== null ? "active" : ""}
-            onClick={() => onChannelChange(Math.floor(nChannels / 2))}
-          >
+          <button className={channel !== null ? "active" : ""} onClick={() => onChannelChange(channel ?? Math.floor(nChannels / 2))}>
             Channel
           </button>
         </div>
@@ -376,7 +491,7 @@ export function SkyPreviewTab({
               max={Math.max(0, nChannels - 1)}
               value={channel}
               onChange={(e) => onChannelChange(Number(e.target.value))}
-              style={{ width: 100 }}
+              style={{ width: 110 }}
             />
             <span className="mono" style={{ fontSize: 11 }}>
               ch {channel + 1}/{nChannels}{preview?.meta.channel === channel && preview.meta.channel_freq_mhz != null && ` · ${fmtFreq(preview.meta.channel_freq_mhz)}`}
@@ -384,24 +499,84 @@ export function SkyPreviewTab({
           </div>
         )}
 
-        <div className="seg">
-          <button onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}>
-            −
-          </button>
-          <button onClick={() => onZoomPan(1, 0, 0)}>{zoom.toFixed(0)}×</button>
+        <span className="toolbar-sep" />
+
+        <div className="seg" title="Zoom (mouse wheel also zooms about the cursor)">
+          <button onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}>−</button>
+          <button onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">{zoom.toFixed(0)}×</button>
           <button onClick={() => onZoomPan(Math.min(32, zoom * 2), centerL, centerM)}>+</button>
         </div>
+        <button
+          className="btn btn-sm"
+          disabled={atPhaseCentre}
+          onClick={() => onZoomPan(zoom, 0, 0)}
+          title="Recentre on the phase centre (keeps the current zoom)"
+        >
+          ⌖ Phase centre
+        </button>
+        <button className="btn btn-sm" onClick={onResetView} title="Zoom 1×, phase centre, unlock and reset the colour scale">
+          ↺ Reset view
+        </button>
+        <select
+          className="btn"
+          aria-label="Centre on model"
+          value=""
+          disabled={!preview?.meta.footprints.length}
+          onChange={(e) => {
+            const m = preview?.meta;
+            const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
+            if (!m || !model) return;
+            const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
+            const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : 32;
+            const nextZoom = 2 ** Math.max(0, Math.min(5, Math.floor(Math.log2(fit))));
+            onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
+          }}
+        >
+          <option value="">Centre on model…</option>
+          {preview?.meta.footprints.map((fp) => (
+            <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
+          ))}
+        </select>
+      </div>
 
+      {/* Row 2: display scale */}
+      <div className="toolbar">
+        <span className="toolbar-label">Scale</span>
         <select
           value={stretch}
-          onChange={(e) => setStretch(e.target.value as StretchMode)}
+          onChange={(e) => set({ stretch: e.target.value as StretchMode })}
           className="btn"
-          title="Display stretch (instant client-side)"
+          title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
         >
-          <option value="asinh">asinh</option>
+          <option value="asinh">asinh (β = 3σ)</option>
           <option value="sqrt">sqrt</option>
           <option value="linear">linear</option>
         </select>
+        <div className="chip-row">
+          <button className={`chip ${scaleMode === "auto" && gain === 1 ? "active" : ""}`} onClick={() => applyPreset("auto")}
+            title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
+            Auto
+          </button>
+          <button className={`chip ${scaleMode === "faint" && gain === 1 ? "active" : ""}`} onClick={() => applyPreset("faint")}
+            disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
+            Faint (25σ)
+          </button>
+          <button className={`chip ${scaleMode === "peak" && gain === 1 ? "active" : ""}`} onClick={() => applyPreset("peak")}
+            title="vmax = image peak">
+            Full peak
+          </button>
+        </div>
+        <button
+          className={`btn btn-sm ${lock ? "active-toggle" : ""}`}
+          onClick={toggleLock}
+          title={lock
+            ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
+            : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
+        >
+          {lock ? "🔒 Lock scale" : "🔓 Auto scale"}
+        </button>
+
+        <span className="toolbar-sep" />
 
         <select
           value={size}
@@ -412,51 +587,25 @@ export function SkyPreviewTab({
           <option value={256}>256 px</option>
           <option value={512}>512 px</option>
         </select>
-
-        <select
-          className="btn"
-          aria-label="Centre on model"
-          value=""
-          disabled={!preview?.meta.footprints.length}
-          onChange={(e) => {
-            const meta = preview?.meta;
-            const model = meta?.footprints.find((fp) => fp.model_id === e.target.value);
-            if (!meta || !model) return;
-            const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
-            const fit = extent > 0 ? meta.active_fov_deg / (1.25 * extent) : 32;
-            const nextZoom = 2 ** Math.max(0, Math.min(5, Math.floor(Math.log2(fit))));
-            onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
-          }}
-        >
-          <option value="">Centre on model…</option>
-          {preview?.meta.footprints.map((fp) => (
-            <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
-          ))}
-        </select>
-
-        <button className="btn btn-sm" onClick={onNewNoise} title="Generate new sky noise seed">
+        <button className="btn btn-sm" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
           New noise
         </button>
-        <button
-          className="btn btn-sm"
-          onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}
-        >
+        <button className="btn btn-sm" onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}>
           PNG
         </button>
       </div>
 
-      {/* Overlay toggles */}
+      {/* Row 3: overlays */}
       <div className="toolbar" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-        <label><input type="checkbox" checked={showPb} onChange={(e) => setShowPb(e.target.checked)} /> PB rings</label>
-        <label><input type="checkbox" checked={showFov} onChange={(e) => setShowFov(e.target.checked)} /> Active FoV</label>
-        <label><input type="checkbox" checked={showFootprints} onChange={(e) => setShowFootprints(e.target.checked)} /> Models</label>
-        <label><input type="checkbox" checked={showContours} onChange={(e) => setShowContours(e.target.checked)} /> 3/5/10σ contours</label>
-        <label><input type="checkbox" checked={showBeam} onChange={(e) => setShowBeam(e.target.checked)} /> Beam &amp; scale</label>
-        {vmaxScale !== 1 && (
-          <button className="btn btn-sm" onClick={() => setVmaxScale(1)}>
-            Reset contrast
-          </button>
-        )}
+        <label><input type="checkbox" checked={display.showPb} onChange={(e) => set({ showPb: e.target.checked })} /> PB rings</label>
+        <label><input type="checkbox" checked={display.showFov} onChange={(e) => set({ showFov: e.target.checked })} /> Active FoV</label>
+        <label><input type="checkbox" checked={display.showFootprints} onChange={(e) => set({ showFootprints: e.target.checked })} /> Models</label>
+        <label><input type="checkbox" checked={display.showContours} onChange={(e) => set({ showContours: e.target.checked })} /> 3/5/10σ contours</label>
+        <label style={{ opacity: display.showContours ? 1 : 0.5 }}>
+          <input type="checkbox" checked={display.showNegContour} disabled={!display.showContours}
+            onChange={(e) => set({ showNegContour: e.target.checked })} /> −3σ (dashed)
+        </label>
+        <label><input type="checkbox" checked={display.showBeam} onChange={(e) => set({ showBeam: e.target.checked })} /> Beam, scale &amp; compass</label>
       </div>
 
       <div className="sky-stage" ref={stageRef}>
@@ -467,68 +616,95 @@ export function SkyPreviewTab({
             onMouseMove={handleMouseMove}
             onClick={handleClick}
           />
-          {preview?.meta.pixel_averaged && (
+          {meta?.pixel_averaged && (
             <button
               className="sky-badge"
               onClick={() => onZoomPan(Math.min(32, zoom * 4), centerL, centerM)}
-              title="PSF minor axis is smaller than 2 display pixels — click to zoom in"
+              title={
+                `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
+                `${pixelDilution ? `${pixelDilution.toFixed(0)}× ` : ""}larger than the ${fmtAngleArcsec(meta.psf_maj_arcsec)} × ` +
+                `${fmtAngleArcsec(meta.psf_min_arcsec)} synthesised beam. Noise averages down by √N but compact sources are ` +
+                `diluted by N, so their S/N drops by ≈ √N. Zoom in until the beam spans ≥ 2 pixels to see faint ` +
+                `beam-scale sources and their σ contours at full sensitivity.`
+              }
             >
-              pixel-averaged · click to zoom
+              pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)} px) — click to zoom ×4
             </button>
+          )}
+          {meta?.pixel_averaged && pixelDilution != null && pixelDilution > 1.5 && display.showContours && (
+            <div className="sky-note" style={{ top: 36, bottom: "auto" }}>
+              Compact-source S/N reduced ≈ {Math.sqrt(pixelDilution).toFixed(1)}× by pixel averaging at this zoom —
+              zoom in to reveal faint beam-scale sources.
+            </div>
           )}
           {busy && <span className="busy-pill">Rendering…</span>}
         </div>
 
-        {/* Draggable vertical colour bar */}
-        <div
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            alignItems: "center",
-            height: boxPx,
-            justifyContent: "space-between",
-            userSelect: "none",
-          }}
-        >
-          <span className="mono" style={{ fontSize: 10 }}>
-            {fmtJy(range.vmax)}
-          </span>
+        {/* Draggable vertical colour bar with transfer-exact ticks */}
+        <div className="cbar-wrap" style={{ height: boxPx, width: 116 }}>
           <canvas
             ref={cbarRef}
-            title="Drag vertically to adjust maximum contrast"
+            title="Drag up/down to raise/lower vmax (logarithmic) · double-click to reset"
             style={{
-              width: 18,
-              flex: 1,
-              margin: "4px 0",
-              borderRadius: 3,
-              border: "1px solid var(--border)",
+              width: CBAR_W,
+              height: boxPx,
+              borderRadius: 2,
+              outline: "1px solid var(--border)",
               cursor: "ns-resize",
               touchAction: "none",
             }}
-            onPointerDown={(e) => {
-              e.currentTarget.setPointerCapture(e.pointerId);
-              const rect = e.currentTarget.getBoundingClientRect();
-              const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / rect.height));
-              setVmaxScale(10 ** (-3 + 3.7 * frac));
-            }}
-            onPointerMove={(e) => {
-              if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-              const rect = e.currentTarget.getBoundingClientRect();
-              const frac = Math.max(0, Math.min(1, (rect.bottom - e.clientY) / rect.height));
-              setVmaxScale(10 ** (-3 + 3.7 * frac));
-            }}
+            onPointerDown={onCbarDown}
+            onPointerMove={onCbarMove}
+            onPointerUp={onCbarUp}
+            onPointerCancel={onCbarUp}
+            onDoubleClick={resetScale}
           />
-          <span className="mono" style={{ fontSize: 10 }}>
-            {fmtJy(range.vmin)}
-          </span>
+          <div className="cbar-ticks">
+            {cbarTicks.map((tk) => (
+              <span key={`${tk.cls}-${tk.label}-${tk.t.toFixed(4)}`} className={`cbar-tick ${tk.cls}`} style={{ top: `${(1 - tk.t) * 100}%` }}>
+                {tk.label}
+              </span>
+            ))}
+          </div>
         </div>
       </div>
 
       <div className="readout-bar">
         <span className="mono">{hoverInfo}</span>
+        {meta && (
+          <span>
+            Scale {fmtJy(scale.vmin)} … {fmtJy(scale.vmax, "/b")}
+            {stretch === "asinh" && ` · β = ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`}
+            {lock ? " · 🔒 locked" : ""}
+          </span>
+        )}
+      </div>
+      <div className="readout-bar">
+        {meta && display.showContours && contourLevels.length > 0 ? (
+          <span className="contour-legend">
+            <span>
+              Contours: {contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ ={" "}
+              <b className="mono">{fmtJyList(contourLevels.map((l) => l.k * meta.sigma_jy))}</b>
+            </span>
+            {contourLevels.map((l) => (
+              <span key={l.label} className="contour-key" style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}>
+                <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
+                {l.label}
+              </span>
+            ))}
+          </span>
+        ) : (
+          <span>
+            {meta && meta.sigma_jy <= 0
+              ? "Contours need a noisy image (Restored/Dirty with thermal noise enabled)."
+              : meta && (meta.view === "model" || meta.view === "apparent")
+                ? "Contours are drawn on Restored and Dirty images."
+                : "Contours off."}
+          </span>
+        )}
         <span>
-          {preview
-            ? `Display cell: ${fmtAngleArcsec(preview.meta.cell_arcsec)} · Image σ: ${fmtJy(preview.meta.sigma_jy, "/b")} · Kernel: ${preview.meta.gridding}`
+          {meta
+            ? `Display cell ${fmtAngleArcsec(meta.cell_arcsec)} · image σ ${fmtJy(meta.sigma_jy, "/b")} · kernel ${meta.gridding}`
             : "Loading preview…"}
         </span>
       </div>

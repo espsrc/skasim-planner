@@ -19,6 +19,7 @@ interface Props {
   onExportSummaryJson: () => void;
   onExportSession: () => void;
   onImportSessionFile: (file: File) => void;
+  onResetAll: () => void;
 }
 
 export function Header({
@@ -37,6 +38,7 @@ export function Header({
   onExportSummaryJson,
   onExportSession,
   onImportSessionFile,
+  onResetAll,
 }: Props) {
   const [helpOpen, setHelpOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
@@ -153,6 +155,14 @@ export function Header({
         </button>
 
         <button
+          className="btn btn-reset"
+          onClick={onResetAll}
+          title="Reset the entire plan, demo models, view, zoom and channel to the default worked example"
+        >
+          ↺ Reset all
+        </button>
+
+        <button
           className="btn btn-primary"
           onClick={() => {
             setExportOpen((o) => !o);
@@ -265,7 +275,7 @@ export function Header({
             <strong>Shortcuts</strong>
             <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
               <code>1–5</code> switch tabs · <code>+</code>/<code>−</code>/<code>0</code> zoom sky ·{" "}
-              <code>d</code> toggle Dirty/Restored
+              <code>d</code> toggle Dirty/Restored · drag the splitter to resize the setup panel
             </div>
           </div>
         )}

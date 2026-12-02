@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   api,
   type EstimateResponse,
@@ -9,6 +9,8 @@ import {
   type PreviewView,
   type ReceiverBand,
   type PsfResponse,
+  type SolveMode,
+  type SolveOutcome,
   type StoredModelInfo,
   type TelescopeInfo,
   type UvResponse,
@@ -20,13 +22,20 @@ import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
 import { ConfigTab } from "./components/tabs/ConfigTab";
-import { SkyPreviewTab } from "./components/tabs/SkyPreviewTab";
+import { DEFAULT_SKY_DISPLAY, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadTextFile } from "./utils/canvasExport";
-import { editableConfig, spectralGrid, updateSefdForReceiver } from "./utils/planner";
+import { editableConfig, generatedSefdName, spectralGrid, updateSefdForReceiver } from "./utils/planner";
 import { skySeparationDeg } from "./utils/skyProjection";
 
 type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
+
+const SETUP_MIN_W = 270;
+const SETUP_MAX_W = 560;
+const SETUP_DEFAULT_W = 350;
+const SETUP_W_KEY = "skasim-planner.setupWidth";
+const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
+const DEMO_CENTER: [number, number] = [150, -30];
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: "sky", label: "Sky preview" },
@@ -84,6 +93,47 @@ export function App() {
   const [centerM, setCenterM] = useState(0.0);
   const [lineName, setLineName] = useState("HI 21 cm");
   const [noiseSeed, setNoiseSeed] = useState(1);
+  const [skyDisplay, setSkyDisplay] = useState<SkyDisplay>(DEFAULT_SKY_DISPLAY);
+  const [resetKey, setResetKey] = useState(0);
+
+  // Resizable setup panel (persisted)
+  const [setupWidth, setSetupWidth] = useState(() => {
+    try {
+      const saved = Number(window.localStorage.getItem(SETUP_W_KEY));
+      return saved >= SETUP_MIN_W && saved <= SETUP_MAX_W ? saved : SETUP_DEFAULT_W;
+    } catch {
+      return SETUP_DEFAULT_W;
+    }
+  });
+  const [resizing, setResizing] = useState(false);
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(SETUP_W_KEY, String(setupWidth));
+    } catch {
+      // storage unavailable (private mode): width just isn't persisted
+    }
+  }, [setupWidth]);
+
+  const onResizerPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    const el = e.currentTarget;
+    el.setPointerCapture(e.pointerId);
+    const startX = e.clientX;
+    const startW = setupWidth;
+    setResizing(true);
+    const move = (ev: PointerEvent) => setSetupWidth(clampSetupWidth(startW + ev.clientX - startX));
+    const up = (ev: PointerEvent) => {
+      setResizing(false);
+      if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId);
+      el.removeEventListener("pointermove", move);
+      el.removeEventListener("pointerup", up);
+      el.removeEventListener("pointercancel", up);
+    };
+    el.addEventListener("pointermove", move);
+    el.addEventListener("pointerup", up);
+    el.addEventListener("pointercancel", up);
+  };
 
   const estAbort = useRef<AbortController | null>(null);
   const prevAbort = useRef<AbortController | null>(null);
@@ -159,7 +209,7 @@ export function App() {
     return {
       config: state.config,
       active_tag: state.active_tag,
-      track_mode: state.track_mode === "explicit_start" ? "centred" : state.track_mode,
+      track_mode: "centred",
       low_model: state.low_model,
       gridding: state.gridding,
       exact: state.exact,
@@ -288,16 +338,73 @@ export function App() {
     }));
   };
 
-  const handleSolveTime = async (targetRmsJy: number, mode: "continuum" | "channel") => {
-    if (!baseRequest) return;
-    const res = await api.solveTime({ ...baseRequest, target_rms_jy: targetRmsJy, mode });
-    updateState((prev) => ({
-      ...prev,
-      config: {
-        ...prev.config,
-        observation: { ...prev.config.observation, observation_time_s: res.duration_s },
-      },
-    }));
+  const handleSolveTime = async (targetRmsJy: number, mode: SolveMode): Promise<SolveOutcome> => {
+    if (!baseRequest) return { ok: false, error: "The planner is still loading." };
+    try {
+      const res = await api.solveTime({ ...baseRequest, target_rms_jy: targetRmsJy, mode });
+      if (!(res.duration_s > 0) || !Number.isFinite(res.duration_s)) {
+        return { ok: false, error: "The backend returned an invalid duration." };
+      }
+      // Keep the exact solved duration (no clamping); the slider extends to show it.
+      updateState((prev) => ({
+        ...prev,
+        config: {
+          ...prev.config,
+          observation: { ...prev.config.observation, observation_time_s: res.duration_s },
+        },
+      }));
+      const effective = res.mode ?? (mode === "channel" ? "channel" : "continuum");
+      return { ok: true, durationS: res.duration_s, mode: effective, targetRmsJy };
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      return {
+        ok: false,
+        error: /known positive noise/i.test(msg)
+          ? "Cannot solve: the current setup is noiseless. Enable SEFD noise in “6. Noise & Engine”."
+          : `Solve failed: ${msg}`,
+      };
+    }
+  };
+
+  const resetSkyView = useCallback(() => {
+    setZoom(1);
+    setCenterL(0);
+    setCenterM(0);
+    setSkyDisplay((d) => ({ ...d, scaleMode: "auto", gain: 1, lock: null }));
+  }, []);
+
+  const handleResetAll = async () => {
+    if (!presets) return;
+    if (!window.confirm(
+      "Reset the whole plan to the default worked example?\n\n" +
+      "This restores telescope, spectral setup, target, imaging passes, noise, demo sky models " +
+      "(uploaded models are removed), view, zoom and channel.",
+    )) return;
+    estAbort.current?.abort();
+    prevAbort.current?.abort();
+    auxAbort.current?.abort();
+    setState(presets.default_state);
+    setLineName("HI 21 cm");
+    setView("restored");
+    setChannel(null);
+    setPreviewSize(256);
+    setZoom(1);
+    setCenterL(0);
+    setCenterM(0);
+    setNoiseSeed(1);
+    setSkyDisplay(DEFAULT_SKY_DISPLAY);
+    setTab("sky");
+    setBuilderTarget(null);
+    setErrorBanner(null);
+    setResetKey((k) => k + 1);
+    try {
+      const res = await api.loadDemos(null, ...DEMO_CENTER);
+      setSessionId(res.session_id);
+      setModels(res.models);
+      setDemoCenter(DEMO_CENTER);
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleUploadFile = async (file: File, attachToId?: string) => {
@@ -380,6 +487,7 @@ export function App() {
       const config = editableConfig(res.state.config);
       setState({
         ...res.state,
+        track_mode: "centred",
         config,
         active_tag: config.imaging.some((pass) => pass.tag === res.state.active_tag)
           ? res.state.active_tag : config.imaging[0].tag,
@@ -419,9 +527,12 @@ export function App() {
           rms: false,
           noise_rms_start: null,
           noise_rms_end: null,
+          // SEFD-based noise stays on: AA2 has no bundled SKASim table, so the
+          // generated per-array table name is used (sensitivity is computed from
+          // the planner's SEFD model either way).
           noise_injection: {
-            enabled: false,
-            sefd_file: null,
+            enabled: true,
+            sefd_file: generatedSefdName("SKA-MID-AA2", "2"),
             eta_c: 0.88,
           },
           imaging: [
@@ -509,10 +620,15 @@ export function App() {
         onExportSummaryJson={() => void handleExportSummary("json")}
         onExportSession={() => void handleExportSession()}
         onImportSessionFile={(f) => void handleImportSessionFile(f)}
+        onResetAll={() => void handleResetAll()}
       />
 
-      <div className={`app-body ${drawerOpen ? "" : "drawer-closed"}`}>
+      <div
+        className={`app-body ${drawerOpen ? "" : "drawer-closed"} ${resizing ? "resizing" : ""}`}
+        style={{ "--setup-w": `${setupWidth}px` } as CSSProperties}
+      >
         <SetupPanel
+          key={resetKey}
           state={state}
           telescopes={telescopes}
           presets={presets}
@@ -561,6 +677,24 @@ export function App() {
           }}
           onOpenBuilder={(m) => setBuilderTarget(m ?? "new")}
           onApplyQuickPreset={applyQuickPreset}
+        />
+
+        <div
+          className={`panel-resizer ${resizing ? "active" : ""}`}
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize setup panel"
+          aria-valuemin={SETUP_MIN_W}
+          aria-valuemax={SETUP_MAX_W}
+          aria-valuenow={setupWidth}
+          tabIndex={0}
+          title="Drag to resize the setup panel · double-click to reset"
+          onPointerDown={onResizerPointerDown}
+          onDoubleClick={() => setSetupWidth(SETUP_DEFAULT_W)}
+          onKeyDown={(e) => {
+            if (e.key === "ArrowLeft") setSetupWidth((w) => clampSetupWidth(w - 16));
+            else if (e.key === "ArrowRight") setSetupWidth((w) => clampSetupWidth(w + 16));
+          }}
         />
 
         <main className="workspace">
@@ -615,6 +749,9 @@ export function App() {
                   setCenterM(m);
                 }}
                 onNewNoise={() => setNoiseSeed((s) => s + 1)}
+                display={skyDisplay}
+                onDisplayChange={setSkyDisplay}
+                onResetView={resetSkyView}
               />
             )}
 
@@ -625,6 +762,9 @@ export function App() {
                 freqRange={currentTel?.freq_range_mhz ?? [350, 15400]}
                 presets={presets}
                 lineName={lineName}
+                theme={theme}
+                activeChannel={activeChannel}
+                onSelectChannel={(ch) => setChannel(Math.max(0, Math.min(nChannels - 1, ch)))}
                 frequencyMhz={state.config.observation.frequency_mhz}
                 onRetuneFreq={(f) =>
                   updateReceiver((prev) => ({
@@ -643,6 +783,8 @@ export function App() {
                 telescope={currentTel}
                 psf={psf}
                 uv={uv}
+                estimate={estimate}
+                theme={theme}
                 robust={activePass?.robust ?? 0}
                 exact={state.exact}
                 onRobustChange={(r) =>
@@ -663,18 +805,15 @@ export function App() {
             {tab === "beam" && (
               <BeamTrackTab
                 estimate={estimate}
-                trackMode={state.track_mode}
+                telescope={currentTel}
+                theme={theme}
                 minElDeg={state.min_el_deg}
                 startTime={state.config.observation.start_time}
                 focusStartTime={focusedSection?.field === "start_time" || focusedSection?.field === "observation.start_time"}
                 onStartTimeChange={(start_time) => updateState((prev) => ({
                   ...prev,
+                  track_mode: "centred",
                   config: { ...prev.config, observation: { ...prev.config.observation, start_time } },
-                }))}
-                onTrackModeChange={(m) => updateState((prev) => ({
-                  ...prev,
-                  track_mode: m,
-                  config: { ...prev.config, observation: { ...prev.config.observation, start_time: null } },
                 }))}
                 onMinElChange={(minEl) => updateState((prev) => ({ ...prev, min_el_deg: minEl }))}
               />

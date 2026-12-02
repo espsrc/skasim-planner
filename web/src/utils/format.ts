@@ -32,9 +32,11 @@ export function fmtBytes(bytes: number | null | undefined): string {
 }
 
 export function fmtDuration(seconds: number): string {
+  if (!Number.isFinite(seconds)) return "—";
   if (seconds < 120) return `${Math.round(seconds)} s`;
   if (seconds < 7200) return `${(seconds / 60).toFixed(1)} min`;
-  return `${(seconds / 3600).toFixed(2)} h`;
+  if (seconds < 172800) return `${(seconds / 3600).toFixed(2)} h`;
+  return `${(seconds / 86400).toFixed(2)} d (${(seconds / 3600).toFixed(1)} h)`;
 }
 
 export function fmtFreq(mhz: number): string {

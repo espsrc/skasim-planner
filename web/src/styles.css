@@ -167,15 +167,59 @@ body,
   position: relative;
 }
 
-/* Main 3-pane body */
+/* Main 3-pane body: setup | resize handle | workspace | drawer */
 .app-body {
+  --setup-w: 350px;
   display: grid;
-  grid-template-columns: 325px minmax(0, 1fr) 310px;
+  grid-template-columns: var(--setup-w) 6px minmax(0, 1fr) 310px;
   min-height: 0;
   overflow: hidden;
 }
 .app-body.drawer-closed {
-  grid-template-columns: 325px minmax(0, 1fr);
+  grid-template-columns: var(--setup-w) 6px minmax(0, 1fr);
+}
+.app-body.resizing,
+.app-body.resizing * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+/* Draggable vertical splitter between the setup panel and the workspace */
+.panel-resizer {
+  position: relative;
+  cursor: col-resize;
+  background: var(--panel);
+  border-right: 1px solid var(--border);
+  touch-action: none;
+  z-index: 5;
+}
+.panel-resizer::before {
+  /* wider invisible grab zone */
+  content: "";
+  position: absolute;
+  inset: 0 -4px;
+}
+.panel-resizer::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 2px;
+  height: 34px;
+  transform: translate(-50%, -50%);
+  border-radius: 2px;
+  background: var(--border);
+  box-shadow: -2px 0 0 0 transparent;
+  transition: background 0.12s, height 0.12s;
+}
+.panel-resizer:hover,
+.panel-resizer.active {
+  background: rgba(91, 124, 250, 0.12);
+}
+.panel-resizer:hover::after,
+.panel-resizer.active::after {
+  background: var(--accent);
+  height: 56px;
 }
 
 @media (max-width: 1080px) {
@@ -188,17 +232,27 @@ body,
     grid-template-columns: 1fr;
     overflow: visible;
   }
+  .panel-resizer {
+    display: none;
+  }
 }
 
 /* Panels */
 .setup-panel {
   background: var(--panel);
-  border-right: 1px solid var(--border);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-behavior: smooth;
   padding: 8px;
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+}
+/* Every direct child of the scrolling flex column keeps its natural height:
+   sections must never be squashed (and clipped) by the sections below them. */
+.setup-panel > * {
+  flex-shrink: 0;
 }
 
 .details-drawer {
@@ -209,6 +263,10 @@ body,
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.details-drawer > *,
+.details-drawer .kv-group {
+  flex-shrink: 0;
 }
 
 .workspace {
@@ -265,6 +323,7 @@ body,
   border-radius: 6px;
   background: var(--bg);
   overflow: hidden;
+  flex-shrink: 0;
 }
 .card-section.focused {
   border-color: var(--accent);
@@ -505,6 +564,7 @@ label.field,
   border-radius: 6px;
   background: var(--bg);
   padding: 7px 9px;
+  flex-shrink: 0;
 }
 .kv-group h4 {
   margin: 0 0 5px;
@@ -781,4 +841,284 @@ label.field,
   max-height: 460px;
   margin: 0;
   white-space: pre;
+}
+
+/* ------------------------------------------------------------------ */
+/* Inline hints & status lines                                         */
+/* ------------------------------------------------------------------ */
+.inline-hint {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 11.5px;
+  line-height: 1.35;
+  color: var(--ink);
+  background: rgba(194, 120, 3, 0.08);
+  border: 1px solid rgba(194, 120, 3, 0.35);
+  border-left: 3px solid var(--amber);
+  border-radius: 5px;
+  padding: 6px 8px;
+}
+.inline-hint.info {
+  background: rgba(91, 124, 250, 0.07);
+  border-color: rgba(91, 124, 250, 0.3);
+  border-left-color: var(--accent);
+}
+.inline-hint .hint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.inline-hint code {
+  font-size: 10.5px;
+  word-break: break-all;
+}
+
+.status-line {
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.status-line.ok {
+  color: var(--green);
+}
+.status-line.err {
+  color: var(--red);
+}
+.status-line.busy {
+  color: var(--ink-muted);
+}
+[data-theme="dark"] .status-line.ok {
+  color: #4ade80;
+}
+[data-theme="dark"] .status-line.err {
+  color: #f87171;
+}
+
+.slider-ticks {
+  position: relative;
+  height: 13px;
+  font-size: 9.5px;
+  color: var(--ink-muted);
+}
+.slider-ticks span {
+  position: absolute;
+  transform: translateX(-50%);
+  white-space: nowrap;
+}
+
+.inline-fields {
+  display: flex;
+  gap: 4px;
+  align-items: center;
+}
+.inline-fields input,
+.inline-fields select {
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--ink);
+  padding: 4px 6px;
+  font-size: 12px;
+  min-width: 0;
+}
+.inline-fields input:focus,
+.inline-fields select:focus {
+  outline: none;
+  border-color: var(--accent);
+}
+
+.btn-reset {
+  color: var(--red);
+  border-color: rgba(156, 51, 51, 0.35);
+}
+[data-theme="dark"] .btn-reset {
+  color: #f87171;
+}
+.btn.active-toggle {
+  background: var(--accent);
+  color: var(--accent-ink);
+  border-color: var(--accent);
+}
+
+/* ------------------------------------------------------------------ */
+/* Sky preview                                                         */
+/* ------------------------------------------------------------------ */
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.toolbar-label {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+.toolbar-sep {
+  width: 1px;
+  align-self: stretch;
+  background: var(--border);
+  margin: 0 2px;
+}
+
+.cbar-wrap {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  user-select: none;
+  flex-shrink: 0;
+}
+.cbar-ticks {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 22px;
+  width: 92px;
+  pointer-events: none;
+}
+.cbar-tick {
+  position: absolute;
+  left: 0;
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  transform: translateY(-50%);
+  font-size: 10px;
+  white-space: nowrap;
+  color: var(--ink);
+  font-family: "IBM Plex Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+.cbar-tick::before {
+  content: "";
+  width: 5px;
+  height: 1px;
+  background: var(--ink-muted);
+}
+.cbar-tick.minor {
+  color: var(--ink-muted);
+  font-size: 9px;
+}
+.cbar-tick.major {
+  font-weight: 700;
+}
+.cbar-unit {
+  font-size: 9.5px;
+  color: var(--ink-muted);
+  text-align: left;
+}
+
+.contour-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.contour-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
+}
+.contour-key i {
+  display: inline-block;
+  width: 14px;
+  height: 0;
+  border-top: 2px solid currentColor;
+}
+.contour-key i.dashed {
+  border-top-style: dashed;
+}
+
+.sky-note {
+  position: absolute;
+  left: 8px;
+  bottom: 8px;
+  max-width: 62%;
+  background: rgba(15, 19, 28, 0.82);
+  color: #e7ecf5;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 4px;
+  padding: 3px 7px;
+  font-size: 10.5px;
+  line-height: 1.35;
+  pointer-events: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Plot cards & interactive guides                                     */
+/* ------------------------------------------------------------------ */
+.plot-canvas-wrap {
+  position: relative;
+  width: 100%;
+}
+.plot-canvas-wrap canvas {
+  display: block;
+  width: 100%;
+}
+.plot-canvas-wrap canvas.overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+}
+
+.guide-banner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--ink);
+  background: rgba(251, 191, 36, 0.1);
+  border: 1px solid rgba(194, 120, 3, 0.3);
+  border-radius: 5px;
+  padding: 5px 9px;
+}
+.guide-banner b {
+  color: var(--amber);
+}
+[data-theme="dark"] .guide-banner b {
+  color: #fbbf24;
+}
+
+.hover-readout {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  min-height: 26px;
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  padding: 4px 8px;
+  background: var(--panel-alt);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+}
+.hover-readout b {
+  color: var(--ink);
+}
+.hover-readout .sw {
+  display: inline-block;
+  width: 8px;
+  height: 8px;
+  border-radius: 2px;
+  margin-right: 4px;
+  vertical-align: middle;
+}
+
+.stats-line {
+  font-size: 11.5px;
+  color: var(--ink-muted);
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 10px;
+}
+.stats-line b {
+  color: var(--ink);
+}
+.plot-card-head .head-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }

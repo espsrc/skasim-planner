@@ -41,7 +41,7 @@ class PreviewRequest(ObservationRequest):
 
 class SolveTimeRequest(ObservationRequest):
     target_rms_jy: float = Field(gt=0.0)
-    mode: Literal["continuum", "channel"] = "continuum"
+    mode: Literal["auto", "continuum", "channel"] = "auto"
 
 
 class LocalModelRequest(BaseModel):

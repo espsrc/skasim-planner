@@ -827,7 +827,12 @@ def build_router() -> APIRouter:
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        current_rms = est.channel_rms_jy if req.mode == "channel" else est.continuum_rms_jy
+        effective_mode = (
+            ("channel" if run.spectral_modes[est.tag] == "cube" else "continuum")
+            if req.mode == "auto"
+            else req.mode
+        )
+        current_rms = est.channel_rms_jy if effective_mode == "channel" else est.continuum_rms_jy
         if not current_rms:
             raise HTTPException(
                 422, "Solving integration time requires a known positive noise level."
@@ -841,7 +846,7 @@ def build_router() -> APIRouter:
             "duration_s": int(round(solved_s)),
             "current_rms_jy": current_rms,
             "target_rms_jy": req.target_rms_jy,
-            "mode": req.mode,
+            "mode": effective_mode,
             "provenance": est.sensitivity_provenance.value,
         }
 

@@ -1,7 +1,31 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { EstimateResponse, PresetsResponse, ReceiverBand } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
-import { fmtFreq, fmtJy, modelColor } from "../../utils/format";
+import { fmtFreq, fmtJy } from "../../utils/format";
+import {
+  assignLabelRows,
+  crisp,
+  drawFrame,
+  drawXAxis,
+  drawYAxis,
+  fmtJyCompact,
+  fmtTick,
+  font,
+  line,
+  logTicks,
+  modelColorFor,
+  niceStep,
+  niceTicks,
+  plotTheme,
+  setupCanvas,
+  useElementWidth,
+  type Box,
+  type PlotTheme,
+  type Theme,
+  type Tick,
+} from "../../utils/plot";
+
+const C_KMS = 299792.458;
 
 interface Props {
   estimate: EstimateResponse | null;
@@ -10,380 +34,695 @@ interface Props {
   presets: PresetsResponse | null;
   frequencyMhz: number;
   lineName: string;
+  theme: Theme;
+  /** Sky-preview channel (null = continuum). */
+  activeChannel: number | null;
+  onSelectChannel: (channel: number) => void;
   onRetuneFreq: (freqMhz: number) => void;
 }
 
-export function SpectrumTab({ estimate, bands, freqRange, presets, frequencyMhz, lineName, onRetuneFreq }: Props) {
-  const canvasRef = useRef<HTMLCanvasElement>(null);
-  const zoomRef = useRef<HTMLCanvasElement>(null);
+type Spectrum = EstimateResponse["model_spectra"][number];
+
+interface PreparedSpectrum {
+  spec: Spectrum;
+  f: number[];
+  s: number[];
+  cube: boolean;
+}
+
+/** Sort samples by frequency once (cube axes may be descending). */
+function prepare(spec: Spectrum): PreparedSpectrum {
+  const idx = spec.freq_mhz.map((_, i) => i).sort((a, b) => spec.freq_mhz[a] - spec.freq_mhz[b]);
+  return {
+    spec,
+    f: idx.map((i) => spec.freq_mhz[i]),
+    s: idx.map((i) => spec.flux_jy[i]),
+    cube: spec.kind === "spectral_cube",
+  };
+}
+
+/** Apparent flux at frequency f: power-law (log-log) interpolation for continuum
+ * models, linear for cubes (zero outside the cube's frequency coverage). */
+function fluxAt(p: PreparedSpectrum, f: number): number {
+  const { f: fs, s } = p;
+  const n = fs.length;
+  if (!n) return NaN;
+  if (n === 1) return p.cube ? (Math.abs(f - fs[0]) < 1e-9 ? s[0] : 0) : s[0];
+  if (f <= fs[0]) return p.cube ? (f < fs[0] - (fs[1] - fs[0]) / 2 ? 0 : s[0]) : s[0];
+  if (f >= fs[n - 1]) return p.cube ? (f > fs[n - 1] + (fs[n - 1] - fs[n - 2]) / 2 ? 0 : s[n - 1]) : s[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (fs[mid] <= f) lo = mid;
+    else hi = mid;
+  }
+  const a = s[lo];
+  const b = s[hi];
+  const t = (f - fs[lo]) / Math.max(1e-30, fs[hi] - fs[lo]);
+  if (!p.cube && a > 0 && b > 0) {
+    const lt = Math.log(f / fs[lo]) / Math.log(fs[hi] / fs[lo]);
+    return Math.exp(Math.log(a) * (1 - lt) + Math.log(b) * lt);
+  }
+  return a * (1 - t) + b * t;
+}
+
+/** Log-flux axis limits robust to numerical underflow (e.g. 1e-44 Jy cube tails):
+ * the floor never goes below 1e-4 of the peak nor 5% of the 5σ threshold. */
+function fluxLimits(values: number[], threshold: number): { minLog: number; maxLog: number; floor: number } {
+  let maxFlux = 0;
+  for (const v of values) if (v > 0 && Number.isFinite(v) && v > maxFlux) maxFlux = v;
+  if (threshold > 0 && Number.isFinite(threshold)) maxFlux = Math.max(maxFlux, threshold);
+  if (!(maxFlux > 0)) return { minLog: -6, maxLog: 0, floor: 1e-6 };
+  const floorFlux = Math.max(maxFlux * 1e-4, threshold > 0 ? threshold * 0.05 : 0, 1e-9);
+  let minFlux = Infinity;
+  for (const v of values) if (v >= floorFlux && Number.isFinite(v) && v < minFlux) minFlux = v;
+  if (threshold > 0) minFlux = Math.min(minFlux, threshold);
+  minFlux = Math.max(floorFlux, Number.isFinite(minFlux) ? minFlux : floorFlux);
+  const maxLog = Math.ceil(Math.log10(maxFlux) + 0.12);
+  let minLog = Math.floor(Math.log10(minFlux) - 0.15);
+  minLog = Math.max(minLog, maxLog - 5, Math.floor(Math.log10(floorFlux)));
+  if (maxLog - minLog < 2) minLog = maxLog - 2;
+  return { minLog, maxLog, floor: floorFlux };
+}
+
+interface LineMarker {
+  freq: number;
+  label: string;
+  redshifted: boolean;
+}
+
+function lineMarkers(
+  lines: PresetsResponse["lines"],
+  selected: string,
+  showOH: boolean,
+  redshift: number,
+  lo: number,
+  hi: number,
+): LineMarker[] {
+  return lines
+    .filter((l) => l.name === selected || (showOH && l.name.startsWith("OH")))
+    .flatMap((l) => [
+      { freq: l.freq_mhz, label: `${l.name} rest`, redshifted: false },
+      ...(redshift > 1e-6
+        ? [{ freq: l.freq_mhz / (1 + redshift), label: `${l.name} z=${Number(redshift.toFixed(4))}`, redshifted: true }]
+        : []),
+    ])
+    .filter((m) => m.freq >= lo && m.freq <= hi);
+}
+
+/** Vertical line markers with de-collided labels in up to `rows` rows above `box.y`. */
+function drawLineMarkers(
+  ctx: CanvasRenderingContext2D,
+  markers: LineMarker[],
+  xOf: (f: number) => number,
+  box: Box,
+  th: PlotTheme,
+  rows: number,
+  labelTop: number,
+) {
+  ctx.save();
+  ctx.font = font(10.5, 600);
+  const items = markers.map((m) => ({ x: xOf(m.freq) + 3, width: ctx.measureText(m.label).width }));
+  const rowOf = assignLabelRows(items, rows);
+  markers.forEach((m, i) => {
+    const x = crisp(xOf(m.freq));
+    const color = m.redshifted ? th.red : th.tertiary;
+    ctx.strokeStyle = color;
+    ctx.globalAlpha = 0.8;
+    ctx.lineWidth = 1;
+    ctx.setLineDash(m.redshifted ? [5, 3] : [2, 3]);
+    line(ctx, x, box.y, x, box.y + box.h);
+    ctx.globalAlpha = 1;
+    ctx.setLineDash([]);
+    if (rowOf[i] >= 0) {
+      ctx.fillStyle = color;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      const tx = Math.min(items[i].x, box.x + box.w - items[i].width);
+      ctx.fillText(m.label, tx, labelTop + rowOf[i] * 12);
+    }
+  });
+  ctx.restore();
+}
+
+export function SpectrumTab({
+  estimate,
+  bands,
+  freqRange,
+  presets,
+  frequencyMhz,
+  lineName,
+  theme,
+  activeChannel,
+  onSelectChannel,
+  onRetuneFreq,
+}: Props) {
+  const topWrap = useRef<HTMLDivElement>(null);
+  const zoomWrap = useRef<HTMLDivElement>(null);
+  const topCanvas = useRef<HTMLCanvasElement>(null);
+  const zoomCanvas = useRef<HTMLCanvasElement>(null);
+  const zoomOverlay = useRef<HTMLCanvasElement>(null);
+  const dragRef = useRef<{ offsetLog: number } | null>(null);
+  const [showOH, setShowOH] = useState(false);
+  const [hoverFreq, setHoverFreq] = useState<number | null>(null);
+
+  const topW = useElementWidth(topWrap, 880);
+  const zoomW = useElementWidth(zoomWrap, 880);
+  const TOP_H = 300;
+  const ZOOM_H = 380;
+  const th = plotTheme(theme);
 
   const [fMin, fMax] = freqRange;
   const logMin = Math.log10(fMin);
   const logMax = Math.log10(fMax);
+  const restFreq = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
+  const redshift = Math.max(0, restFreq / frequencyMhz - 1);
+  const prepared = useMemo(() => (estimate?.model_spectra ?? []).map(prepare), [estimate]);
+  const chanRms = estimate?.kpis.channel_rms_jy.value ?? 0;
+  const threshold = 5 * (chanRms ?? 0);
+  const bw = estimate?.grid.bandwidth_mhz ?? 0;
+
+  // ---------------- Top: receiver coverage, observed window, full-band spectra ----------------
+  const topLayout = useMemo(() => {
+    const padL = 74;
+    const padR = 18;
+    const plotW = topW - padL - padR;
+    const bandsTop = 26;
+    const bandRows = bands.length > 2 ? 2 : 1;
+    const bandsH = bandRows * 20;
+    const obsTop = bandsTop + bandsH + 10;
+    const obsH = 26;
+    const flux: Box = { x: padL, y: obsTop + obsH + 40, w: plotW, h: TOP_H - (obsTop + obsH + 40) - 40 };
+    const xOf = (f: number) => padL + ((Math.log10(Math.max(fMin, Math.min(fMax, f))) - logMin) / (logMax - logMin)) * plotW;
+    const fOf = (x: number) => 10 ** (logMin + ((x - padL) / plotW) * (logMax - logMin));
+    return { padL, padR, plotW, bandsTop, bandRows, obsTop, obsH, flux, xOf, fOf };
+  }, [topW, bands.length, fMin, fMax, logMin, logMax]);
+
+  const windowFor = (centre: number) => {
+    const lo = Math.max(fMin, centre - bw / 2);
+    const hi = Math.min(fMax, centre + bw / 2);
+    const x1 = topLayout.xOf(lo);
+    const x2 = Math.max(topLayout.xOf(hi), x1 + 6);
+    return { lo, hi, x1, x2 };
+  };
 
   useEffect(() => {
-    const c = canvasRef.current;
+    const c = topCanvas.current;
     if (!c) return;
-    const W = 880;
-    const H = 300;
-    const dpr = window.devicePixelRatio || 1;
-    c.width = W * dpr;
-    c.height = H * dpr;
-    const ctx = c.getContext("2d");
+    const ctx = setupCanvas(c, topW, TOP_H, th.bg);
     if (!ctx) return;
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    const { padL, plotW, bandsTop, bandRows, obsTop, obsH, flux, xOf } = topLayout;
 
-    const padL = 62;
-    const padR = 20;
-    const plotW = W - padL - padR;
-    const xOf = (f: number) => padL + ((Math.log10(Math.max(fMin, Math.min(fMax, f))) - logMin) / (logMax - logMin)) * plotW;
+    // Lane labels
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    ctx.fillStyle = th.ink;
+    ctx.font = font(11, 700);
+    ctx.fillText("Receivers", 8, bandsTop + (bandRows * 20) / 2 - 1);
+    ctx.fillText("Observed", 8, obsTop + obsH / 2);
 
-    ctx.fillStyle = "#111622";
-    ctx.fillRect(0, 0, W, H);
-
-    // Lane 1: Receiver bands
-    ctx.fillStyle = "#98a4bc";
-    ctx.font = "11px sans-serif";
-    ctx.fillText("Bands", 8, 30);
+    // Receiver bands
     bands.forEach((b, i) => {
+      const y = bandsTop + (bandRows === 2 ? (i % 2) * 20 : 0);
       const x1 = xOf(b.lo_mhz);
       const x2 = xOf(b.hi_mhz);
-      ctx.fillStyle = i % 2 === 0 ? "rgba(91,124,250,0.22)" : "rgba(56,189,248,0.18)";
-      ctx.fillRect(x1, 14, Math.max(2, x2 - x1), 24);
-      ctx.strokeStyle = "rgba(147,197,253,0.45)";
-      ctx.strokeRect(x1, 14, Math.max(2, x2 - x1), 24);
-      ctx.fillStyle = "#e7ecf5";
-      ctx.fillText(`B${b.id}`, x1 + 5, 30);
+      ctx.fillStyle = th.primaryFill;
+      ctx.fillRect(x1, y, Math.max(2, x2 - x1), 16);
+      ctx.strokeStyle = th.grid;
+      ctx.lineWidth = 1;
+      ctx.strokeRect(crisp(x1), crisp(y), Math.round(Math.max(2, x2 - x1)), 16);
+      if (x2 - x1 > 36) {
+        ctx.fillStyle = th.ink;
+        ctx.font = font(10.5);
+        ctx.fillText(b.id === "LOW" ? `${b.lo_mhz}–${b.hi_mhz} MHz` : `Band ${b.id}`, x1 + 5, y + 8.5);
+      }
     });
 
-    // Lane 2: Observed band (draggable strip)
-    ctx.fillStyle = "#98a4bc";
-    ctx.fillText("Obs band", 8, 68);
-    ctx.fillStyle = "rgba(255,255,255,0.04)";
-    ctx.fillRect(padL, 48, plotW, 30);
-    if (estimate) {
-      const [lo, hi] = estimate.grid.band_edges_mhz;
-      const x1 = xOf(lo);
-      const x2 = xOf(hi);
-      ctx.fillStyle = "rgba(251,191,36,0.35)";
-      ctx.fillRect(x1, 50, Math.max(4, x2 - x1), 26);
-      ctx.strokeStyle = "#fbbf24";
-      ctx.lineWidth = 1.6;
-      ctx.strokeRect(x1, 50, Math.max(4, x2 - x1), 26);
-      ctx.fillStyle = "#fde68a";
-      ctx.fillText(`${fmtFreq(estimate.grid.mean_freq_mhz)} (${estimate.grid.n_channels} ch)`, Math.min(x1 + 6, W - 180), 67);
-    }
-
-    // Lane 3: Spectral lines
-    ctx.fillStyle = "#98a4bc";
-    ctx.fillText("Lines", 8, 106);
-    if (presets) {
-      for (const line of presets.lines) {
-        if (line.freq_mhz < fMin || line.freq_mhz > fMax) continue;
-        const lx = xOf(line.freq_mhz);
-        ctx.strokeStyle = "rgba(74,222,128,0.65)";
-        ctx.setLineDash([3, 3]);
-        ctx.beginPath();
-        ctx.moveTo(lx, 90);
-        ctx.lineTo(lx, H - 36);
-        ctx.stroke();
-        ctx.setLineDash([]);
-        ctx.fillStyle = "#86efac";
-        ctx.font = "10px sans-serif";
-        ctx.fillText(line.name, lx + 3, 104);
+    // Observed-band track + draggable amber window with || handles
+    ctx.fillStyle = th.gridMinor;
+    ctx.fillRect(padL, obsTop, plotW, obsH);
+    ctx.strokeStyle = th.grid;
+    ctx.strokeRect(crisp(padL), crisp(obsTop), Math.round(plotW), obsH);
+    if (bw > 0) {
+      const { x1, x2 } = windowFor(frequencyMhz);
+      ctx.fillStyle = th.amberFill;
+      ctx.fillRect(x1, obsTop - 2, x2 - x1, obsH + 4);
+      ctx.strokeStyle = th.amber;
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(x1, obsTop - 2, x2 - x1, obsH + 4);
+      // grip handles on both edges
+      for (const hx of [x1, x2]) {
+        ctx.fillStyle = th.amber;
+        ctx.fillRect(hx - 3.5, obsTop + 4, 7, obsH - 8);
+        ctx.strokeStyle = th.bg;
+        ctx.lineWidth = 1;
+        line(ctx, crisp(hx - 1.5), obsTop + 7, crisp(hx - 1.5), obsTop + obsH - 7);
+        line(ctx, crisp(hx + 0.5), obsTop + 7, crisp(hx + 0.5), obsTop + obsH - 7);
       }
+      const label = `${fmtFreq(frequencyMhz)} · ${Number(bw.toPrecision(4))} MHz`;
+      ctx.font = font(10.5, 700);
+      const lw = ctx.measureText(label).width;
+      const lx = x2 + 8 + lw < padL + plotW ? x2 + 8 : x1 - 8 - lw;
+      ctx.fillStyle = th.amber;
+      ctx.textBaseline = "middle";
+      ctx.fillText(label, lx, obsTop + obsH / 2);
+      // zoom wedge towards the flux panel
+      ctx.fillStyle = th.amberFill;
+      ctx.globalAlpha = 0.5;
+      ctx.fillRect(x1, flux.y, x2 - x1, flux.h);
+      ctx.globalAlpha = 1;
     }
 
-    // Lane 4: Apparent model spectra (log flux)
-    const topY = 122;
-    const botY = H - 36;
-    ctx.strokeStyle = "rgba(152,164,188,0.28)";
-    ctx.strokeRect(padL, topY, plotW, botY - topY);
+    // Full-band apparent spectra (log-log), floored against underflow
+    const all: number[] = [];
+    for (const p of prepared) for (let i = 0; i < p.f.length; i++) if (p.f[i] >= fMin && p.f[i] <= fMax) all.push(p.s[i]);
+    const { minLog, maxLog, floor } = fluxLimits(all, threshold);
+    const yOf = (v: number) => flux.y + flux.h - ((Math.log10(Math.max(v, 10 ** (minLog - 1))) - minLog) / (maxLog - minLog)) * flux.h;
+    const yTicks = logTicks(minLog, maxLog, (lv) => flux.y + flux.h - ((lv - minLog) / (maxLog - minLog)) * flux.h, fmtJyCompact);
+    drawYAxis(ctx, flux, yTicks, th, { title: "Flux" });
+    const decadeTicks: number[] = fMax > 1000 ? [50, 100, 200, 300, 500, 1000, 2000, 3000, 5000, 10000, 15000] : [50, 70, 100, 150, 200, 300];
+    const xt: Tick[] = decadeTicks
+      .filter((t) => t >= fMin && t <= fMax)
+      .map((t) => ({ pos: xOf(t), label: t >= 1000 ? `${t / 1000} GHz` : `${t} MHz` }));
+    drawXAxis(ctx, flux, xt, th, { title: "Frequency (log scale)" });
 
-    const spectra = estimate?.model_spectra ?? [];
-    let minLogS = Infinity;
-    let maxLogS = -Infinity;
-    for (const { flux_jy } of spectra) {
-      for (const flux of flux_jy) {
-        if (flux <= 0 || !Number.isFinite(flux)) continue;
-        const log = Math.log10(flux);
-        minLogS = Math.min(minLogS, Math.floor(log - 0.3));
-        maxLogS = Math.max(maxLogS, Math.ceil(log + 0.3));
-      }
+    // threshold
+    if (threshold > 0) {
+      ctx.strokeStyle = th.amber;
+      ctx.setLineDash([5, 3]);
+      ctx.lineWidth = 1;
+      line(ctx, flux.x, crisp(yOf(threshold)), flux.x + flux.w, crisp(yOf(threshold)));
+      ctx.setLineDash([]);
     }
-    if (minLogS === Infinity) [minLogS, maxLogS] = [-5, 1];
-    const yOf = (flux: number) => {
-      const lv = Math.log10(Math.max(10 ** minLogS, flux));
-      return botY - ((lv - minLogS) / Math.max(0.5, maxLogS - minLogS)) * (botY - topY);
-    };
-
-    // Y grid ticks
-    ctx.fillStyle = "#98a4bc";
-    ctx.font = "10px monospace";
-    for (let p = minLogS; p <= maxLogS; p += Math.max(1, Math.ceil((maxLogS - minLogS) / 7))) {
-      const y = yOf(10 ** p);
-      ctx.strokeStyle = "rgba(152,164,188,0.12)";
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(flux.x, flux.y, flux.w, flux.h);
+    ctx.clip();
+    for (const p of prepared) {
+      const col = modelColorFor(p.spec.color_index, th);
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.8;
       ctx.beginPath();
-      ctx.moveTo(padL, y);
-      ctx.lineTo(padL + plotW, y);
-      ctx.stroke();
-      ctx.fillText(`1e${p} Jy`, 6, y + 3);
-    }
-
-    // Plot each model curve
-    spectra.forEach((s, idx) => {
-      ctx.strokeStyle = modelColor(s.color_index);
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      let started = false;
-      for (let i = 0; i < s.freq_mhz.length; i++) {
-        const f = s.freq_mhz[i];
-        const fl = s.flux_jy[i];
-        if (!Number.isFinite(fl) || fl <= 0 || f < fMin || f > fMax) {
-          started = false;
+      let pen = false;
+      const n = Math.max(2, Math.floor(plotW / 2));
+      for (let i = 0; i <= n; i++) {
+        const f = 10 ** (logMin + (i / n) * (logMax - logMin));
+        const v = fluxAt(p, f);
+        if (!Number.isFinite(v) || v < floor) {
+          pen = false;
           continue;
         }
-        const x = xOf(f);
-        const y = yOf(fl);
-        if (!started) {
-          ctx.moveTo(x, y);
-          started = true;
-        } else {
-          ctx.lineTo(x, y);
-        }
+        const x = padL + (i / n) * plotW;
+        if (pen) ctx.lineTo(x, yOf(v));
+        else ctx.moveTo(x, yOf(v));
+        pen = true;
       }
       ctx.stroke();
-      ctx.fillStyle = modelColor(s.color_index);
-      ctx.font = "11px sans-serif";
-      ctx.fillText(s.name, padL + 10 + idx * 145, topY + 15);
-    });
-
-    // X log frequency ticks
-    const ticks = fMax > 1000 ? [350, 500, 700, 1000, 1400, 2000, 3000, 5000, 8000, 12000, 15400] : [50, 75, 100, 150, 200, 250, 300, 350];
-    ctx.fillStyle = "#98a4bc";
-    ctx.font = "10.5px monospace";
-    for (const t of ticks) {
-      if (t < fMin || t > fMax) continue;
-      const x = xOf(t);
-      ctx.strokeStyle = "rgba(152,164,188,0.2)";
-      ctx.beginPath();
-      ctx.moveTo(x, botY);
-      ctx.lineTo(x, botY + 5);
-      ctx.stroke();
-      ctx.fillText(t >= 1000 ? `${t / 1000}G` : `${t}M`, x - 14, botY + 18);
+      if (p.cube && p.f.length) {
+        // cube extent bar on the floor of the panel
+        ctx.fillStyle = col;
+        const cx1 = xOf(p.f[0]);
+        const cx2 = Math.max(cx1 + 2, xOf(p.f[p.f.length - 1]));
+        ctx.fillRect(cx1, flux.y + flux.h - 4, cx2 - cx1, 4);
+      }
     }
-  }, [estimate, bands, fMin, fMax, logMin, logMax, presets]);
+    ctx.restore();
+    drawFrame(ctx, flux, th);
 
-  const restFreq = presets?.lines.find((line) => line.name === lineName)?.freq_mhz ?? 1420.405752;
-  const redshift = Math.max(0, restFreq / frequencyMhz - 1);
+    // line markers (selected line + optional OH)
+    const markers = lineMarkers(presets?.lines ?? [], lineName, showOH, redshift, fMin, fMax);
+    drawLineMarkers(ctx, markers, xOf, flux, th, 2, flux.y - 18);
+
+    // model legend (top-right, compact)
+    ctx.font = font(10.5);
+    let lx = flux.x + flux.w;
+    ctx.textBaseline = "middle";
+    for (const p of [...prepared].reverse()) {
+      const label = p.spec.name.length > 26 ? `${p.spec.name.slice(0, 25)}…` : p.spec.name;
+      const w = ctx.measureText(label).width + 18;
+      lx -= w + 8;
+      if (lx < flux.x) break;
+      ctx.fillStyle = modelColorFor(p.spec.color_index, th);
+      ctx.fillRect(lx, 9, 10, 3);
+      ctx.fillStyle = th.ink;
+      ctx.textAlign = "left";
+      ctx.fillText(label, lx + 14, 11);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [topW, topLayout, th, bands, prepared, threshold, frequencyMhz, bw, presets, lineName, showOH, redshift, fMin, fMax]);
+
+  const topPointer = (e: React.PointerEvent<HTMLCanvasElement>, phase: "down" | "move" | "up") => {
+    const c = e.currentTarget;
+    const rect = c.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const { padL, plotW, fOf } = topLayout;
+    const inPlot = x >= padL - 4 && x <= padL + plotW + 4;
+    const win = windowFor(frequencyMhz);
+    const overWin = bw > 0 && x >= win.x1 - 6 && x <= win.x2 + 6;
+    const clampCentre = (f: number) => Math.min(fMax - bw / 2, Math.max(fMin + bw / 2, f));
+    if (phase === "down") {
+      if (e.button !== 0 || !inPlot) return;
+      c.setPointerCapture(e.pointerId);
+      if (overWin) {
+        dragRef.current = { offsetLog: Math.log10(fOf(x)) - Math.log10(frequencyMhz) };
+      } else {
+        dragRef.current = { offsetLog: 0 };
+        onRetuneFreq(Number(clampCentre(fOf(x)).toFixed(4)));
+      }
+      c.style.cursor = "grabbing";
+      return;
+    }
+    if (phase === "up") {
+      dragRef.current = null;
+      if (c.hasPointerCapture(e.pointerId)) c.releasePointerCapture(e.pointerId);
+      c.style.cursor = overWin ? "grab" : inPlot ? "pointer" : "default";
+      return;
+    }
+    if (dragRef.current && c.hasPointerCapture(e.pointerId)) {
+      const f = 10 ** (Math.log10(fOf(Math.max(padL, Math.min(padL + plotW, x)))) - dragRef.current.offsetLog);
+      onRetuneFreq(Number(clampCentre(f).toFixed(4)));
+    } else {
+      c.style.cursor = overWin ? "grab" : inPlot ? "pointer" : "default";
+    }
+  };
+
+  // ---------------- Bottom: zoomed observing band ----------------
+  const zoomLayout = useMemo(() => {
+    if (!estimate) return null;
+    const [lo, hi] = estimate.grid.band_edges_mhz;
+    if (!(hi > lo)) return null;
+    const box: Box = { x: 78, y: 62, w: zoomW - 78 - 22, h: ZOOM_H - 62 - 48 };
+    const xOf = (f: number) => box.x + ((f - lo) / (hi - lo)) * box.w;
+    const fOf = (x: number) => lo + ((x - box.x) / box.w) * (hi - lo);
+    const n = estimate.grid.n_channels;
+    const chw = estimate.grid.channel_width_mhz;
+    const chanOf = (f: number) => Math.max(0, Math.min(n - 1, Math.floor((f - lo) / chw)));
+    const chanCentre = (k: number) => lo + (k + 0.5) * chw;
+    // sampled model fluxes across the band
+    const nS = Math.max(64, Math.floor(box.w));
+    const fs = Array.from({ length: nS + 1 }, (_, i) => lo + (i / nS) * (hi - lo));
+    const curves = prepared.map((p) => ({ p, ys: fs.map((f) => fluxAt(p, f)) }));
+    const all: number[] = [];
+    curves.forEach((c) => all.push(...c.ys));
+    const lim = fluxLimits(all, threshold);
+    const yOf = (v: number) =>
+      box.y + box.h - ((Math.log10(Math.max(v, 10 ** (lim.minLog - 1))) - lim.minLog) / (lim.maxLog - lim.minLog)) * box.h;
+    return { lo, hi, box, xOf, fOf, n, chw, chanOf, chanCentre, fs, curves, lim, yOf };
+  }, [estimate, zoomW, prepared, threshold]);
 
   useEffect(() => {
-    const canvas = zoomRef.current;
-    if (!canvas || !estimate) return;
-    drawObservingBand(canvas, estimate, presets?.lines ?? [], redshift);
-  }, [estimate, presets, redshift]);
+    const c = zoomCanvas.current;
+    const L = zoomLayout;
+    if (!c || !L || !estimate) return;
+    const ctx = setupCanvas(c, zoomW, ZOOM_H, th.bg);
+    if (!ctx) return;
+    const { lo, hi, box, xOf, fs, curves, lim, yOf, n, chanCentre } = L;
+    const centre = (lo + hi) / 2;
 
-  const retuneFromClientX = (clientX: number) => {
-    const c = canvasRef.current;
-    if (!c) return;
-    const rect = c.getBoundingClientRect();
-    const padL = (62 / 880) * rect.width;
-    const padR = (20 / 880) * rect.width;
-    const frac = Math.max(0, Math.min(1, (clientX - rect.left - padL) / (rect.width - padL - padR)));
-    const freq = 10 ** (logMin + frac * (logMax - logMin));
-    onRetuneFreq(Number(freq.toFixed(4)));
+    // y: log apparent flux density
+    const yTicks = logTicks(lim.minLog, lim.maxLog, (lv) => box.y + box.h - ((lv - lim.minLog) / (lim.maxLog - lim.minLog)) * box.h, fmtJyCompact);
+    drawYAxis(ctx, box, yTicks, th, { title: "Apparent flux density" });
+
+    // x bottom: frequency (MHz)
+    const fStep = niceStep(hi - lo, Math.max(3, Math.floor(box.w / 110)));
+    drawXAxis(ctx, box, niceTicks(lo, hi, Math.max(3, Math.floor(box.w / 110))).map((f) => ({ pos: xOf(f), label: fmtTick(f, fStep) })), th, {
+      title: "Frequency (MHz)",
+    });
+    // x top: radio velocity offset from band centre (= redshifted line)
+    const vAt = (f: number) => (C_KMS * (centre - f)) / centre;
+    const vLo = vAt(hi);
+    const vHi = vAt(lo);
+    const vStep = niceStep(vHi - vLo, Math.max(3, Math.floor(box.w / 110)));
+    const vTicks: Tick[] = niceTicks(vLo, vHi, Math.max(3, Math.floor(box.w / 110))).map((v) => ({
+      pos: xOf(centre * (1 - v / C_KMS)),
+      label: fmtTick(v, vStep),
+    }));
+    drawXAxis(ctx, box, vTicks, th, {
+      grid: false,
+      opposite: true,
+      title: `Radio velocity offset from ${redshift > 1e-6 ? `${lineName} at z = ${Number(redshift.toFixed(4))}` : "band centre"} (km/s)`,
+    });
+
+    // channel ticks along the bottom edge
+    if (n <= box.w / 3) {
+      ctx.strokeStyle = th.muted;
+      ctx.globalAlpha = 0.5;
+      ctx.lineWidth = 1;
+      for (let k = 0; k < n; k++) {
+        const x = crisp(xOf(chanCentre(k)));
+        line(ctx, x, box.y + box.h, x, box.y + box.h - 4);
+      }
+      ctx.globalAlpha = 1;
+    }
+
+    // selected Sky-preview channel
+    if (activeChannel != null && activeChannel < n) {
+      const x1 = xOf(lo + activeChannel * L.chw);
+      const x2 = Math.max(x1 + 2, xOf(lo + (activeChannel + 1) * L.chw));
+      ctx.fillStyle = th.primaryFill;
+      ctx.fillRect(x1, box.y, x2 - x1, box.h);
+      ctx.strokeStyle = th.primary;
+      ctx.lineWidth = 1.2;
+      line(ctx, crisp((x1 + x2) / 2), box.y, crisp((x1 + x2) / 2), box.y + box.h);
+      ctx.font = font(10.5, 700);
+      ctx.fillStyle = th.primary;
+      const lbl = `Sky ch ${activeChannel + 1} · ${chanCentre(activeChannel).toFixed(4)} MHz`;
+      const lw = ctx.measureText(lbl).width;
+      const lx = (x1 + x2) / 2 + 5 + lw < box.x + box.w ? (x1 + x2) / 2 + 5 : (x1 + x2) / 2 - 5 - lw;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "alphabetic";
+      ctx.fillText(lbl, lx, box.y + box.h - 8);
+    }
+
+    // 5σ per-channel point-source threshold
+    if (threshold > 0) {
+      const y = crisp(yOf(threshold));
+      ctx.strokeStyle = th.amber;
+      ctx.setLineDash([6, 4]);
+      ctx.lineWidth = 1.2;
+      line(ctx, box.x, y, box.x + box.w, y);
+      ctx.setLineDash([]);
+      ctx.fillStyle = th.amber;
+      ctx.font = font(10.5, 600);
+      ctx.textAlign = "left";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(`5σ point source per channel · ${fmtJy(threshold, "/beam")}`, box.x + 6, y - 3);
+    }
+
+    // model curves (fill + line), clipped; values below the floor fall off the bottom
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(box.x, box.y, box.w, box.h);
+    ctx.clip();
+    const yBase = box.y + box.h + 2;
+    for (const { p, ys } of curves) {
+      const col = modelColorFor(p.spec.color_index, th);
+      const yv = (v: number) => (Number.isFinite(v) && v >= lim.floor ? yOf(v) : yBase);
+      ctx.beginPath();
+      ctx.moveTo(xOf(fs[0]), yBase);
+      fs.forEach((f, i) => ctx.lineTo(xOf(f), yv(ys[i])));
+      ctx.lineTo(xOf(fs[fs.length - 1]), yBase);
+      ctx.closePath();
+      ctx.globalAlpha = 0.12;
+      ctx.fillStyle = col;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = col;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      fs.forEach((f, i) => (i ? ctx.lineTo(xOf(f), yv(ys[i])) : ctx.moveTo(xOf(f), yv(ys[i]))));
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    // line markers (selected line + optional OH) with de-collided labels inside the frame
+    const markers = lineMarkers(presets?.lines ?? [], lineName, showOH, redshift, lo, hi);
+    drawLineMarkers(ctx, markers, xOf, box, th, 3, box.y + 14);
+
+    drawFrame(ctx, box, th);
+
+    // legend (top-left inside the frame, below the line labels)
+    ctx.font = font(10.5);
+    let ly = box.y + 14 + 3 * 12 + 4;
+    for (const { p } of curves) {
+      ctx.fillStyle = modelColorFor(p.spec.color_index, th);
+      ctx.fillRect(box.x + 8, ly - 4, 12, 3);
+      ctx.fillStyle = th.ink;
+      ctx.textAlign = "left";
+      ctx.textBaseline = "middle";
+      ctx.fillText(p.spec.name, box.x + 25, ly - 2.5);
+      ly += 14;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [zoomLayout, zoomW, th, threshold, activeChannel, presets, lineName, showOH, redshift, estimate]);
+
+  // hover crosshair overlay
+  useEffect(() => {
+    const c = zoomOverlay.current;
+    const L = zoomLayout;
+    if (!c || !L) return;
+    const ctx = setupCanvas(c, zoomW, ZOOM_H, null);
+    if (!ctx || hoverFreq == null) return;
+    const { box, xOf, chanOf, lo, chw, yOf, lim } = L;
+    const k = chanOf(hoverFreq);
+    const x1 = xOf(lo + k * chw);
+    const x2 = Math.max(x1 + 1, xOf(lo + (k + 1) * chw));
+    ctx.fillStyle = th.gridMinor;
+    ctx.fillRect(x1, box.y, x2 - x1, box.h);
+    const x = crisp(xOf(hoverFreq));
+    ctx.strokeStyle = th.ink;
+    ctx.globalAlpha = 0.55;
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    line(ctx, x, box.y, x, box.y + box.h);
+    ctx.setLineDash([]);
+    ctx.globalAlpha = 1;
+    for (const { p } of L.curves) {
+      const v = fluxAt(p, hoverFreq);
+      if (!(v >= lim.floor)) continue;
+      const y = yOf(v);
+      ctx.fillStyle = modelColorFor(p.spec.color_index, th);
+      ctx.strokeStyle = th.bg;
+      ctx.lineWidth = 1.5;
+      ctx.beginPath();
+      ctx.arc(xOf(hoverFreq), y, 4, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+      ctx.strokeStyle = th.muted;
+      ctx.globalAlpha = 0.4;
+      ctx.setLineDash([2, 3]);
+      line(ctx, box.x, crisp(y), box.x + box.w, crisp(y));
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+    }
+  }, [hoverFreq, zoomLayout, zoomW, th]);
+
+  const zoomFreqFromEvent = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    const L = zoomLayout;
+    if (!L) return null;
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    if (x < L.box.x || x > L.box.x + L.box.w) return null;
+    return L.fOf(x);
   };
+
+  const hover = (() => {
+    const L = zoomLayout;
+    if (!L || hoverFreq == null) return null;
+    const centre = (L.lo + L.hi) / 2;
+    return {
+      f: hoverFreq,
+      dv: (C_KMS * (centre - hoverFreq)) / centre,
+      cz: (C_KMS * (restFreq - hoverFreq)) / restFreq,
+      ch: L.chanOf(hoverFreq),
+      fluxes: L.curves.map(({ p }) => ({ name: p.spec.name, color: modelColorFor(p.spec.color_index, th), v: fluxAt(p, hoverFreq) })),
+    };
+  })();
+
+  const g = estimate?.grid;
+  const chanVel = g ? (C_KMS * g.channel_width_mhz) / g.mean_freq_mhz : 0;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
       <div className="toolbar" style={{ justifyContent: "space-between" }}>
         <span style={{ fontSize: 12, color: "var(--ink-muted)" }}>
-          Drag horizontally on the spectrum strip to retune the observed centre frequency.
+          {g ? (
+            <>
+              <b style={{ color: "var(--ink)" }}>
+                {g.band_edges_mhz[0].toFixed(3)}–{g.band_edges_mhz[1].toFixed(3)} MHz
+              </b>{" "}
+              · {g.n_channels} channels of {Number((g.channel_width_mhz * 1000).toPrecision(4))} kHz ({chanVel.toPrecision(3)} km/s)
+              · per-channel rms {fmtJy(chanRms, "/beam")}
+            </>
+          ) : "Computing spectral grid…"}
         </span>
-        <button
-          className="btn btn-sm"
-          onClick={() => downloadCanvasPng(canvasRef.current, "skasim-spectrum.png")}
-        >
-          Export PNG
-        </button>
+        <span className="toolbar-group">
+          <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
+            <input type="checkbox" checked={showOH} onChange={(e) => setShowOH(e.target.checked)} /> Show OH lines
+          </label>
+          <button className="btn btn-sm" onClick={() => downloadCanvasPng(topCanvas.current, "skasim-spectrum-coverage.png")}>
+            PNG (coverage)
+          </button>
+          <button className="btn btn-sm" disabled={!estimate} onClick={() => downloadCanvasPng(zoomCanvas.current, "skasim-observing-band.png")}>
+            PNG (band)
+          </button>
+        </span>
       </div>
-      <div className="plot-card">
-        <canvas
-          ref={canvasRef}
-          aria-label="Full-band spectrum"
-          style={{ width: "100%", maxWidth: 960, height: "auto", cursor: "ew-resize", borderRadius: 4, touchAction: "pan-y" }}
-          onPointerDown={(e) => {
-            if (e.button !== 0) return;
-            e.currentTarget.setPointerCapture(e.pointerId);
-            retuneFromClientX(e.clientX);
-          }}
-          onPointerMove={(e) => {
-            if (e.currentTarget.hasPointerCapture(e.pointerId)) retuneFromClientX(e.clientX);
-          }}
-        />
+
+      <div className="guide-banner">
+        <span>
+          <b>Top strip:</b> drag the amber band (or click) to retune the centre frequency ·{" "}
+          <b>Bottom plot:</b> hover to inspect flux &amp; velocity, click to select the Sky Preview channel
+        </span>
       </div>
+
       <div className="plot-card">
         <div className="plot-card-head">
-          <span>Zoomed observing band</span>
-          {estimate && <span className="section-summary">{estimate.grid.n_channels} channels · z = {redshift.toFixed(4)}</span>}
-          <button className="btn btn-sm" disabled={!estimate}
-            onClick={() => downloadCanvasPng(zoomRef.current, "skasim-observing-band.png")}>
-            PNG
-          </button>
+          <span>Receiver coverage &amp; observed band</span>
+          <span className="section-summary">apparent flux after the primary beam · log–log</span>
         </div>
-        {estimate ? (
-          <canvas ref={zoomRef} aria-label="Linear observing band with channel centres, line frequencies, radio velocity and apparent flux"
-            style={{ width: "100%", maxWidth: 960, height: "auto", borderRadius: 4 }} />
-        ) : <span className="section-summary">Computing observing band…</span>}
+        <div className="plot-canvas-wrap" ref={topWrap}>
+          <canvas
+            ref={topCanvas}
+            aria-label="Receiver coverage, draggable observed band and full-band apparent spectra"
+            style={{ touchAction: "none" }}
+            onPointerDown={(e) => topPointer(e, "down")}
+            onPointerMove={(e) => topPointer(e, "move")}
+            onPointerUp={(e) => topPointer(e, "up")}
+            onPointerCancel={(e) => topPointer(e, "up")}
+          />
+        </div>
+      </div>
+
+      <div className="plot-card">
+        <div className="plot-card-head">
+          <span>Observed band</span>
+          {estimate && (
+            <span className="section-summary">
+              {estimate.grid.n_channels} channels · {activeChannel != null ? `Sky ch ${activeChannel + 1}` : "Sky: continuum"}
+            </span>
+          )}
+        </div>
+        <div className="plot-canvas-wrap" ref={zoomWrap}>
+          {estimate ? (
+            <>
+              <canvas
+                ref={zoomCanvas}
+                aria-label="Observing band with channel centres, line frequencies, radio velocity and apparent flux"
+                style={{ cursor: "crosshair" }}
+                onMouseMove={(e) => setHoverFreq(zoomFreqFromEvent(e))}
+                onMouseLeave={() => setHoverFreq(null)}
+                onClick={(e) => {
+                  const f = zoomFreqFromEvent(e);
+                  if (f != null && zoomLayout) onSelectChannel(zoomLayout.chanOf(f));
+                }}
+              />
+              <canvas ref={zoomOverlay} className="overlay" />
+            </>
+          ) : (
+            <span className="section-summary">Computing observing band…</span>
+          )}
+        </div>
+        <div className="hover-readout">
+          {hover ? (
+            <>
+              <span>ν = <b className="mono">{hover.f.toFixed(4)} MHz</b></span>
+              <span>Δv = <b className="mono">{hover.dv >= 0 ? "+" : "−"}{Math.abs(hover.dv).toFixed(1)} km/s</b></span>
+              <span>v<sub>radio</sub>({lineName}) = <b className="mono">{hover.cz.toFixed(0)} km/s</b></span>
+              <span>ch <b className="mono">{hover.ch + 1}/{zoomLayout?.n}</b></span>
+              {hover.fluxes.map((fl) => (
+                <span key={fl.name}>
+                  <i className="sw" style={{ background: fl.color }} />
+                  {fl.name}: <b className="mono">{Number.isFinite(fl.v) && fl.v > 0 ? fmtJy(fl.v) : "—"}</b>
+                </span>
+              ))}
+            </>
+          ) : (
+            <span>Hover the band to read frequency, velocity and model fluxes · click to send that channel to Sky preview</span>
+          )}
+        </div>
       </div>
     </div>
   );
-}
-
-type SpectralLine = PresetsResponse["lines"][number];
-
-function drawObservingBand(
-  canvas: HTMLCanvasElement,
-  estimate: EstimateResponse,
-  lines: SpectralLine[],
-  redshift: number,
-) {
-  const { grid, model_spectra } = estimate;
-  const [lo, hi] = grid.band_edges_mhz;
-  if (!(hi > lo)) return;
-  const width = 880;
-  const height = 320;
-  const dpr = window.devicePixelRatio || 1;
-  canvas.width = width * dpr;
-  canvas.height = height * dpr;
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.fillStyle = "#111622";
-  ctx.fillRect(0, 0, width, height);
-
-  const left = 78;
-  const right = width - 49;
-  const top = 53;
-  const bottom = height - 52;
-  const x = (freq: number) => left + (freq - lo) / (hi - lo) * (right - left);
-  const threshold = 5 * (estimate.kpis.channel_rms_jy.value ?? 0);
-  let maxFlux = 0;
-  let minFlux = Infinity;
-  const include = (flux: number) => {
-    if (flux <= 0 || !Number.isFinite(flux)) return;
-    maxFlux = Math.max(maxFlux, flux);
-    minFlux = Math.min(minFlux, flux);
-  };
-  include(threshold);
-  for (const spectrum of model_spectra) {
-    spectrum.freq_mhz.forEach((freq, i) => {
-      if (freq >= lo && freq <= hi) include(spectrum.flux_jy[i]);
-      const next = spectrum.freq_mhz[i + 1];
-      if (next == null || next === freq) return;
-      // Include interpolated values at the plot edges for a band narrower than the sampling.
-      for (const edge of [lo, hi]) {
-        const fraction = (edge - freq) / (next - freq);
-        if (fraction <= 0 || fraction >= 1) continue;
-        const a = spectrum.flux_jy[i];
-        const b = spectrum.flux_jy[i + 1];
-        if (a > 0 && b > 0) include(Math.exp(Math.log(a) * (1 - fraction) + Math.log(b) * fraction));
-        else include(a * (1 - fraction) + b * fraction);
-      }
-    });
-  }
-  const minLog = minFlux < Infinity ? Math.floor(Math.log10(minFlux) - 0.2) : -6;
-  const maxLog = maxFlux > 0 ? Math.ceil(Math.log10(maxFlux) + 0.15) : 0;
-  const y = (flux: number) => bottom - (Math.log10(Math.max(10 ** minLog, flux)) - minLog) / (maxLog - minLog) * (bottom - top);
-  const line = (x1: number, y1: number, x2: number, y2: number) => {
-    ctx.beginPath();
-    ctx.moveTo(x1, y1);
-    ctx.lineTo(x2, y2);
-    ctx.stroke();
-  };
-
-  ctx.font = "11px monospace";
-  ctx.fillStyle = "#98a4bc";
-  ctx.textAlign = "center";
-  ctx.fillText("Radio velocity relative to band centre (km/s)", (left + right) / 2, 15);
-  ctx.fillText("Frequency (MHz)", (left + right) / 2, height - 12);
-  const centre = (lo + hi) / 2;
-  const frequencyDigits = Math.max(2, Math.min(9, Math.ceil(-Math.log10((hi - lo) / 5)) + 1));
-  for (let i = 0; i <= 5; i++) {
-    const freq = lo + (hi - lo) * i / 5;
-    const px = x(freq);
-    const velocity = 299792.458 * (centre - freq) / centre;
-    ctx.strokeStyle = "rgba(152,164,188,0.22)";
-    line(px, top - 4, px, bottom + 4);
-    ctx.fillText(freq.toFixed(frequencyDigits), px, bottom + 26);
-    ctx.fillText(velocity.toFixed(Math.abs(velocity) < 1 ? 3 : 1), px, top - 12);
-  }
-  ctx.textAlign = "right";
-  for (let p = minLog; p <= maxLog; p += Math.max(1, Math.ceil((maxLog - minLog) / 6))) {
-    const py = y(10 ** p);
-    ctx.strokeStyle = "rgba(152,164,188,0.16)";
-    line(left, py, right, py);
-    ctx.fillText(`1e${p} Jy`, left - 6, py + 4);
-  }
-
-  const stride = Math.max(1, Math.ceil(grid.n_channels / ((right - left) / 2)));
-  ctx.strokeStyle = "rgba(152,164,188,0.58)";
-  for (let i = 0; i < grid.n_channels; i += stride) {
-    const px = x(grid.mean_freq_mhz + (i - (grid.n_channels - 1) / 2) * grid.channel_width_mhz);
-    if (px >= left && px <= right) line(px, bottom, px, bottom + 7);
-  }
-
-  const markers = lines.flatMap(({ freq_mhz, name }) => [
-    { freq: freq_mhz, name, redshifted: false },
-    ...(redshift > 1e-6 ? [{ freq: freq_mhz / (1 + redshift), name, redshifted: true }] : []),
-  ]).filter(({ freq }) => freq >= lo && freq <= hi);
-  ctx.textAlign = "left";
-  ctx.font = "11px sans-serif";
-  markers.forEach(({ freq, name, redshifted }, index) => {
-    const px = x(freq);
-    const color = redshifted ? "#c4b5fd" : "#86efac";
-    ctx.strokeStyle = color;
-    ctx.setLineDash(redshifted ? [5, 3] : [2, 4]);
-    line(px, top, px, bottom);
-    const label = `${name} (${redshifted ? "shifted" : "rest"})`;
-    ctx.fillStyle = color;
-    ctx.fillText(label, Math.min(px + 4, right - ctx.measureText(label).width), top + 14 + (index % 3) * 13);
-  });
-
-  if (threshold > 0 && Number.isFinite(threshold)) {
-    const py = y(threshold);
-    ctx.strokeStyle = "#fbbf24";
-    ctx.setLineDash([6, 4]);
-    line(left, py, right, py);
-    ctx.fillStyle = "#fbbf24";
-    ctx.fillText(`5σ per channel · ${fmtJy(threshold, "/beam")}`, left + 6, py - 5);
-  }
-  ctx.setLineDash([]);
-
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(left, top, right - left, bottom - top);
-  ctx.clip();
-  for (const spectrum of model_spectra) {
-    ctx.strokeStyle = modelColor(spectrum.color_index);
-    ctx.fillStyle = ctx.strokeStyle;
-    ctx.lineWidth = 1.8;
-    ctx.beginPath();
-    let drawing = false;
-    spectrum.freq_mhz.forEach((freq, i) => {
-      const flux = spectrum.flux_jy[i];
-      if (!Number.isFinite(flux)) {
-        drawing = false;
-        return;
-      }
-      if (drawing) ctx.lineTo(x(freq), y(flux));
-      else ctx.moveTo(x(freq), y(flux));
-      drawing = true;
-    });
-    ctx.stroke();
-    if (spectrum.freq_mhz.length === 1 && spectrum.flux_jy[0] > 0) {
-      ctx.fillRect(x(spectrum.freq_mhz[0]) - 2, y(spectrum.flux_jy[0]) - 2, 4, 4);
-    }
-  }
-  ctx.restore();
 }

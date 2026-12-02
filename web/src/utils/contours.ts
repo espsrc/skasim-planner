@@ -1,11 +1,26 @@
-// Adjacent cells interpolate the same crossing on their shared edge.
-// Corner and edge order is clockwise from the top left.
+/* Marching-squares contour tracer.
+ *
+ * Alignment: sample (x, y) of a size×size image is the centre of display pixel
+ * x, i.e. canvas coordinate ((x + 0.5)·scale, (y + 0.5)·scale) when the image
+ * is drawn with drawImage(img, 0, 0, size·scale, size·scale) — exactly how the
+ * Sky preview and PSF panels paint their float images. Crossings are linearly
+ * interpolated along cell edges, so adjacent cells share identical vertices.
+ * Corner and edge order is clockwise from the top left.
+ */
+
+export interface PathSink {
+  moveTo(x: number, y: number): void;
+  lineTo(x: number, y: number): void;
+}
+
 export function traceContour(
-  ctx: CanvasRenderingContext2D,
+  sink: PathSink,
   data: Float32Array,
   size: number,
   scale: number,
   level: number,
+  offsetX = 0,
+  offsetY = 0,
 ) {
   for (let y = 0; y < size - 1; y++) {
     for (let x = 0; x < size - 1; x++) {
@@ -26,8 +41,8 @@ export function traceContour(
       const segment = (first: number, second: number) => {
         const [x0, y0] = crossings[first];
         const [x1, y1] = crossings[second];
-        ctx.moveTo((x0 + 0.5) * scale, (y0 + 0.5) * scale);
-        ctx.lineTo((x1 + 0.5) * scale, (y1 + 0.5) * scale);
+        sink.moveTo(offsetX + (x0 + 0.5) * scale, offsetY + (y0 + 0.5) * scale);
+        sink.lineTo(offsetX + (x1 + 0.5) * scale, offsetY + (y1 + 0.5) * scale);
       };
       if (crossings.length === 2) {
         segment(0, 1);
@@ -41,4 +56,39 @@ export function traceContour(
       }
     }
   }
+}
+
+/** Build a Path2D for one contour level. */
+export function contourPath(
+  data: Float32Array,
+  size: number,
+  scale: number,
+  level: number,
+  offsetX = 0,
+  offsetY = 0,
+): Path2D {
+  const path = new Path2D();
+  traceContour(path, data, size, scale, level, offsetX, offsetY);
+  return path;
+}
+
+/** Stroke a path with a dark halo underneath so it stays legible on any colormap. */
+export function strokeWithHalo(
+  ctx: CanvasRenderingContext2D,
+  path: Path2D,
+  color: string,
+  width = 1.2,
+  dash: number[] = [],
+) {
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.setLineDash(dash);
+  ctx.strokeStyle = "rgba(0,0,0,0.6)";
+  ctx.lineWidth = width + 1.6;
+  ctx.stroke(path);
+  ctx.strokeStyle = color;
+  ctx.lineWidth = width;
+  ctx.stroke(path);
+  ctx.restore();
 }

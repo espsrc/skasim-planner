@@ -60,26 +60,50 @@ export function bundledSefd(telescope: string, band: string | undefined) {
   return null;
 }
 
+/** Filename the backend's /api/sefd/generate endpoint uses for a station table
+ * (`<array name lower>-band<id>-sefd.json`), so the downloaded file and the
+ * config entry always match. */
+export function generatedSefdName(telescope: string, band: string | undefined) {
+  return `${telescope.toLowerCase()}-band${band ?? "X"}-sefd.json`;
+}
+
+/** SEFD table for a receiver: the SKASim bundled table when one exists,
+ * otherwise the generated per-array/band table name. Never null. */
+export function sefdFileFor(telescope: string, band: string | undefined) {
+  return bundledSefd(telescope, band) ?? generatedSefdName(telescope, band);
+}
+
+export function isBundledSefd(file: string | null | undefined) {
+  return !!file && file.startsWith("data/sefd/");
+}
+
+export function receiverBandOf(state: PlannerState, bands: Record<"MID" | "LOW", ReceiverBand[]>) {
+  return receiverBand(
+    bands[state.config.telescope.startsWith("SKA-LOW") ? "LOW" : "MID"],
+    state.config.observation.frequency_mhz,
+  );
+}
+
+// SEFD-based thermal noise stays ON across every array and band. On a receiver
+// change, the SEFD table follows the receiver (bundled table when SKASim ships
+// one, otherwise the generated table name) and the noise mode the user picked
+// is preserved — we never silently switch noise off.
 export function updateSefdForReceiver(
   prev: PlannerState,
   next: PlannerState,
   bands: Record<"MID" | "LOW", ReceiverBand[]>,
 ): PlannerState {
-  const bandOf = (state: PlannerState) => receiverBand(
-    bands[state.config.telescope.startsWith("SKA-LOW") ? "LOW" : "MID"],
-    state.config.observation.frequency_mhz,
-  );
-  const band = bandOf(next);
+  const band = receiverBandOf(next, bands);
   const telescope = next.config.telescope;
-  if (prev.config.telescope === telescope && bandOf(prev) === band &&
+  if (prev.config.telescope === telescope && receiverBandOf(prev, bands) === band &&
       (!telescope.startsWith("SKA-LOW") || prev.low_model === next.low_model)) return next;
   const noise = next.config.noise_injection;
-  const file = bundledSefd(telescope, band);
+  const enabled = noise?.enabled ?? true;
   return {
     ...next,
     config: {
       ...next.config,
-      noise_injection: { enabled: !!noise?.enabled && !!file, sefd_file: file, eta_c: noise?.eta_c ?? 0.88 },
+      noise_injection: { enabled, sefd_file: sefdFileFor(telescope, band), eta_c: noise?.eta_c ?? 0.88 },
     },
   };
 }

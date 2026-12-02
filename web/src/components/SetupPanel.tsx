@@ -7,16 +7,39 @@ import type {
   PresetsResponse,
   ReceiverBand,
   SimConfigPayload,
+  SolveMode,
+  SolveOutcome,
   StoredModelInfo,
   TelescopeInfo,
 } from "../api/client";
 import { downloadTextFile } from "../utils/canvasExport";
-import { bundledSefd, receiverBand, spectralGrid, spectralPair, type SpectralPair } from "../utils/planner";
-import { fmtDuration, fmtFreq, fmtJy, modelColor } from "../utils/format";
+import {
+  isBundledSefd,
+  receiverBand,
+  sefdFileFor,
+  spectralGrid,
+  spectralPair,
+  type SpectralPair,
+} from "../utils/planner";
+import { fmtDeg, fmtDuration, fmtFreq, fmtJy, modelColor } from "../utils/format";
 
 export type SetupSection = "telescope" | "observation" | "center" | "models" | "imaging" | "noise";
 type GeometryPair = "fov-pixels" | "fov-cell" | "pixels-cell";
 type Observation = SimConfigPayload["observation"];
+
+const DAY_S = 86400;
+const MAX_TIME_S = 30 * DAY_S;
+const TIME_TICKS: Array<[number, string]> = [
+  [600, "10 min"],
+  [3600, "1 h"],
+  [4 * 3600, "4 h"],
+  [8 * 3600, "8 h"],
+  [DAY_S, "24 h"],
+  [7 * DAY_S, "7 d"],
+  [30 * DAY_S, "30 d"],
+];
+
+type SolveStatus = { kind: "busy" | "ok" | "err"; text: string } | null;
 
 interface Props {
   state: PlannerState;
@@ -34,7 +57,7 @@ interface Props {
   demosOffTarget: boolean;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   onResolveTarget: (query: string) => Promise<void>;
-  onSolveTime: (targetRmsJy: number, mode: "continuum" | "channel") => Promise<void>;
+  onSolveTime: (targetRmsJy: number, mode: SolveMode) => Promise<SolveOutcome>;
   onUploadFile: (file: File, attachToId?: string) => Promise<void>;
   onAttachLocalPath: (path: string) => Promise<void>;
   onLoadDemos: () => Promise<void>;
@@ -103,7 +126,11 @@ export function SetupPanel({
   const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
   const [rmsInput, setRmsInput] = useState("5");
-  const [rmsMode, setRmsMode] = useState<"continuum" | "channel">("continuum");
+  const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
+  const [solveStatus, setSolveStatus] = useState<SolveStatus>(null);
+  // The log slider grows (up to 30 d) to show solved durations beyond 24 h exactly.
+  const [timeSliderMax, setTimeSliderMax] = useState(DAY_S);
+  const [hoursDraft, setHoursDraft] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
@@ -120,6 +147,43 @@ export function SetupPanel({
   const obs = state.config.observation;
   const grid = spectralGrid(obs);
   const gridPair = spectralPair(obs);
+
+  useEffect(() => {
+    const t = obs.observation_time_s;
+    if (t > timeSliderMax) setTimeSliderMax(Math.min(MAX_TIME_S, Math.max(t * 1.25, DAY_S)));
+  }, [obs.observation_time_s, timeSliderMax]);
+
+  const setObservationTime = (seconds: number) => onChange((prev) => ({
+    ...prev,
+    config: {
+      ...prev.config,
+      observation: {
+        ...prev.config.observation,
+        observation_time_s: Math.max(1, Math.min(MAX_TIME_S, Math.round(seconds))),
+      },
+    },
+  }));
+
+  const runSolve = async () => {
+    const rmsMicro = Number(rmsInput);
+    if (!Number.isFinite(rmsMicro) || rmsMicro <= 0) {
+      setSolveStatus({ kind: "err", text: "Enter a positive target rms in µJy/beam." });
+      return;
+    }
+    setSolveStatus({ kind: "busy", text: "Solving…" });
+    const res = await onSolveTime(rmsMicro * 1e-6, rmsMode);
+    if (!res.ok) {
+      setSolveStatus({ kind: "err", text: res.error });
+      return;
+    }
+    // The backend solver caps at 30 d; reaching the cap means the target is impractical.
+    const atCap = res.durationS >= MAX_TIME_S;
+    setSolveStatus({
+      kind: atCap ? "err" : "ok",
+      text: `→ ${atCap ? "≥ " : ""}${fmtDuration(res.durationS)} (for ${fmtJy(res.targetRmsJy, "/b")} ${res.mode === "channel" ? "per channel" : "continuum"})` +
+        (atCap ? " · hit the 30 d solver limit — target rms is impractical with this setup" : ""),
+    });
+  };
   const setObservation = (patch: Partial<Observation>) => onReceiverChange((prev) => ({
     ...prev,
     config: { ...prev.config, observation: { ...prev.config.observation, ...patch } },
@@ -180,14 +244,16 @@ export function SetupPanel({
     setGeometry("fov-pixels", { fov: Math.min(suggestedFov, pixels * cell / 3600), pixels, cell });
   };
 
+  // Switching instrument retunes the receiver (LOW cannot observe at 1.4 GHz)
+  // but NEVER touches the user's imaging passes, FoV, pixels or WSClean flags.
+  // A non-intrusive hint in the Imaging section offers "Suggest FoV & pixels"
+  // when the FoV looks badly matched to the new primary beam.
   const switchInstrument = (inst: "MID" | "LOW") => {
     if (inst === instrument) return;
     const targetName = inst === "MID" ? "SKA-MID-AAstar" : "SKA-LOW-AAstar";
     const arr = telescopes.find((t) => t.name === targetName);
     onReceiverChange((prev) => ({
       ...prev,
-      active_tag: inst === "LOW" ? "cont" : prev.active_tag,
-      extra_flags: inst === "LOW" ? {} : prev.extra_flags,
       config: {
         ...prev.config,
         telescope: targetName,
@@ -208,23 +274,14 @@ export function SetupPanel({
                 n_channels: null,
                 channel_width_mhz: 0.05,
               },
-        imaging:
-          inst === "LOW"
-            ? [
-                {
-                  tag: "cont",
-                  imager: "wsclean",
-                  spectral_mode: "continuum",
-                  fov_deg: 3.0,
-                  pixels: 4096,
-                  robust: 0.0,
-                  clean_iterations: 10000,
-                },
-              ]
-            : prev.config.imaging,
       },
     }));
   };
+
+  // FoV sanity relative to the primary beam (only when the estimate matches this pass).
+  const pbFwhmDeg = estimate?.kpis.pb_fwhm_deg.value ?? 0;
+  const fovRatio = geometry && pbFwhmDeg > 0 ? fov / pbFwhmDeg : null;
+  const fovMismatch = fovRatio != null && (fovRatio < 0.05 || fovRatio > 5) ? fovRatio : null;
 
   const addPass = () => {
     let index = state.config.imaging.length + 1;
@@ -279,6 +336,13 @@ export function SetupPanel({
       : state.config.rms
         ? "oskar"
         : "none";
+  const sefdFile = state.config.noise_injection?.sefd_file ?? null;
+  const noiseSummary = {
+    inject: isBundledSefd(sefdFile) ? "SEFD (bundled)" : "SEFD (generated table)",
+    range: "σ range",
+    oskar: "OSKAR model",
+    none: "Noiseless",
+  }[noiseMode];
 
   const changeNoiseMode = (mode: string, file?: string) => {
     onChange((prev) => ({
@@ -692,57 +756,94 @@ export function SetupPanel({
 
             <div className="field">
               <label>
-                Integration time: <strong>{fmtDuration(obs.observation_time_s)}</strong> (
-                {obs.observation_time_s} s)
+                Integration time: <strong>{fmtDuration(obs.observation_time_s)}</strong>{" "}
+                <span className="mono">({obs.observation_time_s.toLocaleString()} s)</span>
               </label>
-              <input
-                type="range"
-                min={Math.log10(60)}
-                max={Math.log10(86400)}
-                step={0.02}
-                value={Math.log10(Math.max(60, Math.min(86400, obs.observation_time_s)))}
-                onChange={(e) =>
-                  onChange((prev) => ({
-                    ...prev,
-                    config: {
-                      ...prev.config,
-                      observation: {
-                        ...prev.config.observation,
-                        observation_time_s: Math.round(10 ** Number(e.target.value)),
-                      },
-                    },
-                  }))
-                }
-              />
+              <div className="inline-fields">
+                <input
+                  type="number"
+                  min={0.01}
+                  step="any"
+                  aria-label="Integration time in hours"
+                  value={hoursDraft ?? Number((obs.observation_time_s / 3600).toPrecision(5))}
+                  onChange={(e) => setHoursDraft(e.target.value)}
+                  onBlur={() => {
+                    if (hoursDraft != null && Number(hoursDraft) > 0) setObservationTime(Number(hoursDraft) * 3600);
+                    setHoursDraft(null);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+                    if (e.key === "Escape") setHoursDraft(null);
+                  }}
+                  style={{ width: 84 }}
+                />
+                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>h</span>
+              </div>
+              {(() => {
+                const lo = Math.log10(60);
+                const hi = Math.log10(timeSliderMax);
+                const pct = (s: number) => ((Math.log10(s) - lo) / (hi - lo)) * 100;
+                return (
+                  <>
+                    <input
+                      type="range"
+                      min={lo}
+                      max={hi}
+                      step={0.005}
+                      value={Math.log10(Math.max(60, Math.min(timeSliderMax, obs.observation_time_s)))}
+                      onChange={(e) => {
+                        setSolveStatus(null);
+                        setObservationTime(10 ** Number(e.target.value));
+                      }}
+                    />
+                    <div className="slider-ticks" aria-hidden>
+                      {TIME_TICKS.filter(([s]) => s <= timeSliderMax * 1.0001).map(([s, label]) => (
+                        <span key={label} style={{ left: `calc(${pct(s)}% + ${(0.5 - pct(s) / 100) * 14}px)` }}>{label}</span>
+                      ))}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
 
             <div className="field">
               <label>Solve time from target rms (µJy/beam)</label>
-              <div style={{ display: "flex", gap: 4 }}>
+              <div className="inline-fields">
                 <input
                   type="number"
                   step="0.5"
                   min="0.01"
                   value={rmsInput}
                   onChange={(e) => setRmsInput(e.target.value)}
-                  style={{ width: 80 }}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void runSolve();
+                  }}
+                  style={{ width: 72 }}
+                  aria-label="Target rms in µJy per beam"
                 />
                 <select
                   value={rmsMode}
-                  onChange={(e) => setRmsMode(e.target.value as "continuum" | "channel")}
-                  style={{ width: 95 }}
+                  onChange={(e) => setRmsMode(e.target.value as SolveMode)}
+                  style={{ flex: 1 }}
+                  title="Auto: per-channel rms for cube passes, continuum rms otherwise"
                 >
-                  <option value="auto">Auto</option>
+                  <option value="auto">Auto ({estimate?.spectral_mode === "cube" ? "channel" : "continuum"})</option>
                   <option value="continuum">Continuum</option>
-                  <option value="channel">Channel</option>
+                  <option value="channel">Per channel</option>
                 </select>
                 <button
-                  className="btn btn-sm"
-                  onClick={() => onSolveTime(Math.max(1e-9, Number(rmsInput) * 1e-6), rmsMode)}
+                  className="btn btn-sm btn-primary"
+                  disabled={solveStatus?.kind === "busy"}
+                  onClick={() => void runSolve()}
                 >
                   Solve
                 </button>
               </div>
+              {solveStatus && (
+                <span className={`status-line ${solveStatus.kind}`} role={solveStatus.kind === "err" ? "alert" : "status"}>
+                  {solveStatus.text}
+                </span>
+              )}
             </div>
           </div>
         )}
@@ -945,8 +1046,8 @@ export function SetupPanel({
               <button className="chip" onClick={addPass}>
                 + Add
               </button>
-              <button className="chip" onClick={suggestPass} disabled={!geometry} title="Suggest FoV and pixels for this pass">
-                Defaults
+              <button className="chip" onClick={suggestPass} disabled={!geometry} title="Suggest FoV and pixels for this pass from the PSF and primary beam">
+                Suggest FoV
               </button>
               {state.config.imaging.length > 1 && (
                 <button className="chip btn-danger" onClick={() => removePass(activePass.tag)}>
@@ -1026,6 +1127,20 @@ export function SetupPanel({
                 : `Derived pixels ${pixels} (rounded up to a power of two) · effective FoV ${(pixels * cell / 3600).toPrecision(4)}°`)}
               {geometryPair === "pixels-cell" && `Derived FoV ${(pixels * cell / 3600).toPrecision(4)}°`}
             </output>
+            {fovMismatch != null && (
+              <div className="inline-hint" role="note">
+                <span>
+                  FoV {fmtDeg(fov)} is {fovMismatch < 1 ? `only ${(fovMismatch * 100).toPrecision(2)}%` : `${fovMismatch.toPrecision(2)}×`}{" "}
+                  of the {currentTel?.label ?? ""} primary beam FWHM ({fmtDeg(pbFwhmDeg)}) at {fmtFreq(obs.frequency_mhz)}.
+                  {fovMismatch < 1 ? " Most of the beam will be outside the image." : " Most of the image will lie far outside the beam."}
+                </span>
+                <div className="hint-actions">
+                  <button className="btn btn-sm" onClick={suggestPass} title="Set FoV and pixel count from the PSF and primary beam">
+                    Suggest FoV &amp; pixels
+                  </button>
+                </div>
+              </div>
+            )}
             <label className="field">
               CLEAN iterations
               <input type="number" step="1" min="0" value={activePass.clean_iterations ?? 5000}
@@ -1073,7 +1188,7 @@ export function SetupPanel({
         <button className="section-head" onClick={() => toggle("noise")}>
           <span className="section-title">6. Noise &amp; Engine</span>
           <span className="section-summary">
-            {noiseMode} · {state.exact ? "Exact" : "Fast"}
+            {noiseSummary} · {state.exact ? "Exact" : "Fast"}
           </span>
         </button>
         {open.noise && (
@@ -1086,9 +1201,8 @@ export function SetupPanel({
                 onChange={(e) => {
                   const mode = e.target.value;
                   const file = state.config.noise_injection?.sefd_file?.trim() ||
-                    bundledSefd(state.config.telescope, receiverBand(bands[instrument], obs.frequency_mhz));
-                  if (mode === "inject" && !file) void generateSefd(true);
-                  else changeNoiseMode(mode, file ?? undefined);
+                    sefdFileFor(state.config.telescope, receiverBand(bands[instrument], obs.frequency_mhz));
+                  changeNoiseMode(mode, file);
                 }}
               >
                 <option value="inject">SEFD injection (SKASim)</option>
@@ -1130,9 +1244,25 @@ export function SetupPanel({
                   });
                 }} />
             </label>
-            <button className="btn btn-sm" disabled={sefdBusy} onClick={() => void generateSefd()}>
-              {sefdBusy ? "Generating SEFD…" : "Generate SEFD JSON"}
-            </button>
+            {sefdFile && !isBundledSefd(sefdFile) ? (
+              <div className="inline-hint info">
+                <span>
+                  <b>{sefdFile}</b> is not bundled with SKASim. The planner already uses the SEFD model of{" "}
+                  {currentTel?.label ?? state.config.telescope} at {fmtFreq(obs.frequency_mhz)} for sensitivity, preview
+                  noise and <i>Solve time</i>; download the station table and place it next to your config before
+                  running SKASim.
+                </span>
+                <div className="hint-actions">
+                  <button className="btn btn-sm btn-primary" disabled={sefdBusy} onClick={() => void generateSefd()}>
+                    {sefdBusy ? "Generating SEFD…" : "⤓ Generate & download SEFD JSON"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button className="btn btn-sm" style={{ alignSelf: "flex-start" }} disabled={sefdBusy} onClick={() => void generateSefd()}>
+                {sefdBusy ? "Generating SEFD…" : "⤓ Generate & download SEFD JSON"}
+              </button>
+            )}
             {sefdError && <div role="alert" className="badge-err">{sefdError}</div>}
 
             {noiseMode === "inject" && (

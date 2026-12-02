@@ -5,6 +5,22 @@ export type CheckSeverity = "error" | "warning" | "info";
 export type TrackMode = "centred" | "skasim_culmination_start" | "explicit_start";
 export type GriddingMode = "kaiser_bessel" | "nearest";
 export type PreviewView = "restored" | "dirty" | "apparent" | "model";
+/** `auto` lets the backend pick channel rms for cube passes, continuum otherwise. */
+export type SolveMode = "auto" | "continuum" | "channel";
+
+export interface SolveTimeResponse {
+  duration_s: number;
+  current_rms_jy: number;
+  target_rms_jy: number;
+  /** effective mode actually used (auto resolved server-side) */
+  mode: "continuum" | "channel";
+  provenance?: Provenance;
+}
+
+/** Outcome reported back to the Setup panel for inline feedback. */
+export type SolveOutcome =
+  | { ok: true; durationS: number; mode: "continuum" | "channel"; targetRmsJy: number }
+  | { ok: false; error: string };
 
 export interface HealthInfo {
   status: string;
@@ -427,8 +443,8 @@ export const api = {
       signal,
     }),
 
-  solveTime: (body: Record<string, unknown>) =>
-    jsonReq<{ duration_s: number; current_rms_jy: number; target_rms_jy: number }>(
+  solveTime: (body: Record<string, unknown> & { target_rms_jy: number; mode: SolveMode }) =>
+    jsonReq<SolveTimeResponse>(
       "/api/solve-time",
       {
         method: "POST",
