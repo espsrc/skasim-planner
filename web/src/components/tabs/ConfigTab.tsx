@@ -14,8 +14,10 @@ interface Props {
   estimate: EstimateResponse | null;
   sessionId: string | null;
   modelIds: string[];
+  allowLocalPaths: boolean;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   onImportConfig: (rawJson: string) => Promise<DiagnosticCheck[]>;
+  onImportConfigPath: (path: string) => Promise<DiagnosticCheck[]>;
   onExportSummaryMd: () => void;
   onExportSummaryJson: () => void;
   onExportSession: () => void;
@@ -26,8 +28,10 @@ export function ConfigTab({
   estimate,
   sessionId,
   modelIds,
+  allowLocalPaths,
   onChange,
   onImportConfig,
+  onImportConfigPath,
   onExportSummaryMd,
   onExportSummaryJson,
   onExportSession,
@@ -35,6 +39,7 @@ export function ConfigTab({
   const [exportedJson, setExportedJson] = useState("");
   const [exportErr, setExportErr] = useState<string | null>(null);
   const [importText, setImportText] = useState("");
+  const [importPath, setImportPath] = useState("");
   const [importChecks, setImportChecks] = useState<DiagnosticCheck[]>([]);
   const [importErr, setImportErr] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
@@ -184,6 +189,53 @@ export function ConfigTab({
                 />
               </label>
             </div>
+            {allowLocalPaths && (
+              <div className="field">
+                <label htmlFor="server-config-path">
+                  Load SKASim config from server disk
+                  <span className="label-aside">also loads relative sky models in place</span>
+                </label>
+                <div className="inline-fields">
+                  <input
+                    id="server-config-path"
+                    value={importPath}
+                    onChange={(e) => setImportPath(e.target.value)}
+                    placeholder="/path/to/skasim_config.json"
+                    style={{ flex: 1 }}
+                    onKeyDown={async (e) => {
+                      if (e.key === "Enter" && importPath.trim()) {
+                        e.preventDefault();
+                        setImportErr(null);
+                        try {
+                          const checks = await onImportConfigPath(importPath.trim());
+                          setImportChecks(checks);
+                          setImportPath("");
+                        } catch (err) {
+                          setImportErr(err instanceof Error ? err.message : String(err));
+                        }
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={!importPath.trim()}
+                    onClick={async () => {
+                      setImportErr(null);
+                      try {
+                        const checks = await onImportConfigPath(importPath.trim());
+                        setImportChecks(checks);
+                        setImportPath("");
+                      } catch (err) {
+                        setImportErr(err instanceof Error ? err.message : String(err));
+                      }
+                    }}
+                  >
+                    Load path
+                  </button>
+                </div>
+              </div>
+            )}
             <textarea
               className="mono"
               rows={5}

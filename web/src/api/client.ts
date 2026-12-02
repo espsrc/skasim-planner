@@ -486,6 +486,32 @@ export const api = {
     });
   },
 
+  uploadModelDirectory: async (
+    entries: Array<{ file: File; relpath: string }>,
+    opts: {
+      sessionId: string | null;
+      kind?: string;
+      attachToModelId?: string;
+      centerRaDeg?: number;
+      centerDecDeg?: number;
+    },
+  ) => {
+    const fd = new FormData();
+    for (const item of entries) {
+      fd.append("files", item.file, item.file.name);
+      fd.append("relpaths", item.relpath);
+    }
+    if (opts.sessionId) fd.append("session_id", opts.sessionId);
+    if (opts.kind) fd.append("kind", opts.kind);
+    if (opts.attachToModelId) fd.append("attach_to_model_id", opts.attachToModelId);
+    if (opts.centerRaDeg != null) fd.append("center_ra_deg", String(opts.centerRaDeg));
+    if (opts.centerDecDeg != null) fd.append("center_dec_deg", String(opts.centerDecDeg));
+    return jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models/upload-dir", {
+      method: "POST",
+      body: fd,
+    });
+  },
+
   attachLocalModel: (body: {
     session_id: string | null;
     path: string;
@@ -607,11 +633,20 @@ export const api = {
       body: JSON.stringify({ config, extra_flags, session_id, model_ids }),
     }),
 
-  importConfig: (raw_json: string) =>
-    jsonReq<{ config: ImportedSimConfig; extra_flags: Record<string, string>; checks: DiagnosticCheck[] }>("/api/config/import", {
+  importConfig: (
+    payload: string | { raw_json?: string; config_path?: string; session_id?: string | null },
+  ) =>
+    jsonReq<{
+      config: ImportedSimConfig;
+      extra_flags: Record<string, string>;
+      checks: DiagnosticCheck[];
+      dump_time_s?: number;
+      session_id?: string;
+      models?: StoredModelInfo[];
+    }>("/api/config/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ raw_json }),
+      body: JSON.stringify(typeof payload === "string" ? { raw_json: payload } : payload),
     }),
 
   exportSummary: async (body: Record<string, unknown>): Promise<string> => {

@@ -8,6 +8,7 @@ import json
 import threading
 from collections import OrderedDict
 from functools import partial
+from pathlib import Path
 from typing import Annotated, Any
 
 import numpy as np
@@ -37,7 +38,7 @@ from ..export import (
 from ..flags import extra_from_import, parse_extra
 from ..models import SkyModelDescriptor, footprint_radius_deg
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
-from ..provenance import Provenance
+from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
 from ..registry import BANDS, C_M_S, get_array, list_telescopes, station_sefds
 from ..skasim_adapter import (
     DUMP_TIME_S,
@@ -589,6 +590,56 @@ def build_router() -> APIRouter:
                 session_id,
                 filename=file.filename or "upload.dat",
                 content=content,
+                kind=kind,
+                reference_frequency_hz=reference_frequency_hz,
+                attach_to_model_id=attach_to_model_id,
+            )
+        except SessionLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "session_id": sid,
+            "model": _serialize_stored_model(
+                entry, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
+            ),
+        }
+
+    @router.post("/models/upload-dir")
+    async def upload_model_directory(
+        request: Request,
+        files: Annotated[list[UploadFile], File(...)],
+        relpaths: Annotated[list[str], Form(...)],
+        session_id: Annotated[str | None, Form()] = None,
+        kind: Annotated[str, Form()] = "auto",
+        reference_frequency_hz: Annotated[float | None, Form()] = None,
+        attach_to_model_id: Annotated[str | None, Form()] = None,
+        center_ra_deg: Annotated[float | None, Form()] = None,
+        center_dec_deg: Annotated[float | None, Form()] = None,
+    ) -> dict[str, Any]:
+        store = _store(request)
+        if len(files) != len(relpaths) or not files:
+            raise HTTPException(
+                status_code=400, detail="Provide matching non-empty files and relpaths lists."
+            )
+        collected: list[tuple[str, bytes | bytearray]] = []
+        total = 0
+        for uf, rel in zip(files, relpaths, strict=True):
+            buf = bytearray()
+            while chunk := await uf.read(min(1024 * 1024, store.max_upload_bytes - total + 1)):
+                total += len(chunk)
+                if total > store.max_upload_bytes:
+                    raise HTTPException(
+                        status_code=413, detail="Directory upload exceeds the size limit."
+                    )
+                buf.extend(chunk)
+            collected.append((rel, buf))
+        try:
+            sid, entry = store.add_uploaded_directory(
+                session_id,
+                files=collected,
                 kind=kind,
                 reference_frequency_hz=reference_frequency_hz,
                 attach_to_model_id=attach_to_model_id,
@@ -1238,6 +1289,15 @@ def build_router() -> APIRouter:
                             "reference_frequency_hz": d.reference_frequency_hz,
                         }
                     )
+                elif d.kind == "casa_taylor_terms":
+                    casa_entry: dict[str, Any] = {
+                        "type": "casa_taylor_terms",
+                        "tt0": path,
+                        "reference_frequency_hz": d.reference_frequency_hz or 1.4e9,
+                    }
+                    if d.alpha is not None and d.alpha.path:
+                        casa_entry["tt1"] = entry.export_path(d.alpha.path)
+                    models.append(casa_entry)
                 else:
                     models.append({"type": d.kind, "stokes_i": path})
             if components:
@@ -1267,12 +1327,63 @@ def build_router() -> APIRouter:
 
     @router.post("/config/import")
     def api_config_import(req: ConfigImportRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        base_dir = Path(".")
+        raw_text = req.raw_json
+        if req.config_path:
+            if not store.allow_local_paths:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Local filesystem path loading is disabled outside localhost mode.",
+                )
+            cfg_file = Path(req.config_path).expanduser().resolve()
+            if not cfg_file.is_file():
+                raise HTTPException(
+                    status_code=404, detail=f"SKASim config file not found: {cfg_file}"
+                )
+            raw_text = cfg_file.read_text(encoding="utf-8")
+            base_dir = cfg_file.parent
+        if not raw_text:
+            raise HTTPException(status_code=422, detail="Provide raw_json or config_path.")
+
+        dump_time_s: float | None = None
+        extra_checks: list[DiagnosticCheck] = []
+        try:
+            parsed_raw = json.loads(raw_text)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(status_code=422, detail=f"Invalid JSON: {exc}") from exc
+
+        sanitized_text = raw_text
+        if isinstance(parsed_raw, dict) and isinstance(parsed_raw.get("observation"), dict):
+            obs_dict = parsed_raw["observation"]
+            if "integration_time_s" in obs_dict:
+                integ = obs_dict.pop("integration_time_s")
+                if isinstance(integ, (int, float)) and not isinstance(integ, bool) and integ > 0:
+                    dump_time_s = float(integ)
+                extra_checks.append(
+                    DiagnosticCheck(
+                        severity=CheckSeverity.WARNING,
+                        source="SKASim config",
+                        message=(
+                            "observation.integration_time_s is not accepted by SKASim's ObsConfig; "
+                            f"mapped to planner dump time ({dump_time_s or DUMP_TIME_S:g} s) and "
+                            "omitted from SKASim export."
+                        ),
+                        field="observation.integration_time_s",
+                        code="ignored_integration_time",
+                    )
+                )
+                sanitized_text = json.dumps(parsed_raw)
+
         try:
             cfg, checks = import_skasim_config(
-                req.raw_json, allow_external_paths=_store(request).allow_local_paths
+                sanitized_text,
+                base_dir=base_dir,
+                allow_external_paths=store.allow_local_paths,
             )
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
+        checks = [*extra_checks, *checks]
         config = cfg.model_dump(mode="json", exclude_none=True, exclude_unset=True)
         flags = {}
         for block, imaging in zip(config.get("imaging", []), cfg.imaging, strict=False):
@@ -1281,7 +1392,96 @@ def build_router() -> APIRouter:
                 flags[imaging.tag] = imported.extra
                 if "wsclean_command" in block:
                     block["wsclean_command"] = imported.cmd
-        return {"config": config, "extra_flags": flags, "checks": [_check_dict(c) for c in checks]}
+
+        out: dict[str, Any] = {
+            "config": config,
+            "extra_flags": flags,
+            "checks": [_check_dict(c) for c in checks],
+        }
+        if dump_time_s is not None:
+            out["dump_time_s"] = dump_time_s
+
+        # When importing from a server config path, attach its resolved sky models into a fresh
+        # session bucket so the Sky Models sidebar and Sky Preview work out of the box.
+        if req.config_path and (cfg.models or cfg.sky_file or cfg.fits_image):
+            sid: str | None = None
+            loaded_models: list[StoredModel] = []
+            try:
+                for entry in cfg.models:
+                    if entry.type == "component_sky_model" and entry.path:
+                        sid, m = store.add_local_path(
+                            sid, path_str=str(base_dir / entry.path), kind="catalogue"
+                        )
+                        loaded_models.append(m)
+                    elif entry.type == "spectral_cube":
+                        sid, m = store.add_local_path(
+                            sid, path_str=str(base_dir / entry.cube), kind="spectral_cube"
+                        )
+                        loaded_models.append(m)
+                    elif entry.type == "static_stokes_maps":
+                        sid, m = store.add_local_path(
+                            sid,
+                            path_str=str(base_dir / entry.stokes_i),
+                            kind="static_stokes_maps",
+                        )
+                        loaded_models.append(m)
+                    elif entry.type == "continuum_i_alpha":
+                        sid, m = store.add_local_path(
+                            sid,
+                            path_str=str(base_dir / entry.stokes_i),
+                            kind="static_stokes_maps",
+                            reference_frequency_hz=entry.reference_frequency_hz,
+                        )
+                        sid, m = store.add_local_path(
+                            sid,
+                            path_str=str(base_dir / entry.alpha),
+                            attach_to_model_id=m.model_id,
+                            reference_frequency_hz=entry.reference_frequency_hz,
+                        )
+                        loaded_models.append(m)
+                    elif entry.type == "casa_taylor_terms":
+                        sid, m = store.add_local_path(
+                            sid,
+                            path_str=str(base_dir / entry.tt0),
+                            kind="casa_taylor_terms",
+                            reference_frequency_hz=entry.reference_frequency_hz,
+                        )
+                        if entry.tt1:
+                            sid, m = store.add_local_path(
+                                sid,
+                                path_str=str(base_dir / entry.tt1),
+                                attach_to_model_id=m.model_id,
+                                reference_frequency_hz=entry.reference_frequency_hz,
+                            )
+                        loaded_models.append(m)
+                if cfg.sky_file:
+                    sid, m = store.add_local_path(
+                        sid, path_str=str(base_dir / cfg.sky_file), kind="catalogue"
+                    )
+                    loaded_models.append(m)
+                if cfg.fits_image:
+                    sid, m = store.add_local_path(
+                        sid, path_str=str(base_dir / cfg.fits_image), kind="auto"
+                    )
+                    loaded_models.append(m)
+            except (FileNotFoundError, ValueError, SessionLimitError) as exc:
+                checks.append(
+                    DiagnosticCheck(
+                        severity=CheckSeverity.WARNING,
+                        source="SKASim config",
+                        message=f"Could not pre-load model file from {base_dir}: {exc}",
+                        field="models",
+                        code="import_model_load_failed",
+                    )
+                )
+                out["checks"] = [_check_dict(c) for c in checks]
+            else:
+                if sid and loaded_models:
+                    for k in ("models", "sky_file", "fits_image"):
+                        config.pop(k, None)
+                    out["session_id"] = sid
+                    out["models"] = [_serialize_stored_model(m) for m in loaded_models]
+        return out
 
     @router.post("/export/summary")
     def api_export_summary(req: SummaryExportRequest, request: Request) -> Response:

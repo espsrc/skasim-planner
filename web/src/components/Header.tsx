@@ -40,6 +40,7 @@ interface Props {
   showProvText: boolean;
   onToggleProvText: () => void;
   onExportConfig: () => void;
+  onImportConfigFile: (file: File) => void;
   onExportSummaryMd: () => void;
   onExportSummaryJson: () => void;
   onExportSession: () => void;
@@ -60,6 +61,7 @@ export function Header({
   showProvText,
   onToggleProvText,
   onExportConfig,
+  onImportConfigFile,
   onExportSummaryMd,
   onExportSummaryJson,
   onExportSession,
@@ -237,6 +239,20 @@ export function Header({
             >
               Download SKASim config (.json)
             </button>
+            <label className="btn" style={{ justifyContent: "center" }}>
+              Load SKASim config (.json)…
+              <input
+                type="file"
+                accept=".json"
+                style={{ display: "none" }}
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) onImportConfigFile(f);
+                  e.target.value = "";
+                  setExportOpen(false);
+                }}
+              />
+            </label>
             <button
               className="btn"
               onClick={() => {

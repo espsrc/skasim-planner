@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from .flags import extra_checks, parse_extra, split_wsclean_command
 from .models import (
     SkyModelDescriptor,
+    load_casa_image,
     load_catalogue,
     load_continuum_i_alpha,
     load_spectral_cube,
@@ -800,6 +801,12 @@ def _cached_external_model(
         return load_catalogue(primary_path)
     if kind == "continuum_i_alpha":
         return load_continuum_i_alpha(primary_path, secondary_path, reference_frequency_hz)
+    if kind == "casa_taylor_terms":
+        return load_casa_image(
+            primary_path,
+            tt1_dir=secondary_path or None,
+            reference_frequency_hz=reference_frequency_hz,
+        )
     if kind == "spectral_cube":
         return load_spectral_cube(primary_path)
     if kind == "static_stokes_maps":
@@ -809,7 +816,8 @@ def _cached_external_model(
 
 def _stat_signature(path: Path) -> tuple[str, int, int]:
     resolved = str(path.resolve())
-    st = path.stat()
+    target = path / "table.dat" if path.is_dir() and (path / "table.dat").is_file() else path
+    st = target.stat()
     return resolved, st.st_mtime_ns, st.st_size
 
 
@@ -822,8 +830,6 @@ def _load_external_models(
     models = list(attached)
     attached_paths = {model.path for model in attached if model.path is not None}
     for index, entry in enumerate(config.models):
-        if getattr(entry, "injection_backend", None) == "casa_ft":
-            continue
         paths = _entry_paths(entry)
         if not paths or next(iter(paths.values())) in attached_paths:
             continue
@@ -843,6 +849,16 @@ def _load_external_models(
                         "continuum_i_alpha",
                         *_stat_signature(local["stokes_i"]),
                         *_stat_signature(local["alpha"]),
+                        float(entry.reference_frequency_hz),
+                    )
+                )
+            elif isinstance(entry, CasaTaylorTermsModelEntry):
+                sec_sig = _stat_signature(local["tt1"]) if "tt1" in local else ("", 0, 0)
+                models.append(
+                    _cached_external_model(
+                        "casa_taylor_terms",
+                        *_stat_signature(local["tt0"]),
+                        *sec_sig,
                         float(entry.reference_frequency_hz),
                     )
                 )

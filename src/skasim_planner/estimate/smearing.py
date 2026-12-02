@@ -47,13 +47,18 @@ def fidelity_checks(run, tag):
     if run.spectral_modes[tag] == "continuum" and run.grid.bandwidth_mhz / f > 0.25:
         spectral = any(
             m.kind == "continuum_i_alpha"
+            or (m.kind == "casa_taylor_terms" and m.alpha is not None)
             or (
                 m.source_columns.has_spectral_index
                 if getattr(m, "source_columns", None) is not None
                 else any(s.spec_index for s in m.sources)
             )
             for m in run.models
-        ) or any(m.type == "continuum_i_alpha" for m in run.config.models)
+        ) or any(
+            m.type == "continuum_i_alpha"
+            or (m.type == "casa_taylor_terms" and getattr(m, "tt1", None) is not None)
+            for m in run.config.models
+        )
         warn(
             "wideband_mfs",
             "Wide-band MFS can produce spectral PSF and Taylor-term artefacts."
@@ -73,9 +78,11 @@ def spectral_plane(model, f_hz, width_hz):
         for k in np.flatnonzero(overlap):
             plane += model.data[k] * (overlap[k] / width_hz)
         return plane
-    if model.kind == "continuum_i_alpha":
+    if model.kind == "continuum_i_alpha" or (
+        model.kind == "casa_taylor_terms" and model.alpha is not None
+    ):
         return model.data * (f_hz / model.reference_frequency_hz) ** model.alpha.data
-    if model.kind == "static_stokes_maps":
+    if model.kind in ("static_stokes_maps", "casa_taylor_terms"):
         return model.data
     raise ValueError(f"No preview for model kind {model.kind!r}")
 
@@ -264,7 +271,9 @@ def apparent_spectrum(model, run, frequencies_mhz):
             ]
         )
     i_sum = _block_reduce(model.data, stride, np.add)
-    if model.kind == "static_stokes_maps":
+    if model.kind == "static_stokes_maps" or (
+        model.kind == "casa_taylor_terms" and model.alpha is None
+    ):
         return np.array(
             [float(np.sum(i_sum * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2))) for f in freqs]
         )
@@ -388,7 +397,9 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
             if stride == 1:
                 plane = spectral_plane(model, f, run.grid.channel_width_mhz * 1e6)
                 peak = max(peak, float(np.max(plane * pb)) * factor)
-            elif model.kind == "static_stokes_maps":
+            elif model.kind == "static_stokes_maps" or (
+                model.kind == "casa_taylor_terms" and model.alpha is None
+            ):
                 peak = max(
                     peak, float(np.max(_block_reduce(model.data, stride, np.maximum) * pb)) * factor
                 )

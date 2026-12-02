@@ -50,7 +50,9 @@ class SolveTimeRequest(ObservationRequest):
 class LocalModelRequest(BaseModel):
     session_id: str | None = None
     path: str
-    kind: Literal["auto", "catalogue", "static_stokes_maps", "spectral_cube", "alpha"] = "auto"
+    kind: Literal[
+        "auto", "catalogue", "static_stokes_maps", "casa_taylor_terms", "spectral_cube", "alpha"
+    ] = "auto"
     reference_frequency_hz: float | None = Field(default=None, gt=0.0)
     attach_to_model_id: str | None = None
 
@@ -92,7 +94,9 @@ class ConfigExportRequest(BaseModel):
 
 
 class ConfigImportRequest(BaseModel):
-    raw_json: str
+    raw_json: str | None = None
+    config_path: str | None = None
+    session_id: str | None = None
 
 
 class SummaryExportRequest(ObservationRequest):

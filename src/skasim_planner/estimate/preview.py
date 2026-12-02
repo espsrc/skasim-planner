@@ -240,11 +240,13 @@ def _spectral_plane_slice(model, f_hz, width_hz, ys, xs):
         for k in np.flatnonzero(overlap):
             plane += model.data[k, ys, xs] * (overlap[k] / width_hz)
         return plane
-    if model.kind == "continuum_i_alpha":
+    if model.kind == "continuum_i_alpha" or (
+        model.kind == "casa_taylor_terms" and model.alpha is not None
+    ):
         return (
             model.data[ys, xs] * (f_hz / model.reference_frequency_hz) ** model.alpha.data[ys, xs]
         )
-    if model.kind == "static_stokes_maps":
+    if model.kind in ("static_stokes_maps", "casa_taylor_terms"):
         return model.data[ys, xs]
     raise ValueError(f"No preview for model kind {model.kind!r}")
 
@@ -373,7 +375,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
             jmin = min(int(j.min()) for _, j, _, _ in neighbors if len(j))
             jmax = max(int(j.max()) for _, j, _, _ in neighbors if len(j)) + 1
             ys, xs = slice(jmin, jmax), slice(imin, imax)
-            if m.kind == "static_stokes_maps":
+            is_flat = m.kind == "static_stokes_maps" or (
+                m.kind == "casa_taylor_terms" and m.alpha is None
+            )
+            if is_flat:
                 plane = _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs)
                 values = np.zeros_like(out)
                 for i, j, keep, coeff in neighbors:
@@ -414,7 +419,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
             )
             if stride > 1:
                 east, north = _subgrid_offsets(m.wcs, x0, x1, y0, y1, stride, 0.0, 0.0, ra0, dec0)
-                if m.kind == "static_stokes_maps":
+                is_flat = m.kind == "static_stokes_maps" or (
+                    m.kind == "casa_taylor_terms" and m.alpha is None
+                )
+                if is_flat:
                     binned = _block_reduce(
                         _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs), stride, np.add
                     )
@@ -451,7 +459,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
                 shifts = (np.arange(k) + 0.5) / k - 0.5
                 if max(y1 - y0, x1 - x0) > 65:
                     east0, north0 = _subgrid_offsets(m.wcs, x0, x1, y0, y1, 1, 0.0, 0.0, ra0, dec0)
-                    if m.kind == "static_stokes_maps":
+                    is_flat = m.kind == "static_stokes_maps" or (
+                        m.kind == "casa_taylor_terms" and m.alpha is None
+                    )
+                    if is_flat:
                         plane0 = _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs)
                         if not plane0.any():
                             continue

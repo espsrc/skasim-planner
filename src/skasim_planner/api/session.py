@@ -18,7 +18,9 @@ from ..models import (
     demo_catalogue,
     demo_frii,
     demo_hi,
+    is_casa_image_dir,
     load_alpha_fits,
+    load_casa_image,
     load_catalogue,
     load_continuum_i_alpha,
     load_spectral_cube,
@@ -227,6 +229,62 @@ class SessionStore:
                 dest.unlink(missing_ok=True)
                 raise
 
+    def add_uploaded_directory(
+        self,
+        session_id: str | None,
+        *,
+        files: list[tuple[str, bytes | bytearray]],
+        kind: str = "auto",
+        reference_frequency_hz: float | None = None,
+        attach_to_model_id: str | None = None,
+    ) -> tuple[str, StoredModel]:
+        if not files:
+            raise ValueError("Uploaded directory contains no files.")
+        total_bytes = sum(len(data) for _, data in files)
+        if total_bytes > self.max_upload_bytes:
+            raise SessionLimitError(
+                f"Upload exceeds maximum allowed size of "
+                f"{self.max_upload_bytes / (1024 * 1024):.1f} MB."
+            )
+        normalized: list[tuple[tuple[str, ...], bytes | bytearray]] = []
+        for rel, data in files:
+            parts = tuple(
+                p for p in Path(rel.replace("\\", "/")).parts if p not in ("", ".", "/", "\\")
+            )
+            if not parts or ".." in parts:
+                raise ValueError(f"Invalid relative path {rel!r} in uploaded directory.")
+            normalized.append((parts, data))
+        roots = {parts[0] for parts, _ in normalized if len(parts) > 1}
+        dir_name = next(iter(roots)) if len(roots) == 1 else "uploaded.model"
+        strip_first = len(roots) == 1 and all(len(parts) > 1 for parts, _ in normalized)
+
+        with self._lock:
+            bucket = self.get_or_create(session_id)
+            if attach_to_model_id is None:
+                self._check_size(bucket, [total_bytes])
+            model_id = uuid.uuid4().hex[:12]
+            safe_dir = Path(dir_name).name or "uploaded.model"
+            dest_dir = bucket.root_dir / f"{model_id}_{safe_dir}"
+            try:
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                for parts, data in normalized:
+                    sub_parts = parts[1:] if strip_first else parts
+                    target = dest_dir.joinpath(*sub_parts)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_bytes(data)
+                return self._register_path(
+                    bucket,
+                    model_id=model_id,
+                    path=dest_dir,
+                    display_name=safe_dir,
+                    kind=kind,
+                    reference_frequency_hz=reference_frequency_hz,
+                    attach_to_model_id=attach_to_model_id,
+                )
+            except Exception:
+                shutil.rmtree(dest_dir, ignore_errors=True)
+                raise
+
     def add_local_path(
         self,
         session_id: str | None,
@@ -241,8 +299,10 @@ class SessionStore:
                 "Local filesystem path loading is disabled outside localhost mode."
             )
         path = Path(path_str).expanduser().resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Model file not found: {path}")
+        if path.is_file() and path.name == "table.dat" and is_casa_image_dir(path.parent):
+            path = path.parent
+        if not (path.is_file() or is_casa_image_dir(path)):
+            raise FileNotFoundError(f"Model file or CASA .model/.image directory not found: {path}")
         with self._lock:
             bucket = self.get_or_create(session_id)
             model_id = uuid.uuid4().hex[:12]
@@ -267,34 +327,48 @@ class SessionStore:
         reference_frequency_hz: float | None,
         attach_to_model_id: str | None,
     ) -> tuple[str, StoredModel]:
+        owned = path.parent == bucket.root_dir
+        path_bytes = _path_bytes(path) if owned else 0
         if attach_to_model_id is not None:
             parent = bucket.models.get(attach_to_model_id)
             if parent is None or parent.file_path is None:
                 raise KeyError(
-                    f"Cannot attach alpha map: target model {attach_to_model_id!r} not found."
+                    f"Cannot attach companion map: target model {attach_to_model_id!r} not found."
                 )
-            desc = load_continuum_i_alpha(
-                parent.file_path,
-                path,
-                reference_frequency_hz=reference_frequency_hz or 1.4e9,
-                name=parent.descriptor.name,
+            if parent.descriptor.kind == "casa_taylor_terms" or is_casa_image_dir(parent.file_path):
+                desc = load_casa_image(
+                    parent.file_path,
+                    tt1_dir=path,
+                    reference_frequency_hz=(
+                        reference_frequency_hz or parent.descriptor.reference_frequency_hz
+                    ),
+                    name=parent.descriptor.name,
+                )
+            else:
+                desc = load_continuum_i_alpha(
+                    parent.file_path,
+                    path,
+                    reference_frequency_hz=reference_frequency_hz or 1.4e9,
+                    name=parent.descriptor.name,
+                )
+            parent_owned = (
+                _path_bytes(parent.file_path) if parent.file_path.parent == bucket.root_dir else 0
             )
-            size = parent.file_path.stat().st_size + path.stat().st_size
+            size = parent_owned + path_bytes
             self._check_size(bucket, [size], replacing=[parent.model_id])
             if parent.alpha_path and parent.alpha_path.parent == bucket.root_dir:
-                parent.alpha_path.unlink(missing_ok=True)
+                _remove_owned_path(parent.alpha_path)
             parent.storage_bytes = size
             parent.descriptor = desc
             parent.alpha_path = path
             return bucket.session_id, parent
 
         desc = _load_by_kind(path, kind, display_name, reference_frequency_hz)
-        size = path.stat().st_size
-        self._check_size(bucket, [size])
+        self._check_size(bucket, [path_bytes])
         color = bucket.next_color % 6
         bucket.next_color += 1
         entry = StoredModel(
-            storage_bytes=size,
+            storage_bytes=path_bytes,
             session_dir=bucket.root_dir,
             model_id=model_id,
             descriptor=desc,
@@ -365,7 +439,7 @@ class SessionStore:
             entry = bucket.models.pop(model_id)
             for p in (entry.file_path, entry.alpha_path):
                 if p is not None and p.parent == bucket.root_dir:
-                    p.unlink(missing_ok=True)
+                    _remove_owned_path(p)
 
     def selected_entries(
         self, session_id: str | None, model_ids: list[str] | None
@@ -385,6 +459,19 @@ class SessionStore:
         return tuple(entry.descriptor for entry in self.selected_entries(session_id, model_ids))
 
 
+def _path_bytes(path: Path) -> int:
+    if path.is_dir():
+        return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    return path.stat().st_size
+
+
+def _remove_owned_path(path: Path) -> None:
+    if path.is_dir():
+        shutil.rmtree(path, ignore_errors=True)
+    else:
+        path.unlink(missing_ok=True)
+
+
 def _descriptor_bytes(desc):
     if desc.sources:
         return len(json.dumps(desc.catalogue_json()).encode())
@@ -402,6 +489,14 @@ def _load_by_kind(
     name: str,
     reference_frequency_hz: float | None,
 ) -> SkyModelDescriptor:
+    if path.is_dir() or kind == "casa_taylor_terms":
+        return load_casa_image(path, reference_frequency_hz=reference_frequency_hz, name=name)
+    if name == "table.dat" or name.startswith("table.f"):
+        raise ValueError(
+            f"{name!r} is an internal file of a CASA image directory — use 'CASA .model folder', "
+            "drag the whole .model directory onto the dropzone, or paste its folder path in "
+            "'Load directly from server disk'."
+        )
     suffix = path.suffix.lower()
     if kind == "catalogue" or (kind == "auto" and suffix in {".json", ".csv", ".txt"}):
         return load_catalogue(path)

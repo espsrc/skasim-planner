@@ -671,13 +671,45 @@ export function App() {
     }
   };
 
-  const handleAttachLocalPath = async (path: string) => {
+  const handleUploadDirectory = async (
+    entries: Array<{ file: File; relpath: string }>,
+    attachToId?: string,
+  ) => {
     try {
-      const res = await api.attachLocalModel({ session_id: sessionId, path });
+      const res = await api.uploadModelDirectory(entries, {
+        sessionId,
+        attachToModelId: attachToId,
+        centerRaDeg: estimate?.center_ra_deg,
+        centerDecDeg: estimate?.center_dec_deg,
+      });
       setSessionId(res.session_id);
-      setModels((prev) => [...prev, res.model]);
+      setModels((prev) => {
+        const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
+        if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
+        return [...prev, res.model];
+      });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleAttachLocalPath = async (path: string, attachToId?: string): Promise<boolean> => {
+    try {
+      const res = await api.attachLocalModel({
+        session_id: sessionId,
+        path,
+        attach_to_model_id: attachToId ?? null,
+      });
+      setSessionId(res.session_id);
+      setModels((prev) => {
+        const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
+        if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
+        return [...prev, res.model];
+      });
+      return true;
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+      return false;
     }
   };
 
@@ -723,6 +755,41 @@ export function App() {
     if (!state) return;
     const res = await api.exportSession({ ...state, flagged_stations: flaggedStations } as unknown as Record<string, unknown>);
     downloadTextFile(res.json, "skasim-planner-session.json", "application/json");
+  };
+
+  const applyImportedConfig = async (
+    payload: string | { raw_json?: string; config_path?: string; session_id?: string | null },
+  ) => {
+    const res = await api.importConfig(payload);
+    const rawTitle = (res.config as { title?: string }).title;
+    const config = editableConfig(res.config);
+    if (res.session_id && res.models) {
+      setSessionId(res.session_id);
+      setModels(res.models);
+    } else {
+      setModels((prev) => prev.map((m) => (m.demo ? { ...m, enabled: false } : m)));
+    }
+    setFlagState({ telescope: flagKeyFor(config), stations: NO_FLAGS });
+    setChannel(null);
+    resetSkyView();
+    updateState((prev) => ({
+      ...prev,
+      title: rawTitle || prev.title,
+      dump_time_s: res.dump_time_s ?? DEFAULT_DUMP_S,
+      active_tag: config.imaging[0].tag,
+      config,
+      extra_flags: res.extra_flags,
+    }));
+    return res.checks;
+  };
+
+  const handleImportConfigFile = async (file: File) => {
+    try {
+      const txt = await file.text();
+      await applyImportedConfig(txt);
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
   };
 
   const handleImportSessionFile = async (file: File) => {
@@ -969,6 +1036,7 @@ export function App() {
         showProvText={showProvText}
         onToggleProvText={() => setShowProvText((v) => !v)}
         onExportConfig={() => void handleExportConfig()}
+        onImportConfigFile={(f) => void handleImportConfigFile(f)}
         onExportSummaryMd={() => void handleExportSummary("markdown")}
         onExportSummaryJson={() => void handleExportSummary("json")}
         onExportSession={() => void handleExportSession()}
@@ -1002,6 +1070,7 @@ export function App() {
           onResolveTarget={handleResolveTarget}
           onSolveTime={handleSolveTime}
           onUploadFile={handleUploadFile}
+          onUploadDirectory={handleUploadDirectory}
           onAttachLocalPath={handleAttachLocalPath}
           onLoadDemos={async () => {
             const configCenter = state.config.center;
@@ -1234,18 +1303,12 @@ export function App() {
                 estimate={estimate}
                 sessionId={sessionId}
                 modelIds={enabledModelIds}
+                allowLocalPaths={allowLocalPaths}
                 onChange={updateState}
-                onImportConfig={async (raw) => {
-                  const res = await api.importConfig(raw);
-                  const config = editableConfig(res.config);
-                  updateState((prev) => ({
-                    ...prev,
-                    active_tag: config.imaging[0].tag,
-                    config,
-                    extra_flags: res.extra_flags,
-                  }));
-                  return res.checks;
-                }}
+                onImportConfig={(raw) => applyImportedConfig(raw)}
+                onImportConfigPath={(config_path) =>
+                  applyImportedConfig({ config_path, session_id: sessionId })
+                }
                 onExportSummaryMd={() => void handleExportSummary("markdown")}
                 onExportSummaryJson={() => void handleExportSummary("json")}
                 onExportSession={() => void handleExportSession()}

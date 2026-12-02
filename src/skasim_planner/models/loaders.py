@@ -313,7 +313,43 @@ def load_spectral_cube(source: FITSInput, *, name: str | None = None) -> SkyMode
 
 def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyModelDescriptor:
     """Load the SKASim list of source objects. Every row must contain all source fields."""
-    sources = _CATALOGUE.validate_python(json.loads(text))
+    raw = json.loads(text)
+    if isinstance(raw, dict):
+        if isinstance(raw.get("sources"), list):
+            raw = raw["sources"]
+        elif isinstance(raw.get("components"), list):
+            raw = raw["components"]
+        elif any(k in raw for k in ("telescope", "observation", "imaging", "models")):
+            hint_paths: list[str] = []
+            for m in raw.get("models") or []:
+                if isinstance(m, dict):
+                    for k in ("path", "cube", "stokes_i", "tt0"):
+                        if m.get(k):
+                            hint_paths.append(str(m[k]))
+            for k in ("sky_file", "fits_image"):
+                if raw.get(k):
+                    hint_paths.append(str(raw[k]))
+            model_hint = (
+                f" Its sky model file is {hint_paths[0]!r} — load that file here instead, or "
+                if hint_paths
+                else " "
+            )
+            raise ValueError(
+                f"{name!r} is a full SKASim observation config, not a source catalogue."
+                f"{model_hint}use 'Export ▾ → Load SKASim config (.json)…' in the top bar "
+                "(or the 'SKASim config' tab) to load the full observation setup."
+            )
+        elif "config" in raw and "active_tag" in raw:
+            raise ValueError(
+                f"{name!r} is a saved planner session, not a source catalogue — "
+                "use 'Export ▾ → Load planner session…' in the top bar."
+            )
+        else:
+            raise ValueError(
+                f"{name!r} contains a JSON object rather than a list of catalogue sources "
+                '([{"ra": ..., "dec": ..., "I": ...}, ...]).'
+            )
+    sources = _CATALOGUE.validate_python(raw)
     if not sources:
         raise ValueError("A component catalogue requires at least one source.")
     return SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))

@@ -77,6 +77,91 @@ const TIME_TICKS: Array<[number, string]> = [
 
 type SolveStatus = { kind: "busy" | "ok" | "err"; text: string } | null;
 
+interface FsEntryLike {
+  isFile: boolean;
+  isDirectory: boolean;
+  name: string;
+}
+interface FsFileEntryLike extends FsEntryLike {
+  file: (ok: (f: File) => void, err?: (e: unknown) => void) => void;
+}
+interface FsDirReaderLike {
+  readEntries: (ok: (entries: FsEntryLike[]) => void, err?: (e: unknown) => void) => void;
+}
+interface FsDirectoryEntryLike extends FsEntryLike {
+  createReader: () => FsDirReaderLike;
+}
+
+function filesToDirEntries(fileList: FileList | null): Array<{ file: File; relpath: string }> {
+  return Array.from(fileList ?? []).map((file) => ({
+    file,
+    relpath: (file as File & { webkitRelativePath?: string }).webkitRelativePath || file.name,
+  }));
+}
+
+async function readFsEntryRecursive(
+  entry: FsEntryLike,
+  prefix: string,
+  out: Array<{ file: File; relpath: string }>,
+): Promise<void> {
+  if (entry.isFile) {
+    const file = await new Promise<File>((resolve, reject) => {
+      (entry as FsFileEntryLike).file(resolve, reject);
+    });
+    out.push({ file, relpath: prefix ? `${prefix}/${entry.name}` : entry.name });
+    return;
+  }
+  if (entry.isDirectory) {
+    const reader = (entry as FsDirectoryEntryLike).createReader();
+    const nextPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
+    while (true) {
+      const batch = await new Promise<FsEntryLike[]>((resolve, reject) => {
+        reader.readEntries(resolve, reject);
+      });
+      if (!batch.length) break;
+      for (const child of batch) {
+        await readFsEntryRecursive(child, nextPrefix, out);
+      }
+    }
+  }
+}
+
+/** Capture DataTransfer entries synchronously before DataTransfer clears after drop. */
+function captureDroppedPayload(dt: DataTransfer): () => Promise<{
+  directories: Array<Array<{ file: File; relpath: string }>>;
+  files: File[];
+}> {
+  const plainFiles = Array.from(dt.files);
+  const rawItems = Array.from(dt.items ?? []);
+  const topEntries: FsEntryLike[] = [];
+  for (const item of rawItems) {
+    const getter = (item as DataTransferItem & { webkitGetAsEntry?: () => FsEntryLike | null })
+      .webkitGetAsEntry;
+    const entry = getter?.call(item);
+    if (entry) topEntries.push(entry);
+  }
+  return async () => {
+    if (!topEntries.length) {
+      return { directories: [], files: plainFiles };
+    }
+    const directories: Array<Array<{ file: File; relpath: string }>> = [];
+    const files: File[] = [];
+    for (const entry of topEntries) {
+      if (entry.isDirectory) {
+        const dirFiles: Array<{ file: File; relpath: string }> = [];
+        await readFsEntryRecursive(entry, "", dirFiles);
+        if (dirFiles.length) directories.push(dirFiles);
+      } else if (entry.isFile) {
+        const file = await new Promise<File>((resolve, reject) => {
+          (entry as FsFileEntryLike).file(resolve, reject);
+        });
+        files.push(file);
+      }
+    }
+    return { directories, files };
+  };
+}
+
 interface Props {
   state: PlannerState;
   telescopes: TelescopeInfo[];
@@ -95,7 +180,11 @@ interface Props {
   onResolveTarget: (query: string) => Promise<void>;
   onSolveTime: (targetRmsJy: number, mode: SolveMode) => Promise<SolveOutcome>;
   onUploadFile: (file: File, attachToId?: string) => Promise<void>;
-  onAttachLocalPath: (path: string) => Promise<void>;
+  onUploadDirectory: (
+    entries: Array<{ file: File; relpath: string }>,
+    attachToId?: string,
+  ) => Promise<void>;
+  onAttachLocalPath: (path: string, attachToId?: string) => Promise<boolean>;
   onLoadDemos: () => Promise<void>;
   onToggleModel: (modelId: string, enabled: boolean) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
@@ -125,6 +214,7 @@ export function SetupPanel({
   onResolveTarget,
   onSolveTime,
   onUploadFile,
+  onUploadDirectory,
   onAttachLocalPath,
   onLoadDemos,
   onToggleModel,
@@ -1307,13 +1397,18 @@ export function SetupPanel({
               onDrop={(e) => {
                 e.preventDefault();
                 setDragOver(false);
-                const files = Array.from(e.dataTransfer.files);
-                files.forEach((f) => void onUploadFile(f));
+                const readDrop = captureDroppedPayload(e.dataTransfer);
+                void readDrop().then(({ directories, files }) => {
+                  directories.forEach((entries) => void onUploadDirectory(entries));
+                  files.forEach((f) => void onUploadFile(f));
+                });
               }}
             >
               <label className="dropzone-label">
                 <span className="dropzone-icon" aria-hidden>⤒</span>
-                Drop FITS / JSON / CSV here or <u>browse</u>
+                <span>
+                  Drop FITS / JSON / CSV or CASA <code>.model</code> folder, or <u>browse files</u>
+                </span>
                 <input
                   type="file"
                   accept=".fits,.fit,.fts,.json,.csv,.txt"
@@ -1328,6 +1423,23 @@ export function SetupPanel({
             </div>
 
             <div className="button-row">
+              <label
+                className="btn btn-sm"
+                title="Select a CASA image directory (.model, .image, .tt0) directly without opening its inner files"
+              >
+                + CASA .model folder
+                <input
+                  type="file"
+                  {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                  multiple
+                  style={{ display: "none" }}
+                  onChange={(e) => {
+                    const entries = filesToDirEntries(e.target.files);
+                    if (entries.length) void onUploadDirectory(entries);
+                    e.target.value = "";
+                  }}
+                />
+              </label>
               <button className="btn btn-sm btn-primary" onClick={() => onOpenBuilder()}>
                 + Build sources
               </button>
@@ -1338,23 +1450,43 @@ export function SetupPanel({
             </div>
 
             {allowLocalPaths && (
-              <div className="inline-fields">
-                <input
-                  value={localPath}
-                  onChange={(e) => setLocalPath(e.target.value)}
-                  placeholder="Local FITS/catalogue path…"
-                  style={{ flex: 1 }}
-                />
-                <button
-                  className="btn btn-sm"
-                  disabled={!localPath.trim()}
-                  onClick={async () => {
-                    await onAttachLocalPath(localPath.trim());
-                    setLocalPath("");
-                  }}
-                >
-                  Link
-                </button>
+              <div className="field">
+                <label htmlFor="server-model-path">
+                  Load directly from server disk
+                  <span className="label-aside">
+                    no upload copy · for &gt;256 MB cubes or CASA .model dirs
+                  </span>
+                </label>
+                <div className="inline-fields">
+                  <input
+                    id="server-model-path"
+                    value={localPath}
+                    onChange={(e) => setLocalPath(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && localPath.trim()) {
+                        e.preventDefault();
+                        const p = localPath.trim();
+                        void onAttachLocalPath(p).then((ok) => {
+                          if (ok) setLocalPath("");
+                        });
+                      }
+                    }}
+                    placeholder="/path/to/cube.fits, catalogue.json, or source.model"
+                    style={{ flex: 1 }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!localPath.trim()}
+                    title="Read a FITS image/cube, catalogue, or CASA .model directory directly from the server's disk without uploading a copy"
+                    onClick={async () => {
+                      const ok = await onAttachLocalPath(localPath.trim());
+                      if (ok) setLocalPath("");
+                    }}
+                  >
+                    Load path
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1477,6 +1609,26 @@ export function SetupPanel({
                             onChange={(e) => {
                               const f = e.target.files?.[0];
                               if (f) void onUploadFile(f, m.model_id);
+                              e.target.value = "";
+                            }}
+                          />
+                        </label>
+                      )}
+                      {m.kind === "casa_taylor_terms" && (
+                        <label
+                          className="btn btn-sm"
+                          style={{ marginTop: 4 }}
+                          title="Attach a companion .tt1 CASA image folder for spectral-index (α = tt1 / tt0) scaling"
+                        >
+                          Attach .tt1 folder…
+                          <input
+                            type="file"
+                            {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                            multiple
+                            style={{ display: "none" }}
+                            onChange={(e) => {
+                              const entries = filesToDirEntries(e.target.files);
+                              if (entries.length) void onUploadDirectory(entries, m.model_id);
                               e.target.value = "";
                             }}
                           />

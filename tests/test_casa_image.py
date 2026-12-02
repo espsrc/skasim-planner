@@ -1,0 +1,414 @@
+"""Unit and API tests for pure-Python CASA pagedimage (.model / .image / .tt0 / .tt1) support."""
+
+from __future__ import annotations
+
+import json
+import math
+import struct
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from fastapi.testclient import TestClient
+
+from skasim_planner.api.app import create_app
+from skasim_planner.models import is_casa_image_dir, load_casa_image
+
+
+def _aips_str(s: str) -> bytes:
+    raw = s.encode("latin1")
+    return struct.pack(">I", len(raw)) + raw
+
+
+def _aips_obj(otype: str, ver: int, body: bytes) -> bytes:
+    payload = _aips_str(otype) + struct.pack(">I", ver) + body
+    return struct.pack(">I", len(payload) + 4) + payload
+
+
+def _aips_ipos(vals: tuple[int, ...]) -> bytes:
+    return _aips_obj("IPosition", 1, struct.pack(f">I{len(vals)}i", len(vals), *vals))
+
+
+def _encode_record(fields: dict[str, Any]) -> bytes:
+    desc_parts = [struct.pack(">i", len(fields))]
+    val_parts: list[bytes] = []
+
+    for name, val in fields.items():
+        if isinstance(val, str):
+            desc_parts.append(_aips_str(name) + struct.pack(">i", 11) + _aips_str(""))
+            val_parts.append(_aips_str(val))
+        elif isinstance(val, float):
+            desc_parts.append(_aips_str(name) + struct.pack(">i", 8) + _aips_str(""))
+            val_parts.append(struct.pack(">d", val))
+        elif isinstance(val, int):
+            desc_parts.append(_aips_str(name) + struct.pack(">i", 5) + _aips_str(""))
+            val_parts.append(struct.pack(">i", val))
+        elif isinstance(val, dict):
+            sub_desc, sub_vals = _encode_record_parts(val)
+            desc_parts.append(_aips_str(name) + struct.pack(">i", 25) + sub_desc + _aips_str(""))
+            val_parts.append(
+                _aips_obj("TableRecord", 1, sub_desc + struct.pack(">i", 0) + sub_vals)
+            )
+        elif isinstance(val, list) and all(isinstance(x, str) for x in val):
+            desc_parts.append(
+                _aips_str(name) + struct.pack(">i", 24) + _aips_ipos((len(val),)) + _aips_str("")
+            )
+            arr_body = struct.pack(">III", 1, len(val), len(val)) + b"".join(
+                _aips_str(x) for x in val
+            )
+            val_parts.append(_aips_obj("Array<String>", 3, arr_body))
+        elif isinstance(val, np.ndarray) and val.dtype.kind == "i":
+            arr = np.asfortranarray(val, dtype=">i4")
+            desc_parts.append(
+                _aips_str(name) + struct.pack(">i", 18) + _aips_ipos(arr.shape) + _aips_str("")
+            )
+            arr_body = struct.pack(f">I{arr.ndim}II", arr.ndim, *arr.shape, arr.size) + arr.tobytes(
+                order="F"
+            )
+            val_parts.append(_aips_obj("Array<Int>", 3, arr_body))
+        elif isinstance(val, np.ndarray) and val.dtype.kind == "f":
+            arr = np.asfortranarray(val, dtype=">f8")
+            desc_parts.append(
+                _aips_str(name) + struct.pack(">i", 21) + _aips_ipos(arr.shape) + _aips_str("")
+            )
+            arr_body = struct.pack(f">I{arr.ndim}II", arr.ndim, *arr.shape, arr.size) + arr.tobytes(
+                order="F"
+            )
+            val_parts.append(_aips_obj("Array<Double>", 3, arr_body))
+        else:
+            raise TypeError(f"Unsupported test record value: {type(val)}")
+
+    rec_desc = _aips_obj("RecordDesc", 2, b"".join(desc_parts))
+    return _aips_obj("TableRecord", 1, rec_desc + struct.pack(">i", 0) + b"".join(val_parts))
+
+
+def _encode_record_parts(fields: dict[str, Any]) -> tuple[bytes, bytes]:
+    full = _encode_record(fields)
+    # Strip outer TableRecord header (4-byte len + 4+11 "TableRecord" + 4-byte ver = 23 bytes)
+    inner = full[23:]
+    (desc_len,) = struct.unpack_from(">I", inner, 0)
+    rec_desc = inner[:desc_len]
+    rec_vals = inner[desc_len + 4 :]
+    return rec_desc, rec_vals
+
+
+def write_synthetic_casa_image(
+    dest_dir: Path,
+    image_2d_or_3d: np.ndarray,
+    *,
+    crval_deg: tuple[float, float] = (150.0, -30.0),
+    cdelt_arcsec: float = 1.0,
+    ref_freq_hz: float = 5.0e9,
+    chan_width_hz: float = 1.0e6,
+    tile_xy: tuple[int, int] = (4, 4),
+    bunit: str = "Jy/pixel",
+) -> Path:
+    """Write a minimal casacore-compatible pagedimage directory for unit/API testing."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    arr = np.asarray(image_2d_or_3d, dtype=np.float32)
+    if arr.ndim == 2:
+        ny, nx = arr.shape
+        nchan = 1
+        c_data = arr[np.newaxis, np.newaxis, :, :]  # (chan=1, stokes=1, dec=ny, ra=nx)
+    elif arr.ndim == 3:
+        nchan, ny, nx = arr.shape
+        c_data = arr[:, np.newaxis, :, :]
+    else:
+        raise ValueError("Expected 2D or 3D array")
+
+    rad_per_deg = math.pi / 180.0
+    step_rad = (cdelt_arcsec / 3600.0) * rad_per_deg
+    coords = {
+        "direction0": {
+            "system": "J2000",
+            "projection": "SIN",
+            "crval": np.array(
+                [crval_deg[0] * rad_per_deg, crval_deg[1] * rad_per_deg], dtype=float
+            ),
+            "cdelt": np.array([-step_rad, step_rad], dtype=float),
+            "crpix": np.array([(nx - 1) / 2.0, (ny - 1) / 2.0], dtype=float),
+            "pc": np.eye(2, dtype=float),
+            "units": ["rad", "rad"],
+            "longpole": 180.0,
+            "latpole": 0.0,
+        },
+        "stokes1": {"stokes": ["I"]},
+        "spectral2": {
+            "system": "LSRK",
+            "restfreq": 1.42040575177e9,
+            "wcs": {
+                "ctype": "FREQ",
+                "crval": float(ref_freq_hz),
+                "cdelt": float(chan_width_hz),
+                "crpix": 0.0,
+                "pc": 1.0,
+            },
+        },
+        "pixelmap0": np.array([0, 1], dtype=np.int32),
+        "pixelmap1": np.array([2], dtype=np.int32),
+        "pixelmap2": np.array([3], dtype=np.int32),
+    }
+    kw = _encode_record({"units": bunit, "coords": coords})
+    (dest_dir / "table.dat").write_bytes(b"\xbe\xbe\xbe\xbe\x00\x00\x00\x10" + kw)
+
+    cube_shape_f = (nx, ny, 1, nchan)
+    tx, ty = tile_xy
+    tile_shape_f = (tx, ty, 1, 1)
+    f0 = (
+        b"\xbe\xbe\xbe\xbe"
+        + _aips_str("TiledStMan")
+        + struct.pack(">IBIIII", 2, 0, 0, 1, 1, 7)
+        + _aips_ipos(cube_shape_f)
+        + _aips_ipos(tile_shape_f)
+    )
+    (dest_dir / "table.f0").write_bytes(f0)
+
+    c_cube = cube_shape_f[::-1]  # (nchan, 1, ny, nx)
+    c_tile = tile_shape_f[::-1]  # (1, 1, ty, tx)
+    c_ntiles = tuple(math.ceil(s / t) for s, t in zip(c_cube, c_tile, strict=True))
+    padded = np.zeros(tuple(nt * t for nt, t in zip(c_ntiles, c_tile, strict=True)), dtype="<f4")
+    padded[tuple(slice(0, s) for s in c_cube)] = c_data.astype("<f4")
+    # Inverse of untile transpose: (nt0, t0, nt1, t1, nt2, t2, nt3, t3) -> (*c_ntiles, *c_tile)
+    split_shape = [dim for nt, t in zip(c_ntiles, c_tile, strict=True) for dim in (nt, t)]
+    inv_perm = [0, 2, 4, 6, 1, 3, 5, 7]
+    tiled = padded.reshape(split_shape).transpose(inv_perm)
+    (dest_dir / "table.f0_TSM0").write_bytes(tiled.tobytes(order="C"))
+    return dest_dir
+
+
+def test_load_casa_continuum_and_taylor_terms_and_cube(tmp_path: Path) -> None:
+    rng = np.random.default_rng(42)
+    # Non-multiple of tile size (10x7 in 4x4 tiles) exercises tile unpadding.
+    img = rng.uniform(0.0, 2.0, size=(7, 10)).astype(np.float32)
+    img[3, 5] = 12.5
+    tt0_dir = write_synthetic_casa_image(
+        tmp_path / "src.model",
+        img,
+        crval_deg=(150.0, -30.0),
+        cdelt_arcsec=0.5,
+        ref_freq_hz=5.0e9,
+        tile_xy=(4, 4),
+    )
+    assert is_casa_image_dir(tt0_dir)
+    desc = load_casa_image(tt0_dir)
+    assert desc.kind == "casa_taylor_terms"
+    assert desc.alpha is None
+    assert desc.bunit == "Jy/pixel"
+    assert desc.reference_frequency_hz == pytest.approx(5.0e9)
+    assert desc.data is not None
+    np.testing.assert_allclose(desc.data, img)
+
+    # Verify 0-based CASA crpix -> 1-based Astropy WCS pixel center mapping.
+    assert desc.wcs is not None
+    ra_c, dec_c = desc.wcs.pixel_to_world_values((10 - 1) / 2.0, (7 - 1) / 2.0)
+    assert ra_c == pytest.approx(150.0, abs=1e-7)
+    assert dec_c == pytest.approx(-30.0, abs=1e-7)
+
+    # Companion tt1 directory -> alpha = where(tt0 != 0, tt1 / tt0, 0).
+    alpha_true = np.full_like(img, -0.7)
+    tt1_img = img * alpha_true
+    tt1_img[0, 0] = 0.0
+    img_zero = img.copy()
+    img_zero[0, 0] = 0.0
+    write_synthetic_casa_image(tt0_dir, img_zero, ref_freq_hz=5.0e9)
+    tt1_dir = write_synthetic_casa_image(tmp_path / "src.tt1", tt1_img, ref_freq_hz=5.0e9)
+    desc2 = load_casa_image(tt0_dir, tt1_dir=tt1_dir)
+    assert desc2.alpha is not None
+    assert desc2.alpha.data is not None
+    assert desc2.alpha.data[0, 0] == 0.0
+    assert desc2.alpha.data[3, 5] == pytest.approx(-0.7, rel=1e-5)
+
+    # 3D CASA spectral cube.
+    cube = rng.uniform(0.0, 1.0, size=(4, 6, 8)).astype(np.float32)
+    cube_dir = write_synthetic_casa_image(
+        tmp_path / "line.image", cube, ref_freq_hz=1.42e9, chan_width_hz=2.5e5
+    )
+    cube_desc = load_casa_image(cube_dir)
+    assert cube_desc.kind == "spectral_cube"
+    assert cube_desc.data is not None and cube_desc.data.shape == (4, 6, 8)
+    assert cube_desc.frequencies_hz is not None and len(cube_desc.frequencies_hz) == 4
+    np.testing.assert_allclose(cube_desc.data, cube)
+
+
+def test_api_upload_casa_dir_local_path_preview_and_export(tmp_path: Path) -> None:
+    img = np.zeros((16, 16), dtype=np.float32)
+    img[8, 8] = 1.5
+    model_dir = write_synthetic_casa_image(
+        tmp_path / "Arp299_test.model",
+        img,
+        crval_deg=(150.0, -30.0),
+        cdelt_arcsec=0.5,
+        ref_freq_hz=5.0e9,
+    )
+    tt1_dir = write_synthetic_casa_image(
+        tmp_path / "Arp299_test.tt1",
+        img * -0.8,
+        crval_deg=(150.0, -30.0),
+        cdelt_arcsec=0.5,
+        ref_freq_hz=5.0e9,
+    )
+
+    with TestClient(create_app(allow_local_paths=True)) as client:
+        presets = client.get("/api/presets").json()
+        state = presets["default_state"]
+
+        # 1. Uploading bare table.dat via single-file endpoint gives actionable guidance.
+        bad_single = client.post(
+            "/api/models",
+            files={"file": ("table.dat", (model_dir / "table.dat").read_bytes())},
+        )
+        assert bad_single.status_code == 400
+        assert "CASA" in bad_single.json()["detail"]
+
+        # 2. Uploading the full .model folder via /api/models/upload-dir succeeds.
+        dir_files = sorted(f for f in model_dir.rglob("*") if f.is_file())
+        res = client.post(
+            "/api/models/upload-dir",
+            files=[
+                ("files", (f.name, f.read_bytes(), "application/octet-stream")) for f in dir_files
+            ],
+            data={"relpaths": [f"{model_dir.name}/{f.relative_to(model_dir)}" for f in dir_files]},
+        )
+        assert res.status_code == 200, res.text
+        payload = res.json()
+        sid = payload["session_id"]
+        mid = payload["model"]["model_id"]
+        assert payload["model"]["kind"] == "casa_taylor_terms"
+        assert payload["model"]["name"] == "Arp299_test.model"
+        assert payload["model"]["has_alpha"] is False
+        assert payload["model"]["center_ra_deg"] == pytest.approx(150.0, abs=1e-4)
+        assert payload["model"]["center_dec_deg"] == pytest.approx(-30.0, abs=1e-4)
+
+        # Attach companion .tt1 directory via upload-dir.
+        tt1_files = sorted(f for f in tt1_dir.rglob("*") if f.is_file())
+        res_tt1 = client.post(
+            "/api/models/upload-dir",
+            files=[
+                ("files", (f.name, f.read_bytes(), "application/octet-stream")) for f in tt1_files
+            ],
+            data={
+                "session_id": sid,
+                "attach_to_model_id": mid,
+                "relpaths": [f"{tt1_dir.name}/{f.relative_to(tt1_dir)}" for f in tt1_files],
+            },
+        )
+        assert res_tt1.status_code == 200, res_tt1.text
+        assert res_tt1.json()["model"]["has_alpha"] is True
+
+        # 3. Loading directly from server disk (both folder path and .../table.dat path).
+        local_res = client.post(
+            "/api/models/local",
+            json={"session_id": sid, "path": str(model_dir / "table.dat")},
+        )
+        assert local_res.status_code == 200, local_res.text
+        local_mid = local_res.json()["model"]["model_id"]
+        assert local_res.json()["model"]["name"] == "Arp299_test.model"
+
+        # 4. Estimate + Preview + SKASim Config Export with CASA model.
+        req = {
+            "config": state["config"],
+            "active_tag": state["active_tag"],
+            "session_id": sid,
+            "model_ids": [mid, local_mid],
+        }
+        est = client.post("/api/estimate", json=req)
+        assert est.status_code == 200, est.text
+        assert len(est.json()["detectability"]) == 2
+
+        prev = client.post(
+            "/api/preview",
+            json={**req, "view": "model", "size": 64, "zoom": 64, "noise": False},
+        )
+        assert prev.status_code == 200, prev.text
+        meta = json.loads(prev.headers["x-preview-meta"])
+        assert meta["vmax"] > 0.0
+        pixels = np.frombuffer(prev.content, dtype=np.float32)
+        assert pixels.size == 64 * 64 and float(pixels.max()) > 0.0
+
+        exp = client.post(
+            "/api/config/export",
+            json={
+                "config": state["config"],
+                "session_id": sid,
+                "model_ids": [local_mid],
+            },
+        )
+        assert exp.status_code == 200, exp.text
+        exported = json.loads(exp.json()["json"])
+        assert exported["models"] == [
+            {
+                "type": "casa_taylor_terms",
+                "tt0": str(model_dir.resolve()),
+                "reference_frequency_hz": 5.0e9,
+            }
+        ]
+
+
+def test_skasim_config_json_rejected_as_catalogue_and_imported_via_config_endpoint(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    cat_file = data_dir / "sky_model.json"
+    cat_file.write_text(
+        json.dumps(
+            [
+                {
+                    "ra": 150.0,
+                    "dec": -30.0,
+                    "I": 0.25,
+                    "Q": 0.0,
+                    "U": 0.0,
+                    "V": 0.0,
+                    "ref_freq": 175e6,
+                    "spec_index": -0.7,
+                    "rot_meas": 0.0,
+                    "major_axis": 0.0,
+                    "minor_axis": 0.0,
+                    "pa": 0.0,
+                    "true_redshift": 0.0,
+                    "obs_redshift": 0.0,
+                }
+            ]
+        )
+    )
+    cfg_file = tmp_path / "ska_low_case2.json"
+    cfg_payload = {
+        "title": "Case #2 — Stokes I/V",
+        "telescope": "SKA-LOW-AAstar",
+        "telescope_version": "SKA_OST_ARRAY_CONFIG_2_3_1",
+        "center": "10h00m00s -30d00m00s",
+        "models": [{"type": "component_sky_model", "path": "data/sky_model.json"}],
+        "observation": {
+            "frequency_mhz": 175,
+            "bandwidth_mhz": 50,
+            "n_channels": 64,
+            "observation_time_s": 7200,
+            "integration_time_s": 20,
+        },
+        "imaging": [{"tag": "stokes-i", "imager": "wsclean", "pixels": 900, "fov_deg": 1.0}],
+    }
+    cfg_file.write_text(json.dumps(cfg_payload))
+
+    with TestClient(create_app(allow_local_paths=True)) as client:
+        # Uploading a SKASim config as a sky catalogue gives a hint naming its model file.
+        bad = client.post(
+            "/api/models",
+            files={"file": ("ska_low_case2.json", cfg_file.read_bytes(), "application/json")},
+        )
+        assert bad.status_code == 400
+        detail = bad.json()["detail"]
+        assert "SKASim observation config" in detail
+        assert "data/sky_model.json" in detail
+
+        # Importing via /api/config/import with config_path maps integration_time_s -> dump_time_s
+        # and automatically loads data/sky_model.json into the session.
+        imp = client.post("/api/config/import", json={"config_path": str(cfg_file)})
+        assert imp.status_code == 200, imp.text
+        data = imp.json()
+        assert data["dump_time_s"] == 20.0
+        assert any(c["code"] == "ignored_integration_time" for c in data["checks"])
+        assert len(data["models"]) == 1
+        assert data["models"][0]["name"] == "sky_model.json"
+        assert data["models"][0]["n_sources"] == 1
