@@ -6,7 +6,7 @@ import math
 import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Self
@@ -39,12 +39,15 @@ from .registry import (
     LowModel,
     StationSEFDs,
     TelescopeArray,
+    band_includes_meerkat,
     filter_array,
     get_array,
+    pick_band,
     station_sefds,
 )
 
-DUMP_TIME_S = 7.997
+DUMP_TIME_S = 8.0
+SKASIM_PIPELINE_DUMP_S = 7.997
 SIDEREAL_DAY_S = 86164.0905
 MIN_IMAGE_PIXELS = 64
 MAX_IMAGE_PIXELS = 16384
@@ -564,6 +567,8 @@ class ResolvedRun:
     legacy_half_channel_offset: bool
     flagged_stations: tuple[int, ...] = ()
     dump_time_s: float = DUMP_TIME_S
+    band_excluded_stations: tuple[int, ...] = ()
+    extra_flags: dict[str, str] = field(default_factory=dict)
 
 
 def _diagnostic(
@@ -918,7 +923,7 @@ def resolve_run(
     if not isinstance(config, SimConfig):
         config = SimConfig.model_validate(config)
     try:
-        array = get_array(config.telescope)
+        raw_array = get_array(config.telescope)
     except KeyError as exc:
         raise ValueError(
             f"{config.telescope!r} is outside the planner's SKA telescope registry."
@@ -940,7 +945,22 @@ def resolve_run(
     def add(severity: Severity, source: str, code: str, field: str, message: str) -> None:
         checks.append(_diagnostic(severity, source, code, field, message))
 
-    array = filter_array(array, flagged_stations)
+    array = filter_array(raw_array, flagged_stations)
+    coverage_lo, coverage_hi = raw_array.freq_range_mhz
+    band = pick_band(raw_array.instrument, freq) if coverage_lo <= freq <= coverage_hi else None
+    band_excluded = ()
+    if raw_array.instrument == "MID" and band and not band_includes_meerkat(band.id):
+        band_excluded = tuple(i for i, t in enumerate(raw_array.station_types or "") if t == "M")
+        if band_excluded:
+            array = filter_array(raw_array, (*flagged_stations, *band_excluded))
+            add(
+                Severity.INFO,
+                "Planner",
+                "band_excludes_meerkat",
+                "observation.frequency_mhz",
+                f"Band {band.id} uses {array.n_stations} SKA 15 m dishes "
+                f"({len(band_excluded)} MeerKAT 13.5 m dishes have no Band {band.id} receiver).",
+            )
     flagged = tuple(sorted(set(flagged_stations)))
     if flagged:
         add(
@@ -987,14 +1007,14 @@ def resolve_run(
             f"An observation shorter than the {dump_time_s:g} s dump time "
             "still produces one time step.",
         )
-    if not math.isclose(dump_time_s, DUMP_TIME_S, rel_tol=1e-6, abs_tol=1e-6):
+    if not (7.5 <= dump_time_s <= 8.5):
         add(
             Severity.INFO,
             "SKASim runtime",
             "custom_dump_time",
             "observation.dump_time_s",
             f"Correlator dump time is set to {dump_time_s:g} s for planning "
-            f"(time smearing and MS size). SKASim 0.5 fixes OSKAR dumps at {DUMP_TIME_S} s.",
+            f"(time smearing and MS size). SKASim 0.5 uses {SKASIM_PIPELINE_DUMP_S} s dumps.",
         )
     if legacy_half_channel_offset:
         add(
@@ -1086,7 +1106,6 @@ def resolve_run(
             f"from the diffraction field of {diffraction:.4g}°.",
         )
 
-    coverage_lo, coverage_hi = array.freq_range_mhz
     if lo < coverage_lo or hi > coverage_hi:
         add(
             Severity.ERROR,
@@ -1112,7 +1131,7 @@ def resolve_run(
             add(
                 Severity.INFO, "Planner", "placeholder_sefd", "observation.frequency_mhz", sefd.note
             )
-        if sefd.band.id in {"5a", "5b"}:
+        if band and band.id in {"5a", "5b"} and "M" in (raw_array.station_types or ""):
             for index, block in enumerate(config.imaging):
                 if block.imager == "oskar-dirty":
                     add(
@@ -1184,6 +1203,8 @@ def resolve_run(
         config=config,
         array=array,
         flagged_stations=flagged,
+        band_excluded_stations=band_excluded,
+        extra_flags=dict(extra_flags or {}),
         dump_time_s=float(dump_time_s),
         grid=grid,
         channel_frequencies_mhz=channels,

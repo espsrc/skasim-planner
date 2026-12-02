@@ -6,6 +6,7 @@ import base64
 import json
 
 import numpy as np
+import pytest
 from fastapi.testclient import TestClient
 
 from skasim_planner.api import create_app
@@ -293,12 +294,17 @@ def test_custom_dump_time_affects_smearing_and_ms_size():
         req = _default_payload(client)
         req["config"]["observation"]["observation_time_s"] = 3600
 
-        base = client.post("/api/estimate", json={**req, "dump_time_s": 7.997})
+        assert req.pop("dump_time_s") == 8.0
+        base = client.post("/api/estimate", json=req)
         assert base.status_code == 200, base.text
         base_data = base.json()
-        assert base_data["sampling"]["dump_time_s"] == 7.997
-        assert base_data["sampling"]["n_timesteps"] == int(3600 / 7.997)
+        assert base_data["sampling"]["dump_time_s"] == 8.0
+        assert base_data["sampling"]["n_timesteps"] == 450
         assert not any(c["code"] == "custom_dump_time" for c in base_data["checks"])
+
+        legacy = client.post("/api/resolve", json={**req, "dump_time_s": 7.997})
+        assert legacy.status_code == 200
+        assert not any(c["code"] == "custom_dump_time" for c in legacy.json()["checks"])
 
         fast = client.post("/api/estimate", json={**req, "dump_time_s": 1.0})
         assert fast.status_code == 200, fast.text
@@ -323,3 +329,25 @@ def test_custom_dump_time_affects_smearing_and_ms_size():
 
         bad = client.post("/api/estimate", json={**req, "dump_time_s": 0.0})
         assert bad.status_code == 422
+
+
+@pytest.mark.parametrize("frequency", [6550, 11850])
+def test_band5_reports_active_stations_and_uv_range(frequency):
+    with TestClient(create_app()) as client:
+        req = _default_payload(client)
+        req["config"]["observation"].update(observation_time_s=8, frequency_mhz=frequency)
+        req["config"]["imaging"] = [{"tag": "dirty", "imager": "oskar-dirty", "pixels": 512}]
+        req.update(active_tag="dirty", extra_flags={"dirty": "-minuv-l 500 -maxuv-l 50000"})
+        for endpoint in ("resolve", "estimate"):
+            res = client.post(f"/api/{endpoint}", json=req)
+            assert res.status_code == 200, res.text
+            assert res.json()["active_stations"] == 80
+            assert len(res.json()["band_excluded_stations"]) == 64
+        uv = client.post("/api/uv", json=req).json()
+        q = np.hypot(uv["u"], uv["v"])
+        assert len(q) == 3160
+        assert uv["umin_lambda"] == uv["qmin_lambda"] == pytest.approx(q.min())
+        assert uv["qmax_lambda"] == pytest.approx(q.max())
+        assert uv["umax_lambda"] <= uv["qmax_lambda"]
+        psf = client.post("/api/psf", json=req).json()
+        assert (psf["minuv_lambda"], psf["maxuv_lambda"]) == (500, 50000)

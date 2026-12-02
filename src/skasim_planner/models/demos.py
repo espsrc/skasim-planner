@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator
 
 import numpy as np
+from astropy import units as u
 from astropy.coordinates import SkyCoord
 from astropy.wcs import WCS
 from numpy.typing import NDArray
@@ -13,17 +13,6 @@ from numpy.typing import NDArray
 from ..presets import LINEF
 from ..registry import C_M_S
 from .schemas import CatalogSource, SkyModelDescriptor
-
-
-def _random_values(seed: int) -> Iterator[float]:
-    """Mulberry32 from the PoC, with explicit unsigned 32-bit arithmetic."""
-    mask = 0xFFFFFFFF
-    while True:
-        seed = (seed + 0x6D2B79F5) & mask
-        value = ((seed ^ (seed >> 15)) * (1 | seed)) & mask
-        product = ((value ^ (value >> 7)) * (61 | value)) & mask
-        value ^= (value + product) & mask
-        yield (value ^ (value >> 14)) / 2**32
 
 
 def _offset(
@@ -54,41 +43,47 @@ def demo_catalogue(
     center_ra_deg: float = 150.0,
     center_dec_deg: float = -30.0,
 ) -> SkyModelDescriptor:
-    random = _random_values(11)
+    rng = np.random.default_rng(11)
+    center = SkyCoord(center_ra_deg, center_dec_deg, unit="deg")
     sources = []
-    min_flux, max_flux = 2e-5, 0.04
-    for _ in range(140):
-        radius, theta = 0.55 * math.sqrt(next(random)), 2 * math.pi * next(random)
-        ra, dec = _offset(
-            center_ra_deg,
-            center_dec_deg,
-            radius * math.sin(theta),
-            radius * math.cos(theta),
+    classes = [(-0.95, -0.55), (-1.55, -1.05), (-0.25, 0.15), (0.30, 1.25)]
+    populations = [
+        (0, 0.55, 1.5e-4, 0.012, (57, 16, 16, 16)),
+        (0.55, 1.85, 1.5e-3, 0.028, (31, 8, 8, 8)),
+    ]
+    for inner, outer, min_flux, max_flux, counts in populations:
+        n = sum(counts)
+        radii = np.sqrt(rng.uniform(inner**2, outer**2, n))
+        positions = center.directional_offset_by(
+            rng.uniform(0, 2 * np.pi, n) * u.rad, radii * u.deg
         )
-        flux = min_flux * (1 - next(random) * (1 - (min_flux / max_flux) ** 1.5)) ** (-1 / 1.5)
-        extended = next(random) < 0.3
-        major = 2 + 10 * next(random) if extended else 0
-        minor = major * (0.4 + 0.6 * next(random)) if extended else 0
-        u1, u2 = next(random), next(random)
-        normal = math.sqrt(-2 * math.log(u1)) * math.cos(2 * math.pi * u2)
-        sources.append(
-            CatalogSource(
-                ra=ra,
-                dec=dec,
-                I=float(f"{flux:.4g}"),
-                Q=0,
-                U=0,
-                V=0,
-                ref_freq=1.4e9,
-                spec_index=round(-0.7 + 0.25 * normal, 2),
-                rot_meas=0,
-                major_axis=round(major, 2),
-                minor_axis=round(minor, 2),
-                pa=round(180 * next(random), 1),
-                true_redshift=0,
-                obs_redshift=0,
+        indices = np.concatenate(
+            [rng.uniform(lo, hi, count) for (lo, hi), count in zip(classes, counts, strict=True)]
+        )
+        rng.shuffle(indices)
+        for position, alpha in zip(positions, indices, strict=True):
+            flux = min_flux * (1 - rng.random() * (1 - (min_flux / max_flux) ** 1.5)) ** (-1 / 1.5)
+            extended = rng.random() < 0.3
+            major = rng.uniform(2, 12) if extended else 0
+            minor = major * rng.uniform(0.4, 1) if extended else 0
+            sources.append(
+                CatalogSource(
+                    ra=position.ra.deg,
+                    dec=position.dec.deg,
+                    I=float(f"{flux:.4g}"),
+                    Q=0,
+                    U=0,
+                    V=0,
+                    ref_freq=1.4e9,
+                    spec_index=round(alpha, 2),
+                    rot_meas=0,
+                    major_axis=round(major, 2),
+                    minor_axis=round(minor, 2),
+                    pa=round(rng.uniform(0, 180), 1),
+                    true_redshift=0,
+                    obs_redshift=0,
+                )
             )
-        )
     return SkyModelDescriptor(
         kind="component_sky_model",
         name="Field component catalogue",
@@ -120,8 +115,8 @@ def demo_frii(center_ra_deg: float = 150.0, center_dec_deg: float = -30.0) -> Sk
     )
     core = 1.6 * gaussian(p, 0, 1.2, 1.2)
     brightness = lobe + core
-    data = (brightness * (0.12 / brightness.sum())).astype(np.float32)
-    alpha = np.where(core > lobe, -0.05, -0.75 - 0.6 * np.clip(1 - distance / 56, 0, 1))
+    data = (brightness * (0.018 / brightness.sum())).astype(np.float32)
+    alpha = np.where(core > lobe, 0.25, -0.75 - 0.6 * np.clip(1 - distance / 56, 0, 1))
     wcs = _wcs(n, 0.5, *_offset(center_ra_deg, center_dec_deg, 5 / 60, 3 / 60))
     alpha_model = SkyModelDescriptor(
         kind="alpha",

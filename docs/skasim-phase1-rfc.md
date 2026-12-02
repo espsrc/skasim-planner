@@ -63,6 +63,6 @@ Ship the JSON Schema generated from `SimConfig` and add a top-level `schema_vers
 
 ### I. Make correlator dump / integration time configurable
 
-`pipeline.py:787` currently hardcodes `7.997 s` per OSKAR visibility dump (`n_timesteps = max(1, int(observation_time_s / 7.997))`). Expose an optional `dump_time_s` (or `integration_time_s`) field on `ObsConfig` defaulting to `7.997` so wide-field / long-baseline simulations can control time-averaging smearing and Measurement Set size without editing pipeline code.
+`pipeline.py:787` currently hardcodes `7.997 s` per OSKAR visibility dump (`n_timesteps = max(1, int(observation_time_s / 7.997))`). Expose an optional `dump_time_s` (or `integration_time_s`) field on `ObsConfig` defaulting to `8.0` seconds so wide-field / long-baseline simulations can control time-averaging smearing and Measurement Set size without editing pipeline code.
 
 Phase 1 is complete when a clean core install exposes the config schema, shared resolver and packaged registry, and SKASim's test suite passes with the pipeline using that resolver.

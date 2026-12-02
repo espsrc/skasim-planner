@@ -142,7 +142,9 @@ def test_injected_weights_uv_cuts_and_natural_limit():
     run = resolve_run(cfg)
     uv = compute_uv_samples(run)
     wt = compute_weights(run, uv, "cont")
-    assert wt.penalty == pytest.approx(1)
+    uncut = compute_weights(reference(duration=40, robust=5), uv, "cont")
+    assert uncut.penalty == pytest.approx(1)
+    assert wt.penalty == pytest.approx(np.sqrt(uncut.density.grid.sum() / wt.density.grid.sum()))
     gain = wt.sample_gain(uv.u, uv.v)
     q = np.hypot(uv.u, uv.v)
     assert not gain[(q < 1000) | (q > 9000)].any()
@@ -304,3 +306,43 @@ def test_psf_regrids_when_one_axis_has_no_crossing(monkeypatch):
     detail = psf.compute_psf(run, uv, weights, gridding="nearest")
     assert cells == pytest.approx(cells[0] * np.array([1, 2, 4, 8]))
     assert detail.cell_arcsec == pytest.approx(cells[-1] * ARCSEC)
+
+
+@pytest.mark.parametrize("imager", ["wsclean", "oskar-dirty"])
+def test_uv_cuts_change_sensitivity_and_angular_scales(imager):
+    cfg = reference(duration=40, robust=5).config
+    cfg.imaging[0].imager = imager
+
+    def estimate(extra):
+        run = resolve_run(cfg, extra_flags={"cont": extra})
+        return estimate_observation(run, gridding="nearest")
+
+    full = estimate("")
+    long = estimate("-minuv-l 10000")
+    short = estimate("-maxuv-l 5000")
+    assert long.las_arcsec < full.las_arcsec
+    assert short.maj_arcsec > full.maj_arcsec
+    assert short.min_arcsec > full.min_arcsec
+    for cut in (long, short):
+        assert cut.continuum_rms_jy > full.continuum_rms_jy
+        assert cut.channel_rms_jy > full.channel_rms_jy
+
+
+@pytest.mark.parametrize("frequency", [6550, 11850])
+def test_band5_array_and_baselines(frequency):
+    from skasim_planner.estimate.uv import compute_uv_samples
+    from skasim_planner.registry import get_array
+
+    cfg = reference(duration=8).config
+    cfg.observation.frequency_mhz = frequency
+    raw = get_array(cfg.telescope)
+    excluded = tuple(i for i, t in enumerate(raw.station_types) if t == "M")
+    run = resolve_run(cfg)
+    assert run.band_excluded_stations == excluded
+    assert len(excluded) == 64
+    assert run.array.station_types == "S" * 80
+    assert run.array.n_stations == 80
+    assert compute_uv_samples(run).u.shape[-1] == 3160
+    assert "band_excludes_meerkat" in {check.code for check in run.checks}
+    flagged = resolve_run(cfg, flagged_stations=(excluded[0], raw.station_types.index("S")))
+    assert flagged.array.n_stations == 79

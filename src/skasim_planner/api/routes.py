@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import base64
 import json
-import shlex
 import threading
 from collections import OrderedDict
 from functools import partial
@@ -32,12 +31,13 @@ from ..export import (
     render_summary_markdown,
     serialize_planner_session,
 )
-from ..flags import extra_from_import, parse_extra, split_wsclean_command
+from ..flags import extra_from_import, parse_extra
 from ..models import SkyModelDescriptor, footprint_radius_deg
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import Provenance
 from ..registry import BANDS, C_M_S, get_array, list_telescopes, station_sefds
 from ..skasim_adapter import (
+    DUMP_TIME_S,
     ResolvedRun,
     export_skasim_config,
     import_skasim_config,
@@ -94,6 +94,8 @@ def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
     return (
         run.array.name,
         run.flagged_stations,
+        run.band_excluded_stations,
+        run.extra_flags.get(tag),
         float(run.center.dec.deg),
         obs.frequency_mhz,
         run.grid.bandwidth_mhz,
@@ -256,7 +258,7 @@ def _serialize_stored_model(
     }
 
 
-def _apply_extra_flags(
+def _apply_extra_fields(
     config: dict[str, Any], extra_flags: dict[str, str] | None
 ) -> dict[str, Any]:
     if not extra_flags:
@@ -275,18 +277,13 @@ def _apply_extra_flags(
         parsed = parse_extra(extra)
         if not parsed.bad:
             block.update(parsed.fields)
-            base_cmd = block.get("wsclean_command") or "wsclean"
-            if parsed.passthrough:
-                block["wsclean_command"] = shlex.join(
-                    [*split_wsclean_command(base_cmd), *parsed.passthrough]
-                )
     return cfg
 
 
 def _resolve_from_request(
     req: ObservationRequest, store: SessionStore
 ) -> tuple[ResolvedRun, list[StoredModel]]:
-    cfg = _apply_extra_flags(req.config, req.extra_flags)
+    cfg = _apply_extra_fields(req.config, req.extra_flags)
     stored = store.selected_entries(req.session_id, req.model_ids)
     descriptors = tuple(m.descriptor for m in stored)
     try:
@@ -311,7 +308,7 @@ def _default_worked_example() -> dict[str, Any]:
     return {
         "title": "SKA-MID AA* — HI deep field (z = 0.0195)",
         "track_mode": "centred",
-        "dump_time_s": 7.997,
+        "dump_time_s": DUMP_TIME_S,
         "low_model": "braun2019_anchored",
         "gridding": "kaiser_bessel",
         "exact": False,
@@ -576,6 +573,8 @@ def build_router() -> APIRouter:
         return {
             "telescope": run.array.name,
             "instrument": run.array.instrument,
+            "active_stations": run.array.n_stations,
+            "band_excluded_stations": list(run.band_excluded_stations),
             "center_ra_deg": float(run.center.ra.deg),
             "center_dec_deg": float(run.center.dec.deg),
             "grid": {
@@ -674,6 +673,8 @@ def build_router() -> APIRouter:
 
         return {
             "active_tag": est.tag,
+            "active_stations": run.array.n_stations,
+            "band_excluded_stations": list(run.band_excluded_stations),
             "spectral_mode": run.spectral_modes[est.tag],
             "center_ra_deg": float(run.center.ra.deg),
             "center_dec_deg": float(run.center.dec.deg),
@@ -885,7 +886,7 @@ def build_router() -> APIRouter:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
-            _, _, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         # Keep five major-axis beamwidths on either side of the peak.
@@ -899,6 +900,8 @@ def build_router() -> APIRouter:
         )
         return {
             "size": crop_n,
+            "minuv_lambda": float(weights.density.minuv),
+            "maxuv_lambda": float(weights.density.maxuv),
             "cell_arcsec": float(psf.cell_arcsec),
             "maj_arcsec": float(psf.maj_arcsec),
             "min_arcsec": float(psf.min_arcsec),
@@ -925,6 +928,8 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         u_flat = np.asarray(uv.u, dtype=np.float32).ravel()
         v_flat = np.asarray(uv.v, dtype=np.float32).ravel()
+        q = np.hypot(uv.u, uv.v)
+        qmin = float(q.min())
         n_total = len(u_flat)
         max_points = 36_000
         if n_total > max_points:
@@ -942,6 +947,9 @@ def build_router() -> APIRouter:
             "n_timesteps": int(uv.n_timesteps),
             "subband_freqs_mhz": uv.frequencies_mhz.tolist(),
             "umax_lambda": float(uv.umax),
+            "umin_lambda": qmin,
+            "qmin_lambda": qmin,
+            "qmax_lambda": float(q.max()),
             "provenance": Provenance.ESTIMATE.value,
         }
 

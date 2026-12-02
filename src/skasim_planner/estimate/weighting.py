@@ -30,6 +30,8 @@ class DensityGrid:
     super_weight: float
     subband_cells: list[tuple[np.ndarray, np.ndarray]]
 
+    total_inside_weight: float = 0.0
+
     def cells(self, u, v):
         n = len(self.grid)
         x = (u / self.du + (n // 2 + 0.5)).astype(np.intp)
@@ -44,10 +46,15 @@ class DensityGrid:
         return y * n + x, keep, inside
 
 
+def _weighting_flags(run, block):
+    imported = extra_from_import(block).extra
+    return parse_extra(f"{imported} {run.extra_flags.get(block.tag, '')}")
+
+
 def compute_density_grid(run, uv, tag, *, exact=False):
     geo = run.geometries[tag]
     block = next(b for b in run.config.imaging if b.tag == tag)
-    flags = parse_extra(extra_from_import(block).extra if block.imager == "wsclean" else "")
+    flags = _weighting_flags(run, block)
     nt = dump_count(run, exact, 16_000_000)
     lim = ARCSEC / (2 * geo.effective_cell_size_arcsec)
     step = uv.umax * (run.hour_angle_end_rad - run.hour_angle_start_rad) / nt
@@ -82,7 +89,9 @@ def compute_density_grid(run, uv, tag, *, exact=False):
             d.subband_cells.append((occupied, band.ravel()[occupied]))
             grid += band
     grid[1:, 1:] += grid[:0:-1, :0:-1].copy()
-    d.dropped_fraction = drop / (natural.sum() * nt * len(fr))
+    total_weight = natural.sum() * nt * len(fr)
+    d.dropped_fraction = drop / total_weight
+    d.total_inside_weight = 2 * (total_weight - drop)  # Include Hermitian conjugates.
     return d
 
 
@@ -113,7 +122,7 @@ class Weights:
 def compute_weights(run, uv, tag, *, exact=False):
     d = compute_density_grid(run, uv, tag, exact=exact)
     block = next(b for b in run.config.imaging if b.tag == tag)
-    flags = parse_extra(extra_from_import(block).extra)
+    flags = _weighting_flags(run, block)
     y, x = np.nonzero(d.grid)
     w = d.grid[y, x]
     if not len(w):
@@ -136,7 +145,7 @@ def compute_weights(run, uv, tag, *, exact=False):
     sg = np.sum(w * g)
     if sg <= 0:
         raise ValueError("The taper removed all visibility weight")
-    pen = np.sqrt(w.sum() * np.sum(w * g * g)) / sg
+    pen = np.sqrt(max(w.sum(), d.total_inside_weight) * np.sum(w * g * g)) / sg
     freq = run.config.observation.frequency_mhz
     edges = np.geomspace(max(1, run.array.bmin_m * freq * 1e6 / C_M_S * 0.05), uv.umax * 1.5, 201)
     q = np.hypot(uv.u, uv.v)
@@ -148,8 +157,18 @@ def compute_weights(run, uv, tag, *, exact=False):
     bins = np.maximum(0, bins)
     valid = bins < 200
     hist = np.bincount(bins[valid], natural[valid], minlength=200)
-    k = np.searchsorted(np.cumsum(hist), hist.sum() * 0.05)
-    las = 0.983 * ARCSEC / np.sqrt(edges[k] * edges[k + 1])
+    las_hist = hist
+    if d.minuv or d.maxuv:
+        kept = valid & (q >= d.minuv)
+        if d.maxuv:
+            kept &= q <= d.maxuv
+        if kept.any():
+            las_hist = np.bincount(bins[kept], natural[kept], minlength=200)
+    k = np.searchsorted(np.cumsum(las_hist), las_hist.sum() * 0.05)
+    q05 = np.sqrt(edges[k] * edges[k + 1])
+    if las_hist is not hist:
+        q05 = np.clip(q05, d.minuv, d.maxuv or np.inf)
+    las = 0.983 * ARCSEC / q05
     shadow = (
         np.sum(
             natural

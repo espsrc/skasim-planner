@@ -138,10 +138,10 @@ def test_fits_flux_conservation(field):
     east, north = off_deg(*m.wcs.wcs.crval, 150, -30)
     for cs in (0.25 / 3600, 1 / 3600):
         plane = model_plane(run, [m], [1400], [1], 512, cs, east, north, False)
-        assert plane.sum() == pytest.approx(0.12, rel=0.002)
+        assert plane.sum() == pytest.approx(0.018, rel=0.002)
     static = replace(m, kind="static_stokes_maps")
     spec = apparent_spectrum(static, run, [1200, 1500])
-    assert 0 < spec[1] < spec[0] < 0.12
+    assert 0 < spec[1] < spec[0] < 0.018
     cube = demo_hi()
     k = 20
     f = cube.frequency_edges_hz[k + 1]

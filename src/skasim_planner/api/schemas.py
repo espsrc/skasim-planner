@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from ..models import InlineSourceInput
+from ..skasim_adapter import DUMP_TIME_S
 
 
 class ObservationRequest(BaseModel):
@@ -16,7 +17,7 @@ class ObservationRequest(BaseModel):
 
     config: dict[str, Any]
     flagged_stations: list[int] = Field(default_factory=list)
-    dump_time_s: float = Field(default=7.997, gt=0.0, le=3600.0)
+    dump_time_s: float = Field(default=DUMP_TIME_S, gt=0.0, le=3600.0)
     active_tag: str | None = None
     track_mode: Literal["centred", "skasim_culmination_start"] = "centred"
     low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"

@@ -66,6 +66,10 @@ MID_SEFD = {
 }
 
 
+def band_includes_meerkat(band_id: str) -> bool:
+    return MID_SEFD[band_id].meerkat_jy < 1e11
+
+
 @dataclass(frozen=True, eq=False)
 class TelescopeArray:
     name: str
