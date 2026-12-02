@@ -403,15 +403,23 @@ export function SkyPreviewTab({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !preview) return;
+    if (!canvas) return;
+    // Wheel zoom never depends on a successful preview: after a failed request (e.g. an
+    // invalid geometry that was just fixed) zooming must keep working immediately.
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (e.deltaY === 0) return;
       const step = Math.round(Math.log2(zoom)) + (e.deltaY < 0 ? 1 : -1);
       const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, step));
       if (nextZoom === zoom) return;
+      const meta = preview?.meta;
+      const baseFov = meta ? (meta.active_fov_deg > 0 ? meta.active_fov_deg : meta.fov_deg * zoom) : 0;
+      if (!(baseFov > 0)) {
+        onZoomPan(nextZoom, nextZoom <= 1 ? 0 : centerL, nextZoom <= 1 ? 0 : centerM);
+        return;
+      }
       const rect = canvas.getBoundingClientRect();
-      const fov = preview.meta.active_fov_deg / zoom;
+      const fov = baseFov / zoom;
       const deltaL = (0.5 - (e.clientX - rect.left) / rect.width) * fov;
       const deltaM = (0.5 - (e.clientY - rect.top) / rect.height) * fov;
       const blend = 1 - zoom / nextZoom;

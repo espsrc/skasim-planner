@@ -4,7 +4,7 @@ import { downloadCanvasPng } from "../../utils/canvasExport";
 import { INFERNO_LUT, lutIndex, renderWithTransfer } from "../../utils/colormaps";
 import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { fmtAngleArcsec, fmtLambda, fmtLength } from "../../utils/format";
-import { parseUvCut } from "../../utils/planner";
+import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun } from "../../utils/planner";
 import { UvRangeSlider } from "../UvRangeSlider";
 import {
   crisp,
@@ -201,9 +201,25 @@ export function ArrayPsfTab({
     () => (types ? [...types].flatMap((t, i) => (t === "M" ? [i] : [])) : []),
     [types],
   );
-  const unit = telescope?.instrument === "MID" ? "dishes" : "stations";
-  const stationKind = (i: number) =>
-    types?.[i] === "M" ? "MeerKAT 13.5 m dish" : telescope?.instrument === "MID" ? "SKA dish" : "SKA-Low station";
+  const unit = stationNoun(telescope);
+  const stationKind = (i: number) => stationKindLabel(telescope, types?.[i]);
+  // Mixed SKA + MeerKAT arrays (SKA-MID AA*, AA4) get a two-entry legend.
+  const mixedMeerKat = !!telescope && observatoryOf(telescope) === "SKA-MID" && meerkatIdx.length > 0 &&
+    meerkatIdx.length < (telescope.e.length || 0);
+
+  // Exact shortest / longest baseline of the ACTIVE array (manual flags and receiver-band
+  // exclusions removed), so the B_max/λ circle and header follow every click instantly.
+  // N ≤ 512 stations → ≤ 130k pairs: well under a millisecond.
+  const activeBaselines = useMemo<{ bminM: number; bmaxM: number } | null>(
+    () => activeBaselineRange(telescope, (i) => flaggedSet.has(i) || bandSet.has(i)),
+    [telescope, flaggedSet, bandSet],
+  );
+  const activeBmaxM = activeBaselines?.bmaxM ?? uv?.bmax_m ?? telescope?.bmax_m ?? 0;
+  const activeBminM = activeBaselines?.bminM ?? uv?.bmin_m ?? telescope?.bmin_m ?? 0;
+  const fullBmaxM = useMemo(
+    () => activeBaselineRange(telescope, () => false)?.bmaxM ?? telescope?.bmax_m ?? 0,
+    [telescope],
+  );
 
   // ---- station-layout zoom: Full / Core presets plus ×2 steps and wheel zoom ----
   const layoutRadii = useMemo(() => {
@@ -216,7 +232,7 @@ export function ArrayPsfTab({
   }, [telescope]);
   useEffect(() => {
     setLayoutSpan("full");
-  }, [telescope?.name]);
+  }, [telescope?.name, telescope?.telescope_version]);
   const presetR = layoutSpan === "core" ? layoutRadii.coreR : layoutRadii.fullR;
   // Presets snap the frame to a nice tick; numeric spans are shown exactly.
   const layoutR = typeof layoutSpan === "number"
@@ -245,12 +261,12 @@ export function ArrayPsfTab({
   const [uvSpan, setUvSpan] = useState<"full" | number>("full");
   useEffect(() => {
     setUvSpan("full");
-  }, [telescope?.name, Math.round(freqMhz)]);
+  }, [telescope?.name, telescope?.telescope_version, Math.round(freqMhz)]);
   const fullUvLam = useMemo(() => {
-    const raw = Math.max(uv?.umax_lambda ?? 0, telescope && freqMhz > 0 ? (telescope.bmax_m * freqMhz * 1e6) / C_M_S : 0, 1) * 1.06;
+    const raw = Math.max(uv?.umax_lambda ?? 0, freqMhz > 0 ? (activeBmaxM * freqMhz * 1e6) / C_M_S : 0, 1) * 1.06;
     const step = niceStep(raw, 4);
     return Math.ceil(raw / step) * step;
-  }, [uv?.umax_lambda, telescope, freqMhz]);
+  }, [uv?.umax_lambda, activeBmaxM, freqMhz]);
   const minUvSpanLam = Math.max(10, fullUvLam / 256);
   const currentUvLam = uvSpan === "full" ? fullUvLam : Math.min(fullUvLam, Math.max(minUvSpanLam, uvSpan));
   const zoomUv = (factor: number) => {
@@ -315,7 +331,7 @@ export function ArrayPsfTab({
   const hoverInfo = hoverStation && telescope && hoverStation.idx < telescope.e.length
     ? {
         ...hoverStation,
-        kind: types?.[hoverStation.idx] === "M" ? "MeerKAT dish" : telescope.instrument === "MID" ? "SKA dish" : "SKA-Low station",
+        kind: stationKind(hoverStation.idx),
         km: Math.hypot(telescope.e[hoverStation.idx], telescope.n[hoverStation.idx]) / 1000,
         flagged: flaggedSet.has(hoverStation.idx),
         excluded: bandSet.has(hoverStation.idx),
@@ -334,17 +350,17 @@ export function ArrayPsfTab({
   const uvRangeMemo = useRef<{ key: string; lo: number; hi: number } | null>(null);
   const uvRange = useMemo(() => {
     const pos = (v: number | null | undefined) => (v != null && Number.isFinite(v) && v > 0 ? v : null);
-    const los = [pos(uv?.qmin_lambda), telescope && bandLoMhz > 0 ? pos((telescope.bmin_m * bandLoMhz * 1e6) / C_M_S) : null]
+    const los = [pos(uv?.qmin_lambda), bandLoMhz > 0 ? pos((activeBminM * bandLoMhz * 1e6) / C_M_S) : null]
       .filter((v): v is number => v != null);
     const his = [
       pos(uv?.qmax_lambda),
       pos(uv?.umax_lambda),
-      telescope && bandHiMhz > 0 ? pos((telescope.bmax_m * bandHiMhz * 1e6) / C_M_S) : null,
+      bandHiMhz > 0 ? pos((activeBmaxM * bandHiMhz * 1e6) / C_M_S) : null,
     ].filter((v): v is number => v != null);
     if (!los.length || !his.length) return null;
     // The natural range only ever widens for one array & band, so thumbs never jump
     // when the backend reports cut-dependent extrema.
-    const key = `${telescope?.name}|${bandLoMhz.toFixed(3)}|${bandHiMhz.toFixed(3)}`;
+    const key = `${telescope?.key ?? telescope?.name}|${telescope?.telescope_version ?? ""}|${bandLoMhz.toFixed(3)}|${bandHiMhz.toFixed(3)}`;
     const prev = uvRangeMemo.current?.key === key ? uvRangeMemo.current : null;
     const lo = Math.min(...los, prev?.lo ?? Infinity);
     const hi = Math.max(...his, prev?.hi ?? 0);
@@ -354,7 +370,7 @@ export function ArrayPsfTab({
       lo: Math.min(lo * 0.8, uvCut.min != null ? uvCut.min * 0.9 : Infinity),
       hi: Math.max(hi * 1.1, uvCut.max != null ? uvCut.max * 1.1 : 0),
     };
-  }, [uv, telescope, bandLoMhz, bandHiMhz, uvCut.min, uvCut.max]);
+  }, [uv, telescope, activeBminM, activeBmaxM, bandLoMhz, bandHiMhz, uvCut.min, uvCut.max]);
 
   // 1. Station layout — true 1:1 aspect ratio
   useEffect(() => {
@@ -434,7 +450,7 @@ export function ArrayPsfTab({
         outside++;
         continue;
       }
-      ctx.fillStyle = types?.[i] === "M" ? stationColors.meerkat : stationColors.ska;
+      ctx.fillStyle = mixedMeerKat && types?.[i] === "M" ? stationColors.meerkat : stationColors.ska;
       ctx.beginPath();
       ctx.arc(px, py, rDot, 0, Math.PI * 2);
       ctx.fill();
@@ -473,15 +489,15 @@ export function ArrayPsfTab({
     const nSKAband = bandSet.size - nMKband;
     const nSKAflag = nFlaggedOnly - nMKflag;
     const mkAllExcluded = nMK > 0 && nMKband === nMK;
-    const legend: LegendItem[] = nMK
+    const legend: LegendItem[] = mixedMeerKat
       ? [
           { label: `SKA ${unit} (${nSKA - nSKAflag - nSKAband}/${nSKA})`, color: stationColors.ska, kind: "marker" },
           mkAllExcluded
             ? { label: "MeerKAT (excluded in band)", color: stationColors.excluded, kind: "ring" }
             : { label: `MeerKAT (${nMK - nMKflag - nMKband}/${nMK})`, color: stationColors.meerkat, kind: "marker" },
         ]
-      : [{ label: `${telescope.label} ${unit} (${nSKA - nSKAflag - nSKAband}/${nSKA})`, color: stationColors.ska, kind: "marker" }];
-    const otherBand = mkAllExcluded ? bandSet.size - nMK : bandSet.size;
+      : [{ label: `${telescope.label} ${unit} (${e.length - nFlaggedOnly - bandSet.size}/${e.length})`, color: stationColors.ska, kind: "marker" }];
+    const otherBand = mixedMeerKat && mkAllExcluded ? bandSet.size - nMK : bandSet.size;
     if (otherBand > 0) legend.push({ label: `no receiver in band (${otherBand})`, color: stationColors.excluded, kind: "ring" });
     if (nFlaggedOnly) legend.push({ label: `flagged (${nFlaggedOnly})`, color: stationColors.flagged, kind: "line" });
     drawLegend(ctx, box, legend, th, "tr");
@@ -494,7 +510,7 @@ export function ArrayPsfTab({
       ctx.textAlign = "right";
       ctx.fillText(`${outside} outside view`, box.x + box.w - 6, box.y + box.h - 5);
     }
-  }, [telescope, layoutR, arrSize, th, stationColors, flaggedSet, bandSet, nFlaggedOnly, meerkatIdx, hoverIdx, unit, types]);
+  }, [telescope, layoutR, arrSize, th, stationColors, flaggedSet, bandSet, nFlaggedOnly, meerkatIdx, hoverIdx, unit, types, mixedMeerKat]);
 
   // 2. uv coverage — true 1:1 aspect ratio with zoom support
   useEffect(() => {
@@ -536,9 +552,9 @@ export function ArrayPsfTab({
       ctx.fillRect(cx + dx - sz / 2, cy - dy - sz / 2, sz, sz);
       ctx.fillRect(cx - dx - sz / 2, cy + dy - sz / 2, sz, sz);
     }
-    // B_max / λ reference circle
-    if (telescope && freqMhz > 0) {
-      const rLam = telescope.bmax_m / (C_M_S / (freqMhz * 1e6));
+    // B_max / λ reference circle of the active (post-flagging) array
+    if (activeBmaxM > 0 && freqMhz > 0) {
+      const rLam = activeBmaxM / (C_M_S / (freqMhz * 1e6));
       ctx.strokeStyle = th.red;
       ctx.lineWidth = 1.2;
       ctx.setLineDash([6, 4]);
@@ -588,7 +604,7 @@ export function ArrayPsfTab({
       box,
       [
         { label: "uv samples (± conjugates)", color: th.primary, kind: "marker" },
-        ...(telescope && freqMhz > 0 ? [{ label: `B_max/λ = ${(telescope.bmax_m / (C_M_S / (freqMhz * 1e6)) / 1000).toPrecision(3)} kλ`, color: th.red, kind: "dash" as const }] : []),
+        ...(activeBmaxM > 0 && freqMhz > 0 ? [{ label: `B_max/λ = ${(activeBmaxM / (C_M_S / (freqMhz * 1e6)) / 1000).toPrecision(3)} kλ`, color: th.red, kind: "dash" as const }] : []),
         ...(cutLabel ? [{ label: cutLabel, color: th.amber, kind: "dash" as const }] : []),
       ],
       th,
@@ -601,7 +617,7 @@ export function ArrayPsfTab({
       ctx.textAlign = "right";
       ctx.fillText(`${outsideUv.toLocaleString()} outside view`, box.x + box.w - 6, box.y + box.h - 5);
     }
-  }, [uv, uvSize, currentUvLam, th, theme, telescope, freqMhz, uvCut]);
+  }, [uv, uvSize, currentUvLam, th, theme, activeBmaxM, freqMhz, uvCut]);
 
   // 3. Synthesised PSF with colour bar, 50% contour and fitted FWHM ellipse
   useEffect(() => {
@@ -916,9 +932,16 @@ export function ArrayPsfTab({
       <div className="plot-grid-2 array-grid">
         <div className="plot-card">
           <div className="plot-card-head">
-            <span className="head-title" title={telescope ? `${telescope.label} · B_max ${(telescope.bmax_m / 1000).toFixed(1)} km` : undefined}>
+            <span
+              className="head-title"
+              title={telescope
+                ? `${telescope.label} · B_max ${(activeBmaxM / 1000).toFixed(1)} km` +
+                  (activeBminM > 0 ? ` · B_min ${fmtLength(activeBminM)}` : "") +
+                  (Math.abs(activeBmaxM - fullBmaxM) > 0.5 ? ` (full array ${(fullBmaxM / 1000).toFixed(1)} km)` : "")
+                : undefined}
+            >
               Station layout{" "}
-              <span className="section-summary">{telescope ? `${telescope.label} · B_max ${(telescope.bmax_m / 1000).toFixed(1)} km` : ""}</span>
+              <span className="section-summary">{telescope ? `${telescope.label} · B_max ${(activeBmaxM / 1000).toFixed(1)} km` : ""}</span>
             </span>
             <span className="head-tools">
               <span

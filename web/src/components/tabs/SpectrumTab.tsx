@@ -30,7 +30,7 @@ const C_KMS = 299792.458;
 interface Props {
   estimate: EstimateResponse | null;
   bands: ReceiverBand[];
-  freqRange: [number, number];
+  freqRange: [number, number] | null;
   presets: PresetsResponse | null;
   frequencyMhz: number;
   /** Configured (effective) bandwidth in MHz — drawn live while dragging. */
@@ -121,6 +121,25 @@ function fluxLimits(values: number[], threshold: number): { minLog: number; maxL
   minLog = Math.max(minLog, maxLog - 5, Math.floor(Math.log10(floorFlux)));
   if (maxLog - minLog < 2) minLog = maxLog - 2;
   return { minLog, maxLog, floor: floorFlux };
+}
+
+/** Log-axis frequency ticks (MHz) for any range: the densest 1-1.5-2-3-5-7 style
+ * sequence that keeps at most 11 labels (SKA-MID, VLA, ALMA, LOFAR alike). */
+function freqTicks(lo: number, hi: number): number[] {
+  if (!(lo > 0) || !(hi > lo)) return [];
+  const p0 = Math.floor(Math.log10(lo));
+  const p1 = Math.ceil(Math.log10(hi));
+  for (const mults of [[1, 1.5, 2, 3, 5, 7], [1, 2, 3, 5], [1, 2, 5], [1, 3], [1]]) {
+    const out: number[] = [];
+    for (let p = p0; p <= p1; p++) {
+      for (const m of mults) {
+        const t = Number((m * 10 ** p).toPrecision(3));
+        if (t >= lo && t <= hi) out.push(t);
+      }
+    }
+    if (out.length <= 11) return out;
+  }
+  return [];
 }
 
 interface LineMarker {
@@ -214,7 +233,36 @@ export function SpectrumTab({
   const ZOOM_H = 380;
   const th = plotTheme(theme);
 
-  const [fMin, fMax] = freqRange;
+  const bw = estimate?.grid.bandwidth_mhz ?? 0;
+  // The top strip follows the configured band immediately (the estimate lags while dragging).
+  const obsBw = bandwidthMhz > 0 ? bandwidthMhz : bw;
+  // Frequency axis: the telescope's receiver coverage when the planner enforces one (SKA),
+  // otherwise derived from the model spectra or around the observed band. The derived axis
+  // is sticky (kept while dragging and while the band stays inside it) so it never shifts
+  // under the pointer.
+  const autoRange = useRef<[number, number] | null>(null);
+  const [fMin, fMax] = useMemo((): [number, number] => {
+    if (freqRange) return freqRange;
+    const lo = Math.max(1e-3, frequencyMhz - obsBw / 2);
+    const hi = Math.max(lo * 1.001, frequencyMhz + obsBw / 2);
+    const prev = autoRange.current;
+    if (prev && (dragRef.current || (lo >= prev[0] && hi <= prev[1]))) return prev;
+    let sMin = Infinity;
+    let sMax = 0;
+    for (const spec of estimate?.model_spectra ?? []) {
+      for (const f of spec.freq_mhz) {
+        if (!(f > 0) || !Number.isFinite(f)) continue;
+        if (f < sMin) sMin = f;
+        if (f > sMax) sMax = f;
+      }
+    }
+    const base: [number, number] = sMax > 0 && sMax / sMin >= 4
+      ? [sMin, sMax]
+      : [Math.max(10, frequencyMhz * 0.2), frequencyMhz * 5];
+    const next: [number, number] = [Math.min(base[0], lo / 1.5), Math.max(base[1], hi * 1.5)];
+    autoRange.current = next;
+    return next;
+  }, [freqRange, frequencyMhz, obsBw, estimate]);
   const logMin = Math.log10(fMin);
   const logMax = Math.log10(fMax);
   const restFreq = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
@@ -222,9 +270,6 @@ export function SpectrumTab({
   const prepared = useMemo(() => (estimate?.model_spectra ?? []).map(prepare), [estimate]);
   const chanRms = estimate?.kpis.channel_rms_jy.value ?? 0;
   const threshold = 5 * (chanRms ?? 0);
-  const bw = estimate?.grid.bandwidth_mhz ?? 0;
-  // The top strip follows the configured band immediately (the estimate lags while dragging).
-  const obsBw = bandwidthMhz > 0 ? bandwidthMhz : bw;
 
   // ---------------- Top: receiver coverage, observed window, full-band spectra ----------------
   const topLayout = useMemo(() => {
@@ -330,10 +375,8 @@ export function SpectrumTab({
     const yOf = (v: number) => flux.y + flux.h - ((Math.log10(Math.max(v, 10 ** (minLog - 1))) - minLog) / (maxLog - minLog)) * flux.h;
     const yTicks = logTicks(minLog, maxLog, (lv) => flux.y + flux.h - ((lv - minLog) / (maxLog - minLog)) * flux.h, fmtJyCompact);
     drawYAxis(ctx, flux, yTicks, th, { title: "Flux" });
-    const decadeTicks: number[] = fMax > 1000 ? [50, 100, 200, 300, 500, 1000, 2000, 3000, 5000, 10000, 15000] : [50, 70, 100, 150, 200, 300];
-    const xt: Tick[] = decadeTicks
-      .filter((t) => t >= fMin && t <= fMax)
-      .map((t) => ({ pos: xOf(t), label: t >= 1000 ? `${t / 1000} GHz` : `${t} MHz` }));
+    const xt: Tick[] = freqTicks(fMin, fMax)
+      .map((t) => ({ pos: xOf(t), label: t >= 1000 ? `${Number((t / 1000).toPrecision(3))} GHz` : `${t} MHz` }));
     drawXAxis(ctx, flux, xt, th, { title: "Frequency (log scale)" });
 
     // threshold

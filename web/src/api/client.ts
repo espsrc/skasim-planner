@@ -30,14 +30,27 @@ export interface HealthInfo {
 }
 
 export interface TelescopeInfo {
+  /** Unique configuration key, e.g. "SKA-MID-AAstar", "VLA:a", "ATCA:6a" (fallback `${name}:${telescope_version ?? ""}`). */
+  key?: string;
+  /** Exact SKASim `config.telescope` string (all VLA configurations share "VLA"). */
   name: string;
+  /** Human display label, e.g. "AA*", "VLA-A", "ATCA 6a". */
   label: string;
-  instrument: "MID" | "LOW";
+  /** Observatory family: "SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN", "LOFAR", "ATCA", ... */
+  observatory?: string;
+  /** "MID" | "LOW" for SKA arrays, otherwise the observatory name ("MeerKAT", "VLA", ...). */
+  instrument: string;
   telescope_version: string | null;
+  /** False when no OSKAR station layout is available (e.g. e-MERLIN without a `.tm` directory). */
+  has_layout?: boolean;
+  missing_layout_reason?: string | null;
+  /** SKASim-bundled SEFD table for this array, if any. */
+  default_sefd_file?: string | null;
   lon_deg: number;
   lat_deg: number;
   dish_diameter_m: number;
-  freq_range_mhz: [number, number];
+  /** Receiver coverage enforced by the planner (null: SKASim imposes no frequency wall). */
+  freq_range_mhz: [number, number] | null;
   n_stations: number;
   bmin_m: number;
   bmax_m: number;
@@ -56,7 +69,8 @@ export interface ReceiverBand {
 
 export interface TelescopesResponse {
   telescopes: TelescopeInfo[];
-  bands: Record<"MID" | "LOW", ReceiverBand[]>;
+  /** Receiver bands keyed by instrument ("MID", "LOW"; other keys are optional). */
+  bands: Record<string, ReceiverBand[]>;
 }
 
 export interface DiagnosticCheck {
@@ -169,7 +183,8 @@ export interface PlannerState {
 }
 
 export interface PresetsResponse {
-  continuum: Record<"MID" | "LOW", Record<string, { freq_mhz: number; bandwidth_mhz: number }>>;
+  /** Continuum band presets keyed by instrument (only "MID" and "LOW" are guaranteed). */
+  continuum: Partial<Record<string, Record<string, { freq_mhz: number; bandwidth_mhz: number }>>>;
   lines: Array<{ name: string; freq_mhz: number }>;
   zoom_widths_mhz: number[];
   channel_widths_khz: number[];
@@ -265,6 +280,9 @@ export interface EstimateResponse {
   active_stations?: number;
   /** 0-based indices into telescope.e/n excluded because the dish lacks the selected band's receiver. */
   band_excluded_stations?: number[];
+  /** Shortest / longest baseline (m) of the active (post-flagging, post-band-exclusion) array. */
+  bmin_m?: number;
+  bmax_m?: number;
 }
 
 export interface PsfResponse {
@@ -298,6 +316,9 @@ export interface UvResponse {
   /** Min / max projected baseline length sqrt(u² + v²) in wavelengths. */
   qmin_lambda?: number;
   qmax_lambda?: number;
+  /** Shortest / longest baseline (m) of the active (post-flagging, post-band-exclusion) array. */
+  bmin_m?: number;
+  bmax_m?: number;
   provenance: Provenance;
 }
 
@@ -553,6 +574,7 @@ export const api = {
 
   generateSefd: (body: {
     telescope: string;
+    telescope_version?: string | null;
     frequency_mhz: number;
     bandwidth_mhz?: number;
     low_model?: PlannerState["low_model"];

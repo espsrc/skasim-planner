@@ -17,7 +17,7 @@ import {
 } from "./api/client";
 import { DetailsDrawer } from "./components/DetailsDrawer";
 import { Header } from "./components/Header";
-import { SetupPanel, type SetupSection } from "./components/SetupPanel";
+import { SetupPanel, type QuickPresetKind, type SetupSection } from "./components/SetupPanel";
 import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
@@ -27,10 +27,15 @@ import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadTextFile } from "./utils/canvasExport";
 import {
   editableConfig,
+  findTelescope,
+  displayBandsFor,
   generatedSefdName,
+  observatoryOf,
   resolveBandExcluded,
+  skaInstrumentOf,
   spectralGrid,
   spectralPair,
+  telescopeKey as keyOfTelescope,
   updateSefdForReceiver,
   withUvCut,
 } from "./utils/planner";
@@ -47,6 +52,13 @@ const SETUP_W_KEY = "skasim-planner.setupWidth";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
 const NO_FLAGS: number[] = [];
+/** SKASim's largest image side (pixels). */
+const MAX_IMAGE_PX = 16384;
+/** COSMOS field: equatorial, transits high for both hemispheres (VLA at +34°). */
+const COSMOS_CENTER = "10h00m28.60s +02d12m21.0s";
+const COSMOS_RADEC: [number, number] = [150.11917, 2.20583];
+
+type ErrorSource = "estimate" | "preview" | "aux" | "other";
 
 /* View-priority request scheduling (debounce, ms). The visible tab is served first;
  * everything a hidden tab needs is computed lazily when that tab is opened. */
@@ -102,7 +114,7 @@ export function App() {
 
   const [allowLocalPaths, setAllowLocalPaths] = useState(false);
   const [telescopes, setTelescopes] = useState<TelescopeInfo[]>([]);
-  const [bands, setBands] = useState<Record<"MID" | "LOW", ReceiverBand[]>>({
+  const [bands, setBands] = useState<Record<string, ReceiverBand[]>>({
     MID: [],
     LOW: [],
   });
@@ -127,7 +139,23 @@ export function App() {
 
   const [busyEstimate, setBusyEstimate] = useState(false);
   const [busyPreview, setBusyPreview] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBannerRaw] = useState<string | null>(null);
+  // Which request produced the banner, so a later success of that same request clears it
+  // (e.g. zooming recovers after a geometry error without waiting for /api/estimate).
+  const errorSource = useRef<ErrorSource | null>(null);
+  const showError = useCallback((source: ErrorSource, e: unknown) => {
+    errorSource.current = source;
+    setErrorBannerRaw(e instanceof Error ? e.message : String(e));
+  }, []);
+  const clearError = useCallback((source?: ErrorSource) => {
+    if (source && errorSource.current !== source) return;
+    errorSource.current = null;
+    setErrorBannerRaw(null);
+  }, []);
+  const setErrorBanner = useCallback((msg: string | null) => {
+    errorSource.current = msg == null ? null : "other";
+    setErrorBannerRaw(msg);
+  }, []);
 
   // Sky preview local view controls
   const [view, setView] = useState<PreviewView>("restored");
@@ -250,11 +278,18 @@ export function App() {
   );
 
   const currentTel = useMemo(
-    () => (state ? telescopes.find((t) => t.name === state.config.telescope) ?? null : null),
+    () => (state ? findTelescope(telescopes, state.config.telescope, state.config.telescope_version) ?? null : null),
     [state, telescopes],
   );
 
-  const telescopeName = state?.config.telescope ?? null;
+  /** Flag-state key of a config: the unique telescope configuration key (e.g. "VLA:a"). */
+  const flagKeyFor = useCallback((config: { telescope: string; telescope_version?: string | null }) => {
+    const tel = findTelescope(telescopes, config.telescope, config.telescope_version);
+    return tel ? keyOfTelescope(tel) : config.telescope;
+  }, [telescopes]);
+
+  // Station flags belong to one configuration: switching telescope or VLA configuration resets them.
+  const telescopeName = currentTel ? keyOfTelescope(currentTel) : state?.config.telescope ?? null;
   useEffect(() => {
     setFlagState((prev) => (prev.telescope === telescopeName ? prev : { telescope: telescopeName, stations: NO_FLAGS }));
   }, [telescopeName]);
@@ -303,13 +338,6 @@ export function App() {
     if (channel !== activeChannel) setChannel(activeChannel);
   }, [channel, activeChannel]);
 
-  // Reset sky pan/zoom when switching telescope or active imaging pass
-  useEffect(() => {
-    setZoom(1.0);
-    setCenterL(0.0);
-    setCenterM(0.0);
-  }, [state?.config.telescope, state?.config.center, state?.active_tag]);
-
   // What each endpoint was last asked for (skip refetching unchanged views on tab switches).
   const lastEst = useRef<{ core: object; channel: number | null } | null>(null);
   const lastPrev = useRef<PreviewKey | null>(null);
@@ -320,10 +348,54 @@ export function App() {
     lastAux.current = null;
   };
 
+  // Requests are skipped (with a calm note instead of a red 422 banner) while the plan
+  // cannot be computed: no station layout for the telescope, or an imaging pass whose
+  // FoV + cell needs more than SKASim's 16384 pixels.
+  const noLayout = !!currentTel && currentTel.has_layout === false;
+  const geometryIssue = useMemo(() => {
+    if (!state) return null;
+    for (const p of state.config.imaging) {
+      if (p.fov_deg != null && p.cell_size_arcsec != null && p.cell_size_arcsec > 0) {
+        const px = (p.fov_deg * 3600) / p.cell_size_arcsec;
+        if (px > MAX_IMAGE_PX) return { tag: p.tag, pixels: Math.ceil(px) };
+      }
+    }
+    return null;
+  }, [state]);
+  const blocked = noLayout || geometryIssue != null;
+  useEffect(() => {
+    if (!blocked) return;
+    estAbort.current?.abort();
+    prevAbort.current?.abort();
+    auxAbort.current?.abort();
+    lastEst.current = null;
+    lastPrev.current = null;
+    lastAux.current = null;
+    setBusyEstimate(false);
+    setBusyPreview(false);
+    // A request error from before the block is superseded by the calm note.
+    if (errorSource.current && errorSource.current !== "other") clearError();
+  }, [blocked, coreRequest, clearError]);
+  // Results computed for another telescope are meaningless for a layout-less one.
+  useEffect(() => {
+    if (!noLayout) return;
+    setEstimate(null);
+    setPreview(null);
+    setPsf(null);
+    setUv(null);
+  }, [noLayout]);
+
+  // Reset sky pan/zoom when switching telescope (or configuration), target or active imaging pass
+  useEffect(() => {
+    setZoom(1.0);
+    setCenterL(0.0);
+    setCenterM(0.0);
+  }, [state?.config.telescope, state?.config.telescope_version, state?.config.center, state?.active_tag]);
+
   // /api/estimate — immediate on Spectrum/Beam/Config, right after the plots on Sky/Array,
   // and deferred while only the channel index changes (channel scrubbing in Sky preview).
   useEffect(() => {
-    if (!coreRequest || !baseRequest) return;
+    if (!coreRequest || !baseRequest || blocked) return;
     const last = lastEst.current;
     if (last && last.core === coreRequest && last.channel === activeChannel) return;
     const channelOnly = !!last && last.core === coreRequest;
@@ -340,23 +412,25 @@ export function App() {
         .estimate(baseRequest, ctrl.signal)
         .then((res) => {
           setEstimate(res);
-          setErrorBanner(null);
+          clearError("estimate");
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return;
           if (lastEst.current?.core === coreRequest) lastEst.current = null; // allow a retry
-          setErrorBanner(e instanceof Error ? e.message : String(e));
+          showError("estimate", e);
         })
         .finally(() => {
           if (estAbort.current === ctrl) setBusyEstimate(false);
         });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [coreRequest, baseRequest, activeChannel, tab]);
+  }, [coreRequest, baseRequest, activeChannel, tab, blocked, showError, clearError]);
 
   // /api/preview — only while Sky preview is visible; fastest when scrubbing channels.
+  // Zoom / pan always update their state (App-level, never gated on a preview); a failed
+  // preview forgets its key so the next zoom, pan or edit always refetches.
   useEffect(() => {
-    if (!coreRequest || !baseRequest || tab !== "sky") return;
+    if (!coreRequest || !baseRequest || tab !== "sky" || blocked) return;
     const key: PreviewKey = {
       core: coreRequest, channel: activeChannel, view, size: previewSize,
       zoom, l: centerL, m: centerM, seed: noiseSeed,
@@ -385,22 +459,24 @@ export function App() {
         )
         .then((res) => {
           setPreview(res);
+          clearError("preview");
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return;
-          if (lastPrev.current === key) lastPrev.current = null;
-          setErrorBanner(e instanceof Error ? e.message : String(e));
+          // Never keep a stale key: the next zoom / pan / edit must refetch.
+          lastPrev.current = null;
+          showError("preview", e);
         })
         .finally(() => {
           if (prevAbort.current === ctrl) setBusyPreview(false);
         });
     }, channelOnly ? DEBOUNCE.skyPreviewChannel : DEBOUNCE.skyPreview);
     return () => window.clearTimeout(timer);
-  }, [coreRequest, baseRequest, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed]);
+  }, [coreRequest, baseRequest, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, blocked, showError, clearError]);
 
   // /api/psf + /api/uv — only while Array & PSF is visible.
   useEffect(() => {
-    if (!coreRequest || !baseRequest || tab !== "array") return;
+    if (!coreRequest || !baseRequest || tab !== "array" || blocked) return;
     const last = lastAux.current;
     if (last && last.core === coreRequest && last.channel === activeChannel) return;
     const timer = window.setTimeout(() => {
@@ -413,15 +489,16 @@ export function App() {
         .then(([pRes, uRes]) => {
           setPsf(pRes);
           setUv(uRes);
+          clearError("aux");
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return;
           if (lastAux.current === key) lastAux.current = null;
-          setErrorBanner(e instanceof Error ? e.message : String(e));
+          showError("aux", e);
         });
     }, DEBOUNCE.arrayAux);
     return () => window.clearTimeout(timer);
-  }, [coreRequest, baseRequest, activeChannel, tab]);
+  }, [coreRequest, baseRequest, activeChannel, tab, blocked, showError, clearError]);
 
   const updateState = useCallback((updater: (prev: PlannerState) => PlannerState) => {
     setState((prev) => (prev ? updater(prev) : prev));
@@ -470,6 +547,12 @@ export function App() {
 
   const handleSolveTime = async (targetRmsJy: number, mode: SolveMode): Promise<SolveOutcome> => {
     if (!baseRequest) return { ok: false, error: "The planner is still loading." };
+    if (noLayout) {
+      return { ok: false, error: `${currentTel?.label ?? "This telescope"} has no station layout yet, so the duration cannot be solved.` };
+    }
+    if (geometryIssue) {
+      return { ok: false, error: `Imaging pass “${geometryIssue.tag}” exceeds ${MAX_IMAGE_PX.toLocaleString()} px: fix its FoV or cell first.` };
+    }
     try {
       const res = await api.solveTime({ ...baseRequest, target_rms_jy: targetRmsJy, mode });
       if (!(res.duration_s > 0) || !Number.isFinite(res.duration_s)) {
@@ -496,6 +579,29 @@ export function App() {
     }
   };
 
+  /** Zoom / pan of the sky preview: always applied (never gated on a successful preview);
+   * non-finite values from a stale preview fall back to the phase centre. */
+  const handleZoomPan = useCallback((z: number, l: number, m: number) => {
+    const nz = Number.isFinite(z) ? Math.min(MAX_SKY_ZOOM, Math.max(1, z)) : 1;
+    setZoom(nz);
+    setCenterL(Number.isFinite(l) ? l : 0);
+    setCenterM(Number.isFinite(m) ? m : 0);
+  }, []);
+
+  // Keep the pan centre inside the active pass when its FoV shrinks (e.g. Fix trims the FoV).
+  const activeFovDeg = useMemo(() => {
+    const p = state?.config.imaging.find((q) => q.tag === state.active_tag) ?? state?.config.imaging[0];
+    if (!p) return null;
+    if (p.fov_deg != null) return p.fov_deg;
+    return p.cell_size_arcsec != null && p.pixels != null ? (p.cell_size_arcsec * p.pixels) / 3600 : null;
+  }, [state]);
+  useEffect(() => {
+    if (activeFovDeg == null || !(activeFovDeg > 0)) return;
+    const half = activeFovDeg / 2;
+    setCenterL((l) => (Math.abs(l) > half ? 0 : l));
+    setCenterM((m) => (Math.abs(m) > half ? 0 : m));
+  }, [activeFovDeg]);
+
   const resetSkyView = useCallback(() => {
     setZoom(1);
     setCenterL(0);
@@ -516,7 +622,7 @@ export function App() {
     forgetRequests();
     setRequestEpoch((n) => n + 1);
     setState(presets.default_state);
-    setFlagState({ telescope: presets.default_state.config.telescope, stations: NO_FLAGS });
+    setFlagState({ telescope: flagKeyFor(presets.default_state.config), stations: NO_FLAGS });
     setLineName("HI 21 cm");
     setView("restored");
     setChannel(null);
@@ -628,7 +734,7 @@ export function App() {
           ? saved.active_tag : config.imaging[0].tag,
       });
       setFlagState({
-        telescope: config.telescope,
+        telescope: flagKeyFor(config),
         stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
       });
     } catch (e) {
@@ -636,7 +742,20 @@ export function App() {
     }
   };
 
-  const applyQuickPreset = (kind: "mid_hi" | "mid_cont" | "low_full") => {
+  /** Move the demo sky models to another field (user models are kept). */
+  const recentreDemos = async ([ra, dec]: [number, number]) => {
+    if (Math.abs(demoCenter[0] - ra) < 1e-6 && Math.abs(demoCenter[1] - dec) < 1e-6) return;
+    try {
+      const res = await api.loadDemos(sessionId, ra, dec);
+      setSessionId(res.session_id);
+      setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
+      setDemoCenter([ra, dec]);
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const applyQuickPreset = (kind: QuickPresetKind) => {
     if (!presets) return;
     setFlaggedStations(NO_FLAGS);
     if (kind === "mid_hi") {
@@ -645,6 +764,92 @@ export function App() {
       setZoom(1);
       setCenterL(0);
       setCenterM(0);
+      void recentreDemos(DEMO_CENTER);
+      return;
+    }
+    if (kind === "meerkat_l") {
+      const tel = findTelescope(telescopes, "MeerKAT");
+      updateState((prev) => ({
+        ...prev,
+        title: "MeerKAT — L-band continuum",
+        active_tag: "cont",
+        extra_flags: { cont: "" },
+        config: {
+          ...prev.config,
+          telescope: tel?.name ?? "MeerKAT",
+          telescope_version: tel?.telescope_version ?? null,
+          observation: {
+            frequency_mhz: 1284,
+            bandwidth_mhz: 856,
+            n_channels: 64,
+            channel_width_mhz: null,
+            observation_time_s: 14400,
+          },
+          rms: false,
+          noise_rms_start: null,
+          noise_rms_end: null,
+          noise_injection: {
+            enabled: true,
+            sefd_file: tel?.default_sefd_file ?? "data/sefd/meerkat-sefd-Lband.json",
+            eta_c: 0.88,
+          },
+          imaging: [
+            {
+              tag: "cont",
+              imager: "wsclean",
+              spectral_mode: "continuum",
+              fov_deg: 1.2,
+              pixels: 4096,
+              robust: 0.0,
+              clean_iterations: 10000,
+            },
+          ],
+        },
+      }));
+      return;
+    }
+    if (kind === "vla_a") {
+      const tel = findTelescope(telescopes, "VLA", "a");
+      updateState((prev) => ({
+        ...prev,
+        title: "VLA-A — L-band continuum (COSMOS)",
+        active_tag: "cont",
+        extra_flags: { cont: "" },
+        config: {
+          ...prev.config,
+          telescope: tel?.name ?? "VLA",
+          telescope_version: tel?.telescope_version ?? "a",
+          // Equatorial field: transits at ~58° from the VLA site (+34.1°).
+          center: COSMOS_CENTER,
+          observation: {
+            frequency_mhz: 1500,
+            bandwidth_mhz: 1000,
+            n_channels: 64,
+            channel_width_mhz: null,
+            observation_time_s: 14400,
+          },
+          rms: false,
+          noise_rms_start: null,
+          noise_rms_end: null,
+          noise_injection: {
+            enabled: true,
+            sefd_file: tel?.default_sefd_file ?? "data/sefd/vla-sefd-Lband.json",
+            eta_c: 0.88,
+          },
+          imaging: [
+            {
+              tag: "cont",
+              imager: "wsclean",
+              spectral_mode: "continuum",
+              fov_deg: 0.5,
+              pixels: 8192,
+              robust: 0.0,
+              clean_iterations: 10000,
+            },
+          ],
+        },
+      }));
+      void recentreDemos(COSMOS_RADEC);
       return;
     }
     if (kind === "mid_cont") {
@@ -749,6 +954,7 @@ export function App() {
         title={state.title}
         onTitleChange={(t) => updateState((p) => ({ ...p, title: t }))}
         estimate={estimate}
+        siteLabel={currentTel ? `${observatoryOf(currentTel)} (lat ${currentTel.lat_deg >= 0 ? "+" : "−"}${Math.abs(currentTel.lat_deg).toFixed(1)}°)` : undefined}
         busy={busyEstimate || busyPreview}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((o) => !o)}
@@ -856,8 +1062,42 @@ export function App() {
           {errorBanner && (
             <div className="error-banner" role="alert">
               <span>{errorBanner}</span>
-              <button className="btn btn-sm" onClick={() => setErrorBanner(null)}>
+              <button className="btn btn-sm" onClick={() => clearError()}>
                 Dismiss
+              </button>
+            </div>
+          )}
+
+          {noLayout && currentTel && (
+            <div className="info-banner" role="status">
+              <span>
+                <b>{currentTel.label} has no station layout yet.</b>{" "}
+                {currentTel.missing_layout_reason ??
+                  "SKASim knows this telescope, but no OSKAR .tm station layout is installed."}{" "}
+                Estimates, previews, PSF and uv coverage resume as soon as a layout is available
+                (supply one with <code>--tm-dir</code> / <code>SKASIM_TM_DIR</code>), or pick another telescope.
+              </span>
+              <button className="btn btn-sm" onClick={() => setFocusedSection({ section: "telescope", field: "telescope" })}>
+                Telescope…
+              </button>
+            </div>
+          )}
+
+          {!noLayout && geometryIssue && (
+            <div className="info-banner" role="status">
+              <span>
+                <b>Imaging pass “{geometryIssue.tag}” needs {geometryIssue.pixels.toLocaleString()} px</b>{" "}
+                (SKASim allows at most {MAX_IMAGE_PX.toLocaleString()}). Reduce its FoV or enlarge the cell —{" "}
+                <i>Fix (Cell = PSF/5)</i> trims the FoV automatically. Updates resume once the geometry fits.
+              </span>
+              <button
+                className="btn btn-sm"
+                onClick={() => {
+                  updateState((prev) => (prev.active_tag === geometryIssue.tag ? prev : { ...prev, active_tag: geometryIssue.tag }));
+                  setFocusedSection({ section: "imaging", field: "fov_deg" });
+                }}
+              >
+                Edit pass…
               </button>
             </div>
           )}
@@ -877,11 +1117,7 @@ export function App() {
                 zoom={zoom}
                 centerL={centerL}
                 centerM={centerM}
-                onZoomPan={(z, l, m) => {
-                  setZoom(z);
-                  setCenterL(l);
-                  setCenterM(m);
-                }}
+                onZoomPan={handleZoomPan}
                 onNewNoise={() => setNoiseSeed((s) => s + 1)}
                 display={skyDisplay}
                 onDisplayChange={setSkyDisplay}
@@ -892,8 +1128,11 @@ export function App() {
             {tab === "spectrum" && (
               <SpectrumTab
                 estimate={estimate}
-                bands={bands[currentTel?.instrument ?? "MID"] ?? []}
-                freqRange={currentTel?.freq_range_mhz ?? [350, 15400]}
+                bands={displayBandsFor(currentTel, bands)}
+                freqRange={currentTel
+                  ? currentTel.freq_range_mhz
+                  : skaInstrumentOf(state.config.telescope) === "LOW" ? [50, 350]
+                    : skaInstrumentOf(state.config.telescope) ? [350, 15400] : null}
                 presets={presets}
                 lineName={lineName}
                 theme={theme}

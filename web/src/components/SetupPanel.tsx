@@ -14,17 +14,29 @@ import type {
 } from "../api/client";
 import { downloadTextFile } from "../utils/canvasExport";
 import {
+  CORE_OBSERVATORIES,
+  defaultConfigFor,
+  defaultSefdFor,
+  findTelescope,
+  groupByObservatory,
   isBundledSefd,
+  isSkaTelescope,
+  observatoryOf,
   receiverBand,
   sefdFileFor,
+  skaInstrumentOf,
   spectralGrid,
   spectralPair,
+  stationNoun,
+  switchObservatory,
+  telescopeKey,
   type SpectralPair,
 } from "../utils/planner";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, modelColor } from "../utils/format";
 import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 
 export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
+export type QuickPresetKind = "mid_hi" | "mid_cont" | "low_full" | "meerkat_l" | "vla_a";
 type GeometryPair = "fov-pixels" | "fov-cell" | "pixels-cell";
 type Observation = SimConfigPayload["observation"];
 type TimeUnit = "s" | "min" | "h";
@@ -36,6 +48,8 @@ const DEFAULT_DUMP_S = 8;
 const DUMP_PRESETS = [0.5, 1, 2, 4, 8, 16];
 /** Below this many pixels across the PSF minor axis the image is under-sampled. */
 const MIN_PX_PER_BEAM = 3;
+/** SKASim's largest image side (pixels). */
+const MAX_IMAGE_PX = 16384;
 const C_M_S = 299792458;
 const ARCSEC_PER_RAD = 206264.80624709636;
 const DEFAULT_OPEN: Record<SetupSection, boolean> = {
@@ -69,7 +83,7 @@ interface Props {
   models: StoredModelInfo[];
   allowLocalPaths: boolean;
   focusRequest: { section: SetupSection; field: string } | null;
-  bands: Record<"MID" | "LOW", ReceiverBand[]>;
+  bands: Record<string, ReceiverBand[]>;
   lineName: string;
   onLineNameChange: (name: string) => void;
   onReceiverChange: Props["onChange"];
@@ -84,7 +98,7 @@ interface Props {
   onToggleModel: (modelId: string, enabled: boolean) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
   onOpenBuilder: (editModel?: StoredModelInfo) => void;
-  onApplyQuickPreset: (kind: "mid_hi" | "mid_cont" | "low_full") => void;
+  onApplyQuickPreset: (kind: QuickPresetKind) => void;
   /** Stations used after user flags and receiver-band exclusions (null while loading). */
   activeStations?: number | null;
   /** Stations excluded because they lack the selected band's receiver. */
@@ -165,9 +179,25 @@ export function SetupPanel({
     (Object.keys(next) as SetupSection[]).forEach((k) => { next[k] = value; });
     return next;
   });
-  const currentTel = telescopes.find((t) => t.name === state.config.telescope);
-  const instrument = currentTel?.instrument ?? "MID";
-  const instArrays = telescopes.filter((t) => t.instrument === instrument);
+  const currentTel = findTelescope(telescopes, state.config.telescope, state.config.telescope_version);
+  const skaInstrument = skaInstrumentOf(state.config.telescope);
+  const instrument = currentTel?.instrument ?? skaInstrument ?? state.config.telescope;
+  const isSka = isSkaTelescope(state.config.telescope);
+  const observatory = currentTel
+    ? observatoryOf(currentTel)
+    : skaInstrument ? `SKA-${skaInstrument}` : state.config.telescope;
+  const groups = groupByObservatory(telescopes);
+  const coreGroups = groups.filter((g) => (CORE_OBSERVATORIES as readonly string[]).includes(g.observatory));
+  const otherGroups = groups.filter((g) => !(CORE_OBSERVATORIES as readonly string[]).includes(g.observatory));
+  const isOtherObservatory = otherGroups.some((g) => g.observatory === observatory);
+  const obsArrays = groups.find((g) => g.observatory === observatory)?.arrays ?? (currentTel ? [currentTel] : []);
+  const noun = stationNoun(currentTel);
+  const noLayout = currentTel?.has_layout === false;
+  const telSummaryLabel = currentTel
+    ? currentTel.label.toLowerCase().startsWith(observatory.toLowerCase()) ? currentTel.label : `${observatory} ${currentTel.label}`
+    : state.config.telescope;
+  const hasMeerKAT = !!findTelescope(telescopes, "MeerKAT");
+  const hasVla = !!findTelescope(telescopes, "VLA");
   const obs = state.config.observation;
   const grid = spectralGrid(obs);
   const gridPair = spectralPair(obs);
@@ -275,18 +305,36 @@ export function SetupPanel({
     const fovPb = Number(pbForPass.toPrecision(6));
     setGeometry(geometryPair === "pixels-cell" ? "fov-pixels" : geometryPair, { fov: fovPb, pixels, cell });
   };
+  /** FoV + Cell geometry for cell = beam / 5 that always fits SKASim's 16384-pixel limit:
+   * when the current FoV would need more pixels, it shrinks to the primary beam (if that
+   * fits) or to the largest FoV that fits at this cell. */
+  const cellFixGeometry = (beamArcsec: number) => {
+    const cellDefault = Number((beamArcsec / 5).toPrecision(4));
+    const maxFovAtCell = (MAX_IMAGE_PX * cellDefault * 0.999) / 3600;
+    let nextFov = fov;
+    if (fov > maxFovAtCell) {
+      nextFov = pbForPass && pbForPass > 0 && pbForPass <= maxFovAtCell
+        ? Number(pbForPass.toPrecision(5))
+        : Number(maxFovAtCell.toPrecision(5));
+    }
+    return { fov: nextFov, cell: cellDefault, trimmed: nextFov < fov };
+  };
+  const applyCellFix = (beamArcsec: number) => {
+    const g = cellFixGeometry(beamArcsec);
+    // FoV + Cell: SKASim derives the next power-of-two pixel count itself.
+    setGeometry("fov-cell", { fov: g.fov, pixels, cell: g.cell });
+  };
   const setDefaultCell = () => {
     if (!(psfMinForPass && psfMinForPass > 0)) return;
-    const cellDefault = Number((psfMinForPass / 5).toPrecision(4));
-    // FoV + Cell: SKASim derives the next power-of-two pixel count itself.
-    setGeometry("fov-cell", { fov, pixels, cell: cellDefault });
+    applyCellFix(psfMinForPass);
   };
 
   // Beam sampling of the active pass. Prefer the measured PSF minor axis when the
   // estimate matches this pass, then the backend's px/beam, then the theoretical
   // λ / B_max — so the note reacts instantly to pixel/cell edits and pass switches.
-  const theoreticalBeamArcsec = currentTel && currentTel.bmax_m > 0 && obs.frequency_mhz > 0
-    ? (C_M_S / (obs.frequency_mhz * 1e6) / currentTel.bmax_m) * ARCSEC_PER_RAD
+  const theoreticalBmaxM = estimate?.bmax_m ?? currentTel?.bmax_m ?? 0;
+  const theoreticalBeamArcsec = theoreticalBmaxM > 0 && obs.frequency_mhz > 0
+    ? (C_M_S / (obs.frequency_mhz * 1e6) / theoreticalBmaxM) * ARCSEC_PER_RAD
     : null;
   const beamFromPsf = psfMinForPass != null && psfMinForPass > 0;
   const refBeamArcsec = beamFromPsf
@@ -298,45 +346,27 @@ export function SetupPanel({
   const underSampled = pxPerBeam != null && pxPerBeam < MIN_PX_PER_BEAM;
   const fixCellFromBeam = () => {
     if (!(refBeamArcsec && refBeamArcsec > 0)) return;
-    setGeometry("fov-cell", { fov, pixels, cell: Number((refBeamArcsec / 5).toPrecision(4)) });
+    applyCellFix(refBeamArcsec);
   };
-  // Alternative fix keeping the FoV: the next power of two giving ~5 px/beam.
-  const fixPixels = underSampled && geometryPair === "fov-pixels" && refBeamArcsec
-    ? Math.min(16384, 2 ** Math.max(6, Math.ceil(Math.log2((fov * 3600 * 5) / refBeamArcsec))))
+  // Alternative fix keeping the FoV: the next power of two giving ~5 px/beam — offered
+  // only when that still fits SKASim's 16384-pixel limit.
+  const neededPx = underSampled && refBeamArcsec ? (fov * 3600 * 5) / refBeamArcsec : null;
+  const fixPixels = neededPx != null && neededPx <= MAX_IMAGE_PX && geometryPair === "fov-pixels"
+    ? Math.min(MAX_IMAGE_PX, 2 ** Math.max(6, Math.ceil(Math.log2(neededPx))))
     : null;
+  const trimmedFovAtFix = underSampled && refBeamArcsec ? cellFixGeometry(refBeamArcsec).fov : null;
 
-  // Switching instrument retunes the receiver (LOW cannot observe at 1.4 GHz)
-  // but NEVER touches the user's imaging passes, FoV, pixels or WSClean flags.
-  // A non-intrusive hint in the Imaging section offers "Suggest FoV & pixels"
-  // when the FoV looks badly matched to the new primary beam.
-  const switchInstrument = (inst: "MID" | "LOW") => {
-    if (inst === instrument) return;
-    const targetName = inst === "MID" ? "SKA-MID-AAstar" : "SKA-LOW-AAstar";
-    const arr = telescopes.find((t) => t.name === targetName);
-    onReceiverChange((prev) => ({
-      ...prev,
-      config: {
-        ...prev.config,
-        telescope: targetName,
-        telescope_version: arr?.telescope_version ?? null,
-        observation:
-          inst === "LOW"
-            ? {
-                ...prev.config.observation,
-                frequency_mhz: 200,
-                bandwidth_mhz: 300,
-                n_channels: 64,
-                channel_width_mhz: null,
-              }
-            : {
-                ...prev.config.observation,
-                frequency_mhz: 1393.24,
-                bandwidth_mhz: 25,
-                n_channels: null,
-                channel_width_mhz: 0.05,
-              },
-      },
-    }));
+  // Switching observatory selects its default configuration, retunes the receiver when
+  // the current frequency is outside its coverage and picks the noise model (bundled
+  // SKASim SEFD table, or visibility rms when SKASim bundles none). It NEVER touches the
+  // user's imaging passes, FoV, pixels or WSClean flags; a non-intrusive hint in the
+  // Imaging section offers "Suggest FoV & pixels" when the FoV no longer matches the beam.
+  const selectObservatory = (next: string) => {
+    if (next === observatory) return;
+    const group = groups.find((g) => g.observatory === next);
+    if (!group) return;
+    const arr = defaultConfigFor(next, group.arrays);
+    onReceiverChange((prev) => switchObservatory(prev, next, arr));
   };
 
   // FoV sanity relative to the primary beam (only when the estimate matches this pass).
@@ -352,7 +382,8 @@ export function SetupPanel({
       tag: base,
       imager: "wsclean",
       spectral_mode: "continuum",
-      fov_deg: instrument === "LOW" ? 2.0 : 0.5,
+      // Primary-beam-sized pass when the estimate knows the beam (works for every telescope).
+      fov_deg: pbFwhmDeg > 0 ? Number(pbFwhmDeg.toPrecision(3)) : noun === "stations" ? 2.0 : 0.5,
       pixels: 2048,
       robust: 0.0,
       clean_iterations: 5000,
@@ -399,7 +430,9 @@ export function SetupPanel({
         : "none";
   const sefdFile = state.config.noise_injection?.sefd_file ?? null;
   const noiseSummary = {
-    inject: isBundledSefd(sefdFile) ? "SEFD (bundled)" : "SEFD (generated table)",
+    inject: isBundledSefd(sefdFile)
+      ? "SEFD (bundled)"
+      : isSka ? "SEFD (generated table)" : sefdFile ? "SEFD (custom table)" : "SEFD (no table)",
     range: "σ range",
     oskar: "OSKAR model",
     none: "Noiseless",
@@ -424,23 +457,31 @@ export function SetupPanel({
 
   const generateSefd = async (enable = false) => {
     const telescope = state.config.telescope;
+    const telescope_version = state.config.telescope_version ?? null;
     const low_model = state.low_model;
     const frequency_mhz = obs.frequency_mhz;
     setSefdError(null);
     setSefdBusy(true);
     try {
-      const res = await api.generateSefd({ telescope, frequency_mhz, bandwidth_mhz: grid.bandwidth, low_model });
+      const res = await api.generateSefd({
+        telescope,
+        telescope_version,
+        frequency_mhz,
+        bandwidth_mhz: grid.bandwidth,
+        low_model,
+      });
       downloadTextFile(res.json, res.filename, "application/json");
       onChange((prev) => {
         if (prev.config.telescope !== telescope || prev.config.observation.frequency_mhz !== frequency_mhz ||
             spectralGrid(prev.config.observation).bandwidth !== grid.bandwidth || prev.low_model !== low_model) return prev;
+        const existingFile = prev.config.noise_injection?.sefd_file;
         return {
           ...prev,
           config: {
             ...prev.config,
             noise_injection: {
               enabled: enable || !!prev.config.noise_injection?.enabled,
-              sefd_file: res.filename,
+              sefd_file: isBundledSefd(existingFile) ? existingFile! : res.filename,
               eta_c: prev.config.noise_injection?.eta_c ?? 0.88,
             },
             ...(enable ? { rms: false, noise_rms_start: null, noise_rms_end: null } : {}),
@@ -503,6 +544,16 @@ export function SetupPanel({
           <button className="chip" onClick={() => onApplyQuickPreset("low_full")}>
             LOW AA* full band
           </button>
+          {hasMeerKAT && (
+            <button className="chip" onClick={() => onApplyQuickPreset("meerkat_l")} title="MeerKAT L-band continuum (1284 MHz, 856 MHz BW)">
+              MeerKAT L
+            </button>
+          )}
+          {hasVla && (
+            <button className="chip" onClick={() => onApplyQuickPreset("vla_a")} title="VLA A-configuration L-band continuum on COSMOS">
+              VLA-A
+            </button>
+          )}
         </div>
       </div>
 
@@ -513,56 +564,131 @@ export function SetupPanel({
           title="Telescope"
           open={open.telescope}
           onToggle={() => toggle("telescope")}
-          summary={`SKA-${instrument} ${currentTel?.label ?? ""} (${
+          summary={`${telSummaryLabel} (${
             activeStations != null && currentTel && activeStations < currentTel.e.length
               ? `${activeStations}/${currentTel.e.length} active`
               : currentTel?.n_stations ?? "—"
           })`}
-          summaryTitle={bandExcludedCount > 0
-            ? `${bandExcludedCount} stations have no receiver in this band and are excluded automatically`
-            : undefined}
+          warn={noLayout}
+          summaryTitle={noLayout
+            ? `${currentTel?.label ?? state.config.telescope}: no station layout available`
+            : bandExcludedCount > 0
+              ? `${bandExcludedCount} ${noun} have no receiver in this band and are excluded automatically`
+              : undefined}
         />
         {open.telescope && (
           <div className="section-body">
-            <div className="seg" style={{ alignSelf: "flex-start" }}>
-              <button
-                className={instrument === "MID" ? "active" : ""}
-                onClick={() => switchInstrument("MID")}
-              >
-                SKA-MID
-              </button>
-              <button
-                className={instrument === "LOW" ? "active" : ""}
-                onClick={() => switchInstrument("LOW")}
-              >
-                SKA-LOW
-              </button>
-            </div>
-            <div className="field">
-              <label>Array assembly</label>
-              <select
-                value={state.config.telescope}
-                data-field="telescope"
-                onChange={(e) => {
-                  const arr = telescopes.find((t) => t.name === e.target.value);
-                  onReceiverChange((prev) => ({
-                    ...prev,
-                    config: {
-                      ...prev.config,
-                      telescope: arr?.name ?? prev.config.telescope,
-                      telescope_version: arr?.telescope_version ?? null,
-                    },
-                  }));
-                }}
-              >
-                {!currentTel && <option value={state.config.telescope}>{state.config.telescope}</option>}
-                {instArrays.map((a) => (
-                  <option key={a.name} value={a.name}>
-                    {a.label} — {a.n_stations} st · Bmax {(a.bmax_m / 1000).toFixed(1)} km
-                  </option>
+            {groups.length > 0 ? (
+              <div className="obs-pills" role="group" aria-label="Observatory">
+                {coreGroups.map((g) => (
+                  <button
+                    key={g.observatory}
+                    type="button"
+                    className={`chip ${g.observatory === observatory ? "active" : ""}`}
+                    aria-pressed={g.observatory === observatory}
+                    onClick={() => selectObservatory(g.observatory)}
+                    title={g.arrays.length > 1 ? `${g.observatory} — ${g.arrays.length} configurations` : g.observatory}
+                  >
+                    {g.observatory}
+                  </button>
                 ))}
-              </select>
-            </div>
+                {otherGroups.length > 0 && (
+                  <select
+                    className={`obs-other ${isOtherObservatory ? "active" : ""}`}
+                    value={isOtherObservatory ? observatory : ""}
+                    aria-label="Other observatories"
+                    title="Every other telescope known to SKASim"
+                    onChange={(e) => {
+                      if (e.target.value) selectObservatory(e.target.value);
+                    }}
+                  >
+                    <option value="">Other…</option>
+                    {otherGroups.map((g) => (
+                      <option key={g.observatory} value={g.observatory}>
+                        {g.observatory}{g.arrays.length > 1 ? ` (${g.arrays.length})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                )}
+              </div>
+            ) : (
+              <span className="tel-info-line">Loading telescopes…</span>
+            )}
+            {obsArrays.length > 1 || !currentTel ? (
+              <div className="field">
+                <label>{isSka ? "Array assembly" : "Configuration"}</label>
+                <select
+                  value={currentTel ? telescopeKey(currentTel) : ""}
+                  data-field="telescope"
+                  onChange={(e) => {
+                    const arr = obsArrays.find((t) => telescopeKey(t) === e.target.value);
+                    if (!arr) return;
+                    onReceiverChange((prev) => ({
+                      ...prev,
+                      config: {
+                        ...prev.config,
+                        telescope: arr.name,
+                        telescope_version: arr.telescope_version ?? null,
+                      },
+                    }));
+                  }}
+                >
+                  {!currentTel && (
+                    <option value="">
+                      {state.config.telescope}{state.config.telescope_version ? ` (${state.config.telescope_version})` : ""}
+                    </option>
+                  )}
+                  {obsArrays.map((a) => (
+                    <option key={telescopeKey(a)} value={telescopeKey(a)}>
+                      {a.label} — {a.n_stations} {stationNoun(a) === "stations" ? "st" : "ant"}
+                      {a.has_layout === false ? " · no layout" : ` · Bmax ${(a.bmax_m / 1000).toFixed(1)} km`}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <span className="tel-info-line" data-field="telescope">
+                <strong>{currentTel.label}</strong>
+                {" · "}
+                {[
+                  `${currentTel.n_stations} ${noun}`,
+                  currentTel.dish_diameter_m > 0 ? `D = ${Number(currentTel.dish_diameter_m.toPrecision(3))} m` : null,
+                  !noLayout && currentTel.bmax_m > 0 ? `B_max ${(currentTel.bmax_m / 1000).toFixed(1)} km` : null,
+                  noLayout && defaultSefdFor(currentTel, observatory) ? "SEFD bundled" : null,
+                ].filter(Boolean).join(" · ")}
+              </span>
+            )}
+            {noLayout && currentTel && (
+              <div className="inline-hint" role="note">
+                <span>
+                  <b>No station layout for {currentTel.label}.</b>{" "}
+                  {currentTel.missing_layout_reason ??
+                    "The installed Karabo/OSKAR telescope models do not include a .tm station layout for this array."}
+                </span>
+                <span>
+                  SKASim already defines {currentTel.label}’s{" "}
+                  {currentTel.dish_diameter_m > 0 ? `${Number(currentTel.dish_diameter_m.toPrecision(3))} m ` : ""}
+                  {noun}
+                  {defaultSefdFor(currentTel, observatory)
+                    ? <> and its {currentTel.n_stations}-station SEFD table (<code>{defaultSefdFor(currentTel, observatory)}</code>)</>
+                    : null}
+                  . Point the planner at an OSKAR <code>.tm</code> layout with <code>--tm-dir</code> or{" "}
+                  <code>SKASIM_TM_DIR</code> to enable estimates, previews, PSF and uv coverage.
+                </span>
+                {defaultSefdFor(currentTel, observatory) && (
+                  <div className="hint-actions">
+                    <button
+                      className="btn btn-sm"
+                      disabled={sefdBusy}
+                      onClick={() => void generateSefd(false)}
+                      title={`Download SKASim's station SEFD table (${defaultSefdFor(currentTel, observatory)})`}
+                    >
+                      ⤓ Download {currentTel.label} SEFD table
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </section>
@@ -586,33 +712,53 @@ export function SetupPanel({
               ))}
             </div>
 
-            {specTab === "continuum" && presets && (
-              <div className="chip-row">
-                {Object.entries(presets.continuum[instrument]).map(([id, b]) => (
-                  <button
-                    key={id}
-                    className="chip"
-                    onClick={() =>
-                      onReceiverChange((prev) => ({
-                        ...prev,
-                        config: {
-                          ...prev.config,
-                          observation: {
-                            ...prev.config.observation,
-                            frequency_mhz: b.freq_mhz,
-                            bandwidth_mhz: b.bandwidth_mhz,
-                            n_channels: 64,
-                            channel_width_mhz: null,
+            {specTab === "continuum" && presets && (() => {
+              const skaPresets = skaInstrument ? presets.continuum[skaInstrument] : undefined;
+              const chips = skaPresets
+                ? Object.entries(skaPresets).map(([id, b]) => ({
+                    id,
+                    label: skaInstrument === "MID" ? `B${id}` : id,
+                    freq: b.freq_mhz,
+                    bw: b.bandwidth_mhz,
+                    title: `${fmtFreq(b.freq_mhz)} · ${b.bandwidth_mhz} MHz`,
+                  }))
+                : [];
+              if (!chips.length) {
+                return (
+                  <span className="field-note">
+                    Set the centre frequency and bandwidth for {observatory} below.
+                  </span>
+                );
+              }
+              return (
+                <div className="chip-row">
+                  {chips.map((c) => (
+                    <button
+                      key={c.id}
+                      className={`chip ${Math.abs(obs.frequency_mhz - c.freq) < 1e-6 ? "active" : ""}`}
+                      title={c.title}
+                      onClick={() =>
+                        onReceiverChange((prev) => ({
+                          ...prev,
+                          config: {
+                            ...prev.config,
+                            observation: {
+                              ...prev.config.observation,
+                              frequency_mhz: c.freq,
+                              bandwidth_mhz: c.bw,
+                              n_channels: 64,
+                              channel_width_mhz: null,
+                            },
                           },
-                        },
-                      }))
-                    }
-                  >
-                    {instrument === "MID" ? `B${id}` : id}
-                  </button>
-                ))}
-              </div>
-            )}
+                        }))
+                      }
+                    >
+                      {c.label}
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
 
             {specTab === "zoom" && presets && (
               <div className="chip-row">
@@ -1298,7 +1444,10 @@ export function SetupPanel({
                 onClick={setDefaultCell}
                 title={psfMinForPass
                   ? `Switch to FoV + Cell with cell = PSF minor axis / 5 = ${fmtAngleArcsec(psfMinForPass / 5)}; ` +
-                    "SKASim derives the next power-of-two pixel count"
+                    "SKASim derives the next power-of-two pixel count" +
+                    (cellFixGeometry(psfMinForPass).trimmed
+                      ? ` (FoV trimmed to ${fmtDeg(cellFixGeometry(psfMinForPass).fov)} to stay within ${MAX_IMAGE_PX.toLocaleString()} px)`
+                      : "")
                   : "Waiting for the estimate of this pass"}
               >
                 Cell = PSF/5{psfMinForPass ? ` (${fmtAngleArcsec(psfMinForPass / 5)})` : ""}
@@ -1312,18 +1461,45 @@ export function SetupPanel({
               {geometryPair === "pixels-cell" && `Derived FoV ${(pixels * cell / 3600).toPrecision(4)}°`}
               {pxPerBeam != null && !underSampled && ` · ${pxPerBeam.toFixed(1)} px/beam`}
             </output>
+            {geometryPair === "fov-cell" && requiredPixels != null && requiredPixels > MAX_IMAGE_PX && !underSampled && cell > 0 && (() => {
+              const fitFov = Number(((MAX_IMAGE_PX * cell * 0.999) / 3600).toPrecision(5));
+              return (
+                <div className="inline-hint sampling-hint" role="note">
+                  <span>
+                    <b>⚠ Image exceeds {MAX_IMAGE_PX.toLocaleString()} px</b> (FoV {fmtDeg(fov)} at cell {fmtAngleArcsec(cell)}{" "}
+                    needs {Math.ceil(requiredPixels).toLocaleString()} px). SKASim cannot image this pass.
+                  </span>
+                  <div className="hint-actions">
+                    <button
+                      className="btn btn-sm btn-primary"
+                      onClick={() => setGeometry("fov-cell", { fov: fitFov, pixels, cell })}
+                      title={`Keep the cell and shrink the FoV to the largest that fits ${MAX_IMAGE_PX.toLocaleString()} px`}
+                    >
+                      Fit FoV ({fmtDeg(fitFov)})
+                    </button>
+                  </div>
+                </div>
+              );
+            })()}
             {underSampled && pxPerBeam != null && refBeamArcsec != null && (
               <div className="inline-hint sampling-hint" role="note">
                 <span>
                   <b>⚠ PSF under-sampled</b>{" "}
                   ({pxPerBeam.toFixed(1)} px/beam — cell {fmtAngleArcsec(cell)} vs {fmtAngleArcsec(refBeamArcsec)}{" "}
                   {beamFromPsf ? "beam" : "beam ≈ λ/B_max"}; aim for ≥ 3–5 px/beam)
+                  {neededPx != null && neededPx > MAX_IMAGE_PX && trimmedFovAtFix != null && (
+                    <>
+                      {" — "}FoV {fmtDeg(fov)} exceeds {MAX_IMAGE_PX.toLocaleString()} px at PSF/5: <i>Fix</i> sets
+                      cell = PSF/5 and trims the FoV to {fmtDeg(trimmedFovAtFix)} so the image fits.
+                    </>
+                  )}
                 </span>
                 <div className="hint-actions">
                   <button
                     className="btn btn-sm btn-primary"
                     onClick={fixCellFromBeam}
-                    title={`Switch to FoV + Cell with cell = ${fmtAngleArcsec(refBeamArcsec / 5)}; SKASim derives the next power-of-two pixel count`}
+                    title={`Switch to FoV + Cell with cell = ${fmtAngleArcsec(refBeamArcsec / 5)}; SKASim derives the next power-of-two pixel count` +
+                      (trimmedFovAtFix != null && trimmedFovAtFix < fov ? ` (FoV trimmed to ${fmtDeg(trimmedFovAtFix)})` : "")}
                   >
                     Fix (Cell = PSF/5)
                   </button>
@@ -1418,7 +1594,9 @@ export function SetupPanel({
                 onChange={(e) => {
                   const mode = e.target.value;
                   const file = state.config.noise_injection?.sefd_file?.trim() ||
-                    sefdFileFor(state.config.telescope, receiverBand(bands[instrument], obs.frequency_mhz));
+                    (isSka
+                      ? sefdFileFor(state.config.telescope, receiverBand(bands[skaInstrument ?? "MID"] ?? [], obs.frequency_mhz))
+                      : defaultSefdFor(currentTel, observatory) ?? undefined);
                   changeNoiseMode(mode, file);
                 }}
               >
@@ -1461,7 +1639,43 @@ export function SetupPanel({
                   });
                 }} />
             </label>
-            {sefdFile && !isBundledSefd(sefdFile) ? (
+            {!isSka ? (
+              // Non-SKA telescopes: SKASim either bundles a station table (MeerKAT, VLA,
+              // e-MERLIN) or none (visibility rms, or attach a custom SEFD JSON).
+              sefdFile && isBundledSefd(sefdFile) ? (
+                <span className="tel-info-line">
+                  Bundled SKASim SEFD table for {currentTel?.label ?? state.config.telescope}.{" "}
+                  <button
+                    className="link-btn"
+                    disabled={sefdBusy}
+                    onClick={() => void generateSefd(false)}
+                  >
+                    Download table
+                  </button>
+                </span>
+              ) : sefdFile ? (
+                <div className="inline-hint info">
+                  <span>
+                    <b>{sefdFile}</b> is a custom SEFD table: place it next to your config before running SKASim.
+                  </span>
+                </div>
+              ) : (
+                <div className={`inline-hint ${noiseMode === "inject" ? "" : "info"}`} role="note">
+                  <span>
+                    {noiseMode === "inject" && <b>SEFD injection needs a station table. </b>}
+                    SKASim bundles no SEFD table for {currentTel?.label ?? state.config.telescope}: thermal noise uses the
+                    OSKAR visibility noise range, or enter the path of your own station SEFD JSON above.
+                  </span>
+                  {noiseMode === "inject" && (
+                    <div className="hint-actions">
+                      <button className="btn btn-sm" onClick={() => changeNoiseMode("range")}>
+                        Use visibility noise range
+                      </button>
+                    </div>
+                  )}
+                </div>
+              )
+            ) : sefdFile && !isBundledSefd(sefdFile) ? (
               <div className="inline-hint info">
                 <span>
                   <b>{sefdFile}</b> is not bundled with SKASim. The planner already uses the SEFD model of{" "}

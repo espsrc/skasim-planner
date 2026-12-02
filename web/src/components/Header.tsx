@@ -30,6 +30,8 @@ interface Props {
   title: string;
   onTitleChange: (t: string) => void;
   estimate: EstimateResponse | null;
+  /** Observatory and site latitude of the selected telescope, e.g. "VLA (lat +34.1°)". */
+  siteLabel?: string;
   busy: boolean;
   drawerOpen: boolean;
   onToggleDrawer: () => void;
@@ -49,6 +51,7 @@ export function Header({
   title,
   onTitleChange,
   estimate,
+  siteLabel,
   busy,
   drawerOpen,
   onToggleDrawer,
@@ -144,10 +147,10 @@ export function Header({
           tone={transitTone}
           hint={track
             ? track.transit_deg <= 0
-              ? "Target never rises above the horizon at this site"
+              ? `Target never rises above the horizon${siteLabel ? ` at ${siteLabel}` : " at this site"}`
               : track.fraction_below_limit > 0
-                ? `${(track.fraction_below_limit * 100).toFixed(0)}% of the track is below the ${track.min_el_deg}° elevation limit`
-                : `Whole track above the ${track.min_el_deg}° elevation limit`
+                ? `${(track.fraction_below_limit * 100).toFixed(0)}% of the track is below the ${track.min_el_deg}° elevation limit${siteLabel ? ` at ${siteLabel}` : ""}`
+                : `Whole track above the ${track.min_el_deg}° elevation limit${siteLabel ? ` at ${siteLabel}` : ""}`
             : "Maximum elevation at transit"}
           showProvText={showProvText}
         />

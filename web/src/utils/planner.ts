@@ -77,24 +77,27 @@ export function isBundledSefd(file: string | null | undefined) {
   return !!file && file.startsWith("data/sefd/");
 }
 
-export function receiverBandOf(state: PlannerState, bands: Record<"MID" | "LOW", ReceiverBand[]>) {
-  return receiverBand(
-    bands[state.config.telescope.startsWith("SKA-LOW") ? "LOW" : "MID"],
-    state.config.observation.frequency_mhz,
-  );
+/** Receiver band of an SKA array (undefined for non-SKA telescopes, which have no SKA bands). */
+export function receiverBandOf(state: PlannerState, bands: Record<string, ReceiverBand[]>) {
+  const inst = skaInstrumentOf(state.config.telescope);
+  if (!inst) return undefined;
+  return receiverBand(bands[inst] ?? [], state.config.observation.frequency_mhz);
 }
 
-// SEFD-based thermal noise stays ON across every array and band. On a receiver
+// SEFD-based thermal noise stays ON across every SKA array and band. On a receiver
 // change, the SEFD table follows the receiver (bundled table when SKASim ships
 // one, otherwise the generated table name) and the noise mode the user picked
-// is preserved — we never silently switch noise off.
+// is preserved — we never silently switch noise off. Non-SKA telescopes keep the
+// noise setup chosen when their observatory was selected (bundled SKASim table or
+// visibility rms), so a frequency edit never invents an SKA-style table name.
 export function updateSefdForReceiver(
   prev: PlannerState,
   next: PlannerState,
-  bands: Record<"MID" | "LOW", ReceiverBand[]>,
+  bands: Record<string, ReceiverBand[]>,
 ): PlannerState {
-  const band = receiverBandOf(next, bands);
   const telescope = next.config.telescope;
+  if (!isSkaTelescope(telescope)) return next;
+  const band = receiverBandOf(next, bands);
   if (prev.config.telescope === telescope && receiverBandOf(prev, bands) === band &&
       (!telescope.startsWith("SKA-LOW") || prev.low_model === next.low_model)) return next;
   const noise = next.config.noise_injection;
@@ -106,6 +109,224 @@ export function updateSefdForReceiver(
       noise_injection: { enabled, sefd_file: sefdFileFor(telescope, band), eta_c: noise?.eta_c ?? 0.88 },
     },
   };
+}
+
+/* ------------------------------------------------------------------ */
+/* Telescopes: matching, observatory grouping, labels                  */
+/* ------------------------------------------------------------------ */
+
+/** SKA arrays (SKA-MID-*, SKA-LOW-*, SKA1MID, SKA1LOW). */
+export function isSkaTelescope(name: string | null | undefined): boolean {
+  return !!name && /^ska/i.test(name.trim());
+}
+
+/** "MID" / "LOW" for SKA arrays, null for every other telescope. */
+export function skaInstrumentOf(name: string | null | undefined): "MID" | "LOW" | null {
+  if (!isSkaTelescope(name)) return null;
+  return /low/i.test(name!) ? "LOW" : "MID";
+}
+
+/** Unique configuration key (e.g. "VLA:a"), with the documented fallback. */
+export function telescopeKey(t: TelescopeInfo): string {
+  return t.key ?? `${t.name}:${t.telescope_version ?? ""}`;
+}
+
+/** Observatory family of a configuration (e.g. "SKA-MID", "VLA", "ATCA"). */
+export function observatoryOf(t: TelescopeInfo): string {
+  return t.observatory ?? (t.instrument === "MID" ? "SKA-MID" : t.instrument === "LOW" ? "SKA-LOW" : t.name);
+}
+
+/** Selected telescope configuration: exact name + version match, falling back to the first
+ * entry with the same name. All VLA configurations share `name: "VLA"` and differ only by
+ * `telescope_version`, so the version is essential. */
+export function findTelescope(
+  telescopes: TelescopeInfo[],
+  name: string | null | undefined,
+  version?: string | null,
+): TelescopeInfo | undefined {
+  if (!name) return undefined;
+  const lname = name.toLowerCase();
+  const sameName = telescopes.filter((t) => t.name.toLowerCase() === lname);
+  if (version == null) return sameName[0];
+  return sameName.find((t) => t.telescope_version === version) ?? sameName[0];
+}
+
+/** Observatories shown as prominent pills (in this order) when present in /api/telescopes. */
+export const CORE_OBSERVATORIES = ["SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN"] as const;
+
+/** Group configurations by observatory: core observatories first, then the rest alphabetically. */
+export function groupByObservatory(telescopes: TelescopeInfo[]): Array<{ observatory: string; arrays: TelescopeInfo[] }> {
+  const groups = new Map<string, TelescopeInfo[]>();
+  for (const t of telescopes) {
+    const obs = observatoryOf(t);
+    const list = groups.get(obs);
+    if (list) list.push(t);
+    else groups.set(obs, [t]);
+  }
+  const rank = (o: string) => {
+    const i = (CORE_OBSERVATORIES as readonly string[]).indexOf(o);
+    return i < 0 ? CORE_OBSERVATORIES.length : i;
+  };
+  return [...groups.entries()]
+    .map(([observatory, arrays]) => ({ observatory, arrays }))
+    .sort((a, b) => rank(a.observatory) - rank(b.observatory) || a.observatory.localeCompare(b.observatory));
+}
+
+/** Plural noun for the array elements: stations (aperture arrays), dishes or antennas. */
+export function stationNoun(t: TelescopeInfo | null | undefined): "stations" | "dishes" | "antennas" {
+  if (!t) return "stations";
+  const obs = observatoryOf(t);
+  if (obs === "SKA-LOW" || obs === "LOFAR" || t.instrument === "LOW") return "stations";
+  if (obs === "SKA-MID" || obs === "MeerKAT" || t.instrument === "MID") return "dishes";
+  return "antennas";
+}
+
+/** Short description of one array element (hover tips, flag notes). */
+export function stationKindLabel(t: TelescopeInfo | null | undefined, stationType?: string): string {
+  if (!t) return "station";
+  if (stationType === "M") return "MeerKAT 13.5 m dish";
+  const obs = observatoryOf(t);
+  if (obs === "SKA-MID") return "SKA 15 m dish";
+  if (obs === "SKA-LOW") return "SKA-Low station";
+  if (obs === "LOFAR") return "LOFAR station";
+  const d = t.dish_diameter_m > 0 ? ` ${Number(t.dish_diameter_m.toPrecision(3))} m` : "";
+  return `${obs}${d} ${stationNoun(t) === "dishes" ? "dish" : "antenna"}`;
+}
+
+/* ------------------------------------------------------------------ */
+/* Observatory switching: receiver retuning and noise defaults          */
+/* ------------------------------------------------------------------ */
+
+/** Bundled SKASim SEFD tables per observatory (used when /api/telescopes omits default_sefd_file). */
+const FALLBACK_SEFD: Record<string, string> = {
+  "SKA-MID": "data/sefd/ska-mid-aastar-band2-sefd.json",
+  "SKA-LOW": "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
+  MeerKAT: "data/sefd/meerkat-sefd-Lband.json",
+  VLA: "data/sefd/vla-sefd-Lband.json",
+  "e-MERLIN": "data/sefd/emerlin-sefd.json",
+};
+
+/** Preferred configuration when an observatory is selected. */
+const PREFERRED_CONFIG: Record<string, { name?: string; version?: string | null }> = {
+  "SKA-MID": { name: "SKA-MID-AAstar" },
+  "SKA-LOW": { name: "SKA-LOW-AAstar" },
+  VLA: { name: "VLA", version: "a" },
+};
+
+interface ExampleTuning {
+  freq: number;
+  bw: number;
+  /** Fixed channel width (MHz) instead of 64 channels. */
+  width?: number;
+}
+
+/** Observation tunings taken directly from SKASim's own example configs (`configs/`). */
+const SKASIM_EXAMPLE_TUNING: Record<string, ExampleTuning> = {
+  "SKA-MID": { freq: 1393.24, bw: 25, width: 0.05 },
+  "SKA-LOW": { freq: 200, bw: 300 },
+  MeerKAT: { freq: 1284, bw: 856 },
+  VLA: { freq: 1500, bw: 1000 },
+  LOFAR: { freq: 144, bw: 24 },
+};
+
+/** Default configuration of an observatory group. */
+export function defaultConfigFor(observatory: string, arrays: TelescopeInfo[]): TelescopeInfo | undefined {
+  const pref = PREFERRED_CONFIG[observatory];
+  if (pref) {
+    const hit = arrays.find((t) =>
+      (pref.name == null || t.name === pref.name) && (pref.version === undefined || t.telescope_version === pref.version));
+    if (hit) return hit;
+  }
+  return arrays[0];
+}
+
+/** SKASim SEFD table for a configuration, or null when SKASim bundles none. */
+export function defaultSefdFor(t: TelescopeInfo | undefined, observatory: string): string | null {
+  if (t && t.default_sefd_file !== undefined) return t.default_sefd_file ?? null;
+  return FALLBACK_SEFD[observatory] ?? null;
+}
+
+/** Switch the plan to another observatory: select its default configuration, retune the
+ * receiver when the current frequency is outside `arr.freq_range_mhz` (or crossing between
+ * SKA-Low/LOFAR <=350 MHz and GHz-band SKASim examples) and pick the SKASim noise model
+ * (bundled SEFD table, or visibility rms when SKASim bundles none). Imaging passes, FoV,
+ * pixels and WSClean flags are never touched. */
+export function switchObservatory(prev: PlannerState, observatory: string, arr: TelescopeInfo | undefined): PlannerState {
+  const obs = prev.config.observation;
+  const rule = SKASIM_EXAMPLE_TUNING[observatory];
+  const range = arr?.freq_range_mhz ?? null;
+  const outOfRange = range != null && (obs.frequency_mhz < range[0] || obs.frequency_mhz > range[1]);
+  const crossRegime =
+    rule != null &&
+    ((rule.freq <= 350 && obs.frequency_mhz > 350) || (rule.freq > 350 && obs.frequency_mhz <= 350));
+  const retune = rule != null && (outOfRange || crossRegime);
+  const observation = retune
+    ? {
+        ...obs,
+        frequency_mhz: rule.freq,
+        bandwidth_mhz: rule.bw,
+        n_channels: rule.width != null ? null : 64,
+        channel_width_mhz: rule.width ?? null,
+      }
+    : obs;
+  // SKA arrays always keep SEFD injection (updateSefdForReceiver picks the exact table).
+  const sefd = defaultSefdFor(arr, observatory) ??
+    (isSkaTelescope(arr?.name) ? FALLBACK_SEFD[observatory] ?? FALLBACK_SEFD["SKA-MID"] : null);
+  const eta_c = prev.config.noise_injection?.eta_c ?? 0.88;
+  const noise = sefd
+    ? { noise_injection: { enabled: true, sefd_file: sefd, eta_c }, rms: false, noise_rms_start: null, noise_rms_end: null }
+    : { noise_injection: { enabled: false, sefd_file: null, eta_c }, rms: false, noise_rms_start: 0.2, noise_rms_end: 0.2 };
+  return {
+    ...prev,
+    config: {
+      ...prev.config,
+      telescope: arr?.name ?? prev.config.telescope,
+      telescope_version: arr ? arr.telescope_version ?? null : prev.config.telescope_version ?? null,
+      observation,
+      ...noise,
+    },
+  };
+}
+
+/** Receiver bands for the Spectrum tab: served directly from the backend registry
+ * (strictly SKASim/Karabo metadata only — no hand-written client band tables). */
+export function displayBandsFor(
+  t: TelescopeInfo | null | undefined,
+  bands: Record<string, ReceiverBand[]>,
+): ReceiverBand[] {
+  if (!t) return bands.MID ?? [];
+  return bands[t.instrument] ?? [];
+}
+
+/* ------------------------------------------------------------------ */
+/* Active-array baselines                                              */
+/* ------------------------------------------------------------------ */
+
+/** Exact min / max 3-D baseline (m) over the active stations (excluded indices skipped). */
+export function activeBaselineRange(
+  t: TelescopeInfo | null | undefined,
+  excluded: (i: number) => boolean,
+): { bminM: number; bmaxM: number } | null {
+  if (!t || !t.e.length) return null;
+  const { e, n, u } = t;
+  const idx: number[] = [];
+  for (let i = 0; i < e.length; i++) if (!excluded(i)) idx.push(i);
+  if (idx.length < 2) return null;
+  let bmin = Infinity;
+  let bmax = 0;
+  for (let a = 0; a < idx.length; a++) {
+    const i = idx[a];
+    const ei = e[i];
+    const ni = n[i] ?? 0;
+    const ui = u[i] ?? 0;
+    for (let b = a + 1; b < idx.length; b++) {
+      const j = idx[b];
+      const d = Math.hypot(e[j] - ei, (n[j] ?? 0) - ni, (u[j] ?? 0) - ui);
+      if (d > bmax) bmax = d;
+      if (d > 0 && d < bmin) bmin = d;
+    }
+  }
+  return Number.isFinite(bmin) && bmax > 0 ? { bminM: bmin, bmaxM: bmax } : null;
 }
 
 /* ------------------------------------------------------------------ */
