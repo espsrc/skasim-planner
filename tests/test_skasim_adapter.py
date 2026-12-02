@@ -101,7 +101,7 @@ def test_oskar_station_beam():
 
 
 def test_registry_layouts_and_mid_sefd():
-    arrays = list_telescopes()
+    arrays = [a for a in list_telescopes() if a.instrument in ("MID", "LOW")]
     assert len(arrays) == 12
     assert get_array("SKA1MID").telescope_version is None
     assert get_array("SKA1LOW").lat_deg == -50

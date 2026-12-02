@@ -44,3 +44,21 @@ Every scientific value carries its unit where applicable, provenance and source,
 - Extend the registry through multi-telescope plugins that supply site, stations, receiver and sensitivity data to the same engine.
 - Phase 5 runs a nightly SKASim matrix on espSRC covering short MID tracks, a LOW case and a spectral cube. Compare image RMS, restoring-beam size and recovered flux. Start with a 10% tolerance for RMS and beam size and open an issue when a comparison fails.
 - v1.1 adds station flagging, a Fourier visibility panel, side-by-side comparison and FITS export.
+
+## Telescope discovery
+
+`scripts/sync_skasim_telescopes.py` reads dish diameters from SKASim's `DIAMETERS`
+and per-antenna sensitivities from its `data/sefd/*.json`. Karabo's filename and
+version maps identify the OSKAR `.tm` layouts that supply site and station coordinates.
+The packaged snapshot uses SKASim `fae01dc` and Karabo 0.34.0.
+
+Set `SKASIM_KARABO_ROOT` to a Karabo checkout or its package directory to discover
+additional versions. For local OSKAR layouts, set `SKASIM_TM_DIR` to a colon-separated
+list of directories or pass `--tm-dir` to `serve`, `validate` or `estimate`. The first
+matching directory takes precedence. Each layout needs `position.txt` and `layout.txt`.
+Supply station rows in SKASim SEFD table order when using per-antenna noise.
+
+SKASim includes e-MERLIN's diameter and `emerlin-sefd.json`. Karabo 0.34.0 lacks
+`emerlin.tm` (see SKASim `7770612`), so the planner can export its SEFDs immediately
+and can estimate observations once a layout is available. ASKAP, MKATPlus, NGVLA,
+VLBA, WSRT, ACA and PDBI have Karabo layouts but lack diameters in SKASim.

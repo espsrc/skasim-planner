@@ -40,6 +40,10 @@ Stream a dedicated pass with the imaging weights. The reference PSF uses a 512²
 
 Measure the first crossing of 0.5 of the peak along 12 position angles from 0° to 165° in 15° steps. Bracket on the bilinearly interpolated image at quarter-cell steps and refine by bisection with a direct cosine sum. Fit `1/r² = a + b cos(2PA) + c sin(2PA)`, where `r` is the half-width. With `q = √(b²+c²)`, the full widths are `2/√(a−q)` and `2/√(a+q)`. The major-axis PA is `(atan2(c,b)+π)/2`, mapped to `(−90°, 90°]`, north through east. Measure the highest sidelobe outside `1.5 θ_maj` and report major/minor cuts out to `2.5 θ_maj`.
 
+Sparse arrays can produce a half-power contour whose ellipse fit is unbounded.
+In that case the planner measures the two full widths directly at the half-power
+crossings along the fitted principal directions.
+
 ## Fourier preview (Estimate)
 
 1. **Model plane.** Build a Jy/pixel plane on a grid padded to twice the display width, then crop the filtered result. Evaluate one channel centre or, for multi-frequency synthesis (MFS), up to nine channel centres. Divide each uv sub-band's imaging-weight share across the preview frequencies mapped to it. Apply the primary beam per frequency and sky position for apparent-sky layers. Evaluate catalogue and `continuum_i_alpha` spectra with `I*(ν/ν_ref)^α`. Static Stokes maps keep their input intensity. For cubes, combine input channels with overlap weights `overlap/df` against the requested channel edges. Reproject with flux-conserving sampling.

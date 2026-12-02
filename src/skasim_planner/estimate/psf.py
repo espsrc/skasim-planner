@@ -183,8 +183,8 @@ def _measure_psf(run, weights, cell, gridding, exact):
 
     angles = np.arange(12) * np.pi / 12
     scan = np.arange(0.25, h, 0.25)
-    radii = []
-    for phi in angles:
+
+    def half_power_radius(phi):
         crossings = np.flatnonzero(profile(phi, scan) <= 0.5)
         if not len(crossings):
             return None
@@ -203,7 +203,11 @@ def _measure_psf(run, weights, cell, gridding, exact):
                 lo = mid
             else:
                 hi = mid
-        radii.append((lo + hi) / 2)
+        return (lo + hi) / 2
+
+    radii = [half_power_radius(phi) for phi in angles]
+    if None in radii:
+        return None
     inv = 1 / np.square(radii)
     a, b, c = (
         inv.mean(),
@@ -211,10 +215,21 @@ def _measure_psf(run, weights, cell, gridding, exact):
         2 * np.mean(inv * np.sin(2 * angles)),
     )
     amp = np.hypot(b, c)
+    major_angle = (np.arctan2(c, b) + np.pi) / 2
     if amp >= a:
-        raise ValueError("Half-power contour has no bounded ellipse fit")
-    maj, mn = 2 / np.sqrt([a - amp, a + amp])
-    pa = np.rad2deg((np.arctan2(c, b) + np.pi) / 2)
+        # Sparse, elongated arrays can have a non-elliptical half-power contour.
+        # Measure the widths along the fitted directions directly in that case.
+        major_radius = half_power_radius(major_angle)
+        minor_radius = half_power_radius(major_angle + np.pi / 2)
+        if major_radius is None or minor_radius is None:
+            return None
+        maj, mn = 2 * major_radius, 2 * minor_radius
+        if maj < mn:
+            maj, mn = mn, maj
+            major_angle += np.pi / 2
+    else:
+        maj, mn = 2 / np.sqrt([a - amp, a + amp])
+    pa = np.rad2deg(major_angle)
     if pa > 90:
         pa -= 180
     r = np.linspace(0, 2.5 * maj, 61)

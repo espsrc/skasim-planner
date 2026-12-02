@@ -34,15 +34,17 @@ from .provenance import DiagnosticCheck, Provenance
 from .registry import (
     BANDS,
     C_M_S,
+    DEFAULT_SEFD_FILES,
     LOW_SEFD_FILE,
-    MID_SEFD,
     LowModel,
+    ReceiverBand,
     StationSEFDs,
     TelescopeArray,
     band_includes_meerkat,
     filter_array,
     get_array,
     pick_band,
+    skasim_metadata,
     station_sefds,
 )
 
@@ -570,6 +572,29 @@ class ResolvedRun:
     band_excluded_stations: tuple[int, ...] = ()
     extra_flags: dict[str, str] = field(default_factory=dict)
 
+    def imaging_geometry(self, tag: str) -> ImageGeometry:
+        if tag not in self.geometries:
+            errors = [
+                c.message
+                for c in self.checks
+                if c.code == "image_geometry" and c.severity == Severity.ERROR
+            ]
+            if errors:
+                msg = next((m for m in errors if m.startswith(f"[{tag}]")), errors[0])
+                raise ValueError(f"{msg} Reduce FoV (e.g. FoV = PB) or increase cell size.")
+            raise ValueError(f"No resolved geometry for imaging pass {tag!r}")
+        return self.geometries[tag]
+
+    def check_sensitivity(self) -> None:
+        if self.sefd is None:
+            if self.array.freq_range_mhz:
+                raise ValueError("Sensitivity unavailable outside receiver coverage")
+            if self.config.noise_injection.enabled:
+                raise ValueError(
+                    "No SEFD table available for thermal noise injection "
+                    "on this telescope/frequency."
+                )
+
 
 def _diagnostic(
     severity: Severity,
@@ -615,27 +640,27 @@ def _config_checks(
     def add(severity: Severity, code: str, field: str, message: str) -> None:
         checks.append(_diagnostic(severity, "SKASim config", code, field, message))
 
+    array = None
     try:
-        array = get_array(config.telescope)
+        array = get_array(config.telescope, config.telescope_version)
     except KeyError:
         add(
             Severity.ERROR,
             "unsupported_telescope",
             "telescope",
-            f"{config.telescope!r} is outside the planner's SKA telescope registry.",
+            f"{config.telescope!r} is outside the planner's telescope registry.",
         )
+    except ValueError as exc:
+        add(Severity.ERROR, "unexpected_telescope_version", "telescope_version", str(exc))
     else:
-        version = config.telescope_version
-        if array.telescope_version is None and version is not None:
-            add(
-                Severity.ERROR,
-                "unexpected_telescope_version",
-                "telescope_version",
-                f"Karabo requires telescope_version to be omitted for {array.name}.",
+        if (
+            array.instrument in ("MID", "LOW")
+            and array.telescope_version
+            and config.telescope_version
+            not in (
+                array.telescope_version,
+                "SKA_OST_ARRAY_CONFIG_2_3_1",
             )
-        elif array.telescope_version and version not in (
-            array.telescope_version,
-            "SKA_OST_ARRAY_CONFIG_2_3_1",
         ):
             add(
                 Severity.WARNING,
@@ -714,7 +739,7 @@ def _config_checks(
                 )
     if config.noise_injection.sefd_file is not None:
         path = config.noise_injection.sefd_file
-        known_tables = {LOW_SEFD_FILE, *(table.file for table in MID_SEFD.values() if table.file)}
+        known_tables = skasim_metadata()["sefd_tables"]
         if (
             allow_external_paths
             and path not in known_tables
@@ -726,15 +751,19 @@ def _config_checks(
                 "noise_injection.sefd_file",
                 f"SEFD file {path!r} is missing.",
             )
-        if path in known_tables and config.noise_injection.enabled:
-            expected = "SKA-LOW-AAstar" if path == LOW_SEFD_FILE else "SKA-MID-AAstar"
-            if config.telescope != expected:
+        if array and path in known_tables and config.noise_injection.enabled:
+            expected = next(
+                (name for name, file in DEFAULT_SEFD_FILES.items() if file == path),
+                "SKA-MID-AAstar",
+            )
+            if array.name != expected or array.n_stations != known_tables[path]["n_stations"]:
                 add(
                     Severity.ERROR,
                     "sefd_layout_mismatch",
                     "noise_injection.sefd_file",
-                    f"The bundled table lists stations for {expected}. "
-                    f"Use a table in {config.telescope} station order.",
+                    f"The bundled table lists {known_tables[path]['n_stations']} stations "
+                    f"for {expected}. Use a table for the {array.n_stations} stations "
+                    f"in {array.key} layout order.",
                 )
     if config.center is not None:
         parts = config.center.replace(",", " ").split()
@@ -835,6 +864,71 @@ def _hour_angle(
     return float((lst - center.icrs.ra).wrap_at(180 * u.deg).rad)
 
 
+class _AntennaSEFD(BaseModel):
+    name: str = Field(min_length=1)
+    sefd_jy: float = Field(gt=0, allow_inf_nan=False)
+
+
+class _ExternalSEFD(BaseModel):
+    antennas: list[_AntennaSEFD]
+
+
+def _resolve_sefds(
+    config: SimConfig,
+    raw_array: TelescopeArray,
+    active_array: TelescopeArray,
+    band: ReceiverBand | None,
+    bw: float,
+    low_model: LowModel,
+    excluded: set[int],
+    base_dir: Path,
+    allow_external_paths: bool,
+) -> StationSEFDs | None:
+    freq = config.observation.frequency_mhz
+    sefd_path = config.noise_injection.sefd_file
+    if raw_array.freq_range_mhz and band is None:
+        return None
+    if (
+        config.noise_injection.enabled
+        and allow_external_paths
+        and sefd_path
+        and sefd_path not in skasim_metadata()["sefd_tables"]
+        and (local_path := _path_in(sefd_path, base_dir)).is_file()
+    ):
+        table = _ExternalSEFD.model_validate_json(local_path.read_bytes())
+        sefd = StationSEFDs(
+            value=np.array([a.sefd_jy for a in table.antennas]),
+            antenna_names=tuple(a.name for a in table.antennas),
+            band=band or ReceiverBand("custom", freq, freq),
+            unit="Jy",
+            source=sefd_path,
+            provenance=Provenance.SKASIM_RULE,
+            note=f"Station SEFDs from {sefd_path}.",
+            skasim_file=sefd_path,
+        )
+    elif band:
+        return station_sefds(active_array, freq, bw, low_model)
+    elif raw_array.default_sefd_file:
+        sefd = station_sefds(raw_array, freq, bw, low_model)
+    else:
+        return None
+    if len(sefd.value) != raw_array.n_stations:
+        raise ValueError(
+            f"SEFD table {sefd.source} lists {len(sefd.value)} antennas; "
+            f"{raw_array.key} requires {raw_array.n_stations}."
+        )
+    if excluded:
+        keep = [i for i in range(raw_array.n_stations) if i not in excluded]
+        names = sefd.antenna_names
+        sefd = sefd.model_copy(
+            update={
+                "value": sefd.value[keep],
+                "antenna_names": tuple(names[i] for i in keep) if names is not None else None,
+            }
+        )
+    return sefd
+
+
 def _noise_checks(
     config: SimConfig,
     sefd: StationSEFDs | None,
@@ -923,11 +1017,16 @@ def resolve_run(
     if not isinstance(config, SimConfig):
         config = SimConfig.model_validate(config)
     try:
-        raw_array = get_array(config.telescope)
+        raw_array = get_array(config.telescope, config.telescope_version)
     except KeyError as exc:
         raise ValueError(
-            f"{config.telescope!r} is outside the planner's SKA telescope registry."
+            f"{config.telescope!r} is outside the planner's telescope registry."
         ) from exc
+    if not raw_array.has_layout:
+        raise ValueError(
+            raw_array.missing_layout_reason
+            or f"No OSKAR .tm layout available for {raw_array.name}."
+        )
     if track_mode not in ("centred", "skasim_culmination_start"):
         raise ValueError(f"Unknown track mode {track_mode!r}.")
     _positive("dump_time_s", dump_time_s)
@@ -946,8 +1045,8 @@ def resolve_run(
         checks.append(_diagnostic(severity, source, code, field, message))
 
     array = filter_array(raw_array, flagged_stations)
-    coverage_lo, coverage_hi = raw_array.freq_range_mhz
-    band = pick_band(raw_array.instrument, freq) if coverage_lo <= freq <= coverage_hi else None
+    coverage = raw_array.freq_range_mhz
+    band = pick_band(raw_array.instrument, freq) if coverage else None
     band_excluded = ()
     if raw_array.instrument == "MID" and band and not band_includes_meerkat(band.id):
         band_excluded = tuple(i for i, t in enumerate(raw_array.station_types or "") if t == "M")
@@ -1106,14 +1205,14 @@ def resolve_run(
             f"from the diffraction field of {diffraction:.4g}°.",
         )
 
-    if lo < coverage_lo or hi > coverage_hi:
+    if coverage and (lo < coverage[0] or hi > coverage[1]):
         add(
             Severity.ERROR,
             "Planner",
             "band_outside_coverage",
             "observation",
             f"The observing band [{lo:g}, {hi:g}] MHz exceeds the array's "
-            f"[{coverage_lo:g}, {coverage_hi:g}] MHz coverage.",
+            f"[{coverage[0]:g}, {coverage[1]:g}] MHz coverage.",
         )
     elif array.instrument == "MID" and not any(
         band.lo_mhz <= lo and hi <= band.hi_mhz for band in BANDS["MID"]
@@ -1125,7 +1224,17 @@ def resolve_run(
             "observation",
             "The observing band straddles SKA-MID receiver bands.",
         )
-    sefd = station_sefds(array, freq, bw, low_model) if coverage_lo <= freq <= coverage_hi else None
+    sefd = _resolve_sefds(
+        config,
+        raw_array,
+        array,
+        band,
+        bw,
+        low_model,
+        set(flagged).union(band_excluded),
+        Path(base_dir),
+        allow_external_paths,
+    )
     if sefd is not None:
         if sefd.provenance == Provenance.PLACEHOLDER:
             add(
@@ -1255,13 +1364,17 @@ def export_skasim_config(
     data = config.model_dump(mode="json", exclude_none=True, exclude_unset=True)
     if not config.source_flux_jy:
         data.pop("source_flux_jy", None)
-    if config.telescope_version is None:
-        try:
-            required_version = get_array(config.telescope).telescope_version
-        except KeyError:
-            required_version = None
-        if required_version is not None:
-            data["telescope_version"] = required_version
+    try:
+        array = get_array(config.telescope, config.telescope_version)
+    except KeyError:
+        pass
+    else:
+        if "telescope" in data:
+            data["telescope"] = array.name
+        if array.telescope_version and (
+            config.telescope_version is None or array.instrument not in ("MID", "LOW")
+        ):
+            data["telescope_version"] = array.telescope_version
     if extra_flags:
         passes = data.setdefault(
             "imaging",

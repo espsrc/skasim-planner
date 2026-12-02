@@ -77,6 +77,7 @@ class ModelToggleRequest(BaseModel):
 
 
 class SEFDRequest(BaseModel):
+    telescope_version: str | None = None
     telescope: str
     frequency_mhz: float = Field(gt=0, allow_inf_nan=False)
     bandwidth_mhz: float = Field(default=0, ge=0, allow_inf_nan=False)

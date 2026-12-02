@@ -32,6 +32,13 @@ Extract run derivation from `pipeline.py` into `skasim.planning.resolve`. Return
 
 ### C. Package the telescope and `.tm` registry
 
+The planner now syncs SKASim's `DIAMETERS` and `data/sefd/*.json` with Karabo's
+OSKAR layouts via `scripts/sync_skasim_telescopes.py`. At runtime, `SKASIM_TM_DIR`
+can supply additional layouts. SKASim has the e-MERLIN diameter and
+`emerlin-sefd.json`, pending Karabo's `emerlin.tm` (SKASim `7770612`).
+Karabo includes ASKAP, MKATPlus, NGVLA, VLBA, WSRT, ACA and PDBI, but
+SKASim's `DIAMETERS` has no entries for them.
+
 Use the ongoing `.tm` rework to package versioned station names, layouts, types and diameters, site coordinates, receiver bands and source metadata. Add a CI check against the corresponding Karabo `.tm` models so station geometry and identities stay in sync. Confirm the Karabo and upstream layout data licences permit redistribution in the wheel.
 
 ### D. Centre the default track on culmination

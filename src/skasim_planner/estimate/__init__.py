@@ -59,11 +59,9 @@ def _resolve(config, options):
 
 def _details(config, tag, gridding, exact, options, precomputed=None):
     run = _resolve(config, options)
-    if run.sefd is None:
-        raise ValueError("Sensitivity unavailable outside receiver coverage")
     tag = tag or run.config.imaging[0].tag
-    if tag not in run.geometries:
-        raise ValueError(f"No resolved geometry for imaging pass {tag!r}")
+    run.imaging_geometry(tag)
+    run.check_sensitivity()
     if precomputed is not None:
         _, weights, psf = precomputed
         return run, tag, weights, psf
@@ -81,12 +79,6 @@ def _sensitivity(run, weights, channel=None):
         if cfg.rms:
             return None, None, None
         return 0.0, 0.0, 0.0
-    natural = sigma_natural_jy(
-        run.sefd,
-        cfg.observation.observation_time_s,
-        run.grid.bandwidth_mhz * 1e6,
-        cfg.noise_injection.eta_c,
-    )
     if cfg.noise_rms_start is not None:
         natural = range_rms_jy(
             cfg.noise_rms_start,
@@ -95,8 +87,20 @@ def _sensitivity(run, weights, channel=None):
             run.n_timesteps,
             run.grid.n_channels,
         )
+    else:
+        natural = sigma_natural_jy(
+            run.sefd,
+            cfg.observation.observation_time_s,
+            run.grid.bandwidth_mhz * 1e6,
+            cfg.noise_injection.eta_c,
+        )
     continuum, channel_rms = weighted_rms(natural, weights.penalty, run.grid.n_channels)
-    if run.array.instrument == "LOW" and run.sefd.formula and cfg.noise_rms_start is None:
+    if (
+        run.array.instrument == "LOW"
+        and run.sefd
+        and run.sefd.formula
+        and cfg.noise_rms_start is None
+    ):
         # The registry's inverse-square band mean applies only to the continuum.
         frequency = (
             cfg.observation.frequency_mhz
@@ -196,7 +200,11 @@ def estimate_observation(
         provenance = Provenance.FULL_SIM_NEEDED
     elif cont == 0:
         provenance = Provenance.SKASIM_RULE
-    elif run.sefd.provenance == Provenance.PLACEHOLDER and run.config.noise_rms_start is None:
+    elif (
+        run.sefd
+        and run.sefd.provenance == Provenance.PLACEHOLDER
+        and run.config.noise_rms_start is None
+    ):
         provenance = Provenance.PLACEHOLDER
     return ObservationEstimate(
         tag,

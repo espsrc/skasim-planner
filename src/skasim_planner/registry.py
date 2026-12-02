@@ -1,13 +1,16 @@
-"""SKA layouts and station sensitivity tables used by the planner."""
+"""OSKAR layouts and station sensitivity tables used by the planner."""
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from functools import cache
 from importlib.resources import files
+from importlib.util import find_spec
 from math import isfinite, pi
+from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -15,12 +18,12 @@ from astropy.constants import c
 from numpy.typing import NDArray
 from pydantic import field_serializer
 
+from .oskar_layout import parse_karabo_telescopes, read_oskar_tm
 from .provenance import MeasuredValue, Provenance
 
 Instrument = Literal["MID", "LOW"]
 LowModel = Literal["braun2019_anchored", "skasim_flat", "poc_v21"]
 C_M_S = float(c.value)
-TELESCOPE_VERSION = "ska-ost-array-config-2.3.1"
 LOW_SEFD_FILE = "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json"
 FREQ_RANGES_MHZ = {"MID": (350.0, 15400.0), "LOW": (50.0, 350.0)}
 
@@ -72,14 +75,16 @@ def band_includes_meerkat(band_id: str) -> bool:
 
 @dataclass(frozen=True, eq=False)
 class TelescopeArray:
+    key: str
     name: str
     label: str
-    instrument: Instrument
+    observatory: str
+    instrument: str
     telescope_version: str | None
     lon_deg: float
     lat_deg: float
     dish_diameter_m: float
-    freq_range_mhz: tuple[float, float]
+    freq_range_mhz: tuple[float, float] | None
     n_stations: int
     e: NDArray[np.float64]
     n: NDArray[np.float64]
@@ -87,6 +92,9 @@ class TelescopeArray:
     station_types: str | None
     bmin_m: float
     bmax_m: float
+    has_layout: bool = True
+    missing_layout_reason: str | None = None
+    default_sefd_file: str | None = None
 
 
 class StationSEFDs(MeasuredValue):
@@ -95,6 +103,7 @@ class StationSEFDs(MeasuredValue):
     value: NDArray[np.float64]
     band: ReceiverBand
     note: str
+    antenna_names: tuple[str, ...] | None = None
     skasim_file: str | None = None
 
     @field_serializer("value", when_used="json")
@@ -135,33 +144,136 @@ def filter_array(array: TelescopeArray, flagged_stations: Sequence[int]) -> Tele
     )
 
 
+DEFAULT_SEFD_FILES = {
+    "SKA-MID-AAstar": MID_SEFD["2"].file,
+    "SKA-LOW-AAstar": LOW_SEFD_FILE,
+    "MeerKAT": "data/sefd/meerkat-sefd-Lband.json",
+    "VLA": "data/sefd/vla-sefd-Lband.json",
+    "e-MERLIN": "data/sefd/emerlin-sefd.json",
+}
+PRIMARY_VERSIONS = {"VLA": "a", "ATCA": "6a", "ALMA": "cycle11.1", "CARMA": "a", "SMA": "compact"}
+
+
+@cache
+def skasim_metadata():
+    return json.loads(_data_file("skasim_sefd.json"))
+
+
+def _discover_layouts(snapshot):
+    diameters = skasim_metadata()["diameters_m"]
+    canonical = {name.casefold(): name for name in diameters}
+    canonical.update({row["telescope"].casefold(): row["telescope"] for row in snapshot.values()})
+    canonical["emerlin"] = "e-MERLIN"
+    roots = []
+    mapped = {}
+    for row in snapshot.values():
+        name, version = row["telescope"], row["version"]
+        stem = f"{name}.{version}" if version else name
+        mapped[f"{stem}.tm".casefold()] = (name, version)
+        if name in snapshot:
+            mapped[f"{name}.tm".casefold()] = (name, version)
+    package = None
+    if root := os.getenv("SKASIM_KARABO_ROOT"):
+        package = Path(root)
+    elif (spec := find_spec("karabo")) and spec.submodule_search_locations:
+        package = Path(next(iter(spec.submodule_search_locations)))
+    if package is not None:
+        if (package / "karabo").is_dir():
+            package /= "karabo"
+        roots.append(package / "data")
+        if (package / "simulation/telescope.py").is_file():
+            patterns, versions = parse_karabo_telescopes(package / "simulation")
+            for name, pattern in patterns.items():
+                for version in versions.get(name, [None]):
+                    mapped[pattern.format(version).casefold()] = (name, version)
+    # Explicit search paths take precedence over Karabo and the packaged snapshot.
+    roots.extend(Path(p) for p in reversed(os.getenv("SKASIM_TM_DIR", "").split(os.pathsep)) if p)
+    for root in roots:
+        for tm in sorted(root.glob("*.tm")):
+            if not (tm / "layout.txt").is_file() or not (tm / "position.txt").is_file():
+                continue
+            stem, _, suffix = tm.stem.partition(".")
+            candidate, version = mapped.get(tm.name.casefold(), (stem, suffix or None))
+            name = canonical.get(candidate.casefold())
+            if name is None or (name in PRIMARY_VERSIONS and version is None):
+                continue
+            key = f"{name}:{version}" if version else name
+            if name in snapshot and snapshot[name]["version"] == version:
+                key = name
+            previous = snapshot.get(key, {})
+            diameter = (
+                previous.get("diameter_m") or diameters.get(name.upper()) or diameters.get(name)
+            )
+            if diameter is None:
+                continue
+            layout = read_oskar_tm(tm)
+            types = previous.get("types")
+            if types and (
+                previous["n"] != layout["n"]
+                or not all(
+                    # Packaged SKA coordinates are rounded to the nearest decimetre.
+                    np.allclose(previous[k], layout[k], atol=0.050001, rtol=0)
+                    for k in ("e", "nn", "u")
+                )
+            ):
+                raise ValueError(f"{tm} differs from the SKA layout with known station types.")
+            snapshot[key] = dict(
+                layout,
+                telescope=name,
+                version=version,
+                diameter_m=diameter,
+                has_layout=True,
+                types=types,
+            )
+
+
 @cache
 def _arrays() -> dict[str, TelescopeArray]:
+    snapshot = json.loads(_data_file("arrays.json"))
+    _discover_layouts(snapshot)
     arrays = {}
-    for name, data in json.loads(_data_file("arrays.json")).items():
-        instrument: Instrument = "LOW" if "LOW" in name else "MID"
-        suffix = name.partition("-AA")[2]
-        label = (
-            ("AA*" if suffix == "star" else f"AA{suffix}") if suffix else (f"{name} (legacy model)")
-        )
-        e, n, u = (np.array(data[key], dtype=np.float64) for key in ("e", "nn", "u"))
+    for key, data in snapshot.items():
+        name, version = data["telescope"], data["version"]
+        instrument = name
+        observatory = name
+        label = name
+        if name.startswith(("SKA1", "SKA-MID-", "SKA-LOW-")):
+            instrument = "LOW" if "LOW" in name else "MID"
+            observatory = f"SKA-{instrument}"
+            suffix = name.partition("-AA")[2]
+            label = (
+                ("AA*" if suffix == "star" else f"AA{suffix}")
+                if suffix
+                else f"{name} (legacy model)"
+            )
+        elif version:
+            label = (
+                f"VLA-{version.upper().replace('N', 'n')}" if name == "VLA" else f"{name} {version}"
+            )
+        e, n, u = (np.array(data[k], dtype=np.float64) for k in ("e", "nn", "u"))
         for axis in (e, n, u):
             axis.setflags(write=False)
-        arrays[name] = TelescopeArray(
+        has_layout = data["has_layout"]
+        arrays[key] = TelescopeArray(
+            key,
             name,
             label,
+            observatory,
             instrument,
-            TELESCOPE_VERSION if suffix else None,
-            data["lon"],
-            data["lat"],
-            15.0 if instrument == "MID" else 38.0,
-            FREQ_RANGES_MHZ[instrument],
+            version,
+            data["lon"] if has_layout else 0.0,
+            data["lat"] if has_layout else 0.0,
+            data["diameter_m"],
+            FREQ_RANGES_MHZ.get(instrument),
             data["n"],
             e,
             n,
             u,
             data["types"],
-            *_baseline_limits(e, n, u),
+            *(_baseline_limits(e, n, u) if has_layout else (0.0, 0.0)),
+            has_layout,
+            data.get("missing_layout_reason"),
+            DEFAULT_SEFD_FILES.get(name),
         )
     return arrays
 
@@ -170,8 +282,28 @@ def list_telescopes() -> tuple[TelescopeArray, ...]:
     return tuple(_arrays().values())
 
 
-def get_array(name: str) -> TelescopeArray:
-    return _arrays()[name]
+def get_array(name: str, version: str | None = None) -> TelescopeArray:
+    telescope, _, key_version = name.partition(":")
+    candidates = [a for a in list_telescopes() if a.name.casefold() == telescope.casefold()]
+    if not candidates:
+        raise KeyError(name)
+    first = candidates[0]
+    if first.instrument in ("MID", "LOW") and first.telescope_version and not key_version:
+        return first  # The adapter reports SKA-OST version differences as diagnostics.
+    requested = version if version is not None else key_version or PRIMARY_VERSIONS.get(first.name)
+    if requested is None:
+        return first
+    if all(a.telescope_version is None for a in candidates):
+        raise ValueError(f"telescope_version is not supported for {first.name!r} (leave unset).")
+    for arr in candidates:
+        if arr.telescope_version and arr.telescope_version.casefold() == requested.casefold():
+            if not key_version or key_version.casefold() == requested.casefold():
+                return arr
+    accepted = ", ".join(a.telescope_version for a in candidates if a.telescope_version)
+    raise ValueError(
+        f"Unsupported telescope_version {requested!r} for {first.name!r}. "
+        f"Accepted versions: {accepted}"
+    )
 
 
 def pick_band(instrument: Instrument, freq_mhz: float) -> ReceiverBand | None:
@@ -240,6 +372,40 @@ def station_sefds(
     """Return one SEFD per station, in the order of the array layout."""
     if not isfinite(bw_mhz) or bw_mhz < 0:
         raise ValueError("bw_mhz must be finite and nonnegative")
+    if array.freq_range_mhz is None:
+        file = array.default_sefd_file
+        if file is None:
+            raise ValueError(f"SKASim does not bundle an SEFD table for {array.name}.")
+        table = skasim_metadata()["sefd_tables"][file]
+        count = table["n_stations"]
+        values = (
+            np.asarray(table["sefd_jy"], dtype=float)
+            if table["sefd_jy"]
+            else np.full(count, table["uniform_sefd_jy"])
+        )
+        names = table["antenna_names"] or [f"station{i:03d}" for i in range(1, count + 1)]
+        provenance = Provenance.SKASIM_RULE
+        note = f"Station SEFDs from {file}."
+        band = ReceiverBand("table", freq_mhz, freq_mhz)
+        if array.name in ("MeerKAT", "VLA"):
+            band = ReceiverBand("L", 900 if array.name == "MeerKAT" else 1000, 2000)
+            if not band.lo_mhz <= freq_mhz <= band.hi_mhz:
+                provenance = Provenance.PLACEHOLDER
+                note = (
+                    f"SKASim bundles an L-band {array.name} SEFD table ({values[0]:g} Jy); "
+                    "treat sensitivity outside L-band as approximate unless a "
+                    "band-specific SEFD file is supplied."
+                )
+        return StationSEFDs(
+            value=values,
+            antenna_names=tuple(names),
+            band=band,
+            unit="Jy",
+            source=file,
+            skasim_file=file,
+            provenance=provenance,
+            note=note,
+        )
     band = pick_band(array.instrument, freq_mhz)
     if band is None:
         raise ValueError(f"{freq_mhz:g} MHz is outside SKA-{array.instrument} receiver coverage")

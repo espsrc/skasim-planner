@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
 import socket
 import sys
 import threading
@@ -18,6 +19,7 @@ from . import __version__
 from .api import create_app
 from .estimate import estimate_observation
 from .export import build_summary_dict, render_summary_markdown
+from .registry import _arrays
 from .skasim_adapter import import_skasim_config, resolve_run
 
 
@@ -226,6 +228,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_est.add_argument("--markdown", action="store_true", help="Emit Markdown summary report.")
     p_est.set_defaults(func=_cmd_estimate)
 
+    for command in (p_serve, p_val, p_est):
+        command.add_argument(
+            "--tm-dir", help="Search path for OSKAR .tm layouts (colon-separated)."
+        )
     return parser
 
 
@@ -238,6 +244,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         raw_argv = ["serve", *raw_argv]
     args = parser.parse_args(raw_argv)
+    if args.tm_dir is not None:
+        os.environ["SKASIM_TM_DIR"] = args.tm_dir
+        _arrays.cache_clear()
     return int(args.func(args))
 
 

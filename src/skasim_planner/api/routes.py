@@ -86,13 +86,15 @@ def _cached_preview_grid(geometry, sampling, build):
 
 
 def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
-    if run.sefd is None:
-        raise ValueError("Sensitivity unavailable outside receiver coverage")
+    geo = run.imaging_geometry(tag)
+    run.check_sensitivity()
     obs = run.config.observation
     blk = next(b for b in run.config.imaging if b.tag == tag)
-    geo = run.geometries[tag]
     return (
         run.array.name,
+        run.array.telescope_version,
+        run.array.lat_deg,
+        *(axis.tobytes() for axis in (run.array.e, run.array.n, run.array.u)),
         run.flagged_stations,
         run.band_excluded_stations,
         run.extra_flags.get(tag),
@@ -373,14 +375,19 @@ def build_router() -> APIRouter:
         for arr in list_telescopes():
             arrays.append(
                 {
+                    "key": arr.key,
                     "name": arr.name,
+                    "observatory": arr.observatory,
+                    "has_layout": arr.has_layout,
+                    "missing_layout_reason": arr.missing_layout_reason,
+                    "default_sefd_file": arr.default_sefd_file,
                     "label": arr.label,
                     "instrument": arr.instrument,
                     "telescope_version": arr.telescope_version,
                     "lon_deg": arr.lon_deg,
                     "lat_deg": arr.lat_deg,
                     "dish_diameter_m": arr.dish_diameter_m,
-                    "freq_range_mhz": list(arr.freq_range_mhz),
+                    "freq_range_mhz": list(arr.freq_range_mhz) if arr.freq_range_mhz else None,
                     "n_stations": arr.n_stations,
                     "bmin_m": arr.bmin_m,
                     "bmax_m": arr.bmax_m,
@@ -574,6 +581,8 @@ def build_router() -> APIRouter:
             "telescope": run.array.name,
             "instrument": run.array.instrument,
             "active_stations": run.array.n_stations,
+            "bmin_m": run.array.bmin_m,
+            "bmax_m": run.array.bmax_m,
             "band_excluded_stations": list(run.band_excluded_stations),
             "center_ra_deg": float(run.center.ra.deg),
             "center_dec_deg": float(run.center.dec.deg),
@@ -640,7 +649,10 @@ def build_router() -> APIRouter:
         pb_power = run.beam.power_response(np.deg2rad(theta_grid), freq_mhz * 1e6)
 
         # Apparent model spectra across instrument coverage for Spectrum tab.
-        cov_lo, cov_hi = run.array.freq_range_mhz
+        cov_lo, cov_hi = run.array.freq_range_mhz or (
+            max(10.0, min(run.band_edges_mhz[0] * 0.25, freq_mhz * 0.2)),
+            max(run.band_edges_mhz[1] * 4, freq_mhz * 5),
+        )
         spec_freqs = np.geomspace(cov_lo, cov_hi, 64)
         model_spectra = []
         for entry in stored:
@@ -674,6 +686,8 @@ def build_router() -> APIRouter:
         return {
             "active_tag": est.tag,
             "active_stations": run.array.n_stations,
+            "bmin_m": run.array.bmin_m,
+            "bmax_m": run.array.bmax_m,
             "band_excluded_stations": list(run.band_excluded_stations),
             "spectral_mode": run.spectral_modes[est.tag],
             "center_ra_deg": float(run.center.ra.deg),
@@ -940,6 +954,8 @@ def build_router() -> APIRouter:
             u_pts = u_flat
             v_pts = v_flat
         return {
+            "bmin_m": run.array.bmin_m,
+            "bmax_m": run.array.bmax_m,
             "u": u_pts.tolist(),
             "v": v_pts.tolist(),
             "n_total": int(n_total),
@@ -1054,16 +1070,24 @@ def build_router() -> APIRouter:
     @router.post("/sefd/generate")
     def generate_sefd(req: SEFDRequest):
         try:
-            array = get_array(req.telescope)
+            array = get_array(req.telescope, req.telescope_version)
             table = station_sefds(array, req.frequency_mhz, req.bandwidth_mhz, req.low_model)
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, str(exc)) from exc
         antennas = [
-            {"name": f"station{i:03d}", "sefd_jy": float(value)}
+            {
+                "name": table.antenna_names[i - 1] if table.antenna_names else f"station{i:03d}",
+                "sefd_jy": float(value),
+            }
             for i, value in enumerate(table.value, 1)
         ]
+        filename = (
+            table.skasim_file.rsplit("/", 1)[-1]
+            if table.skasim_file
+            else f"{array.name.lower()}-band{table.band.id}-sefd.json"
+        )
         return {
-            "filename": f"{array.name.lower()}-band{table.band.id}-sefd.json",
+            "filename": filename,
             "json": json.dumps({"antennas": antennas}, indent=2),
             "n_stations": len(antennas),
             "band": table.band.id,
