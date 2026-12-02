@@ -22,10 +22,16 @@ import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
 import { ConfigTab } from "./components/tabs/ConfigTab";
-import { DEFAULT_SKY_DISPLAY, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
+import { DEFAULT_SKY_DISPLAY, MAX_SKY_ZOOM, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadTextFile } from "./utils/canvasExport";
-import { editableConfig, generatedSefdName, spectralGrid, updateSefdForReceiver } from "./utils/planner";
+import {
+  editableConfig,
+  generatedSefdName,
+  spectralGrid,
+  spectralPair,
+  updateSefdForReceiver,
+} from "./utils/planner";
 import { skySeparationDeg } from "./utils/skyProjection";
 
 type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
@@ -36,6 +42,34 @@ const SETUP_DEFAULT_W = 350;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
+const NO_FLAGS: number[] = [];
+
+/* View-priority request scheduling (debounce, ms). The visible tab is served first;
+ * everything a hidden tab needs is computed lazily when that tab is opened. */
+const DEBOUNCE = {
+  skyPreview: 70,
+  skyPreviewChannel: 40,
+  skyEstimate: 180,
+  skyEstimateChannel: 450,
+  arrayAux: 70,
+  arrayEstimate: 150,
+  otherEstimate: 70,
+} as const;
+
+interface PreviewKey {
+  core: object;
+  channel: number | null;
+  view: PreviewView;
+  size: number;
+  zoom: number;
+  l: number;
+  m: number;
+  seed: number;
+}
+
+const sameExceptChannel = (a: PreviewKey, b: PreviewKey) =>
+  a.core === b.core && a.view === b.view && a.size === b.size && a.zoom === b.zoom &&
+  a.l === b.l && a.m === b.m && a.seed === b.seed;
 
 const TABS: Array<{ id: TabId; label: string }> = [
   { id: "sky", label: "Sky preview" },
@@ -48,9 +82,10 @@ const TABS: Array<{ id: TabId; label: string }> = [
 const checkSections: Partial<Record<string, SetupSection>> = {
   noise_injection: "noise", rms: "noise", noise_rms_start: "noise", noise_rms_end: "noise",
   telescope: "telescope", telescope_version: "telescope",
-  observation: "observation", frequency_mhz: "observation", start_time: "observation",
+  observation: "observation", frequency_mhz: "observation",
+  observation_time_s: "time", dump_time_s: "time", start_time: "time",
   imaging: "imaging", models: "models", sky_file: "models", catalog: "models", fits_image: "models",
-  center: "center",
+  center: "models",
 };
 
 export function App() {
@@ -80,6 +115,12 @@ export function App() {
   const [uv, setUv] = useState<UvResponse | null>(null);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
 
+  // Station flags are tied to the telescope they were set on: switching telescope resets them.
+  const [flagState, setFlagState] = useState<{ telescope: string | null; stations: number[] }>({
+    telescope: null,
+    stations: NO_FLAGS,
+  });
+
   const [busyEstimate, setBusyEstimate] = useState(false);
   const [busyPreview, setBusyPreview] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
@@ -95,6 +136,8 @@ export function App() {
   const [noiseSeed, setNoiseSeed] = useState(1);
   const [skyDisplay, setSkyDisplay] = useState<SkyDisplay>(DEFAULT_SKY_DISPLAY);
   const [resetKey, setResetKey] = useState(0);
+  // Bumped by "Reset all" so every view refetches even if the state identity is unchanged.
+  const [requestEpoch, setRequestEpoch] = useState(0);
 
   // Resizable setup panel (persisted)
   const [setupWidth, setSetupWidth] = useState(() => {
@@ -175,7 +218,7 @@ export function App() {
       if (e.key >= "1" && e.key <= "5") {
         setTab(TABS[Number(e.key) - 1].id);
       } else if (e.key === "+" || e.key === "=") {
-        setZoom((z) => Math.min(32, z * 2));
+        setZoom((z) => Math.min(MAX_SKY_ZOOM, z * 2));
       } else if (e.key === "-") {
         setZoom((z) => {
           const nz = Math.max(1, z / 2);
@@ -202,26 +245,55 @@ export function App() {
     [models],
   );
 
+  const currentTel = useMemo(
+    () => (state ? telescopes.find((t) => t.name === state.config.telescope) ?? null : null),
+    [state, telescopes],
+  );
+
+  const telescopeName = state?.config.telescope ?? null;
+  useEffect(() => {
+    setFlagState((prev) => (prev.telescope === telescopeName ? prev : { telescope: telescopeName, stations: NO_FLAGS }));
+  }, [telescopeName]);
+  const nStationsTel = currentTel?.e.length ?? null;
+  const flaggedStations = useMemo(() => {
+    if (!telescopeName || flagState.telescope !== telescopeName || !flagState.stations.length) return NO_FLAGS;
+    const valid = flagState.stations.filter((i) => Number.isInteger(i) && i >= 0 && (nStationsTel == null || i < nStationsTel));
+    // The backend needs ≥ 2 active stations; never send an impossible flag set.
+    if (nStationsTel != null && nStationsTel - valid.length < 2) return NO_FLAGS;
+    return valid.length === flagState.stations.length ? flagState.stations : valid;
+  }, [flagState, telescopeName, nStationsTel]);
+
   const nChannels = state ? spectralGrid(state.config.observation).channels : 1;
   const activeChannel = channel == null ? null : Math.min(channel, nChannels - 1);
-  const baseRequest = useMemo(() => {
+  // Everything except the channel index (and the title, which only the summary export
+  // uses): its identity changes only when a physics-relevant input changes, so effects
+  // can tell "channel scrubbing" apart from real parameter edits.
+  const coreRequest = useMemo(() => {
     if (!state) return null;
     return {
       config: state.config,
       active_tag: state.active_tag,
       track_mode: "centred",
+      dump_time_s: state.dump_time_s ?? 7.997,
       low_model: state.low_model,
       gridding: state.gridding,
       exact: state.exact,
       min_el_deg: state.min_el_deg,
       legacy_half_channel_offset: state.legacy_half_channel_offset,
-      channel: activeChannel,
       session_id: sessionId,
       model_ids: enabledModelIds,
       extra_flags: state.extra_flags,
-      title: state.title,
+      flagged_stations: flaggedStations,
     };
-  }, [state, activeChannel, sessionId, enabledModelIds]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    state?.config, state?.active_tag, state?.dump_time_s, state?.low_model, state?.gridding, state?.exact, state?.min_el_deg,
+    state?.legacy_half_channel_offset, state?.extra_flags, sessionId, enabledModelIds, flaggedStations, requestEpoch,
+  ]);
+  const baseRequest = useMemo(
+    () => (coreRequest ? { ...coreRequest, channel: activeChannel } : null),
+    [coreRequest, activeChannel],
+  );
 
   useEffect(() => {
     if (channel !== activeChannel) setChannel(activeChannel);
@@ -234,10 +306,28 @@ export function App() {
     setCenterM(0.0);
   }, [state?.config.telescope, state?.config.center, state?.active_tag]);
 
-  // Debounced /api/estimate on state or model changes
+  // What each endpoint was last asked for (skip refetching unchanged views on tab switches).
+  const lastEst = useRef<{ core: object; channel: number | null } | null>(null);
+  const lastPrev = useRef<PreviewKey | null>(null);
+  const lastAux = useRef<{ core: object; channel: number | null } | null>(null);
+  const forgetRequests = () => {
+    lastEst.current = null;
+    lastPrev.current = null;
+    lastAux.current = null;
+  };
+
+  // /api/estimate — immediate on Spectrum/Beam/Config, right after the plots on Sky/Array,
+  // and deferred while only the channel index changes (channel scrubbing in Sky preview).
   useEffect(() => {
-    if (!baseRequest) return;
+    if (!coreRequest || !baseRequest) return;
+    const last = lastEst.current;
+    if (last && last.core === coreRequest && last.channel === activeChannel) return;
+    const channelOnly = !!last && last.core === coreRequest;
+    const delay = tab === "sky"
+      ? channelOnly ? DEBOUNCE.skyEstimateChannel : DEBOUNCE.skyEstimate
+      : tab === "array" ? DEBOUNCE.arrayEstimate : DEBOUNCE.otherEstimate;
     const timer = window.setTimeout(() => {
+      lastEst.current = { core: coreRequest, channel: activeChannel };
       estAbort.current?.abort();
       const ctrl = new AbortController();
       estAbort.current = ctrl;
@@ -250,19 +340,28 @@ export function App() {
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return;
+          if (lastEst.current?.core === coreRequest) lastEst.current = null; // allow a retry
           setErrorBanner(e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
           if (estAbort.current === ctrl) setBusyEstimate(false);
         });
-    }, 160);
+    }, delay);
     return () => window.clearTimeout(timer);
-  }, [baseRequest]);
+  }, [coreRequest, baseRequest, activeChannel, tab]);
 
-  // Debounced /api/preview when Sky Preview tab is active (or on initial boot)
+  // /api/preview — only while Sky preview is visible; fastest when scrubbing channels.
   useEffect(() => {
-    if (!baseRequest || tab !== "sky") return;
+    if (!coreRequest || !baseRequest || tab !== "sky") return;
+    const key: PreviewKey = {
+      core: coreRequest, channel: activeChannel, view, size: previewSize,
+      zoom, l: centerL, m: centerM, seed: noiseSeed,
+    };
+    const last = lastPrev.current;
+    if (last && sameExceptChannel(last, key) && last.channel === key.channel) return;
+    const channelOnly = !!last && sameExceptChannel(last, key);
     const timer = window.setTimeout(() => {
+      lastPrev.current = key;
       prevAbort.current?.abort();
       const ctrl = new AbortController();
       prevAbort.current = ctrl;
@@ -285,19 +384,24 @@ export function App() {
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return;
+          if (lastPrev.current === key) lastPrev.current = null;
           setErrorBanner(e instanceof Error ? e.message : String(e));
         })
         .finally(() => {
           if (prevAbort.current === ctrl) setBusyPreview(false);
         });
-    }, 180);
+    }, channelOnly ? DEBOUNCE.skyPreviewChannel : DEBOUNCE.skyPreview);
     return () => window.clearTimeout(timer);
-  }, [baseRequest, tab, view, previewSize, zoom, centerL, centerM, noiseSeed]);
+  }, [coreRequest, baseRequest, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed]);
 
-  // Fetch /api/psf and /api/uv lazily when Array & PSF tab is active
+  // /api/psf + /api/uv — only while Array & PSF is visible.
   useEffect(() => {
-    if (!baseRequest || tab !== "array") return;
+    if (!coreRequest || !baseRequest || tab !== "array") return;
+    const last = lastAux.current;
+    if (last && last.core === coreRequest && last.channel === activeChannel) return;
     const timer = window.setTimeout(() => {
+      const key = { core: coreRequest, channel: activeChannel };
+      lastAux.current = key;
       auxAbort.current?.abort();
       const ctrl = new AbortController();
       auxAbort.current = ctrl;
@@ -308,11 +412,12 @@ export function App() {
         })
         .catch((e) => {
           if (e instanceof DOMException && e.name === "AbortError") return;
+          if (lastAux.current === key) lastAux.current = null;
           setErrorBanner(e instanceof Error ? e.message : String(e));
         });
-    }, 180);
+    }, DEBOUNCE.arrayAux);
     return () => window.clearTimeout(timer);
-  }, [baseRequest, tab]);
+  }, [coreRequest, baseRequest, activeChannel, tab]);
 
   const updateState = useCallback((updater: (prev: PlannerState) => PlannerState) => {
     setState((prev) => (prev ? updater(prev) : prev));
@@ -322,10 +427,9 @@ export function App() {
     updateState((prev) => updateSefdForReceiver(prev, updater(prev), bands));
   }, [updateState, bands]);
 
-  const currentTel = useMemo(
-    () => (state ? telescopes.find((t) => t.name === state.config.telescope) ?? null : null),
-    [state, telescopes],
-  );
+  const setFlaggedStations = useCallback((next: number[]) => {
+    setFlagState((prev) => ({ telescope: prev.telescope, stations: next.length ? next : NO_FLAGS }));
+  }, []);
 
   const handleResolveTarget = async (query: string) => {
     const res = await api.resolveName(query, true);
@@ -383,7 +487,10 @@ export function App() {
     estAbort.current?.abort();
     prevAbort.current?.abort();
     auxAbort.current?.abort();
+    forgetRequests();
+    setRequestEpoch((n) => n + 1);
     setState(presets.default_state);
+    setFlagState({ telescope: presets.default_state.config.telescope, stations: NO_FLAGS });
     setLineName("HI 21 cm");
     setView("restored");
     setChannel(null);
@@ -466,7 +573,7 @@ export function App() {
 
   const handleExportSummary = async (format: "markdown" | "json") => {
     if (!baseRequest) return;
-    const txt = await api.exportSummary({ ...baseRequest, format });
+    const txt = await api.exportSummary({ ...baseRequest, title: state?.title, format });
     downloadTextFile(
       txt,
       format === "markdown" ? "observation-summary.md" : "observation-summary.json",
@@ -476,7 +583,7 @@ export function App() {
 
   const handleExportSession = async () => {
     if (!state) return;
-    const res = await api.exportSession(state as unknown as Record<string, unknown>);
+    const res = await api.exportSession({ ...state, flagged_stations: flaggedStations } as unknown as Record<string, unknown>);
     downloadTextFile(res.json, "skasim-planner-session.json", "application/json");
   };
 
@@ -484,13 +591,19 @@ export function App() {
     try {
       const txt = await file.text();
       const res = await api.importSession(txt);
-      const config = editableConfig(res.state.config);
+      const { flagged_stations: savedFlags, ...saved } = res.state;
+      const config = editableConfig(saved.config);
       setState({
-        ...res.state,
+        ...saved,
         track_mode: "centred",
+        dump_time_s: saved.dump_time_s ?? 7.997,
         config,
-        active_tag: config.imaging.some((pass) => pass.tag === res.state.active_tag)
-          ? res.state.active_tag : config.imaging[0].tag,
+        active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
+          ? saved.active_tag : config.imaging[0].tag,
+      });
+      setFlagState({
+        telescope: config.telescope,
+        stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
       });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -499,6 +612,7 @@ export function App() {
 
   const applyQuickPreset = (kind: "mid_hi" | "mid_cont" | "low_full") => {
     if (!presets) return;
+    setFlaggedStations(NO_FLAGS);
     if (kind === "mid_hi") {
       setState(presets.default_state);
       setChannel(null);
@@ -766,6 +880,28 @@ export function App() {
                 activeChannel={activeChannel}
                 onSelectChannel={(ch) => setChannel(Math.max(0, Math.min(nChannels - 1, ch)))}
                 frequencyMhz={state.config.observation.frequency_mhz}
+                bandwidthMhz={spectralGrid(state.config.observation).bandwidth}
+                onBandChange={(f, bwMhz) =>
+                  updateReceiver((prev) => {
+                    const o = prev.config.observation;
+                    const g = spectralGrid(o);
+                    // Respect the active 2-of-3 spectral grid pair: only the free quantities move.
+                    const patch = (() => {
+                      switch (spectralPair(o)) {
+                        case "bw-n":
+                          return { bandwidth_mhz: bwMhz, n_channels: g.channels, channel_width_mhz: null };
+                        case "bw-width":
+                          return { bandwidth_mhz: bwMhz, channel_width_mhz: g.channelWidth, n_channels: null };
+                        case "n-width":
+                          return { channel_width_mhz: bwMhz / g.channels, n_channels: g.channels, bandwidth_mhz: null };
+                      }
+                    })();
+                    return {
+                      ...prev,
+                      config: { ...prev.config, observation: { ...o, frequency_mhz: f, ...patch } },
+                    };
+                  })
+                }
                 onRetuneFreq={(f) =>
                   updateReceiver((prev) => ({
                     ...prev,
@@ -799,6 +935,8 @@ export function App() {
                   }))
                 }
                 onExactChange={(exact) => updateState((prev) => ({ ...prev, exact }))}
+                flaggedStations={flaggedStations}
+                onFlaggedChange={setFlaggedStations}
               />
             )}
 
@@ -851,8 +989,9 @@ export function App() {
             showProvText={showProvText}
             onFocusField={(field) => {
               if (!field) return;
+              const leaf = field.split(".").at(-1) ?? field;
               const root = field.split(/[.\[]/, 1)[0];
-              const section = checkSections[root];
+              const section = checkSections[leaf] ?? checkSections[root];
               if (!section) return;
               if (field === "start_time" || field === "observation.start_time") setTab("beam");
               const passIndex = field.match(/^imaging\[(\d+)\]/)?.[1];

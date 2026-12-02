@@ -21,14 +21,21 @@ import {
   spectralPair,
   type SpectralPair,
 } from "../utils/planner";
-import { fmtDeg, fmtDuration, fmtFreq, fmtJy, modelColor } from "../utils/format";
+import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, modelColor } from "../utils/format";
+import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 
-export type SetupSection = "telescope" | "observation" | "center" | "models" | "imaging" | "noise";
+export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
 type GeometryPair = "fov-pixels" | "fov-cell" | "pixels-cell";
 type Observation = SimConfigPayload["observation"];
+type TimeUnit = "s" | "min" | "h";
 
 const DAY_S = 86400;
 const MAX_TIME_S = 30 * DAY_S;
+const DEFAULT_DUMP_S = 7.997;
+const DUMP_PRESETS = [0.5, 1, 2, DEFAULT_DUMP_S, 10, 30];
+const TIME_UNIT_S: Record<TimeUnit, number> = { s: 1, min: 60, h: 3600 };
+const PIXEL_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
+const fmtSig = (digits: number) => (v: number) => String(Number(v.toPrecision(digits)));
 const TIME_TICKS: Array<[number, string]> = [
   [600, "10 min"],
   [3600, "1 h"],
@@ -95,7 +102,7 @@ export function SetupPanel({
   const [open, setOpen] = useState<Record<string, boolean>>({
     telescope: true,
     observation: true,
-    center: true,
+    time: true,
     models: true,
     imaging: true,
     noise: false,
@@ -125,12 +132,13 @@ export function SetupPanel({
   }, [focusRequest]);
   const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
-  const [rmsInput, setRmsInput] = useState("5");
+  const [rmsMicro, setRmsMicro] = useState(5);
+  const rmsRef = useRef(5);
   const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
   const [solveStatus, setSolveStatus] = useState<SolveStatus>(null);
   // The log slider grows (up to 30 d) to show solved durations beyond 24 h exactly.
   const [timeSliderMax, setTimeSliderMax] = useState(DAY_S);
-  const [hoursDraft, setHoursDraft] = useState<string | null>(null);
+  const [timeUnit, setTimeUnit] = useState<TimeUnit>("h");
   const [dragOver, setDragOver] = useState(false);
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
@@ -164,14 +172,17 @@ export function SetupPanel({
     },
   }));
 
-  const runSolve = async () => {
-    const rmsMicro = Number(rmsInput);
-    if (!Number.isFinite(rmsMicro) || rmsMicro <= 0) {
+  const runSolve = async (override?: number) => {
+    const rms = override ?? rmsRef.current;
+    if (!Number.isFinite(rms) || rms <= 0) {
       setSolveStatus({ kind: "err", text: "Enter a positive target rms in µJy/beam." });
       return;
     }
-    setSolveStatus({ kind: "busy", text: "Solving…" });
-    const res = await onSolveTime(rmsMicro * 1e-6, rmsMode);
+    const modeLabel = rmsMode === "auto"
+      ? `auto → ${estimate?.spectral_mode === "cube" ? "per-channel" : "continuum"}`
+      : rmsMode === "channel" ? "per-channel" : "continuum";
+    setSolveStatus({ kind: "busy", text: `Solving for ${fmtJy(rms * 1e-6, "/b")} (${modeLabel})…` });
+    const res = await onSolveTime(rms * 1e-6, rmsMode);
     if (!res.ok) {
       setSolveStatus({ kind: "err", text: res.error });
       return;
@@ -180,7 +191,8 @@ export function SetupPanel({
     const atCap = res.durationS >= MAX_TIME_S;
     setSolveStatus({
       kind: atCap ? "err" : "ok",
-      text: `→ ${atCap ? "≥ " : ""}${fmtDuration(res.durationS)} (for ${fmtJy(res.targetRmsJy, "/b")} ${res.mode === "channel" ? "per channel" : "continuum"})` +
+      text: `✓ ${atCap ? "≥ " : ""}${fmtDuration(res.durationS)} reaches ${fmtJy(res.targetRmsJy, "/b")} ` +
+        `${res.mode === "channel" ? "per channel" : "continuum"} rms` +
         (atCap ? " · hit the 30 d solver limit — target rms is impractical with this setup" : ""),
     });
   };
@@ -242,6 +254,21 @@ export function SetupPanel({
       : Math.min(estimate.kpis.pb_fwhm_deg.value, geometry.diffraction_fov_deg * 0.98);
     const pixels = Math.min(16384, 2 ** Math.max(6, Math.ceil(Math.log2(suggestedFov * 3600 / cell))));
     setGeometry("fov-pixels", { fov: Math.min(suggestedFov, pixels * cell / 3600), pixels, cell });
+  };
+
+  // One-click geometry defaults (only meaningful when the estimate matches this pass).
+  const pbForPass = geometry ? estimate?.kpis.pb_fwhm_deg.value ?? null : null;
+  const psfMinForPass = geometry ? estimate?.kpis.psf_min_arcsec.value ?? null : null;
+  const setFovToPb = () => {
+    if (!(pbForPass && pbForPass > 0)) return;
+    const fovPb = Number(pbForPass.toPrecision(6));
+    setGeometry(geometryPair === "pixels-cell" ? "fov-pixels" : geometryPair, { fov: fovPb, pixels, cell });
+  };
+  const setDefaultCell = () => {
+    if (!(psfMinForPass && psfMinForPass > 0)) return;
+    const cellDefault = Number((psfMinForPass / 5).toPrecision(4));
+    // FoV + Cell: SKASim derives the next power-of-two pixel count itself.
+    setGeometry("fov-cell", { fov, pixels, cell: cellDefault });
   };
 
   // Switching instrument retunes the receiver (LOW cannot observe at 1.4 GHz)
@@ -593,13 +620,12 @@ export function SetupPanel({
                 </div>
                 <div className="field">
                   <label>Redshift z</label>
-                  <input
-                    type="number"
-                    step="0.005"
-                    min="0"
+                  <BufferedNumberInput
+                    min={0}
+                    step={0.005}
                     value={Number(redshift.toFixed(4))}
-                    onChange={(e) => {
-                      const z = Math.max(0, Number(e.target.value));
+                    aria-label="Redshift"
+                    onCommit={(z) => {
                       onReceiverChange((prev) => ({
                         ...prev,
                         config: {
@@ -645,13 +671,12 @@ export function SetupPanel({
 
             <label className="field">
               Centre frequency (MHz)
-              <input
-                type="number"
-                min="1"
-                step="any"
+              <BufferedNumberInput
+                min={1}
+                step={1}
                 value={obs.frequency_mhz}
                 data-field="frequency_mhz"
-                onChange={(e) => setObservation({ frequency_mhz: Math.max(1, Number(e.target.value)) })}
+                onCommit={(f) => setObservation({ frequency_mhz: f })}
               />
             </label>
             <label className="field">
@@ -666,9 +691,10 @@ export function SetupPanel({
               {gridPair !== "n-width" && (
                 <label className="field">
                   Bandwidth (MHz)
-                  <input type="number" step="any" min="0.001" value={obs.bandwidth_mhz ?? grid.bandwidth}
-                    onChange={(e) => setObservation({
-                      bandwidth_mhz: Math.max(0.001, Number(e.target.value)),
+                  <BufferedNumberInput min={0.001} step={1} value={obs.bandwidth_mhz ?? grid.bandwidth}
+                    data-field="bandwidth_mhz"
+                    onCommit={(bw) => setObservation({
+                      bandwidth_mhz: bw,
                       n_channels: gridPair === "bw-n" ? grid.channels : null,
                       channel_width_mhz: gridPair === "bw-width" ? grid.channelWidth : null,
                     })} />
@@ -677,9 +703,10 @@ export function SetupPanel({
               {gridPair !== "bw-width" && (
                 <label className="field">
                   Channels
-                  <input type="number" step="1" min="1" value={grid.channels}
-                    onChange={(e) => setObservation({
-                      n_channels: Math.max(1, Math.round(Number(e.target.value))),
+                  <BufferedNumberInput integer min={1} max={1_000_000} step={1} value={grid.channels}
+                    data-field="n_channels"
+                    onCommit={(n) => setObservation({
+                      n_channels: n,
                       bandwidth_mhz: gridPair === "bw-n" ? (obs.bandwidth_mhz ?? grid.bandwidth) : null,
                       channel_width_mhz: gridPair === "n-width" ? grid.channelWidth : null,
                     })} />
@@ -688,9 +715,10 @@ export function SetupPanel({
               {gridPair !== "bw-n" && (
                 <label className="field">
                   Channel width (kHz)
-                  <input type="number" step="any" min="0.01" value={Number((grid.channelWidth * 1000).toPrecision(10))}
-                    onChange={(e) => setObservation({
-                      channel_width_mhz: Math.max(1e-5, Number(e.target.value) / 1000),
+                  <BufferedNumberInput min={0.01} step={1} value={Number((grid.channelWidth * 1000).toPrecision(10))}
+                    data-field="channel_width_mhz"
+                    onCommit={(khz) => setObservation({
+                      channel_width_mhz: khz / 1000,
                       bandwidth_mhz: gridPair === "bw-width" ? (obs.bandwidth_mhz ?? grid.bandwidth) : null,
                       n_channels: gridPair === "n-width" ? grid.channels : null,
                     })} />
@@ -706,16 +734,199 @@ export function SetupPanel({
         )}
       </section>
 
-      {/* 3. Target & time */}
-      <section data-section="center" className={`card-section ${focusedSection === "center" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("center")}>
-          <span className="section-title">3. Target &amp; time</span>
-          <span className="section-summary">{fmtDuration(obs.observation_time_s)}</span>
+      {/* 3. Observation time */}
+      <section data-section="time" className={`card-section ${focusedSection === "time" ? "focused" : ""}`}>
+        <button className="section-head" onClick={() => toggle("time")}>
+          <span className="section-title">3. Observation time</span>
+          <span className="section-summary">
+            {fmtDuration(obs.observation_time_s)} · τ {Number((state.dump_time_s ?? DEFAULT_DUMP_S).toPrecision(4))} s
+          </span>
         </button>
-        {open.center && (
+        {open.time && (
           <div className="section-body">
             <div className="field">
-              <label>Target name or RA/Dec</label>
+              <label>
+                Total duration: <strong>{fmtDuration(obs.observation_time_s)}</strong>{" "}
+                <span className="mono">({obs.observation_time_s.toLocaleString()} s)</span>
+              </label>
+              <div className="inline-fields">
+                <BufferedNumberInput
+                  min={timeUnit === "s" ? 1 : 1 / TIME_UNIT_S[timeUnit]}
+                  max={MAX_TIME_S / TIME_UNIT_S[timeUnit]}
+                  step={timeUnit === "s" ? 60 : timeUnit === "min" ? 5 : 0.5}
+                  aria-label={`Observation duration in ${timeUnit}`}
+                  data-field="observation_time_s"
+                  value={obs.observation_time_s / TIME_UNIT_S[timeUnit]}
+                  format={fmtSig(6)}
+                  onCommit={(v) => {
+                    setSolveStatus(null);
+                    setObservationTime(v * TIME_UNIT_S[timeUnit]);
+                  }}
+                  style={{ width: 92 }}
+                />
+                <select
+                  aria-label="Observation duration unit"
+                  value={timeUnit}
+                  onChange={(e) => setTimeUnit(e.target.value as TimeUnit)}
+                  style={{ width: 62 }}
+                >
+                  <option value="s">s</option>
+                  <option value="min">min</option>
+                  <option value="h">h</option>
+                </select>
+              </div>
+              {(() => {
+                const lo = Math.log10(60);
+                const hi = Math.log10(timeSliderMax);
+                const pct = (s: number) => ((Math.log10(s) - lo) / (hi - lo)) * 100;
+                return (
+                  <>
+                    <input
+                      type="range"
+                      min={lo}
+                      max={hi}
+                      step="any"
+                      aria-label="Observation duration (log scale)"
+                      value={Math.log10(Math.max(60, Math.min(timeSliderMax, obs.observation_time_s)))}
+                      onChange={(e) => {
+                        setSolveStatus(null);
+                        setObservationTime(10 ** Number(e.target.value));
+                      }}
+                    />
+                    <div className="slider-ticks" aria-hidden>
+                      {TIME_TICKS.filter(([s]) => s <= timeSliderMax * 1.0001).map(([s, label]) => (
+                        <span key={label} style={{ left: `calc(${pct(s)}% + ${(0.5 - pct(s) / 100) * 14}px)` }}>{label}</span>
+                      ))}
+                    </div>
+                  </>
+                );
+              })()}
+            </div>
+
+            {(() => {
+              const dumpS = state.dump_time_s ?? DEFAULT_DUMP_S;
+              const pbTimePeak = estimate?.smearing?.primary_beam_half_power?.time_peak;
+              const nDumps = estimate?.sampling.n_timesteps ?? Math.max(1, Math.floor(obs.observation_time_s / dumpS));
+              const setDump = (v: number) =>
+                onChange((prev) => ({ ...prev, dump_time_s: Math.max(0.05, Math.min(3600, v)) }));
+              return (
+                <div className="field">
+                  <label>
+                    Integration (dump) time τ (s){" "}
+                    <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
+                      · time smearing
+                    </span>
+                  </label>
+                  <div className="inline-fields">
+                    <BufferedNumberInput
+                      min={0.05}
+                      max={3600}
+                      step={1}
+                      value={dumpS}
+                      format={fmtSig(5)}
+                      data-field="dump_time_s"
+                      aria-label="Correlator integration dump time in seconds"
+                      onCommit={setDump}
+                      style={{ width: 88 }}
+                    />
+                    <div className="chip-row" style={{ flex: 1 }}>
+                      {DUMP_PRESETS.map((d) => (
+                        <button
+                          key={d}
+                          type="button"
+                          className={`chip ${Math.abs(dumpS - d) < 1e-4 ? "active" : ""}`}
+                          title={d === DEFAULT_DUMP_S ? "SKASim 0.5 default OSKAR dump time" : `Set dump time to ${d} s`}
+                          onClick={() => setDump(d)}
+                        >
+                          {d === DEFAULT_DUMP_S ? "7.997s" : `${d}s`}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <output className="derived-value">
+                    {nDumps.toLocaleString()} dumps
+                    {pbTimePeak != null && (
+                      <>
+                        {" · PB edge retention "}
+                        <strong style={{ color: pbTimePeak < 0.95 ? "var(--amber)" : undefined }}>
+                          {(pbTimePeak * 100).toFixed(1)}%
+                        </strong>
+                      </>
+                    )}
+                    {Math.abs(dumpS - DEFAULT_DUMP_S) > 1e-4 && " · SKASim 0.5 uses 7.997 s"}
+                  </output>
+                </div>
+              );
+            })()}
+
+            <div className="field">
+              <label>Solve duration from target rms (µJy/beam)</label>
+              <div className="inline-fields">
+                <BufferedNumberInput
+                  min={1e-6}
+                  step={0.5}
+                  value={rmsMicro}
+                  format={fmtSig(6)}
+                  onCommit={(v) => {
+                    rmsRef.current = v;
+                    setRmsMicro(v);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key !== "Enter") return;
+                    const v = Number(e.currentTarget.value.trim().replace(",", "."));
+                    if (Number.isFinite(v) && v > 0) {
+                      rmsRef.current = v;
+                      void runSolve(v);
+                    } else {
+                      void runSolve(NaN);
+                    }
+                  }}
+                  style={{ width: 72 }}
+                  aria-label="Target rms in µJy per beam"
+                />
+                <select
+                  value={rmsMode}
+                  onChange={(e) => {
+                    setRmsMode(e.target.value as SolveMode);
+                    setSolveStatus(null);
+                  }}
+                  style={{ flex: 1 }}
+                  title="Auto: per-channel rms for cube passes, continuum rms otherwise"
+                >
+                  <option value="auto">Auto ({estimate?.spectral_mode === "cube" ? "per channel" : "continuum"})</option>
+                  <option value="continuum">Continuum</option>
+                  <option value="channel">Per channel</option>
+                </select>
+                <button
+                  className="btn btn-sm btn-primary"
+                  disabled={solveStatus?.kind === "busy"}
+                  onClick={() => void runSolve()}
+                >
+                  Solve
+                </button>
+              </div>
+              {solveStatus && (
+                <span className={`status-line ${solveStatus.kind}`} role={solveStatus.kind === "err" ? "alert" : "status"}>
+                  {solveStatus.text}
+                </span>
+              )}
+            </div>
+          </div>
+        )}
+      </section>
+
+      {/* 4. Target & sky models */}
+      <section data-section="models" className={`card-section ${focusedSection === "models" ? "focused" : ""}`}>
+        <button className="section-head" onClick={() => toggle("models")}>
+          <span className="section-title">4. Target &amp; sky models</span>
+          <span className="section-summary">
+            {models.filter((m) => m.enabled).length}/{models.length} active
+          </span>
+        </button>
+        {open.models && (
+          <div className="section-body">
+            <div className="field">
+              <label>Phase centre (name or RA/Dec)</label>
               <div style={{ display: "flex", gap: 4 }}>
                 <input
                   value={targetInput}
@@ -754,111 +965,7 @@ export function SetupPanel({
               </div>
             )}
 
-            <div className="field">
-              <label>
-                Integration time: <strong>{fmtDuration(obs.observation_time_s)}</strong>{" "}
-                <span className="mono">({obs.observation_time_s.toLocaleString()} s)</span>
-              </label>
-              <div className="inline-fields">
-                <input
-                  type="number"
-                  min={0.01}
-                  step="any"
-                  aria-label="Integration time in hours"
-                  value={hoursDraft ?? Number((obs.observation_time_s / 3600).toPrecision(5))}
-                  onChange={(e) => setHoursDraft(e.target.value)}
-                  onBlur={() => {
-                    if (hoursDraft != null && Number(hoursDraft) > 0) setObservationTime(Number(hoursDraft) * 3600);
-                    setHoursDraft(null);
-                  }}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-                    if (e.key === "Escape") setHoursDraft(null);
-                  }}
-                  style={{ width: 84 }}
-                />
-                <span style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>h</span>
-              </div>
-              {(() => {
-                const lo = Math.log10(60);
-                const hi = Math.log10(timeSliderMax);
-                const pct = (s: number) => ((Math.log10(s) - lo) / (hi - lo)) * 100;
-                return (
-                  <>
-                    <input
-                      type="range"
-                      min={lo}
-                      max={hi}
-                      step={0.005}
-                      value={Math.log10(Math.max(60, Math.min(timeSliderMax, obs.observation_time_s)))}
-                      onChange={(e) => {
-                        setSolveStatus(null);
-                        setObservationTime(10 ** Number(e.target.value));
-                      }}
-                    />
-                    <div className="slider-ticks" aria-hidden>
-                      {TIME_TICKS.filter(([s]) => s <= timeSliderMax * 1.0001).map(([s, label]) => (
-                        <span key={label} style={{ left: `calc(${pct(s)}% + ${(0.5 - pct(s) / 100) * 14}px)` }}>{label}</span>
-                      ))}
-                    </div>
-                  </>
-                );
-              })()}
-            </div>
-
-            <div className="field">
-              <label>Solve time from target rms (µJy/beam)</label>
-              <div className="inline-fields">
-                <input
-                  type="number"
-                  step="0.5"
-                  min="0.01"
-                  value={rmsInput}
-                  onChange={(e) => setRmsInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") void runSolve();
-                  }}
-                  style={{ width: 72 }}
-                  aria-label="Target rms in µJy per beam"
-                />
-                <select
-                  value={rmsMode}
-                  onChange={(e) => setRmsMode(e.target.value as SolveMode)}
-                  style={{ flex: 1 }}
-                  title="Auto: per-channel rms for cube passes, continuum rms otherwise"
-                >
-                  <option value="auto">Auto ({estimate?.spectral_mode === "cube" ? "channel" : "continuum"})</option>
-                  <option value="continuum">Continuum</option>
-                  <option value="channel">Per channel</option>
-                </select>
-                <button
-                  className="btn btn-sm btn-primary"
-                  disabled={solveStatus?.kind === "busy"}
-                  onClick={() => void runSolve()}
-                >
-                  Solve
-                </button>
-              </div>
-              {solveStatus && (
-                <span className={`status-line ${solveStatus.kind}`} role={solveStatus.kind === "err" ? "alert" : "status"}>
-                  {solveStatus.text}
-                </span>
-              )}
-            </div>
-          </div>
-        )}
-      </section>
-
-      {/* 4. Sky models */}
-      <section data-section="models" className={`card-section ${focusedSection === "models" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("models")}>
-          <span className="section-title">4. Sky models</span>
-          <span className="section-summary">
-            {models.filter((m) => m.enabled).length}/{models.length} active
-          </span>
-        </button>
-        {open.models && (
-          <div className="section-body">
+            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 6, marginTop: 2 }} />
             <div
               className={`dropzone ${dragOver ? "over" : ""}`}
               onDragOver={(e) => {
@@ -1099,26 +1206,57 @@ export function SetupPanel({
               {geometryPair !== "pixels-cell" && (
                 <label className="field">
                   FoV (°)
-                  <input type="number" step="any" min="0.001" value={fov}
-                    onChange={(e) => setGeometry(geometryPair, { fov: Math.max(0.001, Number(e.target.value)), pixels, cell })} />
+                  <BufferedNumberInput min={0.001} max={180} step={0.1} value={fov} format={fmtSig(8)}
+                    data-field="fov_deg"
+                    onCommit={(v) => setGeometry(geometryPair, { fov: v, pixels, cell })} />
                 </label>
               )}
               {geometryPair !== "fov-cell" && (
                 <label className="field">
                   Pixels
-                  <input type="number" step="1" min="64" max="16384" value={pixels}
-                    onChange={(e) => setGeometry(geometryPair, {
-                      fov, pixels: Math.max(64, Math.min(16384, Math.round(Number(e.target.value)))), cell,
-                    })} />
+                  <select
+                    value={pixels}
+                    data-field="pixels"
+                    onChange={(e) => setGeometry(geometryPair, { fov, pixels: Number(e.target.value), cell })}
+                  >
+                    {!PIXEL_CHOICES.includes(pixels) && <option value={pixels}>{pixels} (custom)</option>}
+                    {PIXEL_CHOICES.map((n) => (
+                      <option key={n} value={n}>{n.toLocaleString()}</option>
+                    ))}
+                  </select>
                 </label>
               )}
               {geometryPair !== "fov-pixels" && (
                 <label className="field">
                   Cell (″)
-                  <input type="number" step="any" min="0.001" value={Number(cell.toPrecision(8))}
-                    onChange={(e) => setGeometry(geometryPair, { fov, pixels, cell: Math.max(0.001, Number(e.target.value)) })} />
+                  <BufferedNumberInput min={0.0001} step={0.1} value={Number(cell.toPrecision(8))} format={fmtSig(8)}
+                    data-field="cell_size_arcsec"
+                    onCommit={(v) => setGeometry(geometryPair, { fov, pixels, cell: v })} />
                 </label>
               )}
+            </div>
+            <div className="geometry-actions">
+              <button
+                className="btn btn-sm"
+                disabled={!(pbForPass && pbForPass > 0)}
+                onClick={setFovToPb}
+                title={pbForPass
+                  ? `Set the FoV to the primary-beam FWHM (${fmtDeg(pbForPass)} at ${fmtFreq(obs.frequency_mhz)})`
+                  : "Waiting for the estimate of this pass"}
+              >
+                FoV = PB{pbForPass ? ` (${fmtDeg(pbForPass)})` : ""}
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={!(psfMinForPass && psfMinForPass > 0)}
+                onClick={setDefaultCell}
+                title={psfMinForPass
+                  ? `Switch to FoV + Cell with cell = PSF minor axis / 5 = ${fmtAngleArcsec(psfMinForPass / 5)}; ` +
+                    "SKASim derives the next power-of-two pixel count"
+                  : "Waiting for the estimate of this pass"}
+              >
+                Cell = PSF/5{psfMinForPass ? ` (${fmtAngleArcsec(psfMinForPass / 5)})` : ""}
+              </button>
             </div>
             <output className="derived-value">
               {geometryPair === "fov-pixels" && `Derived cell ${(fov * 3600 / pixels).toPrecision(4)}″`}
@@ -1143,9 +1281,10 @@ export function SetupPanel({
             )}
             <label className="field">
               CLEAN iterations
-              <input type="number" step="1" min="0" value={activePass.clean_iterations ?? 5000}
+              <BufferedNumberInput integer min={0} max={100_000_000} step={1000} value={activePass.clean_iterations ?? 5000}
                 disabled={activePass.imager === "oskar-dirty"}
-                onChange={(e) => updatePass({ clean_iterations: Math.max(0, Math.round(Number(e.target.value))) })} />
+                data-field="clean_iterations"
+                onCommit={(n) => updatePass({ clean_iterations: n })} />
             </label>
 
             <div className="field">
@@ -1166,17 +1305,20 @@ export function SetupPanel({
 
             <div className="field">
               <label>Extra WSClean flags (e.g. -taper-gaussian 6asec)</label>
-              <input
+              <BufferedTextInput
                 className="mono"
                 value={state.extra_flags[activePass.tag] ?? ""}
                 disabled={activePass.imager === "oskar-dirty"}
-                onChange={(e) =>
+                data-field="extra_flags"
+                onCommit={(text) => {
+                  const tag = activePass.tag;
                   onChange((prev) => ({
                     ...prev,
-                    extra_flags: { ...prev.extra_flags, [activePass.tag]: e.target.value },
-                  }))
-                }
+                    extra_flags: { ...prev.extra_flags, [tag]: text },
+                  }));
+                }}
                 placeholder="-taper-gaussian 6asec -minuv-l 100"
+                title="Applied on Enter or when leaving the field"
               />
             </div>
           </div>
@@ -1268,13 +1410,13 @@ export function SetupPanel({
             {noiseMode === "inject" && (
               <div className="field">
                 <label>Correlator efficiency η_c</label>
-                <input
-                  type="number"
-                  step="0.02"
-                  min="0.1"
-                  max="1"
+                <BufferedNumberInput
+                  step={0.02}
+                  min={0.1}
+                  max={1}
                   value={state.config.noise_injection?.eta_c ?? 0.88}
-                  onChange={(e) =>
+                  data-field="eta_c"
+                  onCommit={(eta) =>
                     onChange((prev) => ({
                       ...prev,
                       config: {
@@ -1282,7 +1424,7 @@ export function SetupPanel({
                         noise_injection: {
                           enabled: true,
                           sefd_file: prev.config.noise_injection?.sefd_file ?? null,
-                          eta_c: Math.max(0.1, Math.min(1, Number(e.target.value))),
+                          eta_c: eta,
                         },
                       },
                     }))
@@ -1295,30 +1437,30 @@ export function SetupPanel({
               <div className="field-row">
                 <div className="field">
                   <label>Start σ (Jy)</label>
-                  <input
-                    type="number"
-                    step="0.05"
+                  <BufferedNumberInput
+                    step={0.05}
+                    min={0}
                     value={state.config.noise_rms_start ?? 0.5}
                     data-field="noise_rms_start"
-                    onChange={(e) =>
+                    onCommit={(v) =>
                       onChange((prev) => ({
                         ...prev,
-                        config: { ...prev.config, noise_rms_start: Number(e.target.value) },
+                        config: { ...prev.config, noise_rms_start: v },
                       }))
                     }
                   />
                 </div>
                 <div className="field">
                   <label>End σ (Jy)</label>
-                  <input
-                    type="number"
-                    step="0.05"
+                  <BufferedNumberInput
+                    step={0.05}
+                    min={0}
                     value={state.config.noise_rms_end ?? 0.5}
                     data-field="noise_rms_end"
-                    onChange={(e) =>
+                    onCommit={(v) =>
                       onChange((prev) => ({
                         ...prev,
-                        config: { ...prev.config, noise_rms_end: Number(e.target.value) },
+                        config: { ...prev.config, noise_rms_end: v },
                       }))
                     }
                   />

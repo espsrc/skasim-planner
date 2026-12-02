@@ -53,6 +53,9 @@ const CONTOURS: Array<{ k: number; color: string; dash: number[]; label: string 
 const NEG_CONTOUR = { k: -3, color: "#67e8f9", dash: [4, 3], label: "−3σ" };
 
 const CBAR_W = 16;
+/** Maximum sky-preview zoom (backend /api/preview accepts zoom ≤ 256). */
+export const MAX_SKY_ZOOM = 256;
+const MAX_ZOOM_STEP = Math.log2(MAX_SKY_ZOOM);
 const GAIN_MIN = 1e-3;
 const GAIN_MAX = 10 ** 0.7;
 
@@ -405,7 +408,7 @@ export function SkyPreviewTab({
       e.preventDefault();
       if (e.deltaY === 0) return;
       const step = Math.round(Math.log2(zoom)) + (e.deltaY < 0 ? 1 : -1);
-      const nextZoom = 2 ** Math.max(0, Math.min(5, step));
+      const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, step));
       if (nextZoom === zoom) return;
       const rect = canvas.getBoundingClientRect();
       const fov = preview.meta.active_fov_deg / zoom;
@@ -453,6 +456,17 @@ export function SkyPreviewTab({
     ? (meta.cell_arcsec ** 2) / (1.1331 * meta.psf_maj_arcsec * meta.psf_min_arcsec)
     : null;
   const atPhaseCentre = Math.abs(centerL) < 1e-9 && Math.abs(centerM) < 1e-9;
+  // Zoom needed for the display cell to sample the synthesised beam (≥ 2.5 px across
+  // the PSF minor axis). The 1× FoV is the active pass FoV (= meta.fov_deg × zoom of
+  // the rendered preview); using active_fov_deg stays correct while a new preview loads.
+  const baseFovDeg = meta ? (meta.active_fov_deg > 0 ? meta.active_fov_deg : meta.fov_deg * zoom) : 0;
+  const neededZoom = meta
+    ? Math.min(
+        MAX_SKY_ZOOM,
+        Math.max(zoom * 2, Math.ceil((baseFovDeg * 3600) / ((meta.size * Math.max(meta.psf_min_arcsec, 1e-4)) / 2.5))),
+      )
+    : zoom;
+  const canZoomToBeam = neededZoom > zoom + 1e-9;
   const betaInSigma = sigma > 0 ? scale.beta / sigma : null;
 
   return (
@@ -504,7 +518,7 @@ export function SkyPreviewTab({
         <div className="seg" title="Zoom (mouse wheel also zooms about the cursor)">
           <button onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}>−</button>
           <button onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">{zoom.toFixed(0)}×</button>
-          <button onClick={() => onZoomPan(Math.min(32, zoom * 2), centerL, centerM)}>+</button>
+          <button disabled={zoom >= MAX_SKY_ZOOM} onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}>+</button>
         </div>
         <button
           className="btn btn-sm"
@@ -527,8 +541,8 @@ export function SkyPreviewTab({
             const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
             if (!m || !model) return;
             const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
-            const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : 32;
-            const nextZoom = 2 ** Math.max(0, Math.min(5, Math.floor(Math.log2(fit))));
+            const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
+            const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
             onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
           }}
         >
@@ -618,8 +632,14 @@ export function SkyPreviewTab({
           />
           {meta?.pixel_averaged && (
             <button
+              type="button"
               className="sky-badge"
-              onClick={() => onZoomPan(Math.min(32, zoom * 4), centerL, centerM)}
+              style={{ zIndex: 5 }}
+              disabled={!canZoomToBeam}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (canZoomToBeam) onZoomPan(neededZoom, centerL, centerM);
+              }}
               title={
                 `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
                 `${pixelDilution ? `${pixelDilution.toFixed(0)}× ` : ""}larger than the ${fmtAngleArcsec(meta.psf_maj_arcsec)} × ` +
@@ -628,7 +648,8 @@ export function SkyPreviewTab({
                 `beam-scale sources and their σ contours at full sensitivity.`
               }
             >
-              pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)} px) — click to zoom ×4
+              pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)} px) —{" "}
+              {canZoomToBeam ? `click to zoom to ×${neededZoom} (beam scale)` : `at max zoom ×${MAX_SKY_ZOOM}`}
             </button>
           )}
           {meta?.pixel_averaged && pixelDilution != null && pixelDilution > 1.5 && display.showContours && (

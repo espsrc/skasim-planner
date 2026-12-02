@@ -1,6 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
+import { BufferedNumberInput } from "../BufferedNumberInput";
 import { fmtDeg } from "../../utils/format";
 import {
   crisp,
@@ -282,13 +283,13 @@ export function BeamTrackTab({
           {startTime && <button className="btn btn-sm" onClick={() => onStartTimeChange(null)}>Clear (centre on transit)</button>}
           <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
             Min elevation (°)
-            <input
-              type="number"
+            <BufferedNumberInput
               min={0}
               max={85}
               step={5}
               value={minElDeg}
-              onChange={(e) => onMinElChange(Math.max(0, Math.min(85, Number(e.target.value))))}
+              data-field="min_el_deg"
+              onCommit={onMinElChange}
               style={{ width: 58 }}
             />
           </label>
@@ -331,7 +332,12 @@ export function BeamTrackTab({
       {estimate && (
         <div className="plot-card">
           <div className="plot-card-head">
-            <span>Bandwidth &amp; time smearing (Bridle &amp; Schwab 1999)</span>
+            <span>
+              Bandwidth &amp; time smearing (Bridle &amp; Schwab 1999){" "}
+              <span className="section-summary">
+                Δν {(estimate.grid.channel_width_mhz * 1000).toPrecision(4)} kHz · τ {estimate.sampling.dump_time_s ?? 7.997} s
+              </span>
+            </span>
           </div>
           <table className="data-table">
             <thead>

@@ -160,7 +160,7 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
         <div className="kv-row">
           <span>OSKAR dumps / MS size</span>
           <span className="kv-val">
-            {estimate.sampling.n_timesteps} · {fmtBytes(k.ms_size_bytes.value)}
+            {estimate.sampling.n_timesteps.toLocaleString()} (τ {estimate.sampling.dump_time_s ?? 7.997} s) · {fmtBytes(k.ms_size_bytes.value)}
             <ProvenanceBadge provenance="estimate" showText={showProvText} />
           </span>
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { EstimateResponse, PsfResponse, TelescopeInfo, UvResponse } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { INFERNO_LUT, lutIndex, renderWithTransfer } from "../../utils/colormaps";
@@ -18,7 +18,7 @@ import {
   niceTicks,
   plotTheme,
   setupCanvas,
-  useElementWidth,
+  useElementSize,
   type Box,
   type PlotTheme,
   type Theme,
@@ -37,9 +37,27 @@ interface Props {
   theme: Theme;
   onRobustChange: (r: number) => void;
   onExactChange: (exact: boolean) => void;
+  /** 0-based indices into telescope.e / telescope.n that are flagged (excluded). */
+  flaggedStations: number[];
+  onFlaggedChange: (next: number[]) => void;
 }
 
 const C_M_S = 299792458;
+const HIT_RADIUS_PX = 10;
+const MIN_ACTIVE = 2;
+
+/** Station marker colours: crisp navy/cyan SKA, magenta MeerKAT, muted dark-red flagged. */
+const STATION_COLORS: Record<Theme, { ska: string; meerkat: string; flagged: string; hover: string }> = {
+  light: { ska: "#1b2451", meerkat: "#c026d3", flagged: "rgba(153,27,27,0.8)", hover: "#0284c7" },
+  dark: { ska: "#22d3ee", meerkat: "#e879f9", flagged: "rgba(248,113,113,0.75)", hover: "#fbbf24" },
+};
+
+interface StationGeom {
+  cx: number;
+  cy: number;
+  scale: number;
+  box: Box;
+}
 
 /** PSF display transfer functions and their colour-bar ticks. */
 const PSF_SCALES: Record<PsfScale, { label: string; t: (v: number) => number; ticks: Array<{ v: number; label: string }> }> = {
@@ -105,8 +123,19 @@ export function ArrayPsfTab({
   theme,
   onRobustChange,
   onExactChange,
+  flaggedStations,
+  onFlaggedChange,
 }: Props) {
-  const [coreOnly, setCoreOnly] = useState(true);
+  const [coreOnly, setCoreOnly] = useState(false);
+  const [hoverStation, setHoverStation] = useState<{ idx: number; x: number; y: number } | null>(null);
+  const [flagNote, setFlagNote] = useState<string | null>(null);
+  const stationGeom = useRef<StationGeom | null>(null);
+  const hoverIdx = hoverStation?.idx ?? null;
+  useEffect(() => {
+    if (!flagNote) return;
+    const t = window.setTimeout(() => setFlagNote(null), 6000);
+    return () => window.clearTimeout(t);
+  }, [flagNote]);
   const [psfScale, setPsfScale] = useState<PsfScale>("db");
   const arrCanvas = useRef<HTMLCanvasElement>(null);
   const uvCanvas = useRef<HTMLCanvasElement>(null);
@@ -116,18 +145,85 @@ export function ArrayPsfTab({
   const uvWrap = useRef<HTMLDivElement>(null);
   const psfWrap = useRef<HTMLDivElement>(null);
   const cutsWrap = useRef<HTMLDivElement>(null);
-  const arrW = useElementWidth(arrWrap, 420);
-  const uvW = useElementWidth(uvWrap, 420);
-  const psfW = useElementWidth(psfWrap, 420);
-  const cutsW = useElementWidth(cutsWrap, 420);
+  const arrSize = useElementSize(arrWrap);
+  const uvSize = useElementSize(uvWrap);
+  const psfSize = useElementSize(psfWrap);
+  const cutsSize = useElementSize(cutsWrap);
   const th: PlotTheme = plotTheme(theme);
+  const stationColors = STATION_COLORS[theme];
 
   const freqMhz = estimate?.grid.mean_freq_mhz ?? (uv?.subband_freqs_mhz.length
     ? uv.subband_freqs_mhz.reduce((a, b) => a + b, 0) / uv.subband_freqs_mhz.length
     : 0);
   const psfData = useMemo(() => (psf ? decodePsf(psf) : null), [psf]);
-  const nStations = telescope?.n_stations ?? 0;
-  const nBaselines = (nStations * (nStations - 1)) / 2;
+  const nStations = telescope?.e.length ?? telescope?.n_stations ?? 0;
+  const flaggedSet = useMemo(
+    () => new Set(flaggedStations.filter((i) => Number.isInteger(i) && i >= 0 && i < nStations)),
+    [flaggedStations, nStations],
+  );
+  const nActive = nStations - flaggedSet.size;
+  const nBaselines = (nActive * (nActive - 1)) / 2;
+  const types = telescope?.station_types ?? null;
+  const meerkatIdx = useMemo(
+    () => (types ? [...types].flatMap((t, i) => (t === "M" ? [i] : [])) : []),
+    [types],
+  );
+  const unit = telescope?.instrument === "MID" ? "dishes" : "stations";
+
+  // ---- flagging actions (always keep ≥ 2 active stations) ----
+  const commitFlags = (next: Set<number>, note?: string) => {
+    if (nStations - next.size < MIN_ACTIVE) {
+      setFlagNote(`At least ${MIN_ACTIVE} ${unit} must remain active.`);
+      return;
+    }
+    setFlagNote(note ?? null);
+    onFlaggedChange([...next].sort((a, b) => a - b));
+  };
+  const toggleStation = (idx: number) => {
+    const next = new Set(flaggedSet);
+    if (next.has(idx)) next.delete(idx);
+    else next.add(idx);
+    commitFlags(next);
+  };
+  const flagOuter = () => {
+    if (!telescope) return;
+    const active = telescope.e.map((_, i) => i).filter((i) => !flaggedSet.has(i));
+    const k = Math.min(Math.ceil(active.length * 0.2), active.length - MIN_ACTIVE);
+    if (k <= 0) return;
+    const r = (i: number) => Math.hypot(telescope.e[i], telescope.n[i]);
+    const outer = [...active].sort((a, b) => r(b) - r(a)).slice(0, k);
+    commitFlags(new Set([...flaggedSet, ...outer]), `Flagged the ${k} outermost active ${unit} (beyond ${(r(outer[outer.length - 1]) / 1000).toFixed(2)} km).`);
+  };
+  const flagMeerKat = () => commitFlags(new Set([...flaggedSet, ...meerkatIdx]), `Flagged ${meerkatIdx.length} MeerKAT dishes.`);
+  const unflagAll = () => commitFlags(new Set());
+
+  /** Nearest in-view station within HIT_RADIUS_PX of the pointer (CSS px). */
+  const stationAt = (ev: ReactMouseEvent<HTMLCanvasElement>) => {
+    const g = stationGeom.current;
+    if (!g || !telescope) return null;
+    const rect = ev.currentTarget.getBoundingClientRect();
+    const x = ev.clientX - rect.left;
+    const y = ev.clientY - rect.top;
+    if (x < g.box.x || x > g.box.x + g.box.w || y < g.box.y || y > g.box.y + g.box.h) return null;
+    let best = -1;
+    let bestD = HIT_RADIUS_PX;
+    for (let i = 0; i < telescope.e.length; i++) {
+      const d = Math.hypot(g.cx + telescope.e[i] * g.scale - x, g.cy - telescope.n[i] * g.scale - y);
+      if (d <= bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best >= 0 ? { idx: best, x, y } : null;
+  };
+  const hoverInfo = hoverStation && telescope && hoverStation.idx < telescope.e.length
+    ? {
+        ...hoverStation,
+        kind: types?.[hoverStation.idx] === "M" ? "MeerKAT dish" : telescope.instrument === "MID" ? "SKA dish" : "SKA-Low station",
+        km: Math.hypot(telescope.e[hoverStation.idx], telescope.n[hoverStation.idx]) / 1000,
+        flagged: flaggedSet.has(hoverStation.idx),
+      }
+    : null;
   const ha = estimate?.track.ha_hours ?? [];
   const haRange = ha.length ? [Math.min(...ha), Math.max(...ha)] : null;
   const noisePenalty = estimate?.kpis.weighting_factor.value;
@@ -136,11 +232,11 @@ export function ArrayPsfTab({
   useEffect(() => {
     const c = arrCanvas.current;
     if (!c || !telescope) return;
-    const W = arrW;
-    const H = Math.round(W * 0.98);
+    const W = arrSize.width;
+    const H = arrSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const box = squareBox(W, H, { l: 60, r: 14, t: 12, b: 46 });
+    const box = squareBox(W, H, { l: 56, r: 12, t: 8, b: 42 });
 
     const { e, n } = telescope;
     const radii = e.map((ev, i) => Math.hypot(ev, n[i]));
@@ -154,6 +250,7 @@ export function ArrayPsfTab({
     const scale = box.w / (2 * R);
     const cx = box.x + box.w / 2;
     const cy = box.y + box.h / 2;
+    stationGeom.current = { cx, cy, scale, box };
 
     drawXAxis(ctx, box, linearTicks(-Rk, Rk, (v) => cx + v * 1000 * scale), th, { title: "ΔE (km)" });
     drawYAxis(ctx, box, linearTicks(-Rk, Rk, (v) => cy - v * 1000 * scale), th, { title: "ΔN (km)" });
@@ -186,35 +283,66 @@ export function ArrayPsfTab({
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
 
-    const types = telescope.station_types;
     const rDot = Math.max(1.8, Math.min(4.5, (telescope.dish_diameter_m / 2) * scale));
     let outside = 0;
+    const inView = (px: number, py: number) =>
+      px >= box.x - 3 && px <= box.x + box.w + 3 && py >= box.y - 3 && py <= box.y + box.h + 3;
+    // active stations first, flagged × markers on top so they stay visible in dense cores
     for (let i = 0; i < e.length; i++) {
+      if (flaggedSet.has(i)) continue;
       const px = cx + e[i] * scale;
       const py = cy - n[i] * scale;
-      if (px < box.x - 3 || px > box.x + box.w + 3 || py < box.y - 3 || py > box.y + box.h + 3) {
+      if (!inView(px, py)) {
         outside++;
         continue;
       }
-      ctx.fillStyle = types?.[i] === "M" ? th.secondary : th.primary;
+      ctx.fillStyle = types?.[i] === "M" ? stationColors.meerkat : stationColors.ska;
       ctx.beginPath();
       ctx.arc(px, py, rDot, 0, Math.PI * 2);
       ctx.fill();
     }
+    const xr = Math.max(2.5, rDot + 0.5);
+    ctx.strokeStyle = stationColors.flagged;
+    ctx.lineWidth = 1.5;
+    for (const i of flaggedSet) {
+      const px = cx + e[i] * scale;
+      const py = cy - n[i] * scale;
+      if (!inView(px, py)) {
+        outside++;
+        continue;
+      }
+      line(ctx, px - xr, py - xr, px + xr, py + xr);
+      line(ctx, px - xr, py + xr, px + xr, py - xr);
+    }
+    if (hoverIdx != null && hoverIdx < e.length) {
+      const i = hoverIdx;
+      const px = cx + e[i] * scale;
+      const py = cy - n[i] * scale;
+      ctx.strokeStyle = stationColors.hover;
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(px, py, rDot + 4, 0, Math.PI * 2);
+      ctx.stroke();
+    }
     ctx.restore();
     drawFrame(ctx, box, th);
 
-    const nMK = types ? [...types].filter((t) => t === "M").length : 0;
-    const unit = telescope.instrument === "MID" ? "dishes" : "stations";
+    const nMK = meerkatIdx.length;
+    const nMKflag = meerkatIdx.filter((i) => flaggedSet.has(i)).length;
+    const nSKA = e.length - nMK;
+    const nSKAflag = flaggedSet.size - nMKflag;
     drawLegend(
       ctx,
       box,
-      nMK
-        ? [
-            { label: `SKA ${unit} (${telescope.n_stations - nMK})`, color: th.primary, kind: "marker" },
-            { label: `MeerKAT (${nMK})`, color: th.secondary, kind: "marker" },
-          ]
-        : [{ label: `${telescope.label} ${unit} (${telescope.n_stations})`, color: th.primary, kind: "marker" }],
+      [
+        ...(nMK
+          ? [
+              { label: `SKA ${unit} (${nSKA - nSKAflag}/${nSKA})`, color: stationColors.ska, kind: "marker" as const },
+              { label: `MeerKAT (${nMK - nMKflag}/${nMK})`, color: stationColors.meerkat, kind: "marker" as const },
+            ]
+          : [{ label: `${telescope.label} ${unit} (${nSKA - nSKAflag}/${nSKA})`, color: stationColors.ska, kind: "marker" as const }]),
+        ...(flaggedSet.size ? [{ label: `flagged (${flaggedSet.size})`, color: stationColors.flagged, kind: "line" as const }] : []),
+      ],
       th,
       "tr",
     );
@@ -225,17 +353,17 @@ export function ArrayPsfTab({
       ctx.textBaseline = "bottom";
       ctx.fillText(`${outside} outside view`, box.x + 6, box.y + box.h - 5);
     }
-  }, [telescope, coreOnly, arrW, th]);
+  }, [telescope, coreOnly, arrSize, th, stationColors, flaggedSet, meerkatIdx, hoverIdx, unit]);
 
   // 2. uv coverage — true 1:1 aspect ratio
   useEffect(() => {
     const c = uvCanvas.current;
     if (!c || !uv) return;
-    const W = uvW;
-    const H = Math.round(W * 0.98);
+    const W = uvSize.width;
+    const H = uvSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const box = squareBox(W, H, { l: 60, r: 14, t: 12, b: 46 });
+    const box = squareBox(W, H, { l: 56, r: 12, t: 8, b: 42 });
     const limK = (Math.max(uv.umax_lambda, 1) * 1.06) / 1000;
     const scale = box.w / (2 * limK * 1000);
     const cx = box.x + box.w / 2;
@@ -280,17 +408,17 @@ export function ArrayPsfTab({
       th,
       "tr",
     );
-  }, [uv, uvW, th, theme, telescope, freqMhz]);
+  }, [uv, uvSize, th, theme, telescope, freqMhz]);
 
   // 3. Synthesised PSF with colour bar, 50% contour and fitted FWHM ellipse
   useEffect(() => {
     const c = psfCanvas.current;
     if (!c || !psf || !psfData) return;
-    const W = psfW;
-    const H = Math.round(W * 0.98);
+    const W = psfSize.width;
+    const H = psfSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const box = squareBox(W, H, { l: 60, r: 84, t: 12, b: 46 });
+    const box = squareBox(W, H, { l: 56, r: 80, t: 8, b: 42 });
     const N = psf.size;
     const pxScale = box.w / N;
     const c0 = Math.floor(N / 2); // peak sample (fftshift convention)
@@ -388,23 +516,23 @@ export function ArrayPsfTab({
     ctx.font = font(11, 600);
     ctx.fillText(psfScale === "db" ? "10·log₁₀|PSF| (dB)" : "PSF / peak", 0, 0);
     ctx.restore();
-  }, [psf, psfData, psfW, psfScale, th]);
+  }, [psf, psfData, psfSize, psfScale, th]);
 
   // 4. Principal-axis cuts + uv weight distribution
   useEffect(() => {
     const c = cutsCanvas.current;
     if (!c || !psf) return;
-    const W = cutsW;
-    const H = Math.round(W * 0.98);
+    const W = cutsSize.width;
+    const H = cutsSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const left = 60;
-    const right = 14;
-    const gap = 62;
-    const top1 = 22;
-    const h1 = Math.round((H - top1 - gap - 46 - 20) * 0.55);
+    const left = 56;
+    const right = 12;
+    const gap = 58;
+    const top1 = 18;
+    const h1 = Math.round((H - top1 - gap - 42) * 0.55);
     const box1: Box = { x: left, y: top1, w: W - left - right, h: h1 };
-    const box2: Box = { x: left, y: top1 + h1 + gap, w: W - left - right, h: H - (top1 + h1 + gap) - 46 };
+    const box2: Box = { x: left, y: top1 + h1 + gap, w: W - left - right, h: H - (top1 + h1 + gap) - 42 };
 
     // --- cuts ---
     drawTitle(ctx, left, top1 - 8, "PSF principal-axis cuts", th);
@@ -517,10 +645,10 @@ export function ArrayPsfTab({
       th,
       "tl",
     );
-  }, [psf, cutsW, th, theme, robust]);
+  }, [psf, cutsSize, th, theme, robust]);
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+    <div className="array-tab">
       <div className="toolbar" style={{ justifyContent: "space-between" }}>
         <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
           <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -542,23 +670,74 @@ export function ArrayPsfTab({
         )}
       </div>
 
-      <div className="plot-grid-2">
+      <div className="plot-grid-2 array-grid">
         <div className="plot-card">
           <div className="plot-card-head">
-            <span>
+            <span className="head-title">
               Station layout{" "}
               <span className="section-summary">{telescope ? `${telescope.label} · B_max ${(telescope.bmax_m / 1000).toFixed(1)} km` : ""}</span>
             </span>
             <span className="head-tools">
+              <span
+                className={`count-badge ${flaggedSet.size ? "warn" : ""}`}
+                title={flaggedSet.size ? `${flaggedSet.size} flagged ${unit} excluded from uv coverage, PSF and sensitivity` : `All ${unit} active`}
+              >
+                {nActive}/{nStations} active
+              </span>
+              <button className="btn btn-sm" disabled={!telescope || nActive <= MIN_ACTIVE} onClick={flagOuter}
+                title="Flag the farthest 20% of the currently active stations (trade resolution for surface-brightness sensitivity)">
+                Flag outer 20%
+              </button>
+              {meerkatIdx.length > 0 && (
+                <button className="btn btn-sm" disabled={meerkatIdx.every((i) => flaggedSet.has(i))} onClick={flagMeerKat}
+                  title="Flag all MeerKAT dishes (SKA dishes only)">
+                  Flag MeerKAT
+                </button>
+              )}
+              {flaggedSet.size > 0 && (
+                <button className="btn btn-sm" onClick={unflagAll}>Unflag all</button>
+              )}
               <span className="seg">
-                <button className={coreOnly ? "active" : ""} onClick={() => setCoreOnly(true)}>Core</button>
                 <button className={!coreOnly ? "active" : ""} onClick={() => setCoreOnly(false)}>Full</button>
+                <button className={coreOnly ? "active" : ""} onClick={() => setCoreOnly(true)}>Core</button>
               </span>
               <button className="btn btn-sm" onClick={() => downloadCanvasPng(arrCanvas.current, "skasim-array.png")}>PNG</button>
             </span>
           </div>
-          <div className="plot-canvas-wrap" ref={arrWrap}>
-            <canvas ref={arrCanvas} aria-label="Station layout" />
+          <div className="plot-canvas-wrap fit-wrap" ref={arrWrap}>
+            <canvas
+              ref={arrCanvas}
+              aria-label="Station layout — click a station to flag or unflag it"
+              style={{ cursor: hoverStation ? "pointer" : "crosshair" }}
+              onMouseMove={(ev) => {
+                const hit = stationAt(ev);
+                setHoverStation((prev) =>
+                  hit?.idx === prev?.idx && (!hit || (Math.abs(hit.x - prev!.x) < 2 && Math.abs(hit.y - prev!.y) < 2)) ? prev : hit,
+                );
+              }}
+              onMouseLeave={() => setHoverStation(null)}
+              onClick={(ev) => {
+                const hit = stationAt(ev);
+                if (hit) toggleStation(hit.idx);
+              }}
+            />
+            {hoverInfo && (
+              <span
+                className="station-tip"
+                style={{
+                  left: Math.min(arrSize.width - 190, hoverInfo.x + 12),
+                  top: Math.max(4, hoverInfo.y - 40),
+                }}
+              >
+                <b>#{hoverInfo.idx}</b> · {hoverInfo.kind}{hoverInfo.flagged ? " · flagged" : ""}
+                <br />
+                {hoverInfo.km < 1 ? `${(hoverInfo.km * 1000).toFixed(0)} m` : `${hoverInfo.km.toFixed(2)} km`} from centre ·{" "}
+                <i>click to {hoverInfo.flagged ? "unflag" : "flag"}</i>
+              </span>
+            )}
+            {flagNote && (
+              <span className="station-note" role="status" onClick={() => setFlagNote(null)}>{flagNote}</span>
+            )}
           </div>
         </div>
 
@@ -574,7 +753,7 @@ export function ArrayPsfTab({
             </span>
             <button className="btn btn-sm" onClick={() => downloadCanvasPng(uvCanvas.current, "skasim-uv.png")}>PNG</button>
           </div>
-          <div className="plot-canvas-wrap" ref={uvWrap}>
+          <div className="plot-canvas-wrap fit-wrap" ref={uvWrap}>
             <canvas ref={uvCanvas} aria-label="uv coverage" />
           </div>
         </div>
@@ -596,7 +775,7 @@ export function ArrayPsfTab({
               <button className="btn btn-sm" onClick={() => downloadCanvasPng(psfCanvas.current, "skasim-psf.png")}>PNG</button>
             </span>
           </div>
-          <div className="plot-canvas-wrap" ref={psfWrap}>
+          <div className="plot-canvas-wrap fit-wrap" ref={psfWrap}>
             <canvas ref={psfCanvas} aria-label="Synthesised PSF" />
           </div>
         </div>
@@ -606,7 +785,7 @@ export function ArrayPsfTab({
             <span>PSF cuts &amp; uv weights</span>
             <button className="btn btn-sm" onClick={() => downloadCanvasPng(cutsCanvas.current, "skasim-psf-cuts.png")}>PNG</button>
           </div>
-          <div className="plot-canvas-wrap" ref={cutsWrap}>
+          <div className="plot-canvas-wrap fit-wrap" ref={cutsWrap}>
             <canvas ref={cutsCanvas} aria-label="PSF principal-axis cuts and uv weight distribution" />
           </div>
         </div>

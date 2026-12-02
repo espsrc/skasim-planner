@@ -23,6 +23,16 @@ export function fmtDeg(deg: number | null | undefined): string {
   return fmtAngleArcsec(deg * 3600);
 }
 
+/** Brightness temperature: K / mK / µK with 3 significant digits. */
+export function fmtKelvin(k: number | null | undefined): string {
+  if (k == null || !Number.isFinite(k)) return "—";
+  const a = Math.abs(k);
+  if (a === 0) return "0 K";
+  if (a >= 1) return `${k.toPrecision(3)} K`;
+  if (a >= 1e-3) return `${(k * 1e3).toPrecision(3)} mK`;
+  return `${(k * 1e6).toPrecision(3)} µK`;
+}
+
 export function fmtBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes)) return "—";
   if (bytes >= 1e12) return `${(bytes / 1e12).toPrecision(3)} TB`;

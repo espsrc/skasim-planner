@@ -6,6 +6,7 @@ import {
   type PlannerState,
 } from "../../api/client";
 import { downloadTextFile } from "../../utils/canvasExport";
+import { BufferedNumberInput, BufferedTextInput } from "../BufferedNumberInput";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 
 interface Props {
@@ -100,31 +101,27 @@ export function ConfigTab({
           <div className="field-row">
             <div className="field">
               <label>Output directory</label>
-              <input
+              <BufferedTextInput
                 value={state.config.output_dir ?? "skasim_output"}
-                onChange={(e) =>
+                onCommit={(output_dir) =>
                   onChange((prev) => ({
                     ...prev,
-                    config: { ...prev.config, output_dir: e.target.value },
+                    config: { ...prev.config, output_dir },
                   }))
                 }
               />
             </div>
             <div className="field">
               <label>Random seed (SKASim fix/open-issues)</label>
-              <input
-                type="number"
-                value={state.config.seed ?? ""}
+              <BufferedNumberInput
+                integer
+                min={0}
+                step={1}
+                value={state.config.seed ?? null}
                 placeholder="optional"
-                onChange={(e) =>
-                  onChange((prev) => ({
-                    ...prev,
-                    config: {
-                      ...prev.config,
-                      seed: e.target.value === "" ? null : Number(e.target.value),
-                    },
-                  }))
-                }
+                allowEmpty
+                onClear={() => onChange((prev) => ({ ...prev, config: { ...prev.config, seed: null } }))}
+                onCommit={(seed) => onChange((prev) => ({ ...prev, config: { ...prev.config, seed } }))}
               />
             </div>
           </div>

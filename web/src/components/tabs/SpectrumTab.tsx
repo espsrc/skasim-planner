@@ -33,12 +33,29 @@ interface Props {
   freqRange: [number, number];
   presets: PresetsResponse | null;
   frequencyMhz: number;
+  /** Configured (effective) bandwidth in MHz — drawn live while dragging. */
+  bandwidthMhz: number;
   lineName: string;
   theme: Theme;
   /** Sky-preview channel (null = continuum). */
   activeChannel: number | null;
   onSelectChannel: (channel: number) => void;
   onRetuneFreq: (freqMhz: number) => void;
+  /** Resize/move the observed band: new centre frequency and bandwidth (MHz). */
+  onBandChange: (freqMhz: number, bandwidthMhz: number) => void;
+}
+
+type BandZone = "lo" | "hi" | "move";
+const EDGE_TOL_PX = 7;
+const MIN_BW_MHZ = 0.1;
+
+interface BandDrag {
+  mode: BandZone;
+  /** log10(pointer f) − log10(centre) at grab time (move mode) */
+  offsetLog: number;
+  /** fixed opposite edge while resizing */
+  anchorLo: number;
+  anchorHi: number;
 }
 
 type Spectrum = EstimateResponse["model_spectra"][number];
@@ -172,18 +189,22 @@ export function SpectrumTab({
   freqRange,
   presets,
   frequencyMhz,
+  bandwidthMhz,
   lineName,
   theme,
   activeChannel,
   onSelectChannel,
   onRetuneFreq,
+  onBandChange,
 }: Props) {
   const topWrap = useRef<HTMLDivElement>(null);
   const zoomWrap = useRef<HTMLDivElement>(null);
   const topCanvas = useRef<HTMLCanvasElement>(null);
   const zoomCanvas = useRef<HTMLCanvasElement>(null);
   const zoomOverlay = useRef<HTMLCanvasElement>(null);
-  const dragRef = useRef<{ offsetLog: number } | null>(null);
+  const dragRef = useRef<BandDrag | null>(null);
+  const [hoverZone, setHoverZone] = useState<BandZone | null>(null);
+  const [dragTip, setDragTip] = useState<{ x: number; text: string } | null>(null);
   const [showOH, setShowOH] = useState(false);
   const [hoverFreq, setHoverFreq] = useState<number | null>(null);
 
@@ -202,6 +223,8 @@ export function SpectrumTab({
   const chanRms = estimate?.kpis.channel_rms_jy.value ?? 0;
   const threshold = 5 * (chanRms ?? 0);
   const bw = estimate?.grid.bandwidth_mhz ?? 0;
+  // The top strip follows the configured band immediately (the estimate lags while dragging).
+  const obsBw = bandwidthMhz > 0 ? bandwidthMhz : bw;
 
   // ---------------- Top: receiver coverage, observed window, full-band spectra ----------------
   const topLayout = useMemo(() => {
@@ -220,8 +243,8 @@ export function SpectrumTab({
   }, [topW, bands.length, fMin, fMax, logMin, logMax]);
 
   const windowFor = (centre: number) => {
-    const lo = Math.max(fMin, centre - bw / 2);
-    const hi = Math.min(fMax, centre + bw / 2);
+    const lo = Math.max(fMin, centre - obsBw / 2);
+    const hi = Math.min(fMax, centre + obsBw / 2);
     const x1 = topLayout.xOf(lo);
     const x2 = Math.max(topLayout.xOf(hi), x1 + 6);
     return { lo, hi, x1, x2 };
@@ -264,26 +287,32 @@ export function SpectrumTab({
     ctx.fillRect(padL, obsTop, plotW, obsH);
     ctx.strokeStyle = th.grid;
     ctx.strokeRect(crisp(padL), crisp(obsTop), Math.round(plotW), obsH);
-    if (bw > 0) {
+    if (obsBw > 0) {
       const { x1, x2 } = windowFor(frequencyMhz);
+      const active = dragRef.current?.mode ?? hoverZone;
       ctx.fillStyle = th.amberFill;
       ctx.fillRect(x1, obsTop - 2, x2 - x1, obsH + 4);
       ctx.strokeStyle = th.amber;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = active === "move" ? 2.2 : 1.5;
       ctx.strokeRect(x1, obsTop - 2, x2 - x1, obsH + 4);
-      // grip handles on both edges
-      for (const hx of [x1, x2]) {
+      // resize handles: tall amber bars straddling each edge, with grip lines
+      for (const [hx, zone] of [[x1, "lo"], [x2, "hi"]] as const) {
+        const hot = active === zone;
+        const hw = hot ? 9 : 7;
         ctx.fillStyle = th.amber;
-        ctx.fillRect(hx - 3.5, obsTop + 4, 7, obsH - 8);
+        ctx.globalAlpha = hot ? 1 : 0.9;
+        ctx.beginPath();
+        ctx.roundRect(hx - hw / 2, obsTop - 6, hw, obsH + 12, 2);
+        ctx.fill();
+        ctx.globalAlpha = 1;
         ctx.strokeStyle = th.bg;
         ctx.lineWidth = 1;
-        line(ctx, crisp(hx - 1.5), obsTop + 7, crisp(hx - 1.5), obsTop + obsH - 7);
-        line(ctx, crisp(hx + 0.5), obsTop + 7, crisp(hx + 0.5), obsTop + obsH - 7);
+        for (let k = -1; k <= 1; k++) line(ctx, hx - 2.5, crisp(obsTop + obsH / 2 + k * 4), hx + 2.5, crisp(obsTop + obsH / 2 + k * 4));
       }
-      const label = `${fmtFreq(frequencyMhz)} · ${Number(bw.toPrecision(4))} MHz`;
+      const label = `${fmtFreq(frequencyMhz)} · ${Number(obsBw.toPrecision(4))} MHz`;
       ctx.font = font(10.5, 700);
       const lw = ctx.measureText(label).width;
-      const lx = x2 + 8 + lw < padL + plotW ? x2 + 8 : x1 - 8 - lw;
+      const lx = x2 + 10 + lw < padL + plotW ? x2 + 10 : x1 - 10 - lw;
       ctx.fillStyle = th.amber;
       ctx.textBaseline = "middle";
       ctx.fillText(label, lx, obsTop + obsH / 2);
@@ -370,41 +399,91 @@ export function SpectrumTab({
       ctx.fillText(label, lx + 14, 11);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topW, topLayout, th, bands, prepared, threshold, frequencyMhz, bw, presets, lineName, showOH, redshift, fMin, fMax]);
+  }, [topW, topLayout, th, bands, prepared, threshold, frequencyMhz, obsBw, hoverZone, dragTip, presets, lineName, showOH, redshift, fMin, fMax]);
+
+  /** Which part of the observed band (if any) is under canvas x. */
+  const zoneAt = (x: number): BandZone | null => {
+    if (!(obsBw > 0)) return null;
+    const { x1, x2 } = windowFor(frequencyMhz);
+    const inner = Math.min(EDGE_TOL_PX, (x2 - x1) / 3);
+    if (x >= x1 - EDGE_TOL_PX && x <= x1 + inner) return "lo";
+    if (x >= x2 - inner && x <= x2 + EDGE_TOL_PX) return "hi";
+    if (x > x1 + inner && x < x2 - inner) return "move";
+    return null;
+  };
+
+  const bandTip = (lo: number, hi: number) =>
+    `${lo.toFixed(3)} – ${hi.toFixed(3)} MHz · BW ${Number((hi - lo).toPrecision(5))} MHz`;
+
+  const cursorFor = (zone: BandZone | null, inPlot: boolean, dragging: boolean) =>
+    zone === "lo" || zone === "hi" ? "ew-resize" : zone === "move" ? (dragging ? "grabbing" : "grab") : inPlot ? "pointer" : "default";
 
   const topPointer = (e: React.PointerEvent<HTMLCanvasElement>, phase: "down" | "move" | "up") => {
     const c = e.currentTarget;
     const rect = c.getBoundingClientRect();
     const x = e.clientX - rect.left;
     const { padL, plotW, fOf } = topLayout;
-    const inPlot = x >= padL - 4 && x <= padL + plotW + 4;
-    const win = windowFor(frequencyMhz);
-    const overWin = bw > 0 && x >= win.x1 - 6 && x <= win.x2 + 6;
-    const clampCentre = (f: number) => Math.min(fMax - bw / 2, Math.max(fMin + bw / 2, f));
+    const inPlot = x >= padL - EDGE_TOL_PX && x <= padL + plotW + EDGE_TOL_PX;
+    const span = fMax - fMin;
+    const bwNow = Math.min(obsBw, span);
+    const clampCentre = (f: number, b: number) => Math.min(fMax - b / 2, Math.max(fMin + b / 2, f));
+    const fAtX = () => fOf(Math.max(padL, Math.min(padL + plotW, x)));
+
     if (phase === "down") {
       if (e.button !== 0 || !inPlot) return;
       c.setPointerCapture(e.pointerId);
-      if (overWin) {
-        dragRef.current = { offsetLog: Math.log10(fOf(x)) - Math.log10(frequencyMhz) };
+      const zone = zoneAt(x);
+      const lo = Math.max(fMin, frequencyMhz - bwNow / 2);
+      const hi = Math.min(fMax, frequencyMhz + bwNow / 2);
+      if (zone) {
+        dragRef.current = {
+          mode: zone,
+          offsetLog: Math.log10(fAtX()) - Math.log10(frequencyMhz),
+          anchorLo: lo,
+          anchorHi: hi,
+        };
       } else {
-        dragRef.current = { offsetLog: 0 };
-        onRetuneFreq(Number(clampCentre(fOf(x)).toFixed(4)));
+        // Outside the band: recentre on the clicked frequency, then keep sliding.
+        const centre = clampCentre(fAtX(), bwNow);
+        dragRef.current = { mode: "move", offsetLog: 0, anchorLo: centre - bwNow / 2, anchorHi: centre + bwNow / 2 };
+        onRetuneFreq(Number(centre.toFixed(4)));
       }
-      c.style.cursor = "grabbing";
+      setHoverZone(dragRef.current.mode);
+      setDragTip({ x, text: bandTip(dragRef.current.anchorLo, dragRef.current.anchorHi) });
+      c.style.cursor = cursorFor(dragRef.current.mode, true, true);
       return;
     }
+
     if (phase === "up") {
       dragRef.current = null;
       if (c.hasPointerCapture(e.pointerId)) c.releasePointerCapture(e.pointerId);
-      c.style.cursor = overWin ? "grab" : inPlot ? "pointer" : "default";
+      setDragTip(null);
+      const zone = zoneAt(x);
+      setHoverZone(zone);
+      c.style.cursor = cursorFor(zone, inPlot, false);
       return;
     }
-    if (dragRef.current && c.hasPointerCapture(e.pointerId)) {
-      const f = 10 ** (Math.log10(fOf(Math.max(padL, Math.min(padL + plotW, x)))) - dragRef.current.offsetLog);
-      onRetuneFreq(Number(clampCentre(f).toFixed(4)));
-    } else {
-      c.style.cursor = overWin ? "grab" : inPlot ? "pointer" : "default";
+
+    const drag = dragRef.current;
+    if (drag && c.hasPointerCapture(e.pointerId)) {
+      const f = fAtX();
+      if (drag.mode === "move") {
+        const centre = clampCentre(10 ** (Math.log10(f) - drag.offsetLog), bwNow);
+        onRetuneFreq(Number(centre.toFixed(4)));
+        setDragTip({ x, text: bandTip(centre - bwNow / 2, centre + bwNow / 2) });
+      } else {
+        const lo = drag.mode === "lo" ? Math.max(fMin, Math.min(drag.anchorHi - MIN_BW_MHZ, f)) : drag.anchorLo;
+        const hi = drag.mode === "hi" ? Math.min(fMax, Math.max(drag.anchorLo + MIN_BW_MHZ, f)) : drag.anchorHi;
+        const centre = Number(((lo + hi) / 2).toFixed(4));
+        const width = Number((hi - lo).toFixed(4));
+        onBandChange(centre, Math.max(MIN_BW_MHZ, width));
+        setDragTip({ x, text: bandTip(lo, hi) });
+      }
+      return;
     }
+    const zone = inPlot ? zoneAt(x) : null;
+    if (zone !== hoverZone) setHoverZone(zone);
+    c.style.cursor = cursorFor(zone, inPlot, false);
   };
 
   // ---------------- Bottom: zoomed observing band ----------------
@@ -652,7 +731,8 @@ export function SpectrumTab({
 
       <div className="guide-banner">
         <span>
-          <b>Top strip:</b> drag the amber band (or click) to retune the centre frequency ·{" "}
+          <b>Top strip:</b> drag inside the amber band to slide it · drag its <b>left/right edge</b> handles to resize the
+          bandwidth · click outside it to recentre ·{" "}
           <b>Bottom plot:</b> hover to inspect flux &amp; velocity, click to select the Sky Preview channel
         </span>
       </div>
@@ -665,13 +745,27 @@ export function SpectrumTab({
         <div className="plot-canvas-wrap" ref={topWrap}>
           <canvas
             ref={topCanvas}
-            aria-label="Receiver coverage, draggable observed band and full-band apparent spectra"
+            aria-label="Receiver coverage, draggable and resizable observed band and full-band apparent spectra"
             style={{ touchAction: "none" }}
             onPointerDown={(e) => topPointer(e, "down")}
             onPointerMove={(e) => topPointer(e, "move")}
             onPointerUp={(e) => topPointer(e, "up")}
             onPointerCancel={(e) => topPointer(e, "up")}
+            onPointerLeave={() => {
+              if (!dragRef.current) setHoverZone(null);
+            }}
           />
+          {dragTip && (
+            <span
+              className="band-drag-tip mono"
+              style={{
+                left: Math.max(4, Math.min(topW - 250, dragTip.x - 120)),
+                top: Math.max(0, topLayout.obsTop - 30),
+              }}
+            >
+              [{dragTip.text}]
+            </span>
+          )}
         </div>
       </div>
 

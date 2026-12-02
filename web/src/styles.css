@@ -128,7 +128,7 @@ body,
 .kpi-strip {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 2px;
   margin-left: 4px;
   flex: 1;
   overflow-x: auto;
@@ -141,9 +141,10 @@ body,
 .kpi-item {
   display: flex;
   flex-direction: column;
-  padding: 2px 8px;
+  padding: 1px 7px;
   border-left: 1px solid var(--border);
   white-space: nowrap;
+  cursor: default;
 }
 .kpi-label {
   font-size: 10px;
@@ -155,9 +156,21 @@ body,
   gap: 4px;
 }
 .kpi-val {
-  font-size: 13px;
+  font-size: 12.5px;
   font-weight: 700;
   color: var(--ink);
+}
+.kpi-item.kpi-warn .kpi-val {
+  color: var(--amber);
+}
+.kpi-item.kpi-err .kpi-val {
+  color: var(--red);
+}
+[data-theme="dark"] .kpi-item.kpi-warn .kpi-val {
+  color: #fbbf24;
+}
+[data-theme="dark"] .kpi-item.kpi-err .kpi-val {
+  color: #f87171;
 }
 
 .header-actions {
@@ -663,6 +676,15 @@ label.field,
   font-size: 11px;
   font-weight: 600;
   cursor: pointer;
+  z-index: 5;
+}
+.sky-badge:hover:not(:disabled) {
+  background: rgba(15, 19, 28, 0.95);
+  border-color: rgba(251, 191, 36, 0.85);
+}
+.sky-badge:disabled {
+  cursor: default;
+  opacity: 0.85;
 }
 
 .busy-pill {
@@ -1121,4 +1143,118 @@ label.field,
   display: inline-flex;
   align-items: center;
   gap: 6px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Setup: imaging geometry one-click defaults                           */
+/* ------------------------------------------------------------------ */
+.geometry-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* ------------------------------------------------------------------ */
+/* Spectrum: live tooltip while dragging / resizing the observed band   */
+/* ------------------------------------------------------------------ */
+.band-drag-tip {
+  position: absolute;
+  pointer-events: none;
+  white-space: nowrap;
+  font-size: 11px;
+  font-weight: 600;
+  color: #fff;
+  background: rgba(146, 64, 14, 0.92);
+  border-radius: 4px;
+  padding: 2px 7px;
+  box-shadow: var(--shadow);
+  z-index: 3;
+}
+
+/* ------------------------------------------------------------------ */
+/* Array & PSF: compact 2×2 grid that fits a 900p/1080p screen          */
+/* ------------------------------------------------------------------ */
+.array-tab {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.array-grid {
+  gap: 8px;
+}
+.array-grid .plot-card {
+  padding: 6px 8px;
+  gap: 4px;
+  min-width: 0;
+}
+.array-grid .plot-card-head {
+  gap: 6px;
+  min-height: 24px;
+}
+.array-grid .plot-card-head .head-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.array-grid .plot-card-head .head-tools {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+.plot-canvas-wrap.fit-wrap {
+  height: clamp(210px, calc((100vh - 270px) / 2), 340px);
+  overflow: hidden;
+}
+.plot-canvas-wrap.fit-wrap canvas {
+  height: 100%;
+}
+.count-badge {
+  font-size: 11px;
+  font-weight: 700;
+  padding: 1px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel-alt);
+  color: var(--ink);
+  white-space: nowrap;
+}
+.count-badge.warn {
+  color: var(--amber);
+  border-color: rgba(194, 120, 3, 0.45);
+  background: rgba(251, 191, 36, 0.14);
+}
+[data-theme="dark"] .count-badge.warn {
+  color: #fbbf24;
+}
+.station-tip {
+  position: absolute;
+  pointer-events: none;
+  z-index: 4;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: nowrap;
+  color: var(--ink);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 3px 7px;
+  box-shadow: var(--shadow);
+}
+.station-tip i {
+  color: var(--ink-muted);
+}
+.station-note {
+  position: absolute;
+  left: 60px;
+  bottom: 48px;
+  max-width: calc(100% - 80px);
+  z-index: 4;
+  font-size: 11px;
+  color: var(--ink);
+  background: rgba(251, 191, 36, 0.16);
+  border: 1px solid rgba(194, 120, 3, 0.4);
+  border-radius: 4px;
+  padding: 2px 7px;
+  cursor: pointer;
 }

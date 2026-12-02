@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { InlineSourceInput } from "../api/client";
+import { BufferedNumberInput } from "./BufferedNumberInput";
 
 interface Props {
   initialName?: string;
@@ -150,89 +151,75 @@ export function SourceBuilderModal({
               {rows.map((r, idx) => (
                 <tr key={idx}>
                   <td>
-                    <input
-                      type="number"
-                      step="1"
+                    <BufferedNumberInput
+                      step={1}
                       value={r.east_offset_arcsec}
-                      onChange={(e) =>
-                        updateRow(idx, { east_offset_arcsec: Number(e.target.value) })
-                      }
+                      aria-label="East offset (arcsec)"
+                      onCommit={(v) => updateRow(idx, { east_offset_arcsec: v })}
                       style={{ width: 68 }}
                     />
                   </td>
                   <td>
-                    <input
-                      type="number"
-                      step="1"
+                    <BufferedNumberInput
+                      step={1}
                       value={r.north_offset_arcsec}
-                      onChange={(e) =>
-                        updateRow(idx, { north_offset_arcsec: Number(e.target.value) })
-                      }
+                      aria-label="North offset (arcsec)"
+                      onCommit={(v) => updateRow(idx, { north_offset_arcsec: v })}
                       style={{ width: 68 }}
                     />
                   </td>
                   <td>
-                    <input
-                      type="number"
-                      step="0.05"
-                      min="0.0001"
+                    <BufferedNumberInput
+                      step={0.05}
+                      min={1e-6}
                       value={Number((r.flux_jy * 1e3).toPrecision(5))}
-                      onChange={(e) =>
-                        updateRow(idx, { flux_jy: Math.max(1e-9, Number(e.target.value) * 1e-3) })
-                      }
+                      aria-label="Flux (mJy)"
+                      onCommit={(v) => updateRow(idx, { flux_jy: Math.max(1e-9, v * 1e-3) })}
                       style={{ width: 82 }}
                     />
                   </td>
                   <td>
-                    <input
-                      type="number"
-                      step="0.1"
+                    <BufferedNumberInput
+                      step={0.1}
                       value={r.spectral_index}
-                      onChange={(e) => updateRow(idx, { spectral_index: Number(e.target.value) })}
+                      aria-label="Spectral index"
+                      onCommit={(v) => updateRow(idx, { spectral_index: v })}
                       style={{ width: 60 }}
                     />
                   </td>
                   <td>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0"
+                    <BufferedNumberInput
+                      step={0.5}
+                      min={0}
                       value={r.major_axis_arcsec}
-                      onChange={(e) => {
-                        const v = Math.max(0, Number(e.target.value));
+                      aria-label="Major axis (arcsec)"
+                      onCommit={(v) =>
                         updateRow(idx, {
                           major_axis_arcsec: v,
                           minor_axis_arcsec: v > 0 ? Math.min(v, r.minor_axis_arcsec || v) : 0,
-                        });
-                      }}
-                      style={{ width: 62 }}
-                    />
-                  </td>
-                  <td>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0"
-                      value={r.minor_axis_arcsec}
-                      disabled={r.major_axis_arcsec <= 0}
-                      onChange={(e) =>
-                        updateRow(idx, {
-                          minor_axis_arcsec: Math.max(
-                            0,
-                            Math.min(r.major_axis_arcsec, Number(e.target.value)),
-                          ),
                         })
                       }
                       style={{ width: 62 }}
                     />
                   </td>
                   <td>
-                    <input
-                      type="number"
-                      step="5"
+                    <BufferedNumberInput
+                      step={0.5}
+                      min={0}
+                      value={r.minor_axis_arcsec}
+                      disabled={r.major_axis_arcsec <= 0}
+                      aria-label="Minor axis (arcsec)"
+                      onCommit={(v) => updateRow(idx, { minor_axis_arcsec: Math.min(r.major_axis_arcsec, v) })}
+                      style={{ width: 62 }}
+                    />
+                  </td>
+                  <td>
+                    <BufferedNumberInput
+                      step={5}
                       value={r.pa_deg}
                       disabled={r.major_axis_arcsec <= 0}
-                      onChange={(e) => updateRow(idx, { pa_deg: Number(e.target.value) })}
+                      aria-label="Position angle (deg)"
+                      onCommit={(v) => updateRow(idx, { pa_deg: v })}
                       style={{ width: 58 }}
                     />
                   </td>

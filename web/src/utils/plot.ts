@@ -95,6 +95,32 @@ export function useElementWidth(ref: RefObject<HTMLElement | null>, fallback = 4
   return width;
 }
 
+/** Track an element's content box (CSS px) with a ResizeObserver. */
+export function useElementSize(
+  ref: RefObject<HTMLElement | null>,
+  fallback: { width: number; height: number } = { width: 420, height: 300 },
+): { width: number; height: number } {
+  const [size, setSize] = useState(fallback);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const update = (w: number, h: number) => {
+      const width = Math.floor(w);
+      const height = Math.floor(h);
+      if (width <= 0 || height <= 0) return;
+      setSize((prev) => (Math.abs(prev.width - width) >= 1 || Math.abs(prev.height - height) >= 1 ? { width, height } : prev));
+    };
+    update(el.clientWidth, el.clientHeight);
+    const ro = new ResizeObserver((entries) => {
+      const r = entries[0].contentRect;
+      update(r.width, r.height);
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [ref]);
+  return size;
+}
+
 /** Size a canvas for the device pixel ratio, fill its background, return a CSS-px context. */
 export function setupCanvas(
   canvas: HTMLCanvasElement,

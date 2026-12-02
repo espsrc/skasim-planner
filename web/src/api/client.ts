@@ -162,6 +162,10 @@ export interface PlannerState {
   active_tag: string;
   extra_flags: Record<string, string>;
   config: SimConfigPayload;
+  /** Correlator dump / integration time in seconds (SKASim 0.5 default: 7.997 s). */
+  dump_time_s?: number;
+  /** 0-based indices into the selected telescope's station arrays (`e`/`n`). */
+  flagged_stations?: number[];
 }
 
 export interface PresetsResponse {
@@ -210,6 +214,7 @@ export interface EstimateResponse {
   };
   sampling: {
     n_timesteps: number;
+    dump_time_s?: number;
     density_timesteps: number;
     psf_timesteps: number;
     super_weight: number;
@@ -332,20 +337,70 @@ export interface PreviewResult {
   meta: PreviewMeta;
 }
 
+/** Turn any FastAPI error body into a readable message (never "[object Object]").
+ *
+ * Handles `{"detail": "text"}`, Pydantic validation arrays
+ * (`{"detail": [{"loc": ["body", "config", "fov_deg"], "msg": "..."}]}`),
+ * nested objects and plain-text bodies. */
+export function formatApiError(body: string, status?: number): string {
+  const fallback = status ? `HTTP ${status}` : "Request failed";
+  const text = body?.trim() ?? "";
+  if (!text) return fallback;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    // Plain-text or HTML error page: keep it short.
+    return text.length > 400 ? `${text.slice(0, 400)}…` : text;
+  }
+  const fmtDetail = (detail: unknown): string => {
+    if (detail == null) return "";
+    if (typeof detail === "string") return detail;
+    if (typeof detail === "number" || typeof detail === "boolean") return String(detail);
+    if (Array.isArray(detail)) {
+      return detail
+        .map((item) => {
+          if (item && typeof item === "object" && "msg" in item) {
+            const rec = item as { loc?: unknown; msg?: unknown };
+            const loc = Array.isArray(rec.loc)
+              ? rec.loc.filter((p) => p !== "body" && p !== "query").map(String).join(".")
+              : "";
+            const msg = String(rec.msg ?? "invalid value").replace(/^Value error,\s*/i, "");
+            return loc ? `${loc}: ${msg}` : msg;
+          }
+          return fmtDetail(item);
+        })
+        .filter(Boolean)
+        .join("; ");
+    }
+    if (typeof detail === "object") {
+      const rec = detail as Record<string, unknown>;
+      if ("detail" in rec) return fmtDetail(rec.detail);
+      if ("message" in rec) return fmtDetail(rec.message);
+      if ("msg" in rec) return fmtDetail(rec.msg);
+      if ("error" in rec) return fmtDetail(rec.error);
+      try {
+        return JSON.stringify(detail);
+      } catch {
+        return "";
+      }
+    }
+    return String(detail);
+  };
+  return fmtDetail(parsed) || fallback;
+}
+
 async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, init);
   if (!res.ok) {
-    const text = await res.text();
-    let msg = text;
-    try {
-      const parsed = JSON.parse(text);
-      msg = parsed.detail || text;
-    } catch {
-      // plain text error
-    }
-    throw new Error(msg || `HTTP ${res.status}`);
+    throw new Error(formatApiError(await res.text(), res.status));
   }
   return (await res.json()) as T;
+}
+
+async function textOrThrow(res: Response): Promise<string> {
+  if (!res.ok) throw new Error(formatApiError(await res.text(), res.status));
+  return res.text();
 }
 
 export const api = {
@@ -477,7 +532,7 @@ export const api = {
       signal,
     });
     if (!res.ok) {
-      throw new Error(await res.text());
+      throw new Error(formatApiError(await res.text(), res.status));
     }
     const metaHeader = res.headers.get("X-Preview-Meta");
     if (!metaHeader) throw new Error("Missing X-Preview-Meta header");
@@ -501,8 +556,7 @@ export const api = {
     const res = await fetch(
       `/api/models/${encodeURIComponent(modelId)}/catalogue?session_id=${encodeURIComponent(sessionId)}`,
     );
-    if (!res.ok) throw new Error(await res.text());
-    return res.text();
+    return textOrThrow(res);
   },
 
   exportConfig: (
@@ -530,8 +584,7 @@ export const api = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new Error(await res.text());
-    return res.text();
+    return textOrThrow(res);
   },
 
   exportSession: (state: Record<string, unknown>) =>
