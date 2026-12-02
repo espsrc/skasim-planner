@@ -1,4 +1,13 @@
-import type { EstimateResponse, ImportedSimConfig, PlannerState, ReceiverBand, SimConfigPayload, TelescopeInfo } from "../api/client";
+import type {
+  EstimateResponse,
+  ImportedSimConfig,
+  PlannerState,
+  ReceiverBand,
+  SimConfigPayload,
+  StoredModelInfo,
+  TelescopeInfo,
+} from "../api/client";
+import { fmtSkasimCenter } from "./format";
 
 type Observation = SimConfigPayload["observation"];
 export type SpectralPair = "bw-n" | "bw-width" | "n-width";
@@ -393,4 +402,69 @@ export function withUvCut(flags: string | null | undefined, min: number | null, 
   if (min != null && min > 0) parts.push(`-minuv-l ${fmt(min)}`);
   if (max != null && max > 0) parts.push(`-maxuv-l ${fmt(max)}`);
   return parts.filter(Boolean).join(" ");
+}
+
+/* ------------------------------------------------------------------ */
+/* Sky-model intrinsic centre and FoV                                  */
+/* ------------------------------------------------------------------ */
+
+export interface ModelSkyBounds {
+  raDeg: number;
+  decDeg: number;
+  centerStr: string;
+  fovDeg: number | null;
+}
+
+/** Combined sky centre and enclosing square FoV for one or more sky models. */
+export function combinedModelBounds(models: StoredModelInfo[]): ModelSkyBounds | null {
+  const valid = models.filter(
+    (m) => m.center_ra_deg != null && m.center_dec_deg != null &&
+      Number.isFinite(m.center_ra_deg) && Number.isFinite(m.center_dec_deg),
+  );
+  if (!valid.length) return null;
+  if (valid.length === 1) {
+    const m = valid[0];
+    const raDeg = m.center_ra_deg!;
+    const decDeg = m.center_dec_deg!;
+    return {
+      raDeg,
+      decDeg,
+      centerStr: m.center_str ?? fmtSkasimCenter(raDeg, decDeg),
+      fovDeg: m.model_fov_deg != null && m.model_fov_deg > 0 ? Number(m.model_fov_deg.toPrecision(4)) : null,
+    };
+  }
+  let vx = 0;
+  let vy = 0;
+  let vz = 0;
+  for (const m of valid) {
+    const ra = (m.center_ra_deg! * Math.PI) / 180;
+    const dec = (m.center_dec_deg! * Math.PI) / 180;
+    vx += Math.cos(dec) * Math.cos(ra);
+    vy += Math.cos(dec) * Math.sin(ra);
+    vz += Math.sin(dec);
+  }
+  const norm = Math.hypot(vx, vy, vz);
+  const raDeg = norm > 1e-9 ? (((Math.atan2(vy, vx) * 180) / Math.PI) % 360 + 360) % 360 : valid[0].center_ra_deg!;
+  const decDeg = norm > 1e-9 ? (Math.asin(Math.max(-1, Math.min(1, vz / norm))) * 180) / Math.PI : valid[0].center_dec_deg!;
+  const dec0 = (decDeg * Math.PI) / 180;
+
+  let maxHalf = 0;
+  let bounded = true;
+  for (const m of valid) {
+    const dRa = ((m.center_ra_deg! - raDeg) * Math.PI) / 180;
+    const dec1 = (m.center_dec_deg! * Math.PI) / 180;
+    const cosC = Math.sin(dec0) * Math.sin(dec1) + Math.cos(dec0) * Math.cos(dec1) * Math.cos(dRa);
+    if (cosC <= 0.15) {
+      bounded = false;
+      break;
+    }
+    const dlDeg = ((Math.cos(dec1) * Math.sin(dRa)) / cosC) * (180 / Math.PI);
+    const dmDeg =
+      ((Math.cos(dec0) * Math.sin(dec1) - Math.sin(dec0) * Math.cos(dec1) * Math.cos(dRa)) / cosC) *
+      (180 / Math.PI);
+    const halfM = (m.model_fov_deg ?? 0) / 2;
+    maxHalf = Math.max(maxHalf, Math.abs(dlDeg) + halfM, Math.abs(dmDeg) + halfM);
+  }
+  const fovDeg = bounded && maxHalf > 1e-4 ? Math.min(180, Number((2 * maxHalf * 1.04).toPrecision(4))) : null;
+  return { raDeg, decDeg, centerStr: fmtSkasimCenter(raDeg, decDeg), fovDeg };
 }

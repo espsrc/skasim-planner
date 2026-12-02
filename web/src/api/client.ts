@@ -114,6 +114,10 @@ export interface StoredModelInfo {
   reference_frequency_mhz: number | null;
   freq_range_mhz: [number, number] | null;
   n_sources: number | null;
+  center_ra_deg?: number | null;
+  center_dec_deg?: number | null;
+  center_str?: string | null;
+  model_fov_deg?: number | null;
   footprint_radius_deg: number | null;
   inline_sources: InlineSourceInput[] | null;
   checks: DiagnosticCheck[];

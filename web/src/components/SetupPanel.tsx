@@ -15,6 +15,7 @@ import type {
 import { downloadTextFile } from "../utils/canvasExport";
 import {
   CORE_OBSERVATORIES,
+  combinedModelBounds,
   defaultConfigFor,
   defaultSefdFor,
   findTelescope,
@@ -30,9 +31,10 @@ import {
   stationNoun,
   switchObservatory,
   telescopeKey,
+  type ModelSkyBounds,
   type SpectralPair,
 } from "../utils/planner";
-import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, modelColor } from "../utils/format";
+import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
 import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 
 export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
@@ -158,6 +160,8 @@ export function SetupPanel({
   }, [focusRequest]);
   const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
+  const [modelTargetChoice, setModelTargetChoice] = useState<string>("auto");
+  const seenModelsRef = useRef<Set<string>>(new Set(models.map((m) => m.model_id)));
   const [rmsMicro, setRmsMicro] = useState(5);
   const rmsRef = useRef(5);
   const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
@@ -170,7 +174,20 @@ export function SetupPanel({
   // Keep target input box synced when state changes externally (config import, session load, presets).
   useEffect(() => {
     setTargetInput(state.config.center ?? "");
+    setTargetMsg(null);
   }, [state.config.center]);
+
+  // Auto-select any newly added user FITS/catalogue model so "Set centre" / "Centre + FoV" targets it immediately.
+  useEffect(() => {
+    let newestUser: string | null = null;
+    for (const m of models) {
+      if (!seenModelsRef.current.has(m.model_id) && !m.demo && m.center_ra_deg != null && m.center_dec_deg != null) {
+        newestUser = m.model_id;
+      }
+      seenModelsRef.current.add(m.model_id);
+    }
+    if (newestUser) setModelTargetChoice(newestUser);
+  }, [models]);
 
   const toggle = (k: SetupSection) => setOpen((o) => ({ ...o, [k]: !o[k] }));
   const allOpen = Object.values(open).every(Boolean);
@@ -411,14 +428,86 @@ export function SetupPanel({
     });
   };
 
-  const handleTargetLookup = async () => {
-    setTargetMsg("Resolving…");
+  const commitTargetInput = async (raw?: string) => {
+    const text = (raw ?? targetInput).trim();
+    const current = (state.config.center ?? "").trim();
+    if (text === current) {
+      setTargetMsg(null);
+      return;
+    }
     try {
-      await onResolveTarget(targetInput);
+      await onResolveTarget(text);
       setTargetMsg(null);
     } catch (e) {
-      setTargetMsg(e instanceof Error ? e.message : "Could not resolve");
+      setTargetMsg(e instanceof Error ? e.message : "Invalid RA/Dec coordinates");
     }
+  };
+
+  const positionedModels = models.filter(
+    (m) => m.center_ra_deg != null && m.center_dec_deg != null &&
+      Number.isFinite(m.center_ra_deg) && Number.isFinite(m.center_dec_deg),
+  );
+  const userPositionedModels = positionedModels.filter((m) => !m.demo);
+  const demoPositionedModels = positionedModels.filter((m) => m.demo);
+  const enabledUserModels = userPositionedModels.filter((m) => m.enabled);
+  const enabledPositionedModels = positionedModels.filter((m) => m.enabled);
+
+  const effectiveModelChoice = (() => {
+    if (modelTargetChoice === "__user__" && enabledUserModels.length >= 2) return "__user__";
+    if (modelTargetChoice === "__enabled__" && enabledPositionedModels.length >= 2) return "__enabled__";
+    if (positionedModels.some((m) => m.model_id === modelTargetChoice)) return modelTargetChoice;
+    if (userPositionedModels.length === 1) return userPositionedModels[0].model_id;
+    if (enabledUserModels.length >= 2) return "__user__";
+    if (userPositionedModels.length > 1) return userPositionedModels[userPositionedModels.length - 1].model_id;
+    if (enabledPositionedModels.length >= 2) return "__enabled__";
+    return positionedModels[0]?.model_id ?? "";
+  })();
+
+  const selectedModelBounds: ModelSkyBounds | null = (() => {
+    if (!effectiveModelChoice) return null;
+    if (effectiveModelChoice === "__user__") return combinedModelBounds(enabledUserModels);
+    if (effectiveModelChoice === "__enabled__") return combinedModelBounds(enabledPositionedModels);
+    const hit = positionedModels.find((m) => m.model_id === effectiveModelChoice);
+    return hit ? combinedModelBounds([hit]) : null;
+  })();
+
+  const applyModelBounds = (bounds: ModelSkyBounds | null, includeFov: boolean) => {
+    if (!bounds) return;
+    setTargetInput(bounds.centerStr);
+    setTargetMsg(null);
+    onChange((prev) => {
+      let imaging = prev.config.imaging;
+      if (includeFov && bounds.fovDeg != null && bounds.fovDeg > 0) {
+        const nextFov = Number(bounds.fovDeg.toPrecision(5));
+        imaging = prev.config.imaging.map((p) => {
+          if (p.tag !== prev.active_tag) return p;
+          const pair =
+            p.fov_deg == null ? "pixels-cell" : p.pixels == null ? "fov-cell" : "fov-pixels";
+          const exceedsAtCell =
+            pair === "fov-cell" &&
+            p.cell_size_arcsec != null &&
+            p.cell_size_arcsec > 0 &&
+            (nextFov * 3600) / p.cell_size_arcsec > MAX_IMAGE_PX;
+          if (pair === "pixels-cell" || exceedsAtCell) {
+            return {
+              ...p,
+              fov_deg: nextFov,
+              pixels: p.pixels ?? Math.max(pixels, 512),
+              cell_size_arcsec: undefined,
+            };
+          }
+          return { ...p, fov_deg: nextFov };
+        });
+      }
+      return {
+        ...prev,
+        config: {
+          ...prev.config,
+          center: bounds.centerStr,
+          imaging,
+        },
+      };
+    });
   };
 
   const noiseMode = state.config.noise_injection?.enabled
@@ -1129,43 +1218,81 @@ export function SetupPanel({
         {open.models && (
           <div className="section-body">
             <div className="field">
-              <label>Phase centre (name or RA/Dec)</label>
-              <div className="inline-fields">
-                <input
-                  value={targetInput}
-                  data-field="center"
-                  onChange={(e) => setTargetInput(e.target.value)}
-                  onKeyDown={(e) => e.key === "Enter" && handleTargetLookup()}
-                  placeholder="e.g. COSMOS, M87, 10h00m -30d00m"
-                  style={{ flex: 1 }}
-                />
-                <button className="btn btn-sm" onClick={handleTargetLookup}>
-                  Resolve
-                </button>
-              </div>
+              <label>
+                Phase centre (RA / Dec){" "}
+                <span className="label-aside">press Enter or click a model</span>
+              </label>
+              <input
+                value={targetInput}
+                data-field="center"
+                onChange={(e) => setTargetInput(e.target.value)}
+                onBlur={() => void commitTargetInput()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") {
+                    e.currentTarget.blur();
+                    void commitTargetInput(e.currentTarget.value);
+                  }
+                }}
+                placeholder="e.g. 10h00m00s -30d00m00s or 150.0 -30.0 (blank = model centre)"
+              />
               {targetMsg && <span className="field-note warn">{targetMsg}</span>}
             </div>
-            {presets && (
+
+            {positionedModels.length > 0 && (
               <div className="field">
-                <label>Offline target presets</label>
+                <label>Set phase centre / FoV from sky models</label>
                 <select
-                  value=""
-                  onChange={(e) => {
-                    if (!e.target.value) return;
-                    setTargetInput(e.target.value);
-                    onChange((prev) => ({
-                      ...prev,
-                      config: { ...prev.config, center: e.target.value },
-                    }));
-                  }}
+                  aria-label="Sky model source for phase centre and FoV"
+                  value={effectiveModelChoice}
+                  onChange={(e) => setModelTargetChoice(e.target.value)}
                 >
-                  <option value="">Choose a field…</option>
-                  {presets.targets.map((t) => (
-                    <option key={t.name} value={t.center}>
-                      {t.name} ({t.center})
+                  {enabledUserModels.length >= 2 && (
+                    <option value="__user__">
+                      All enabled user models ({enabledUserModels.length})
+                    </option>
+                  )}
+                  {enabledPositionedModels.length >= 2 && (
+                    <option value="__enabled__">
+                      All enabled models ({enabledPositionedModels.length})
+                    </option>
+                  )}
+                  {userPositionedModels.map((m) => (
+                    <option key={m.model_id} value={m.model_id}>
+                      {m.name} ({fmtRaDecShort(m.center_ra_deg!, m.center_dec_deg!)}
+                      {m.model_fov_deg != null ? ` · ${Number(m.model_fov_deg.toPrecision(3))}°` : ""})
+                    </option>
+                  ))}
+                  {demoPositionedModels.map((m) => (
+                    <option key={m.model_id} value={m.model_id}>
+                      {m.name} [demo] ({fmtRaDecShort(m.center_ra_deg!, m.center_dec_deg!)}
+                      {m.model_fov_deg != null ? ` · ${Number(m.model_fov_deg.toPrecision(3))}°` : ""})
                     </option>
                   ))}
                 </select>
+                <div className="button-row" style={{ marginTop: 4 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!selectedModelBounds}
+                    title={selectedModelBounds ? `Set phase centre to ${selectedModelBounds.centerStr}` : undefined}
+                    onClick={() => applyModelBounds(selectedModelBounds, false)}
+                  >
+                    ⌖ Set centre
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={!selectedModelBounds || selectedModelBounds.fovDeg == null}
+                    title={
+                      selectedModelBounds?.fovDeg != null
+                        ? `Set phase centre to ${selectedModelBounds.centerStr} and active pass FoV to ${Number(selectedModelBounds.fovDeg.toPrecision(4))}°`
+                        : "Selected model is a single point source (no angular span for FoV)"
+                    }
+                    onClick={() => applyModelBounds(selectedModelBounds, true)}
+                  >
+                    ⊡ Centre + FoV{selectedModelBounds?.fovDeg != null ? ` (${Number(selectedModelBounds.fovDeg.toPrecision(3))}°)` : ""}
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1235,6 +1362,7 @@ export function SetupPanel({
             {models.map((m) => {
               const det = estimate?.detectability.find((d) => d.name === m.name);
               const isExp = expandedModel === m.model_id;
+              const mBounds = combinedModelBounds([m]);
               return (
                 <div className="model-row" key={m.model_id}>
                   <div className="model-row-top">
@@ -1253,6 +1381,19 @@ export function SetupPanel({
                       {m.name}
                     </button>
                     <span className="model-size">{m.size_token}</span>
+                    {mBounds && (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        title={`Point phase centre at ${m.name} (${mBounds.centerStr})`}
+                        onClick={() => {
+                          setModelTargetChoice(m.model_id);
+                          applyModelBounds(mBounds, false);
+                        }}
+                      >
+                        ⌖
+                      </button>
+                    )}
                     {m.kind === "component_sky_model" && (
                       <button className="btn btn-sm btn-ghost" title="Download SKASim catalogue JSON"
                         disabled={!sessionId} onClick={() => void downloadCatalogue(m)}>
@@ -1282,6 +1423,39 @@ export function SetupPanel({
                         Type: <code>{m.kind}</code>
                         {m.has_alpha ? " (+ α map)" : ""}
                       </div>
+                      {mBounds && (
+                        <div>
+                          Centre:{" "}
+                          <span className="mono">
+                            {m.center_str ?? fmtSkasimCenter(mBounds.raDeg, mBounds.decDeg)}
+                          </span>
+                          {mBounds.fovDeg != null && ` · Span ${Number(mBounds.fovDeg.toPrecision(3))}°`}
+                          <div className="button-row" style={{ marginTop: 4 }}>
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              onClick={() => {
+                                setModelTargetChoice(m.model_id);
+                                applyModelBounds(mBounds, false);
+                              }}
+                            >
+                              ⌖ Set centre
+                            </button>
+                            {mBounds.fovDeg != null && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => {
+                                  setModelTargetChoice(m.model_id);
+                                  applyModelBounds(mBounds, true);
+                                }}
+                              >
+                                ⊡ Centre + FoV
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      )}
                       {det && (
                         <div>
                           Apparent: {fmtJy(det.apparent_flux_jy)} · Peak:{" "}

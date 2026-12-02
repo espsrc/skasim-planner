@@ -535,9 +535,17 @@ export function App() {
   }, [currentTel, flaggedStations, bandExcludedStations]);
 
   const handleResolveTarget = async (query: string) => {
-    const res = await api.resolveName(query, true);
+    const trimmed = query.trim();
+    if (!trimmed) {
+      updateState((prev) => ({
+        ...prev,
+        config: { ...prev.config, center: null },
+      }));
+      return;
+    }
+    const res = await api.resolveName(trimmed, false);
     if (!res.resolved || !res.formatted) {
-      throw new Error(`Could not resolve target "${query}"`);
+      throw new Error("Enter RA/Dec coordinates (e.g. 10h00m00s -30d00m00s or 150.0 -30.0)");
     }
     updateState((prev) => ({
       ...prev,

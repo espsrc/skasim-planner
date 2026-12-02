@@ -106,3 +106,22 @@ export function fmtRaDecShort(raDeg: number, decDeg: number): string {
   const sign = decDeg < 0 ? "−" : "+";
   return `${pad(Math.floor(totalMin / 60))}h${pad(totalMin % 60)}m ${sign}${pad(Math.floor(decMin / 60))}d${pad(decMin % 60)}m`;
 }
+
+/** SKASim-compatible sexagesimal position: "10h00m00.00s -30d00m00.00s". */
+export function fmtSkasimCenter(raDeg: number, decDeg: number): string {
+  const raCs = Math.round(((((raDeg % 360) + 360) % 360) / 15) * 360000) % (24 * 360000);
+  const h = Math.floor(raCs / 360000);
+  const remRa = raCs % 360000;
+  const m = Math.floor(remRa / 6000);
+  const s = (remRa % 6000) / 100;
+
+  const decCs = Math.round(Math.min(90, Math.abs(decDeg)) * 360000);
+  const d = Math.floor(decCs / 360000);
+  const remDec = decCs % 360000;
+  const dm = Math.floor(remDec / 6000);
+  const ds = (remDec % 6000) / 100;
+
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const sign = decDeg < 0 ? "-" : "+";
+  return `${pad(h)}h${pad(m)}m${s.toFixed(2).padStart(5, "0")}s ${sign}${pad(d)}d${pad(dm)}m${ds.toFixed(2).padStart(5, "0")}s`;
+}

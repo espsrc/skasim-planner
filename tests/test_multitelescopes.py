@@ -260,3 +260,78 @@ def test_non_ska_spectrum_without_receiver_wall(client):
     assert spectra
     for spectrum in spectra:
         np.testing.assert_allclose(spectrum["freq_mhz"], np.geomspace(280, 7000, 64))
+
+
+@pytest.mark.parametrize("fov_deg", [0.04, 0.7, 4.0])
+@pytest.mark.parametrize("robust", [-2.0, 0.0, 0.5, 2.0])
+def test_lofar_multiscale_and_nonelliptical_psf(client, fov_deg, robust):
+    cfg = {
+        "telescope": "LOFAR",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {
+            "frequency_mhz": 144.0,
+            "bandwidth_mhz": 24.0,
+            "n_channels": 64,
+            "observation_time_s": 14400,
+        },
+        "noise_rms_start": 0.2,
+        "noise_rms_end": 0.2,
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "fov_deg": fov_deg,
+                "pixels": 2048,
+                "robust": robust,
+            }
+        ],
+    }
+    resp = client.post("/api/psf", json={"config": cfg})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["maj_arcsec"] >= body["min_arcsec"] > 0
+    assert body["max_sidelobe"] is not None and 0 < body["max_sidelobe"] < 1.0
+    assert body["maj_arcsec"] / body["cell_arcsec"] <= 60.0
+
+
+def test_model_intrinsic_center_and_fov(client):
+    demos = client.post("/api/models/demos", json={"center_ra_deg": 150.0, "center_dec_deg": -30.0})
+    assert demos.status_code == 200
+    body = demos.json()
+    session_id = body["session_id"]
+    for m in body["models"]:
+        assert m["center_ra_deg"] == pytest.approx(150.0, abs=0.2)
+        assert m["center_dec_deg"] == pytest.approx(-30.0, abs=0.2)
+        assert m["center_str"] is not None and "h" in m["center_str"]
+        assert m["model_fov_deg"] is not None and m["model_fov_deg"] > 0
+
+    # Single unresolved point source across RA=0/360 wrap and pair across RA=0
+    single = client.post(
+        "/api/models/builder",
+        json={
+            "session_id": session_id,
+            "name": "Single point",
+            "center_ra_deg": 20.0,
+            "center_dec_deg": 41.0,
+            "sources": [{"ra_deg": 10.6847, "dec_deg": 41.2687, "flux_jy": 1.0}],
+        },
+    ).json()["model"]
+    assert single["center_ra_deg"] == pytest.approx(10.6847, abs=1e-4)
+    assert single["center_dec_deg"] == pytest.approx(41.2687, abs=1e-4)
+    assert single["model_fov_deg"] is None
+
+    wrap = client.post(
+        "/api/models/builder",
+        json={
+            "session_id": session_id,
+            "name": "RA0 wrap",
+            "center_ra_deg": 0.0,
+            "center_dec_deg": 0.0,
+            "sources": [
+                {"ra_deg": 359.8, "dec_deg": 0.0, "flux_jy": 1.0},
+                {"ra_deg": 0.2, "dec_deg": 0.0, "flux_jy": 1.0},
+            ],
+        },
+    ).json()["model"]
+    assert min(wrap["center_ra_deg"], 360.0 - wrap["center_ra_deg"]) < 1e-3
+    assert wrap["model_fov_deg"] == pytest.approx(0.4 * 1.10, rel=0.02)

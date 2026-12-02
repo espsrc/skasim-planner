@@ -132,23 +132,32 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
     umax = uv.umax
     # The display sample can omit the outer sub-bands on large arrays.
     umax *= uv_subband_freqs(run).max() / uv.frequencies_mhz.max()
+    u_active = umax
+    wy, wx = np.nonzero(weights.gain)
+    if len(wx):
+        half = len(weights.gain) // 2
+        u_active = float(np.hypot(wx - half, wy - half).max() + 1.0) * weights.density.du
     if 0 < weights.density.maxuv < np.inf:
         umax = min(umax, weights.density.maxuv)
     taper_rad = weights.taper_arcsec / ARCSEC
     if taper_rad > 0:
         umax = min(umax, 2.2 / taper_rad)
     cell = max(1 / (2.2 * umax), taper_rad / 48)
-    for _ in range(4):
-        detail = _measure_psf(run, weights, cell, gridding, exact)
+    if u_active > 0 and umax > 2 * u_active:
+        cell *= 2 ** int(np.floor(np.log2(umax / u_active)))
+    for step in range(8):
+        detail = _measure_psf(run, weights, cell, gridding, exact, allow_wide=(step == 7))
         if detail is not None:
             return detail
         cell *= 2
     raise ValueError("Half-power crossing outside the PSF grid")
 
 
-def _measure_psf(run, weights, cell, gridding, exact):
+def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
     n = 512
     h = n // 2
+    inner = h // 2
+    rmax = h if allow_wide else inner
     grid, sw, _, _, nt = grid_visibilities(run, weights, n, cell, gridding, exact)
     coords = np.arange(-h, h)
     response = gridding_response(coords / n, gridding)
@@ -182,20 +191,20 @@ def _measure_psf(run, weights, cell, gridding, exact):
         return value
 
     angles = np.arange(12) * np.pi / 12
-    scan = np.arange(0.25, h, 0.25)
+    scan = np.arange(0.25, rmax, 0.25)
 
     def half_power_radius(phi):
         crossings = np.flatnonzero(profile(phi, scan) <= 0.5)
         if not len(crossings):
             return None
         r = scan[crossings[0]]
-        lo, hi = max(0, r - 2), min(h, r + 2)
+        lo, hi = max(0, r - 2), min(rmax, r + 2)
         ev = direct(phi)
         if ev(lo) < 0.5:
             lo = 0.0
-        while hi < h and ev(hi) > 0.5:
-            hi = min(h, hi + 1)
-        if hi == h and ev(hi) > 0.5:
+        while hi < rmax and ev(hi) > 0.5:
+            hi = min(rmax, hi + 1)
+        if hi == rmax and ev(hi) > 0.5:
             return None
         for _ in range(9):
             mid = (lo + hi) / 2
@@ -229,10 +238,12 @@ def _measure_psf(run, weights, cell, gridding, exact):
             major_angle += np.pi / 2
     else:
         maj, mn = 2 / np.sqrt([a - amp, a + amp])
+    if not allow_wide and 2.5 * maj > inner:
+        return None
     pa = np.rad2deg(major_angle)
     if pa > 90:
         pa -= 180
-    r = np.linspace(0, 2.5 * maj, 61)
+    r = np.linspace(0, min(2.5 * maj, h - 2), 61)
 
     def cut(phi):
         if maj < 10:
@@ -242,7 +253,9 @@ def _measure_psf(run, weights, cell, gridding, exact):
             values = profile(phi, r)
         return np.column_stack((r * cell * ARCSEC, values))
 
-    outside = np.hypot(coords[:, None], coords) > 1.5 * maj
+    outside = (np.hypot(coords[:, None], coords) > 1.5 * maj) & (
+        np.maximum(np.abs(coords[:, None]), np.abs(coords)) <= int(h * 0.75)
+    )
     side = img[outside].max() if outside.any() else None
     return PSFDetail(
         img.astype("f4"),

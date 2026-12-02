@@ -10,6 +10,7 @@ from functools import partial
 from typing import Annotated, Any
 
 import numpy as np
+from astropy.coordinates import SkyCoord
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from pydantic import ValidationError
 
@@ -199,6 +200,65 @@ def _model_footprint(
     return None
 
 
+def _model_intrinsic_geometry(
+    d: SkyModelDescriptor,
+) -> tuple[float | None, float | None, str | None, float | None]:
+    """Return a model's intrinsic `(ra_deg, dec_deg, center_str, fov_deg)`."""
+    ra_deg: float | None = None
+    dec_deg: float | None = None
+    fov_deg: float | None = None
+    if d.wcs is not None and d.spatial_shape is not None:
+        ny, nx = d.spatial_shape
+        center = d.wcs.pixel_to_world((nx - 1) / 2, (ny - 1) / 2).icrs
+        if np.isfinite(center.ra.deg) and np.isfinite(center.dec.deg):
+            ra_deg = float(center.ra.deg % 360.0)
+            dec_deg = float(center.dec.deg)
+            cx = np.array(
+                [-0.5, (nx - 1) / 2, nx - 0.5, nx - 0.5, nx - 0.5, (nx - 1) / 2, -0.5, -0.5]
+            )
+            cy = np.array(
+                [-0.5, -0.5, -0.5, (ny - 1) / 2, ny - 0.5, ny - 0.5, ny - 0.5, (ny - 1) / 2]
+            )
+            ra_e, dec_e = d.wcs.pixel_to_world_values(cx, cy)
+            l_deg, m_deg = off_deg(ra_e, dec_e, ra_deg, dec_deg)
+            valid = np.isfinite(l_deg) & np.isfinite(m_deg)
+            if valid.any():
+                half_span = float(max(np.max(np.abs(l_deg[valid])), np.max(np.abs(m_deg[valid]))))
+                if half_span > 0:
+                    fov_deg = float(np.clip(2.0 * half_span * 1.02, 0.001, 180.0))
+    elif d.kind == "component_sky_model" and d.sources:
+        ra_arr = np.array([s.ra % 360.0 for s in d.sources], dtype=float)
+        dec_arr = np.array([s.dec for s in d.sources], dtype=float)
+        ra_rad = np.deg2rad(ra_arr)
+        dec_rad = np.deg2rad(dec_arr)
+        vx = float(np.mean(np.cos(dec_rad) * np.cos(ra_rad)))
+        vy = float(np.mean(np.cos(dec_rad) * np.sin(ra_rad)))
+        vz = float(np.mean(np.sin(dec_rad)))
+        norm = float(np.hypot(np.hypot(vx, vy), vz))
+        if norm > 1e-9:
+            ra_deg = float(np.rad2deg(np.arctan2(vy, vx)) % 360.0)
+            dec_deg = float(np.rad2deg(np.arcsin(np.clip(vz / norm, -1.0, 1.0))))
+        else:
+            ra_deg = float(ra_arr[0])
+            dec_deg = float(dec_arr[0])
+        l_deg, m_deg = off_deg(ra_arr, dec_arr, ra_deg, dec_deg)
+        maj_deg = np.array([s.major_axis for s in d.sources], dtype=float) / 3600.0
+        valid = np.isfinite(l_deg) & np.isfinite(m_deg)
+        if valid.any():
+            half_span = float(
+                max(
+                    np.max(np.abs(l_deg[valid]) + maj_deg[valid]),
+                    np.max(np.abs(m_deg[valid]) + maj_deg[valid]),
+                )
+            )
+            if half_span >= 1e-4:
+                fov_deg = float(np.clip(2.0 * half_span * 1.10, 0.001, 180.0))
+    if ra_deg is None or dec_deg is None:
+        return None, None, None, None
+    center_str = SkyCoord(ra_deg, dec_deg, unit="deg").to_string("hmsdms", precision=2)
+    return ra_deg, dec_deg, center_str, fov_deg
+
+
 def _serialize_stored_model(
     entry: StoredModel,
     *,
@@ -225,8 +285,6 @@ def _serialize_stored_model(
     radius_deg = None
     if center_ra_deg is not None and center_dec_deg is not None:
         if d.wcs is not None and d.spatial_shape is not None:
-            from astropy.coordinates import SkyCoord
-
             radius_deg = float(
                 footprint_radius_deg(d, SkyCoord(center_ra_deg, center_dec_deg, unit="deg"))
             )
@@ -236,6 +294,7 @@ def _serialize_stored_model(
             l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
             if np.any(np.isfinite(l_deg)):
                 radius_deg = float(np.nanmax(np.hypot(l_deg, m_deg)))
+    m_ra, m_dec, m_center_str, m_fov_deg = _model_intrinsic_geometry(d)
     return {
         "model_id": entry.model_id,
         "name": d.name,
@@ -251,6 +310,10 @@ def _serialize_stored_model(
         ),
         "freq_range_mhz": freq_range_mhz,
         "n_sources": len(d.sources) if d.kind == "component_sky_model" else None,
+        "center_ra_deg": m_ra,
+        "center_dec_deg": m_dec,
+        "center_str": m_center_str,
+        "model_fov_deg": m_fov_deg,
         "footprint_radius_deg": radius_deg
         if radius_deg is not None and np.isfinite(radius_deg)
         else None,
