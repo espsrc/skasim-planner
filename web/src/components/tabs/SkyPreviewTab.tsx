@@ -467,159 +467,186 @@ export function SkyPreviewTab({
       )
     : zoom;
   const canZoomToBeam = neededZoom > zoom + 1e-9;
+  /** Zoom at which the display cell samples the synthesised beam. */
+  const beamZoom = neededZoom;
   const betaInSigma = sigma > 0 ? scale.beta / sigma : null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 8, height: "100%" }}>
-      {/* Row 1: image product, spectral selection, navigation */}
-      <div className="toolbar">
-        <div className="seg">
-          {(
-            [
-              ["restored", "Restored"],
-              ["dirty", "Dirty"],
-              ["apparent", "Model × PB"],
-              ["model", "Model"],
-            ] as const
-          ).map(([v, label]) => (
-            <button key={v} className={view === v ? "active" : ""} onClick={() => onViewChange(v)}>
-              {label}
-            </button>
-          ))}
-        </div>
+    <div className="sky-tab">
+      <div className="sky-toolbar">
+        {/* Row 1 — left: image product & spectral selection · right: navigation */}
+        <div className="toolbar-row">
+          <div className="toolbar-cluster">
+            <div className="seg" role="group" aria-label="Image product">
+              {(
+                [
+                  ["restored", "Restored"],
+                  ["dirty", "Dirty"],
+                  ["apparent", "Model × PB"],
+                  ["model", "Model"],
+                ] as const
+              ).map(([v, label]) => (
+                <button key={v} className={view === v ? "active" : ""} onClick={() => onViewChange(v)}>
+                  {label}
+                </button>
+              ))}
+            </div>
 
-        <div className="seg">
-          <button className={channel === null ? "active" : ""} onClick={() => onChannelChange(null)}>
-            Continuum
-          </button>
-          <button className={channel !== null ? "active" : ""} onClick={() => onChannelChange(channel ?? Math.floor(nChannels / 2))}>
-            Channel
-          </button>
-        </div>
+            <div className="seg" role="group" aria-label="Spectral selection">
+              <button className={channel === null ? "active" : ""} onClick={() => onChannelChange(null)}>
+                Continuum
+              </button>
+              <button className={channel !== null ? "active" : ""} onClick={() => onChannelChange(channel ?? Math.floor(nChannels / 2))}>
+                Channel
+              </button>
+            </div>
 
-        {channel !== null && (
-          <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
-            <input
-              type="range"
-              min={0}
-              max={Math.max(0, nChannels - 1)}
-              value={channel}
-              onChange={(e) => onChannelChange(Number(e.target.value))}
-              style={{ width: 110 }}
-            />
-            <span className="mono" style={{ fontSize: 11 }}>
-              ch {channel + 1}/{nChannels}{preview?.meta.channel === channel && preview.meta.channel_freq_mhz != null && ` · ${fmtFreq(preview.meta.channel_freq_mhz)}`}
-            </span>
+            {channel !== null && (
+              <div className="channel-scrub">
+                <input
+                  type="range"
+                  min={0}
+                  max={Math.max(0, nChannels - 1)}
+                  value={channel}
+                  aria-label="Channel"
+                  onChange={(e) => onChannelChange(Number(e.target.value))}
+                />
+                <span className="mono">
+                  ch {channel + 1}/{nChannels}
+                  {preview?.meta.channel === channel && preview.meta.channel_freq_mhz != null && ` · ${fmtFreq(preview.meta.channel_freq_mhz)}`}
+                </span>
+              </div>
+            )}
           </div>
-        )}
 
-        <span className="toolbar-sep" />
-
-        <div className="seg" title="Zoom (mouse wheel also zooms about the cursor)">
-          <button onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}>−</button>
-          <button onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">{zoom.toFixed(0)}×</button>
-          <button disabled={zoom >= MAX_SKY_ZOOM} onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}>+</button>
+          <div className="toolbar-cluster">
+            <div className="seg" role="group" aria-label="Zoom" title="Zoom (the mouse wheel also zooms about the cursor)">
+              <button
+                aria-label="Zoom out"
+                disabled={zoom <= 1}
+                onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}
+              >
+                −
+              </button>
+              <button className="seg-readout" onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps the centre)">
+                {zoom.toFixed(0)}×
+              </button>
+              <button
+                aria-label="Zoom in"
+                disabled={zoom >= MAX_SKY_ZOOM}
+                onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}
+              >
+                +
+              </button>
+            </div>
+            <button
+              className="btn btn-sm btn-ghost"
+              disabled={atPhaseCentre}
+              onClick={() => onZoomPan(zoom, 0, 0)}
+              title="Recentre on the phase centre (keeps the current zoom)"
+            >
+              ◎ Centre
+            </button>
+            <select
+              className="select-sm"
+              aria-label="Centre on model"
+              value=""
+              disabled={!preview?.meta.footprints.length}
+              onChange={(e) => {
+                const m = preview?.meta;
+                const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
+                if (!m || !model) return;
+                const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
+                const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
+                const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
+                onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
+              }}
+            >
+              <option value="">Go to model…</option>
+              {preview?.meta.footprints.map((fp) => (
+                <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
+              ))}
+            </select>
+            <button className="btn btn-sm btn-ghost" onClick={onResetView} title="Zoom 1×, phase centre, unlock and reset the colour scale">
+              ↺ Reset view
+            </button>
+          </div>
         </div>
-        <button
-          className="btn btn-sm"
-          disabled={atPhaseCentre}
-          onClick={() => onZoomPan(zoom, 0, 0)}
-          title="Recentre on the phase centre (keeps the current zoom)"
-        >
-          ⌖ Phase centre
-        </button>
-        <button className="btn btn-sm" onClick={onResetView} title="Zoom 1×, phase centre, unlock and reset the colour scale">
-          ↺ Reset view
-        </button>
-        <select
-          className="btn"
-          aria-label="Centre on model"
-          value=""
-          disabled={!preview?.meta.footprints.length}
-          onChange={(e) => {
-            const m = preview?.meta;
-            const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
-            if (!m || !model) return;
-            const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
-            const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
-            const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
-            onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
-          }}
-        >
-          <option value="">Centre on model…</option>
-          {preview?.meta.footprints.map((fp) => (
-            <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
-          ))}
-        </select>
-      </div>
 
-      {/* Row 2: display scale */}
-      <div className="toolbar">
-        <span className="toolbar-label">Scale</span>
-        <select
-          value={stretch}
-          onChange={(e) => set({ stretch: e.target.value as StretchMode })}
-          className="btn"
-          title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
-        >
-          <option value="asinh">asinh (β = 3σ)</option>
-          <option value="sqrt">sqrt</option>
-          <option value="linear">linear</option>
-        </select>
-        <div className="chip-row">
-          <button className={`chip ${scaleMode === "auto" && gain === 1 ? "active" : ""}`} onClick={() => applyPreset("auto")}
-            title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
-            Auto
-          </button>
-          <button className={`chip ${scaleMode === "faint" && gain === 1 ? "active" : ""}`} onClick={() => applyPreset("faint")}
-            disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
-            Faint (25σ)
-          </button>
-          <button className={`chip ${scaleMode === "peak" && gain === 1 ? "active" : ""}`} onClick={() => applyPreset("peak")}
-            title="vmax = image peak">
-            Full peak
-          </button>
+        {/* Row 2 — left: display stretch & scale · right: overlays & output */}
+        <div className="toolbar-row">
+          <div className="toolbar-cluster">
+            <span className="toolbar-label">Stretch</span>
+            <select
+              value={stretch}
+              onChange={(e) => set({ stretch: e.target.value as StretchMode })}
+              className="select-sm"
+              aria-label="Display stretch"
+              title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
+            >
+              <option value="asinh">asinh (β = 3σ)</option>
+              <option value="sqrt">sqrt</option>
+              <option value="linear">linear</option>
+            </select>
+            <div className="seg" role="group" aria-label="Scale preset">
+              <button className={scaleMode === "auto" && gain === 1 ? "active" : ""} onClick={() => applyPreset("auto")}
+                title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
+                Auto
+              </button>
+              <button className={scaleMode === "faint" && gain === 1 ? "active" : ""} onClick={() => applyPreset("faint")}
+                disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
+                Faint
+              </button>
+              <button className={scaleMode === "peak" && gain === 1 ? "active" : ""} onClick={() => applyPreset("peak")}
+                title="vmax = image peak">
+                Peak
+              </button>
+            </div>
+            <TogglePill
+              on={!!lock}
+              onClick={toggleLock}
+              label={lock ? "Scale locked" : "Lock scale"}
+              title={lock
+                ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
+                : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
+            />
+          </div>
+
+          <div className="toolbar-cluster">
+            <span className="toolbar-label">Overlays</span>
+            <div className="pill-group" role="group" aria-label="Overlays">
+              <TogglePill on={display.showPb} onClick={() => set({ showPb: !display.showPb })} label="PB" title="Primary-beam 50% / 10% rings" />
+              <TogglePill on={display.showFov} onClick={() => set({ showFov: !display.showFov })} label="FoV" title="Active imaging-pass field of view" />
+              <TogglePill on={display.showFootprints} onClick={() => set({ showFootprints: !display.showFootprints })} label="Models" title="Sky-model footprints" />
+              <TogglePill on={display.showContours} onClick={() => set({ showContours: !display.showContours })} label="Contours" title="3σ / 5σ / 10σ contours" />
+              <TogglePill
+                on={display.showNegContour && display.showContours}
+                disabled={!display.showContours}
+                onClick={() => set({ showNegContour: !display.showNegContour })}
+                label="−3σ"
+                title="Dashed −3σ contour (needs contours on)"
+              />
+              <TogglePill on={display.showBeam} onClick={() => set({ showBeam: !display.showBeam })} label="Beam" title="Synthesised beam, scale bar & N/E compass" />
+            </div>
+            <span className="toolbar-sep" />
+            <select
+              value={size}
+              onChange={(e) => onSizeChange(Number(e.target.value))}
+              className="select-sm"
+              aria-label="Preview resolution"
+              title="Preview grid size"
+            >
+              <option value={256}>256 px</option>
+              <option value={512}>512 px</option>
+            </select>
+            <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
+              New noise
+            </button>
+            <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)} title="Download the sky image as PNG">
+              PNG
+            </button>
+          </div>
         </div>
-        <button
-          className={`btn btn-sm ${lock ? "active-toggle" : ""}`}
-          onClick={toggleLock}
-          title={lock
-            ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
-            : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
-        >
-          {lock ? "🔒 Lock scale" : "🔓 Auto scale"}
-        </button>
-
-        <span className="toolbar-sep" />
-
-        <select
-          value={size}
-          onChange={(e) => onSizeChange(Number(e.target.value))}
-          className="btn"
-          title="Preview grid size"
-        >
-          <option value={256}>256 px</option>
-          <option value={512}>512 px</option>
-        </select>
-        <button className="btn btn-sm" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
-          New noise
-        </button>
-        <button className="btn btn-sm" onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}>
-          PNG
-        </button>
-      </div>
-
-      {/* Row 3: overlays */}
-      <div className="toolbar" style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-        <label><input type="checkbox" checked={display.showPb} onChange={(e) => set({ showPb: e.target.checked })} /> PB rings</label>
-        <label><input type="checkbox" checked={display.showFov} onChange={(e) => set({ showFov: e.target.checked })} /> Active FoV</label>
-        <label><input type="checkbox" checked={display.showFootprints} onChange={(e) => set({ showFootprints: e.target.checked })} /> Models</label>
-        <label><input type="checkbox" checked={display.showContours} onChange={(e) => set({ showContours: e.target.checked })} /> 3/5/10σ contours</label>
-        <label style={{ opacity: display.showContours ? 1 : 0.5 }}>
-          <input type="checkbox" checked={display.showNegContour} disabled={!display.showContours}
-            onChange={(e) => set({ showNegContour: e.target.checked })} /> −3σ (dashed)
-        </label>
-        <label><input type="checkbox" checked={display.showBeam} onChange={(e) => set({ showBeam: e.target.checked })} /> Beam, scale &amp; compass</label>
       </div>
 
       <div className="sky-stage" ref={stageRef}>
@@ -638,7 +665,7 @@ export function SkyPreviewTab({
               disabled={!canZoomToBeam}
               onClick={(e) => {
                 e.stopPropagation();
-                if (canZoomToBeam) onZoomPan(neededZoom, centerL, centerM);
+                if (canZoomToBeam) onZoomPan(beamZoom, centerL, centerM);
               }}
               title={
                 `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
@@ -648,8 +675,8 @@ export function SkyPreviewTab({
                 `beam-scale sources and their σ contours at full sensitivity.`
               }
             >
-              pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)} px) —{" "}
-              {canZoomToBeam ? `click to zoom to ×${neededZoom} (beam scale)` : `at max zoom ×${MAX_SKY_ZOOM}`}
+              Pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)} px) —{" "}
+              {canZoomToBeam ? `click here to zoom to ×${beamZoom} (beam scale)` : `already at max zoom ×${MAX_SKY_ZOOM}`}
             </button>
           )}
           {meta?.pixel_averaged && pixelDilution != null && pixelDilution > 1.5 && display.showContours && (
@@ -690,6 +717,7 @@ export function SkyPreviewTab({
         </div>
       </div>
 
+      <div className="sky-readouts">
       <div className="readout-bar">
         <span className="mono">{hoverInfo}</span>
         {meta && (
@@ -729,6 +757,32 @@ export function SkyPreviewTab({
             : "Loading preview…"}
         </span>
       </div>
+      </div>
     </div>
+  );
+}
+
+interface TogglePillProps {
+  on: boolean;
+  onClick: () => void;
+  label: string;
+  title?: string;
+  disabled?: boolean;
+}
+
+/** Compact on/off pill for secondary display toggles. */
+function TogglePill({ on, onClick, label, title, disabled = false }: TogglePillProps) {
+  return (
+    <button
+      type="button"
+      className={`toggle-pill ${on ? "on" : ""}`}
+      aria-pressed={on}
+      disabled={disabled}
+      onClick={onClick}
+      title={title}
+    >
+      <i className="tp-dot" aria-hidden />
+      {label}
+    </button>
   );
 }

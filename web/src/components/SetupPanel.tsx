@@ -21,7 +21,7 @@ import {
   spectralPair,
   type SpectralPair,
 } from "../utils/planner";
-import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, modelColor } from "../utils/format";
+import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, modelColor } from "../utils/format";
 import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 
 export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
@@ -31,8 +31,20 @@ type TimeUnit = "s" | "min" | "h";
 
 const DAY_S = 86400;
 const MAX_TIME_S = 30 * DAY_S;
-const DEFAULT_DUMP_S = 7.997;
-const DUMP_PRESETS = [0.5, 1, 2, DEFAULT_DUMP_S, 10, 30];
+const DEFAULT_DUMP_S = 8;
+const DUMP_PRESETS = [0.5, 1, 2, 4, 8, 16];
+/** Below this many pixels across the PSF minor axis the image is under-sampled. */
+const MIN_PX_PER_BEAM = 3;
+const C_M_S = 299792458;
+const ARCSEC_PER_RAD = 206264.80624709636;
+const DEFAULT_OPEN: Record<SetupSection, boolean> = {
+  telescope: true,
+  observation: true,
+  time: true,
+  models: false,
+  imaging: false,
+  noise: false,
+};
 const TIME_UNIT_S: Record<TimeUnit, number> = { s: 1, min: 60, h: 3600 };
 const PIXEL_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 const fmtSig = (digits: number) => (v: number) => String(Number(v.toPrecision(digits)));
@@ -72,6 +84,10 @@ interface Props {
   onDeleteModel: (modelId: string) => Promise<void>;
   onOpenBuilder: (editModel?: StoredModelInfo) => void;
   onApplyQuickPreset: (kind: "mid_hi" | "mid_cont" | "low_full") => void;
+  /** Stations used after user flags and receiver-band exclusions (null while loading). */
+  activeStations?: number | null;
+  /** Stations excluded because they lack the selected band's receiver. */
+  bandExcludedCount?: number;
 }
 
 export function SetupPanel({
@@ -98,15 +114,10 @@ export function SetupPanel({
   onDeleteModel,
   onOpenBuilder,
   onApplyQuickPreset,
+  activeStations = null,
+  bandExcludedCount = 0,
 }: Props) {
-  const [open, setOpen] = useState<Record<string, boolean>>({
-    telescope: true,
-    observation: true,
-    time: true,
-    models: true,
-    imaging: true,
-    noise: false,
-  });
+  const [open, setOpen] = useState<Record<SetupSection, boolean>>(DEFAULT_OPEN);
   const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("line");
   const panelRef = useRef<HTMLElement>(null);
   const [sefdBusy, setSefdBusy] = useState(false);
@@ -148,7 +159,13 @@ export function SetupPanel({
     setTargetInput(state.config.center ?? "");
   }, [state.config.center]);
 
-  const toggle = (k: string) => setOpen((o) => ({ ...o, [k]: !o[k] }));
+  const toggle = (k: SetupSection) => setOpen((o) => ({ ...o, [k]: !o[k] }));
+  const allOpen = Object.values(open).every(Boolean);
+  const setAllOpen = (value: boolean) => setOpen((o) => {
+    const next = { ...o };
+    (Object.keys(next) as SetupSection[]).forEach((k) => { next[k] = value; });
+    return next;
+  });
   const currentTel = telescopes.find((t) => t.name === state.config.telescope);
   const instrument = currentTel?.instrument ?? "MID";
   const instArrays = telescopes.filter((t) => t.instrument === instrument);
@@ -270,6 +287,29 @@ export function SetupPanel({
     // FoV + Cell: SKASim derives the next power-of-two pixel count itself.
     setGeometry("fov-cell", { fov, pixels, cell: cellDefault });
   };
+
+  // Beam sampling of the active pass. Prefer the measured PSF minor axis when the
+  // estimate matches this pass, then the backend's px/beam, then the theoretical
+  // λ / B_max — so the note reacts instantly to pixel/cell edits and pass switches.
+  const theoreticalBeamArcsec = currentTel && currentTel.bmax_m > 0 && obs.frequency_mhz > 0
+    ? (C_M_S / (obs.frequency_mhz * 1e6) / currentTel.bmax_m) * ARCSEC_PER_RAD
+    : null;
+  const beamFromPsf = psfMinForPass != null && psfMinForPass > 0;
+  const refBeamArcsec = beamFromPsf
+    ? psfMinForPass
+    : geometry?.pixels_per_beam
+      ? geometry.pixels_per_beam * geometry.effective_cell_size_arcsec
+      : theoreticalBeamArcsec;
+  const pxPerBeam = refBeamArcsec != null && refBeamArcsec > 0 && cell > 0 ? refBeamArcsec / cell : null;
+  const underSampled = pxPerBeam != null && pxPerBeam < MIN_PX_PER_BEAM;
+  const fixCellFromBeam = () => {
+    if (!(refBeamArcsec && refBeamArcsec > 0)) return;
+    setGeometry("fov-cell", { fov, pixels, cell: Number((refBeamArcsec / 5).toPrecision(4)) });
+  };
+  // Alternative fix keeping the FoV: the next power of two giving ~5 px/beam.
+  const fixPixels = underSampled && geometryPair === "fov-pixels" && refBeamArcsec
+    ? Math.min(16384, 2 ** Math.max(6, Math.ceil(Math.log2((fov * 3600 * 5) / refBeamArcsec))))
+    : null;
 
   // Switching instrument retunes the receiver (LOW cannot observe at 1.4 GHz)
   // but NEVER touches the user's imaging passes, FoV, pixels or WSClean flags.
@@ -447,29 +487,47 @@ export function SetupPanel({
   return (
     <aside className="setup-panel" ref={panelRef}>
       {/* One-click starter presets for fast exploration */}
-      <div className="chip-row" style={{ padding: "2px 2px 4px" }}>
-        <span style={{ fontSize: 10.5, color: "var(--ink-muted)", alignSelf: "center" }}>
-          Quick setups:
-        </span>
-        <button className="chip" onClick={() => onApplyQuickPreset("mid_hi")}>
-          MID AA* HI
-        </button>
-        <button className="chip" onClick={() => onApplyQuickPreset("mid_cont")}>
-          MID AA2 Cont
-        </button>
-        <button className="chip" onClick={() => onApplyQuickPreset("low_full")}>
-          LOW AA* Full
-        </button>
+      <div className="quick-setups">
+        <div className="quick-setups-head">
+          <span className="quick-setups-label">Quick setups</span>
+          <button
+            type="button"
+            className="link-btn"
+            onClick={() => setAllOpen(!allOpen)}
+            title={allOpen ? "Collapse every section" : "Expand every section"}
+          >
+            {allOpen ? "Collapse all" : "Expand all"}
+          </button>
+        </div>
+        <div className="chip-row">
+          <button className="chip" onClick={() => onApplyQuickPreset("mid_hi")}>
+            MID AA* HI
+          </button>
+          <button className="chip" onClick={() => onApplyQuickPreset("mid_cont")}>
+            MID AA2 continuum
+          </button>
+          <button className="chip" onClick={() => onApplyQuickPreset("low_full")}>
+            LOW AA* full band
+          </button>
+        </div>
       </div>
 
       {/* 1. Telescope */}
-      <section data-section="telescope" className={`card-section ${focusedSection === "telescope" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("telescope")}>
-          <span className="section-title">1. Telescope</span>
-          <span className="section-summary">
-            SKA-{instrument} {currentTel?.label} ({currentTel?.n_stations ?? "—"})
-          </span>
-        </button>
+      <section data-section="telescope" className={`card-section ${open.telescope ? "is-open" : ""} ${focusedSection === "telescope" ? "focused" : ""}`}>
+        <SectionHead
+          num={1}
+          title="Telescope"
+          open={open.telescope}
+          onToggle={() => toggle("telescope")}
+          summary={`SKA-${instrument} ${currentTel?.label ?? ""} (${
+            activeStations != null && currentTel && activeStations < currentTel.e.length
+              ? `${activeStations}/${currentTel.e.length} active`
+              : currentTel?.n_stations ?? "—"
+          })`}
+          summaryTitle={bandExcludedCount > 0
+            ? `${bandExcludedCount} stations have no receiver in this band and are excluded automatically`
+            : undefined}
+        />
         {open.telescope && (
           <div className="section-body">
             <div className="seg" style={{ alignSelf: "flex-start" }}>
@@ -516,13 +574,14 @@ export function SetupPanel({
       </section>
 
       {/* 2. Spectral setup */}
-      <section data-section="observation" className={`card-section ${focusedSection === "observation" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("observation")}>
-          <span className="section-title">2. Spectral setup</span>
-          <span className="section-summary">
-            {fmtFreq(obs.frequency_mhz)} · {estimate?.grid.bandwidth_mhz.toFixed(1) ?? "—"} MHz
-          </span>
-        </button>
+      <section data-section="observation" className={`card-section ${open.observation ? "is-open" : ""} ${focusedSection === "observation" ? "focused" : ""}`}>
+        <SectionHead
+          num={2}
+          title="Spectral setup"
+          open={open.observation}
+          onToggle={() => toggle("observation")}
+          summary={`${fmtFreq(obs.frequency_mhz)} · ${Number(grid.bandwidth.toPrecision(4))} MHz · ${grid.channels} ch`}
+        />
         {open.observation && (
           <div className="section-body">
             <div className="seg" style={{ alignSelf: "flex-start" }}>
@@ -735,13 +794,14 @@ export function SetupPanel({
       </section>
 
       {/* 3. Observation time */}
-      <section data-section="time" className={`card-section ${focusedSection === "time" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("time")}>
-          <span className="section-title">3. Observation time</span>
-          <span className="section-summary">
-            {fmtDuration(obs.observation_time_s)} · τ {Number((state.dump_time_s ?? DEFAULT_DUMP_S).toPrecision(4))} s
-          </span>
-        </button>
+      <section data-section="time" className={`card-section ${open.time ? "is-open" : ""} ${focusedSection === "time" ? "focused" : ""}`}>
+        <SectionHead
+          num={3}
+          title="Observation time"
+          open={open.time}
+          onToggle={() => toggle("time")}
+          summary={`${fmtDuration(obs.observation_time_s)} · τ ${Number((state.dump_time_s ?? DEFAULT_DUMP_S).toPrecision(4))} s`}
+        />
         {open.time && (
           <div className="section-body">
             <div className="field">
@@ -812,10 +872,8 @@ export function SetupPanel({
               return (
                 <div className="field">
                   <label>
-                    Integration (dump) time τ (s){" "}
-                    <span className="mono" style={{ fontSize: 10.5, color: "var(--ink-muted)" }}>
-                      · time smearing
-                    </span>
+                    Integration (dump) time τ{" "}
+                    <span className="label-aside">controls time smearing</span>
                   </label>
                   <div className="inline-fields">
                     <BufferedNumberInput
@@ -827,18 +885,19 @@ export function SetupPanel({
                       data-field="dump_time_s"
                       aria-label="Correlator integration dump time in seconds"
                       onCommit={setDump}
-                      style={{ width: 88 }}
+                      style={{ width: 72 }}
                     />
+                    <span className="unit-suffix">s</span>
                     <div className="chip-row" style={{ flex: 1 }}>
                       {DUMP_PRESETS.map((d) => (
                         <button
                           key={d}
                           type="button"
-                          className={`chip ${Math.abs(dumpS - d) < 1e-4 ? "active" : ""}`}
-                          title={d === DEFAULT_DUMP_S ? "SKASim 0.5 default OSKAR dump time" : `Set dump time to ${d} s`}
+                          className={`chip chip-sm ${Math.abs(dumpS - d) < 1e-4 ? "active" : ""}`}
+                          title={d === DEFAULT_DUMP_S ? "SKASim 0.5 pipeline default (~8 s dumps)" : `Set dump time to ${d} s`}
                           onClick={() => setDump(d)}
                         >
-                          {d === DEFAULT_DUMP_S ? "7.997s" : `${d}s`}
+                          {`${d}s`}
                         </button>
                       ))}
                     </div>
@@ -853,7 +912,7 @@ export function SetupPanel({
                         </strong>
                       </>
                     )}
-                    {Math.abs(dumpS - DEFAULT_DUMP_S) > 1e-4 && " · SKASim 0.5 uses 7.997 s"}
+                    {(dumpS < 7.5 || dumpS > 8.5) && " · SKASim 0.5 pipeline uses ~8 s dumps"}
                   </output>
                 </div>
               );
@@ -916,30 +975,35 @@ export function SetupPanel({
       </section>
 
       {/* 4. Target & sky models */}
-      <section data-section="models" className={`card-section ${focusedSection === "models" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("models")}>
-          <span className="section-title">4. Target &amp; sky models</span>
-          <span className="section-summary">
-            {models.filter((m) => m.enabled).length}/{models.length} active
-          </span>
-        </button>
+      <section data-section="models" className={`card-section ${open.models ? "is-open" : ""} ${focusedSection === "models" ? "focused" : ""}`}>
+        <SectionHead
+          num={4}
+          title="Target & sky models"
+          open={open.models}
+          onToggle={() => toggle("models")}
+          summary={`${state.config.center?.trim() ||
+            (estimate ? fmtRaDecShort(estimate.center_ra_deg, estimate.center_dec_deg) : "No target")} · ${
+            models.filter((m) => m.enabled).length}/${models.length}`}
+          summaryTitle={`${models.filter((m) => m.enabled).length} of ${models.length} sky models enabled`}
+        />
         {open.models && (
           <div className="section-body">
             <div className="field">
               <label>Phase centre (name or RA/Dec)</label>
-              <div style={{ display: "flex", gap: 4 }}>
+              <div className="inline-fields">
                 <input
                   value={targetInput}
                   data-field="center"
                   onChange={(e) => setTargetInput(e.target.value)}
                   onKeyDown={(e) => e.key === "Enter" && handleTargetLookup()}
                   placeholder="e.g. COSMOS, M87, 10h00m -30d00m"
+                  style={{ flex: 1 }}
                 />
                 <button className="btn btn-sm" onClick={handleTargetLookup}>
-                  Go
+                  Resolve
                 </button>
               </div>
-              {targetMsg && <span style={{ fontSize: 11, color: "var(--amber)" }}>{targetMsg}</span>}
+              {targetMsg && <span className="field-note warn">{targetMsg}</span>}
             </div>
             {presets && (
               <div className="field">
@@ -965,7 +1029,7 @@ export function SetupPanel({
               </div>
             )}
 
-            <div style={{ borderTop: "1px solid var(--border)", paddingTop: 6, marginTop: 2 }} />
+            <div className="section-divider" />
             <div
               className={`dropzone ${dragOver ? "over" : ""}`}
               onDragOver={(e) => {
@@ -980,7 +1044,8 @@ export function SetupPanel({
                 files.forEach((f) => void onUploadFile(f));
               }}
             >
-              <label style={{ cursor: "pointer", display: "block" }}>
+              <label className="dropzone-label">
+                <span className="dropzone-icon" aria-hidden>⤒</span>
                 Drop FITS / JSON / CSV here or <u>browse</u>
                 <input
                   type="file"
@@ -995,7 +1060,7 @@ export function SetupPanel({
               </label>
             </div>
 
-            <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+            <div className="button-row">
               <button className="btn btn-sm btn-primary" onClick={() => onOpenBuilder()}>
                 + Build sources
               </button>
@@ -1006,20 +1071,12 @@ export function SetupPanel({
             </div>
 
             {allowLocalPaths && (
-              <div style={{ display: "flex", gap: 4 }}>
+              <div className="inline-fields">
                 <input
                   value={localPath}
                   onChange={(e) => setLocalPath(e.target.value)}
                   placeholder="Local FITS/catalogue path…"
-                  style={{
-                    flex: 1,
-                    border: "1px solid var(--border)",
-                    borderRadius: 4,
-                    padding: "3px 6px",
-                    fontSize: 11.5,
-                    background: "var(--bg)",
-                    color: "var(--ink)",
-                  }}
+                  style={{ flex: 1 }}
                 />
                 <button
                   className="btn btn-sm"
@@ -1048,33 +1105,23 @@ export function SetupPanel({
                       onChange={(e) => void onToggleModel(m.model_id, e.target.checked)}
                     />
                     <button
-                      style={{
-                        border: "none",
-                        background: "transparent",
-                        color: "var(--ink)",
-                        fontWeight: 600,
-                        fontSize: 12,
-                        textAlign: "left",
-                        flex: 1,
-                        cursor: "pointer",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
+                      className="model-name"
                       onClick={() => setExpandedModel(isExp ? null : m.model_id)}
+                      aria-expanded={isExp}
+                      title={m.name}
                     >
                       {m.name}
                     </button>
-                    <span className="section-summary">{m.size_token}</span>
+                    <span className="model-size">{m.size_token}</span>
                     {m.kind === "component_sky_model" && (
-                      <button className="btn btn-sm" title="Download SKASim catalogue JSON"
+                      <button className="btn btn-sm btn-ghost" title="Download SKASim catalogue JSON"
                         disabled={!sessionId} onClick={() => void downloadCatalogue(m)}>
                         JSON
                       </button>
                     )}
                     {m.inline_sources && (
                       <button
-                        className="btn btn-sm"
+                        className="btn btn-sm btn-ghost"
                         onClick={() => onOpenBuilder(m)}
                         title="Edit sources"
                       >
@@ -1082,7 +1129,7 @@ export function SetupPanel({
                       </button>
                     )}
                     <button
-                      className="btn btn-sm btn-danger"
+                      className="btn btn-sm btn-ghost btn-danger"
                       onClick={() => void onDeleteModel(m.model_id)}
                       title="Remove model"
                     >
@@ -1090,7 +1137,7 @@ export function SetupPanel({
                     </button>
                   </div>
                   {isExp && (
-                    <div style={{ fontSize: 11, color: "var(--ink-muted)", paddingLeft: 18 }}>
+                    <div className="model-details">
                       <div>
                         Type: <code>{m.kind}</code>
                         {m.has_alpha ? " (+ α map)" : ""}
@@ -1131,13 +1178,18 @@ export function SetupPanel({
       </section>
 
       {/* 5. Imaging passes */}
-      <section data-section="imaging" className={`card-section ${focusedSection === "imaging" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("imaging")}>
-          <span className="section-title">5. Imaging passes</span>
-          <span className="section-summary">
-            {activePass?.tag} · R={activePass?.robust ?? 0}
-          </span>
-        </button>
+      <section data-section="imaging" className={`card-section ${open.imaging ? "is-open" : ""} ${focusedSection === "imaging" ? "focused" : ""}`}>
+        <SectionHead
+          num={5}
+          title="Imaging passes"
+          open={open.imaging}
+          onToggle={() => toggle("imaging")}
+          summary={`${activePass?.tag ?? "—"} · ${Number(fov.toPrecision(3))}° · ${pixels} px`}
+          warn={underSampled}
+          summaryTitle={underSampled && pxPerBeam != null
+            ? `PSF under-sampled: ${pxPerBeam.toFixed(1)} px/beam (aim for ≥ 3–5)`
+            : `Robust ${(activePass?.robust ?? 0).toFixed(1)}${pxPerBeam != null ? ` · ${pxPerBeam.toFixed(1)} px/beam` : ""}`}
+        />
         {open.imaging && activePass && (
           <div className="section-body">
             <div className="chip-row">
@@ -1264,7 +1316,35 @@ export function SetupPanel({
                 ? "Derived image exceeds 16384 pixels"
                 : `Derived pixels ${pixels} (rounded up to a power of two) · effective FoV ${(pixels * cell / 3600).toPrecision(4)}°`)}
               {geometryPair === "pixels-cell" && `Derived FoV ${(pixels * cell / 3600).toPrecision(4)}°`}
+              {pxPerBeam != null && !underSampled && ` · ${pxPerBeam.toFixed(1)} px/beam`}
             </output>
+            {underSampled && pxPerBeam != null && refBeamArcsec != null && (
+              <div className="inline-hint sampling-hint" role="note">
+                <span>
+                  <b>⚠ PSF under-sampled</b>{" "}
+                  ({pxPerBeam.toFixed(1)} px/beam — cell {fmtAngleArcsec(cell)} vs {fmtAngleArcsec(refBeamArcsec)}{" "}
+                  {beamFromPsf ? "beam" : "beam ≈ λ/B_max"}; aim for ≥ 3–5 px/beam)
+                </span>
+                <div className="hint-actions">
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={fixCellFromBeam}
+                    title={`Switch to FoV + Cell with cell = ${fmtAngleArcsec(refBeamArcsec / 5)}; SKASim derives the next power-of-two pixel count`}
+                  >
+                    Fix (Cell = PSF/5)
+                  </button>
+                  {fixPixels != null && fixPixels > pixels && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => setGeometry("fov-pixels", { fov, pixels: fixPixels, cell })}
+                      title="Keep the FoV and raise the pixel count to the next power of two giving ~5 px/beam"
+                    >
+                      Pixels → {fixPixels.toLocaleString()}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
             {fovMismatch != null && (
               <div className="inline-hint" role="note">
                 <span>
@@ -1326,13 +1406,14 @@ export function SetupPanel({
       </section>
 
       {/* 6. Noise & Engine */}
-      <section data-section="noise" className={`card-section ${focusedSection === "noise" ? "focused" : ""}`}>
-        <button className="section-head" onClick={() => toggle("noise")}>
-          <span className="section-title">6. Noise &amp; Engine</span>
-          <span className="section-summary">
-            {noiseSummary} · {state.exact ? "Exact" : "Fast"}
-          </span>
-        </button>
+      <section data-section="noise" className={`card-section ${open.noise ? "is-open" : ""} ${focusedSection === "noise" ? "focused" : ""}`}>
+        <SectionHead
+          num={6}
+          title="Noise & engine"
+          open={open.noise}
+          onToggle={() => toggle("noise")}
+          summary={`${noiseSummary} · ${state.exact ? "Exact" : "Fast"}`}
+        />
         {open.noise && (
           <div className="section-body">
             <div className="field">
@@ -1500,5 +1581,31 @@ export function SetupPanel({
         )}
       </section>
     </aside>
+  );
+}
+
+interface SectionHeadProps {
+  num: number;
+  title: string;
+  open: boolean;
+  onToggle: () => void;
+  summary: string;
+  summaryTitle?: string;
+  /** Amber dot in the summary pill (e.g. under-sampled PSF). */
+  warn?: boolean;
+}
+
+/** Collapsible section header: numbered badge · title · summary pill · chevron. */
+function SectionHead({ num, title, open, onToggle, summary, summaryTitle, warn = false }: SectionHeadProps) {
+  return (
+    <button type="button" className="section-head" onClick={onToggle} aria-expanded={open}>
+      <span className="section-num" aria-hidden>{num}</span>
+      <span className="section-title">{title}</span>
+      <span className={`section-pill ${warn ? "warn" : ""}`} title={summaryTitle ?? summary}>
+        {warn && <i className="warn-dot" aria-label="Warning" />}
+        <span className="section-pill-text">{summary}</span>
+      </span>
+      <span className="section-chevron" aria-hidden>{open ? "▾" : "▸"}</span>
+    </button>
   );
 }

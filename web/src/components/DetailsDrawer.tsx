@@ -3,6 +3,9 @@ import type { EstimateResponse } from "../api/client";
 import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtJy } from "../utils/format";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 
+/** SKASim 0.5 pipeline correlator dump time (s), used when the estimate omits it. */
+const DEFAULT_DUMP_S = 8;
+
 interface Props {
   estimate: EstimateResponse | null;
   showProvText: boolean;
@@ -16,7 +19,7 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
     return (
       <aside className="details-drawer">
         <div className="kv-group">
-          <h4>Details &amp; Checks</h4>
+          <h4>Details &amp; checks</h4>
           <p style={{ color: "var(--ink-muted)", margin: 0 }}>Computing observation estimate…</p>
         </div>
       </aside>
@@ -128,7 +131,7 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
       </div>
 
       <div className="kv-group">
-        <h4>Field, Data &amp; Sampling</h4>
+        <h4>Field, data &amp; sampling</h4>
         <div className="kv-row">
           <span>Primary beam FWHM</span>
           <span className="kv-val">
@@ -160,7 +163,7 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
         <div className="kv-row">
           <span>OSKAR dumps / MS size</span>
           <span className="kv-val">
-            {estimate.sampling.n_timesteps.toLocaleString()} (τ {estimate.sampling.dump_time_s ?? 7.997} s) · {fmtBytes(k.ms_size_bytes.value)}
+            {estimate.sampling.n_timesteps.toLocaleString()} (τ {estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s) · {fmtBytes(k.ms_size_bytes.value)}
             <ProvenanceBadge provenance="estimate" showText={showProvText} />
           </span>
         </div>
@@ -196,7 +199,7 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
             >
               <div className="check-meta">
                 <span>{c.source}</span>
-                <span>{c.severity.toUpperCase()}</span>
+                <span>{c.severity[0].toUpperCase() + c.severity.slice(1)}</span>
               </div>
               <div style={{ fontSize: 11.5 }}>{c.message}</div>
             </button>

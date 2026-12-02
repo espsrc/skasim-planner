@@ -28,9 +28,11 @@ import { downloadTextFile } from "./utils/canvasExport";
 import {
   editableConfig,
   generatedSefdName,
+  resolveBandExcluded,
   spectralGrid,
   spectralPair,
   updateSefdForReceiver,
+  withUvCut,
 } from "./utils/planner";
 import { skySeparationDeg } from "./utils/skyProjection";
 
@@ -38,7 +40,9 @@ type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
 
 const SETUP_MIN_W = 270;
 const SETUP_MAX_W = 560;
-const SETUP_DEFAULT_W = 350;
+const SETUP_DEFAULT_W = 368;
+/** SKASim 0.5 pipeline correlator dump time (s). */
+const DEFAULT_DUMP_S = 8;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
@@ -274,7 +278,7 @@ export function App() {
       config: state.config,
       active_tag: state.active_tag,
       track_mode: "centred",
-      dump_time_s: state.dump_time_s ?? 7.997,
+      dump_time_s: state.dump_time_s ?? DEFAULT_DUMP_S,
       low_model: state.low_model,
       gridding: state.gridding,
       exact: state.exact,
@@ -431,6 +435,28 @@ export function App() {
     setFlagState((prev) => ({ telescope: prev.telescope, stations: next.length ? next : NO_FLAGS }));
   }, []);
 
+  /** Update (or strip) -minuv-l / -maxuv-l of the active pass, keeping every other WSClean flag. */
+  const setUvCut = useCallback((minUvLambda: number | null, maxUvLambda: number | null) => {
+    updateState((prev) => {
+      const tag = prev.active_tag;
+      const current = prev.extra_flags[tag] ?? "";
+      const next = withUvCut(current, minUvLambda, maxUvLambda);
+      return next === current ? prev : { ...prev, extra_flags: { ...prev.extra_flags, [tag]: next } };
+    });
+  }, [updateState]);
+
+  // Stations without the selected band's receiver (e.g. MeerKAT dishes in SKA-MID Bands 3-5b).
+  const obsFreqMhz = state?.config.observation.frequency_mhz ?? 0;
+  const bandExcludedStations = useMemo(
+    () => resolveBandExcluded(currentTel, obsFreqMhz, estimate),
+    [currentTel, obsFreqMhz, estimate],
+  );
+  const activeStations = useMemo(() => {
+    if (!currentTel) return null;
+    const off = new Set([...flaggedStations, ...bandExcludedStations]);
+    return currentTel.e.length - off.size;
+  }, [currentTel, flaggedStations, bandExcludedStations]);
+
   const handleResolveTarget = async (query: string) => {
     const res = await api.resolveName(query, true);
     if (!res.resolved || !res.formatted) {
@@ -464,7 +490,7 @@ export function App() {
       return {
         ok: false,
         error: /known positive noise/i.test(msg)
-          ? "Cannot solve: the current setup is noiseless. Enable SEFD noise in “6. Noise & Engine”."
+          ? "Cannot solve: the current setup is noiseless. Enable SEFD noise in “6. Noise & engine”."
           : `Solve failed: ${msg}`,
       };
     }
@@ -596,7 +622,7 @@ export function App() {
       setState({
         ...saved,
         track_mode: "centred",
-        dump_time_s: saved.dump_time_s ?? 7.997,
+        dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
         config,
         active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
           ? saved.active_tag : config.imaging[0].tag,
@@ -706,8 +732,9 @@ export function App() {
 
   if (!state) {
     return (
-      <div style={{ padding: 24 }}>
-        <h2>Loading SKASim Planner…</h2>
+      <div className="app-loading">
+        <img src="/skasim-logo.png" alt="SKASim" className="app-loading-logo" />
+        <p>Loading the planner…</p>
         {errorBanner && <p className="badge-err">{errorBanner}</p>}
       </div>
     );
@@ -791,6 +818,8 @@ export function App() {
           }}
           onOpenBuilder={(m) => setBuilderTarget(m ?? "new")}
           onApplyQuickPreset={applyQuickPreset}
+          activeStations={activeStations}
+          bandExcludedCount={bandExcludedStations.length}
         />
 
         <div
@@ -825,16 +854,7 @@ export function App() {
           </nav>
 
           {errorBanner && (
-            <div
-              style={{
-                padding: "6px 12px",
-                background: "rgba(156,51,51,0.14)",
-                color: "var(--red)",
-                display: "flex",
-                justifyContent: "space-between",
-                fontSize: 12,
-              }}
-            >
+            <div className="error-banner" role="alert">
               <span>{errorBanner}</span>
               <button className="btn btn-sm" onClick={() => setErrorBanner(null)}>
                 Dismiss
@@ -937,6 +957,12 @@ export function App() {
                 onExactChange={(exact) => updateState((prev) => ({ ...prev, exact }))}
                 flaggedStations={flaggedStations}
                 onFlaggedChange={setFlaggedStations}
+                bandExcludedStations={bandExcludedStations}
+                extraFlagsForPass={state.extra_flags[state.active_tag] ?? ""}
+                onUvCutChange={setUvCut}
+                uvCutDisabledReason={activePass?.imager === "oskar-dirty"
+                  ? "uv-range cuts are WSClean flags: switch the active pass to WSClean to use them"
+                  : null}
               />
             )}
 

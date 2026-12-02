@@ -75,10 +75,14 @@ export function Header({
 
   return (
     <header className="app-header">
-      <div className="brand">
-        <span className="brand-mark">S</span>
-        <span>SKASim Planner</span>
+      <div className="brand" title="SKASim Planner">
+        <span className="brand-logo-wrap">
+          <img src="/skasim-logo.png" alt="SKASim" className="brand-logo" draggable={false} />
+        </span>
+        <span className="brand-badge">Planner</span>
       </div>
+
+      <span className="header-divider" aria-hidden />
 
       <input
         className="title-input"
@@ -157,20 +161,28 @@ export function Header({
       </div>
 
       <div className="header-actions">
-        {busy && <span className="section-summary">Updating…</span>}
+        <span
+          className={`sync-dot ${busy ? "busy" : ""}`}
+          role="status"
+          aria-live="polite"
+          title={busy ? "Updating estimates…" : "Up to date"}
+        >
+          <i aria-hidden />
+          <span className="sync-label">{busy ? "Updating" : "Up to date"}</span>
+        </span>
 
-        <button className="checks-chip" onClick={onToggleDrawer} title="Open Details & Checks drawer">
-          {nErr > 0 && <span className="badge-err">{nErr} err</span>}
-          {nWarn > 0 && <span className="badge-warn">{nWarn} warn</span>}
-          {nErr === 0 && nWarn === 0 && <span className="badge-ok">OK</span>}
+        <button className="checks-chip" onClick={onToggleDrawer} title="Open the Details & checks drawer">
+          {nErr > 0 && <span className="badge-err"><i className="dot" />{nErr} {nErr === 1 ? "error" : "errors"}</span>}
+          {nWarn > 0 && <span className="badge-warn"><i className="dot" />{nWarn} {nWarn === 1 ? "warning" : "warnings"}</span>}
+          {nErr === 0 && nWarn === 0 && <span className="badge-ok"><i className="dot" />Checks OK</span>}
         </button>
 
         <button
-          className="btn btn-reset"
+          className="btn btn-ghost btn-reset"
           onClick={onResetAll}
           title="Reset the entire plan, demo models, view, zoom and channel to the default worked example"
         >
-          ↺ Reset all
+          ↺ Reset
         </button>
 
         <button
@@ -183,28 +195,36 @@ export function Header({
           Export ▾
         </button>
 
+        <span className="header-divider" aria-hidden />
+
         <button
-          className="btn"
+          className={`btn btn-icon ${helpOpen ? "is-on" : ""}`}
           onClick={() => {
             setHelpOpen((o) => !o);
             setExportOpen(false);
           }}
           title="Provenance legend & shortcuts"
+          aria-label="Help"
         >
           ?
         </button>
 
-        <button className="btn" onClick={onToggleTheme} title="Toggle light/dark theme">
+        <button className="btn btn-icon" onClick={onToggleTheme} title="Toggle light/dark theme" aria-label="Toggle theme">
           {theme === "dark" ? "☀" : "☾"}
         </button>
 
-        <button className="btn" onClick={onToggleDrawer} title="Toggle right drawer">
+        <button
+          className={`btn btn-icon ${drawerOpen ? "is-on" : ""}`}
+          onClick={onToggleDrawer}
+          title={drawerOpen ? "Hide the Details & checks drawer" : "Show the Details & checks drawer"}
+          aria-label="Toggle details drawer"
+        >
           {drawerOpen ? "⇥" : "⇤"}
         </button>
 
         {exportOpen && (
           <div className="popover" onMouseLeave={() => setExportOpen(false)}>
-            <strong>Export &amp; Sessions</strong>
+            <strong className="popover-title">Export &amp; sessions</strong>
             <button
               className="btn btn-primary"
               onClick={() => {
@@ -212,7 +232,7 @@ export function Header({
                 onExportConfig();
               }}
             >
-              Download SKASim Config (.json)
+              Download SKASim config (.json)
             </button>
             <button
               className="btn"
@@ -221,7 +241,7 @@ export function Header({
                 onExportSummaryMd();
               }}
             >
-              Download Observation Summary (.md)
+              Observation summary (.md)
             </button>
             <button
               className="btn"
@@ -230,7 +250,7 @@ export function Header({
                 onExportSummaryJson();
               }}
             >
-              Download Observation Summary (.json)
+              Observation summary (.json)
             </button>
             <hr style={{ width: "100%", border: 0, borderTop: "1px solid var(--border)" }} />
             <button
@@ -240,10 +260,10 @@ export function Header({
                 onExportSession();
               }}
             >
-              Save Planner Session (.json)
+              Save planner session (.json)
             </button>
             <label className="btn" style={{ justifyContent: "center" }}>
-              Load Planner Session…
+              Load planner session…
               <input
                 type="file"
                 accept=".json"
@@ -261,7 +281,7 @@ export function Header({
 
         {helpOpen && (
           <div className="popover" onMouseLeave={() => setHelpOpen(false)}>
-            <strong>Provenance Legend</strong>
+            <strong className="popover-title">Provenance legend</strong>
             <div className="kv-row">
               <span>SKASim rule (exact)</span>
               <ProvenanceBadge provenance="skasim_rule" showText />
@@ -283,7 +303,7 @@ export function Header({
               Show provenance as text labels
             </label>
             <hr style={{ width: "100%", border: 0, borderTop: "1px solid var(--border)" }} />
-            <strong>Shortcuts</strong>
+            <strong className="popover-title">Shortcuts</strong>
             <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
               <code>1–5</code> switch tabs · <code>+</code>/<code>−</code>/<code>0</code> zoom sky ·{" "}
               <code>d</code> toggle Dirty/Restored · drag the splitter to resize the setup panel

@@ -21,6 +21,9 @@ import {
   type Theme,
 } from "../../utils/plot";
 
+/** SKASim 0.5 pipeline correlator dump time (s), used when the estimate omits it. */
+const DEFAULT_DUMP_S = 8;
+
 interface Props {
   estimate: EstimateResponse | null;
   telescope: TelescopeInfo | null;
@@ -335,7 +338,7 @@ export function BeamTrackTab({
             <span>
               Bandwidth &amp; time smearing (Bridle &amp; Schwab 1999){" "}
               <span className="section-summary">
-                Δν {(estimate.grid.channel_width_mhz * 1000).toPrecision(4)} kHz · τ {estimate.sampling.dump_time_s ?? 7.997} s
+                Δν {(estimate.grid.channel_width_mhz * 1000).toPrecision(4)} kHz · τ {estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s
               </span>
             </span>
           </div>

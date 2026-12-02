@@ -80,3 +80,29 @@ export const MODEL_COLORS = [
 export function modelColor(index: number): string {
   return MODEL_COLORS[((index % MODEL_COLORS.length) + MODEL_COLORS.length) % MODEL_COLORS.length];
 }
+
+/** Baseline length in wavelengths: "850 λ", "12.5 kλ", "1.20 Mλ". */
+export function fmtLambda(lam: number | null | undefined): string {
+  if (lam == null || !Number.isFinite(lam)) return "—";
+  const a = Math.abs(lam);
+  if (a >= 1e6) return `${Number((lam / 1e6).toPrecision(3))} Mλ`;
+  if (a >= 1e3) return `${Number((lam / 1e3).toPrecision(3))} kλ`;
+  return `${Number(lam.toPrecision(3))} λ`;
+}
+
+/** Physical length: "320 m", "5.2 km", "85 km". */
+export function fmtLength(m: number | null | undefined): string {
+  if (m == null || !Number.isFinite(m)) return "—";
+  const a = Math.abs(m);
+  if (a >= 1000) return `${Number((m / 1000).toPrecision(a >= 1e4 ? 3 : 2))} km`;
+  return `${Number(m.toPrecision(a >= 100 ? 3 : 2))} m`;
+}
+
+/** Compact sexagesimal position for summaries: "10h00m −30d00m". */
+export function fmtRaDecShort(raDeg: number, decDeg: number): string {
+  const totalMin = Math.round(((((raDeg % 360) + 360) % 360) / 15) * 60) % (24 * 60);
+  const decMin = Math.round(Math.abs(decDeg) * 60);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  const sign = decDeg < 0 ? "−" : "+";
+  return `${pad(Math.floor(totalMin / 60))}h${pad(totalMin % 60)}m ${sign}${pad(Math.floor(decMin / 60))}d${pad(decMin % 60)}m`;
+}

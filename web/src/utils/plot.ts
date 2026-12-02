@@ -43,7 +43,7 @@ const LIGHT: PlotTheme = {
 };
 
 const DARK: PlotTheme = {
-  bg: "#111622",
+  bg: "#141a26",
   frame: "#cbd5e1",
   ink: "#e2e8f0",
   muted: "#94a3b8",
@@ -71,7 +71,7 @@ export function modelColorFor(index: number, th: PlotTheme): string {
 }
 
 export const FONT_FAMILY =
-  '-apple-system, BlinkMacSystemFont, "Segoe UI", Lato, Roboto, Helvetica, Arial, sans-serif';
+  'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 
 export function font(size: number, weight: number | string = 400): string {
   return `${weight} ${size}px ${FONT_FAMILY}`;
@@ -311,7 +311,7 @@ export function drawYAxis(ctx: CanvasRenderingContext2D, box: Box, ticks: Tick[]
   ctx.restore();
 }
 
-export type LegendKind = "line" | "dash" | "dot" | "box" | "fill" | "marker";
+export type LegendKind = "line" | "dash" | "dot" | "box" | "fill" | "marker" | "ring";
 
 export interface LegendItem {
   label: string;
@@ -363,6 +363,11 @@ export function drawLegend(
       ctx.beginPath();
       ctx.arc(x0 + sw / 2, cy, 3.5, 0, Math.PI * 2);
       ctx.fill();
+    } else if (it.kind === "ring") {
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.arc(x0 + sw / 2, cy, 3.5, 0, Math.PI * 2);
+      ctx.stroke();
     } else {
       line(ctx, x0, cy, x0 + sw, cy);
     }

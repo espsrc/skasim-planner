@@ -162,7 +162,7 @@ export interface PlannerState {
   active_tag: string;
   extra_flags: Record<string, string>;
   config: SimConfigPayload;
-  /** Correlator dump / integration time in seconds (SKASim 0.5 default: 7.997 s). */
+  /** Correlator dump / integration time in seconds (SKASim 0.5 pipeline default: ~8 s). */
   dump_time_s?: number;
   /** 0-based indices into the selected telescope's station arrays (`e`/`n`). */
   flagged_stations?: number[];
@@ -261,6 +261,10 @@ export interface EstimateResponse {
   }>;
   checks: DiagnosticCheck[];
   full_sim_needed: string[];
+  /** Stations actually used after user flags and band exclusions. */
+  active_stations?: number;
+  /** 0-based indices into telescope.e/n excluded because the dish lacks the selected band's receiver. */
+  band_excluded_stations?: number[];
 }
 
 export interface PsfResponse {
@@ -276,6 +280,9 @@ export interface PsfResponse {
   uv_edges: number[];
   weight_histogram: number[];
   natural_weight_histogram?: number[];
+  /** Active uv cut (wavelengths) parsed from -minuv-l / -maxuv-l, if any. */
+  minuv_lambda?: number;
+  maxuv_lambda?: number;
   image_b64: string;
   provenance: Provenance;
 }
@@ -288,6 +295,9 @@ export interface UvResponse {
   n_timesteps: number;
   subband_freqs_mhz: number[];
   umax_lambda: number;
+  /** Min / max projected baseline length sqrt(u² + v²) in wavelengths. */
+  qmin_lambda?: number;
+  qmax_lambda?: number;
   provenance: Provenance;
 }
 
