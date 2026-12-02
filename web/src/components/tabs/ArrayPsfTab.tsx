@@ -241,6 +241,37 @@ export function ArrayPsfTab({
     return () => c.removeEventListener("wheel", onWheel);
   }, []);
 
+  // ---- uv-coverage zoom ("full" or explicit half-width in wavelengths) ----
+  const [uvSpan, setUvSpan] = useState<"full" | number>("full");
+  useEffect(() => {
+    setUvSpan("full");
+  }, [telescope?.name, Math.round(freqMhz)]);
+  const fullUvLam = useMemo(() => {
+    const raw = Math.max(uv?.umax_lambda ?? 0, telescope && freqMhz > 0 ? (telescope.bmax_m * freqMhz * 1e6) / C_M_S : 0, 1) * 1.06;
+    const step = niceStep(raw, 4);
+    return Math.ceil(raw / step) * step;
+  }, [uv?.umax_lambda, telescope, freqMhz]);
+  const minUvSpanLam = Math.max(10, fullUvLam / 256);
+  const currentUvLam = uvSpan === "full" ? fullUvLam : Math.min(fullUvLam, Math.max(minUvSpanLam, uvSpan));
+  const zoomUv = (factor: number) => {
+    const next = currentUvLam * factor;
+    if (next >= fullUvLam * 0.999) setUvSpan("full");
+    else setUvSpan(Math.max(minUvSpanLam, next));
+  };
+  const uvZoomRef = useRef(zoomUv);
+  uvZoomRef.current = zoomUv;
+  useEffect(() => {
+    const c = uvCanvas.current;
+    if (!c) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.deltaY === 0) return;
+      e.preventDefault();
+      uvZoomRef.current(e.deltaY < 0 ? Math.SQRT1_2 : Math.SQRT2);
+    };
+    c.addEventListener("wheel", onWheel, { passive: false });
+    return () => c.removeEventListener("wheel", onWheel);
+  }, []);
+
   // ---- flagging actions (always keep ≥ 2 active stations) ----
   const commitFlags = (next: Set<number>, note?: string) => {
     if (nStations - inactiveCount(next) < MIN_ACTIVE) {
@@ -291,6 +322,7 @@ export function ArrayPsfTab({
       }
     : null;
   const arrBox = squareBox(arrSize.width, arrSize.height, LAYOUT_MARGINS);
+  const uvBox = squareBox(uvSize.width, uvSize.height, LAYOUT_MARGINS);
   const ha = estimate?.track.ha_hours ?? [];
   const haRange = ha.length ? [Math.min(...ha), Math.max(...ha)] : null;
   const noisePenalty = estimate?.kpis.weighting_factor.value;
@@ -464,7 +496,7 @@ export function ArrayPsfTab({
     }
   }, [telescope, layoutR, arrSize, th, stationColors, flaggedSet, bandSet, nFlaggedOnly, meerkatIdx, hoverIdx, unit, types]);
 
-  // 2. uv coverage — true 1:1 aspect ratio
+  // 2. uv coverage — true 1:1 aspect ratio with zoom support
   useEffect(() => {
     const c = uvCanvas.current;
     if (!c || !uv) return;
@@ -472,13 +504,16 @@ export function ArrayPsfTab({
     const H = uvSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const box = squareBox(W, H, { l: 56, r: 12, t: 8, b: 42 });
-    const limK = (Math.max(uv.umax_lambda, 1) * 1.06) / 1000;
-    const scale = box.w / (2 * limK * 1000);
+    const box = squareBox(W, H, LAYOUT_MARGINS);
+    const limLam = currentUvLam;
+    const scale = box.w / (2 * limLam);
     const cx = box.x + box.w / 2;
     const cy = box.y + box.h / 2;
-    drawXAxis(ctx, box, linearTicks(-limK, limK, (v) => cx + v * 1000 * scale), th, { title: "u (kλ)" });
-    drawYAxis(ctx, box, linearTicks(-limK, limK, (v) => cy - v * 1000 * scale), th, { title: "v (kλ)" });
+    const uvUnitScale = limLam >= 1.5e6 ? 1e6 : limLam >= 1500 ? 1e3 : 1;
+    const uvUnitLabel = uvUnitScale === 1e6 ? "Mλ" : uvUnitScale === 1e3 ? "kλ" : "λ";
+    const limAxis = limLam / uvUnitScale;
+    drawXAxis(ctx, box, linearTicks(-limAxis, limAxis, (v) => cx + v * uvUnitScale * scale), th, { title: `u (${uvUnitLabel})` });
+    drawYAxis(ctx, box, linearTicks(-limAxis, limAxis, (v) => cy - v * uvUnitScale * scale), th, { title: `v (${uvUnitLabel})` });
 
     ctx.save();
     ctx.beginPath();
@@ -488,9 +523,16 @@ export function ArrayPsfTab({
     const alpha = Math.max(0.08, Math.min(0.55, 2500 / Math.max(1, nPts)));
     ctx.fillStyle = theme === "dark" ? `rgba(147,180,255,${alpha})` : `rgba(27,36,81,${alpha})`;
     const sz = nPts > 60000 ? 1 : 1.4;
+    let outsideUv = 0;
     for (let i = 0; i < nPts; i++) {
-      const dx = uv.u[i] * scale;
-      const dy = uv.v[i] * scale;
+      const uVal = uv.u[i];
+      const vVal = uv.v[i];
+      if (Math.abs(uVal) > limLam || Math.abs(vVal) > limLam) {
+        outsideUv++;
+        continue;
+      }
+      const dx = uVal * scale;
+      const dy = vVal * scale;
       ctx.fillRect(cx + dx - sz / 2, cy - dy - sz / 2, sz, sz);
       ctx.fillRect(cx - dx - sz / 2, cy + dy - sz / 2, sz, sz);
     }
@@ -552,7 +594,14 @@ export function ArrayPsfTab({
       th,
       "tr",
     );
-  }, [uv, uvSize, th, theme, telescope, freqMhz, uvCut]);
+    if (outsideUv > 0) {
+      ctx.font = font(10);
+      ctx.textBaseline = "bottom";
+      ctx.fillStyle = th.muted;
+      ctx.textAlign = "right";
+      ctx.fillText(`${outsideUv.toLocaleString()} outside view`, box.x + box.w - 6, box.y + box.h - 5);
+    }
+  }, [uv, uvSize, currentUvLam, th, theme, telescope, freqMhz, uvCut]);
 
   // 3. Synthesised PSF with colour bar, 50% contour and fitted FWHM ellipse
   useEffect(() => {
@@ -842,28 +891,27 @@ export function ArrayPsfTab({
           )}
         </div>
         <div className="toolbar-cluster">
+          {psf && (
+            <div className="stat-chips inline-chips">
+              <span className="stat-chip">PSF <b className="mono">{fmtAngleArcsec(psf.maj_arcsec)} × {fmtAngleArcsec(psf.min_arcsec)}</b></span>
+              <span className="stat-chip">PA <b className="mono">{psf.pa_deg.toFixed(1)}°</b></span>
+              <span className="stat-chip">Sidelobe <b className="mono">{psf.max_sidelobe != null ? `${(psf.max_sidelobe * 100).toFixed(1)}%` : "—"}</b></span>
+              <span className="stat-chip" title="Thermal-noise penalty of the imaging weights relative to natural weighting">
+                Penalty <b className="mono">×{noisePenalty != null ? noisePenalty.toFixed(2) : "—"}</b>
+              </span>
+              {estimate && (
+                <span className="stat-chip" title="Largest angular scale recoverable from the shortest (kept) baseline">
+                  LAS <b className="mono">{fmtAngleArcsec(estimate.kpis.las_arcsec.value)}</b>
+                </span>
+              )}
+            </div>
+          )}
           <label className="check-label" title="Use every correlator dump for the PSF and uv weights (slower)">
             <input type="checkbox" checked={exact} onChange={(e) => onExactChange(e.target.checked)} />
-            Exact (all dumps)
+            Exact
           </label>
         </div>
       </div>
-
-      {psf && (
-        <div className="stat-chips">
-          <span className="stat-chip">PSF <b className="mono">{fmtAngleArcsec(psf.maj_arcsec)} × {fmtAngleArcsec(psf.min_arcsec)}</b></span>
-          <span className="stat-chip">PA <b className="mono">{psf.pa_deg.toFixed(1)}°</b></span>
-          <span className="stat-chip">Max sidelobe <b className="mono">{psf.max_sidelobe != null ? `${(psf.max_sidelobe * 100).toFixed(1)}%` : "—"}</b></span>
-          <span className="stat-chip" title="Thermal-noise penalty of the imaging weights relative to natural weighting">
-            Noise penalty <b className="mono">×{noisePenalty != null ? noisePenalty.toFixed(2) : "—"}</b>
-          </span>
-          {estimate && (
-            <span className="stat-chip" title="Largest angular scale recoverable from the shortest (kept) baseline">
-              LAS <b className="mono">{fmtAngleArcsec(estimate.kpis.las_arcsec.value)}</b>
-            </span>
-          )}
-        </div>
-      )}
 
       <div className="plot-grid-2 array-grid">
         <div className="plot-card">
@@ -968,7 +1016,23 @@ export function ArrayPsfTab({
             </span>
           </div>
           <div className="plot-canvas-wrap fit-wrap" ref={uvWrap}>
-            <canvas ref={uvCanvas} aria-label="uv coverage" />
+            {uv && (
+              <div
+                className="map-controls"
+                style={{ left: uvBox.x + 8, top: uvBox.y + uvBox.h - 8 }}
+                onClick={(e) => e.stopPropagation()}
+              >
+                <span className="seg" role="group" aria-label="uv zoom reset">
+                  <button className={uvSpan === "full" ? "active" : ""} onClick={() => setUvSpan("full")} title="Full uv plane">Full</button>
+                </span>
+                <span className="seg" role="group" aria-label="uv zoom" title="Zoom out / in ×2 (the mouse wheel also zooms)">
+                  <button aria-label="Zoom out uv" disabled={uvSpan === "full"} onClick={() => zoomUv(2)}>−</button>
+                  <span className="seg-readout mono">±{fmtLambda(currentUvLam)}</span>
+                  <button aria-label="Zoom in uv" disabled={currentUvLam <= minUvSpanLam + 1e-6} onClick={() => zoomUv(0.5)}>+</button>
+                </span>
+              </div>
+            )}
+            <canvas ref={uvCanvas} aria-label="uv coverage — mouse wheel zooms" />
           </div>
         </div>
 

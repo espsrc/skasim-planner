@@ -1954,14 +1954,24 @@ label.field strong {
 .array-tab {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 9px;
 }
 .array-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 20px;
+  gap: 8px 14px;
+}
+.stat-chips.inline-chips {
+  gap: 5px;
+}
+.stat-chips.inline-chips .stat-chip {
+  height: 24px;
+  padding: 0 8px;
+  gap: 4px;
+  font-size: 11px;
+  background: var(--panel);
 }
 .robust-ctl {
   display: inline-flex;
@@ -1975,13 +1985,13 @@ label.field strong {
   color: var(--ink);
 }
 .robust-ctl input[type="range"] {
-  width: 120px;
+  width: 110px;
 }
 .array-grid {
-  gap: 14px;
+  gap: 12px;
 }
 .array-grid .plot-card {
-  height: clamp(290px, calc((100vh - 150px) / 2), 410px);
+  height: clamp(355px, calc((100vh - 108px) / 2), 495px);
   padding: 10px 12px;
   gap: 6px;
   min-width: 0;

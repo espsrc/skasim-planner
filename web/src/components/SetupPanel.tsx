@@ -31,6 +31,7 @@ type TimeUnit = "s" | "min" | "h";
 
 const DAY_S = 86400;
 const MAX_TIME_S = 30 * DAY_S;
+const SLIDER_MAX_S = 12 * 3600;
 const DEFAULT_DUMP_S = 8;
 const DUMP_PRESETS = [0.5, 1, 2, 4, 8, 16];
 /** Below this many pixels across the PSF minor axis the image is under-sampled. */
@@ -49,13 +50,13 @@ const TIME_UNIT_S: Record<TimeUnit, number> = { s: 1, min: 60, h: 3600 };
 const PIXEL_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 const fmtSig = (digits: number) => (v: number) => String(Number(v.toPrecision(digits)));
 const TIME_TICKS: Array<[number, string]> = [
-  [600, "10 min"],
-  [3600, "1 h"],
-  [4 * 3600, "4 h"],
-  [8 * 3600, "8 h"],
-  [DAY_S, "24 h"],
-  [7 * DAY_S, "7 d"],
-  [30 * DAY_S, "30 d"],
+  [300, "5m"],
+  [1800, "30m"],
+  [3600, "1h"],
+  [2 * 3600, "2h"],
+  [4 * 3600, "4h"],
+  [8 * 3600, "8h"],
+  [12 * 3600, "12h"],
 ];
 
 type SolveStatus = { kind: "busy" | "ok" | "err"; text: string } | null;
@@ -147,8 +148,6 @@ export function SetupPanel({
   const rmsRef = useRef(5);
   const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
   const [solveStatus, setSolveStatus] = useState<SolveStatus>(null);
-  // The log slider grows (up to 30 d) to show solved durations beyond 24 h exactly.
-  const [timeSliderMax, setTimeSliderMax] = useState(DAY_S);
   const [timeUnit, setTimeUnit] = useState<TimeUnit>("h");
   const [dragOver, setDragOver] = useState(false);
   const [localPath, setLocalPath] = useState("");
@@ -172,11 +171,6 @@ export function SetupPanel({
   const obs = state.config.observation;
   const grid = spectralGrid(obs);
   const gridPair = spectralPair(obs);
-
-  useEffect(() => {
-    const t = obs.observation_time_s;
-    if (t > timeSliderMax) setTimeSliderMax(Math.min(MAX_TIME_S, Math.max(t * 1.25, DAY_S)));
-  }, [obs.observation_time_s, timeSliderMax]);
 
   const setObservationTime = (seconds: number) => onChange((prev) => ({
     ...prev,
@@ -837,7 +831,7 @@ export function SetupPanel({
               </div>
               {(() => {
                 const lo = Math.log10(60);
-                const hi = Math.log10(timeSliderMax);
+                const hi = Math.log10(SLIDER_MAX_S);
                 const pct = (s: number) => ((Math.log10(s) - lo) / (hi - lo)) * 100;
                 return (
                   <>
@@ -846,15 +840,15 @@ export function SetupPanel({
                       min={lo}
                       max={hi}
                       step="any"
-                      aria-label="Observation duration (log scale)"
-                      value={Math.log10(Math.max(60, Math.min(timeSliderMax, obs.observation_time_s)))}
+                      aria-label="Observation duration (log scale, up to 12 hours)"
+                      value={Math.log10(Math.max(60, Math.min(SLIDER_MAX_S, obs.observation_time_s)))}
                       onChange={(e) => {
                         setSolveStatus(null);
                         setObservationTime(10 ** Number(e.target.value));
                       }}
                     />
                     <div className="slider-ticks" aria-hidden>
-                      {TIME_TICKS.filter(([s]) => s <= timeSliderMax * 1.0001).map(([s, label]) => (
+                      {TIME_TICKS.map(([s, label]) => (
                         <span key={label} style={{ left: `calc(${pct(s)}% + ${(0.5 - pct(s) / 100) * 14}px)` }}>{label}</span>
                       ))}
                     </div>

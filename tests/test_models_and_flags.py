@@ -291,16 +291,17 @@ def test_demos_are_deterministic_and_flux_normalized():
     assert inner.sum() == 105
     flux = np.array([s.I for s in cat.sources])
     alpha = np.array([s.spec_index for s in cat.sources])
-    for mask, lo, hi_flux in [(inner, 1.5e-4, 0.012), (~inner, 1.5e-3, 0.028)]:
+    for mask, lo, hi_flux in [(inner, 8e-4, 0.14), (~inner, 6e-3, 0.22)]:
         assert np.all((lo <= flux[mask]) & (flux[mask] <= hi_flux))
         assert np.any(alpha[mask] >= 0.30) and np.any(alpha[mask] <= -0.7)
     assert np.count_nonzero(alpha >= 0.30) >= 20
+    assert np.count_nonzero(flux[inner] >= 0.01) >= 8
     assert all(s.ref_freq == 1.4e9 for s in cat.sources)
-    assert fr.data.sum() / 2 < flux.max() < 2 * fr.data.sum()
+    assert fr.data.sum() / 2 < flux.max() < 3 * fr.data.sum()
     assert fr.alpha.data[80, 80] == 0.25
     assert fr.alpha.data.min() < -0.75
     assert fr.data.shape == fr.alpha.data.shape == (160, 160)
-    assert fr.data.sum() == pytest.approx(0.018)
+    assert fr.data.sum() == pytest.approx(0.085)
     assert hi.data.shape == (128, 64, 64)
     np.testing.assert_array_equal(hi.data, DEMOS["hi"]().data)
     integrated = hi.data.sum() * 25e3 * (299792458 / 1000) / hi.frequencies_hz.mean()

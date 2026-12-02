@@ -474,7 +474,7 @@ export function SkyPreviewTab({
   return (
     <div className="sky-tab">
       <div className="sky-toolbar">
-        {/* Row 1 — left: image product & spectral selection · right: navigation */}
+        {/* Row 1 — left: image product & spectral selection · right: overlays & output */}
         <div className="toolbar-row">
           <div className="toolbar-cluster">
             <div className="seg" role="group" aria-label="Image product">
@@ -517,6 +517,81 @@ export function SkyPreviewTab({
                 </span>
               </div>
             )}
+          </div>
+
+          <div className="toolbar-cluster">
+            <span className="toolbar-label">Overlays</span>
+            <div className="pill-group" role="group" aria-label="Overlays">
+              <TogglePill on={display.showPb} onClick={() => set({ showPb: !display.showPb })} label="PB" title="Primary-beam 50% / 10% rings" />
+              <TogglePill on={display.showFov} onClick={() => set({ showFov: !display.showFov })} label="FoV" title="Active imaging-pass field of view" />
+              <TogglePill on={display.showFootprints} onClick={() => set({ showFootprints: !display.showFootprints })} label="Models" title="Sky-model footprints" />
+              <TogglePill on={display.showContours} onClick={() => set({ showContours: !display.showContours })} label="Contours" title="3σ / 5σ / 10σ contours" />
+              <TogglePill
+                on={display.showNegContour && display.showContours}
+                disabled={!display.showContours}
+                onClick={() => set({ showNegContour: !display.showNegContour })}
+                label="−3σ"
+                title="Dashed −3σ contour (needs contours on)"
+              />
+              <TogglePill on={display.showBeam} onClick={() => set({ showBeam: !display.showBeam })} label="Beam" title="Synthesised beam, scale bar & N/E compass" />
+            </div>
+            <span className="toolbar-sep" />
+            <select
+              value={size}
+              onChange={(e) => onSizeChange(Number(e.target.value))}
+              className="select-sm"
+              aria-label="Preview resolution"
+              title="Preview grid size"
+            >
+              <option value={256}>256 px</option>
+              <option value={512}>512 px</option>
+            </select>
+            <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
+              New noise
+            </button>
+            <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)} title="Download the sky image as PNG">
+              PNG
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2 — left: display stretch & scale · right: zoom & centring */}
+        <div className="toolbar-row">
+          <div className="toolbar-cluster">
+            <span className="toolbar-label">Stretch</span>
+            <select
+              value={stretch}
+              onChange={(e) => set({ stretch: e.target.value as StretchMode })}
+              className="select-sm"
+              aria-label="Display stretch"
+              title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
+            >
+              <option value="asinh">asinh (β = 3σ)</option>
+              <option value="sqrt">sqrt</option>
+              <option value="linear">linear</option>
+            </select>
+            <div className="seg" role="group" aria-label="Scale preset">
+              <button className={scaleMode === "auto" && gain === 1 ? "active" : ""} onClick={() => applyPreset("auto")}
+                title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
+                Auto
+              </button>
+              <button className={scaleMode === "faint" && gain === 1 ? "active" : ""} onClick={() => applyPreset("faint")}
+                disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
+                Faint
+              </button>
+              <button className={scaleMode === "peak" && gain === 1 ? "active" : ""} onClick={() => applyPreset("peak")}
+                title="vmax = image peak">
+                Peak
+              </button>
+            </div>
+            <TogglePill
+              on={!!lock}
+              onClick={toggleLock}
+              label={lock ? "Scale locked" : "Lock scale"}
+              title={lock
+                ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
+                : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
+            />
           </div>
 
           <div className="toolbar-cluster">
@@ -572,81 +647,6 @@ export function SkyPreviewTab({
             </button>
           </div>
         </div>
-
-        {/* Row 2 — left: display stretch & scale · right: overlays & output */}
-        <div className="toolbar-row">
-          <div className="toolbar-cluster">
-            <span className="toolbar-label">Stretch</span>
-            <select
-              value={stretch}
-              onChange={(e) => set({ stretch: e.target.value as StretchMode })}
-              className="select-sm"
-              aria-label="Display stretch"
-              title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
-            >
-              <option value="asinh">asinh (β = 3σ)</option>
-              <option value="sqrt">sqrt</option>
-              <option value="linear">linear</option>
-            </select>
-            <div className="seg" role="group" aria-label="Scale preset">
-              <button className={scaleMode === "auto" && gain === 1 ? "active" : ""} onClick={() => applyPreset("auto")}
-                title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
-                Auto
-              </button>
-              <button className={scaleMode === "faint" && gain === 1 ? "active" : ""} onClick={() => applyPreset("faint")}
-                disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
-                Faint
-              </button>
-              <button className={scaleMode === "peak" && gain === 1 ? "active" : ""} onClick={() => applyPreset("peak")}
-                title="vmax = image peak">
-                Peak
-              </button>
-            </div>
-            <TogglePill
-              on={!!lock}
-              onClick={toggleLock}
-              label={lock ? "Scale locked" : "Lock scale"}
-              title={lock
-                ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
-                : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
-            />
-          </div>
-
-          <div className="toolbar-cluster">
-            <span className="toolbar-label">Overlays</span>
-            <div className="pill-group" role="group" aria-label="Overlays">
-              <TogglePill on={display.showPb} onClick={() => set({ showPb: !display.showPb })} label="PB" title="Primary-beam 50% / 10% rings" />
-              <TogglePill on={display.showFov} onClick={() => set({ showFov: !display.showFov })} label="FoV" title="Active imaging-pass field of view" />
-              <TogglePill on={display.showFootprints} onClick={() => set({ showFootprints: !display.showFootprints })} label="Models" title="Sky-model footprints" />
-              <TogglePill on={display.showContours} onClick={() => set({ showContours: !display.showContours })} label="Contours" title="3σ / 5σ / 10σ contours" />
-              <TogglePill
-                on={display.showNegContour && display.showContours}
-                disabled={!display.showContours}
-                onClick={() => set({ showNegContour: !display.showNegContour })}
-                label="−3σ"
-                title="Dashed −3σ contour (needs contours on)"
-              />
-              <TogglePill on={display.showBeam} onClick={() => set({ showBeam: !display.showBeam })} label="Beam" title="Synthesised beam, scale bar & N/E compass" />
-            </div>
-            <span className="toolbar-sep" />
-            <select
-              value={size}
-              onChange={(e) => onSizeChange(Number(e.target.value))}
-              className="select-sm"
-              aria-label="Preview resolution"
-              title="Preview grid size"
-            >
-              <option value={256}>256 px</option>
-              <option value={512}>512 px</option>
-            </select>
-            <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
-              New noise
-            </button>
-            <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)} title="Download the sky image as PNG">
-              PNG
-            </button>
-          </div>
-        </div>
       </div>
 
       <div className="sky-stage" ref={stageRef}>
@@ -675,15 +675,8 @@ export function SkyPreviewTab({
                 `beam-scale sources and their σ contours at full sensitivity.`
               }
             >
-              Pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)} px) —{" "}
-              {canZoomToBeam ? `click here to zoom to ×${beamZoom} (beam scale)` : `already at max zoom ×${MAX_SKY_ZOOM}`}
+              Pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)}/pix){canZoomToBeam ? " · click here to zoom" : ""}
             </button>
-          )}
-          {meta?.pixel_averaged && pixelDilution != null && pixelDilution > 1.5 && display.showContours && (
-            <div className="sky-note" style={{ top: 36, bottom: "auto" }}>
-              Compact-source S/N reduced ≈ {Math.sqrt(pixelDilution).toFixed(1)}× by pixel averaging at this zoom —
-              zoom in to reveal faint beam-scale sources.
-            </div>
           )}
           {busy && <span className="busy-pill">Rendering…</span>}
         </div>

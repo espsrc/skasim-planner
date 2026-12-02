@@ -48,9 +48,10 @@ def demo_catalogue(
     sources = []
     classes = [(-0.95, -0.55), (-1.55, -1.05), (-0.25, 0.15), (0.30, 1.25)]
     populations = [
-        (0, 0.55, 1.5e-4, 0.012, (57, 16, 16, 16)),
-        (0.55, 1.85, 1.5e-3, 0.028, (31, 8, 8, 8)),
+        (0, 0.55, 8e-4, 0.14, (57, 16, 16, 16)),
+        (0.55, 1.85, 6e-3, 0.22, (31, 8, 8, 8)),
     ]
+    slope = 0.85
     for inner, outer, min_flux, max_flux, counts in populations:
         n = sum(counts)
         radii = np.sqrt(rng.uniform(inner**2, outer**2, n))
@@ -62,7 +63,9 @@ def demo_catalogue(
         )
         rng.shuffle(indices)
         for position, alpha in zip(positions, indices, strict=True):
-            flux = min_flux * (1 - rng.random() * (1 - (min_flux / max_flux) ** 1.5)) ** (-1 / 1.5)
+            flux = min_flux * (1 - rng.random() * (1 - (min_flux / max_flux) ** slope)) ** (
+                -1 / slope
+            )
             extended = rng.random() < 0.3
             major = rng.uniform(2, 12) if extended else 0
             minor = major * rng.uniform(0.4, 1) if extended else 0
@@ -115,7 +118,7 @@ def demo_frii(center_ra_deg: float = 150.0, center_dec_deg: float = -30.0) -> Sk
     )
     core = 1.6 * gaussian(p, 0, 1.2, 1.2)
     brightness = lobe + core
-    data = (brightness * (0.018 / brightness.sum())).astype(np.float32)
+    data = (brightness * (0.085 / brightness.sum())).astype(np.float32)
     alpha = np.where(core > lobe, 0.25, -0.75 - 0.6 * np.clip(1 - distance / 56, 0, 1))
     wcs = _wcs(n, 0.5, *_offset(center_ra_deg, center_dec_deg, 5 / 60, 3 / 60))
     alpha_model = SkyModelDescriptor(
