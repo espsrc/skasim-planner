@@ -19,10 +19,12 @@ import {
   defaultConfigFor,
   defaultSefdFor,
   findTelescope,
+  formatWscleanFlagsLines,
   groupByObservatory,
   isBundledSefd,
   isSkaTelescope,
   observatoryOf,
+  parseWscleanFlagsEditor,
   receiverBand,
   sefdFileFor,
   skaInstrumentOf,
@@ -31,14 +33,13 @@ import {
   stationNoun,
   stripManagedWscleanFlags,
   switchObservatory,
-  syncExtraWscleanFlags,
   telescopeKey,
   type ManagedWscleanKey,
   type ModelSkyBounds,
   type SpectralPair,
 } from "../utils/planner";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
-import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
+import { BufferedNumberInput } from "./BufferedNumberInput";
 
 export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
 export type QuickPresetKind = "mid_hi" | "mid_cont" | "low_full" | "meerkat_l" | "vla_a";
@@ -272,6 +273,11 @@ export function SetupPanel({
   }, [focusRequest]);
   const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
+  const [flagsDraft, setFlagsDraft] = useState<string>("");
+  const [flagsFocused, setFlagsFocused] = useState(false);
+  useEffect(() => {
+    setFlagsFocused(false);
+  }, [state.active_tag]);
   const [rmsMicro, setRmsMicro] = useState(5);
   const rmsRef = useRef(5);
   const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
@@ -1815,8 +1821,12 @@ export function SetupPanel({
                   ? `${activePass.clean_iterations.toLocaleString()} iter`
                   : null,
                 activePass.mgain != null ? `mgain ${activePass.mgain}` : null,
+                activePass.auto_mask != null ? `mask ${activePass.auto_mask}σ` : null,
+                activePass.auto_threshold != null ? `thresh ${activePass.auto_threshold}σ` : null,
                 activePass.multiscale ? "multiscale" : null,
                 activePass.channels_out != null ? `${activePass.channels_out} ch` : null,
+                activePass.join_channels === false ? "no-join" : null,
+                activePass.local_rms === false ? "no-local-rms" : null,
               ].filter(Boolean);
               return (
                 <details className="adv-params">
@@ -1908,15 +1918,15 @@ export function SetupPanel({
                           <input
                             type="checkbox"
                             checked={activePass.join_channels !== false}
-                            onChange={(e) => updatePass({ join_channels: e.target.checked })}
+                            onChange={(e) => updatePass({ join_channels: e.target.checked ? null : false })}
                           />
                           Join channels
                         </label>
                         <label className="check-label">
                           <input
                             type="checkbox"
-                            checked={activePass.local_rms === true}
-                            onChange={(e) => updatePass({ local_rms: e.target.checked })}
+                            checked={activePass.local_rms !== false}
+                            onChange={(e) => updatePass({ local_rms: e.target.checked ? null : false })}
                           />
                           Local RMS
                         </label>
@@ -1927,36 +1937,53 @@ export function SetupPanel({
               );
             })()}
 
-            <div className="field">
-              <label>Extra WSClean flags (e.g. -taper-gaussian 6asec)</label>
-              <BufferedTextInput
-                className="mono"
-                value={state.extra_flags[activePass.tag] ?? ""}
-                disabled={activePass.imager === "oskar-dirty"}
-                data-field="extra_flags"
-                onCommit={(text) => {
-                  const tag = activePass.tag;
-                  const { patch, cleanedExtra } = syncExtraWscleanFlags(text);
-                  const hasPatch = Object.keys(patch).length > 0;
-                  onChange((prev) => ({
-                    ...prev,
-                    extra_flags: { ...prev.extra_flags, [tag]: cleanedExtra },
-                    ...(hasPatch
-                      ? {
-                          config: {
-                            ...prev.config,
-                            imaging: prev.config.imaging.map((p) =>
-                              p.tag === tag ? { ...p, ...patch } : p,
-                            ),
-                          },
-                        }
-                      : {}),
-                  }));
-                }}
-                placeholder="-pol I -taper-gaussian 6asec -minuv-l 100"
-                title="Applied on Enter or when leaving the field (flags matching the additional parameters above are synced automatically)"
-              />
-            </div>
+            {(() => {
+              const formattedFlags = formatWscleanFlagsLines(activePass, state.extra_flags[activePass.tag]);
+              const shownFlags = flagsFocused ? flagsDraft : formattedFlags;
+              const lineCount = Math.max(3, Math.min(8, shownFlags ? shownFlags.split("\n").length + (flagsFocused ? 1 : 0) : 3));
+              const applyFlagsText = (text: string) => {
+                const tag = activePass.tag;
+                const { patch, cleanedExtra } = parseWscleanFlagsEditor(text);
+                onChange((prev) => ({
+                  ...prev,
+                  extra_flags: { ...prev.extra_flags, [tag]: cleanedExtra },
+                  config: {
+                    ...prev.config,
+                    imaging: prev.config.imaging.map((p) =>
+                      p.tag === tag ? { ...p, ...patch } : p,
+                    ),
+                  },
+                }));
+              };
+              return (
+                <div className="field">
+                  <label>Extra WSClean flags (non-default, one per line)</label>
+                  <textarea
+                    className="mono wsclean-flags-box"
+                    rows={lineCount}
+                    value={shownFlags}
+                    disabled={activePass.imager === "oskar-dirty"}
+                    data-field="extra_flags"
+                    spellCheck={false}
+                    placeholder={"-pol I\n-taper-gaussian 6asec\n-minuv-l 100"}
+                    title="Live two-way sync with the additional WSClean parameters above; one flag per line"
+                    onFocus={() => {
+                      setFlagsDraft(formattedFlags);
+                      setFlagsFocused(true);
+                    }}
+                    onChange={(e) => {
+                      const next = e.target.value;
+                      setFlagsDraft(next);
+                      applyFlagsText(next);
+                    }}
+                    onBlur={() => {
+                      applyFlagsText(flagsDraft);
+                      setFlagsFocused(false);
+                    }}
+                  />
+                </div>
+              );
+            })()}
           </div>
         )}
       </section>

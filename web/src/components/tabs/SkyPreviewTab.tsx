@@ -16,7 +16,62 @@ import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { lmToRadec, sinRadiusDeg } from "../../utils/skyProjection";
 import { fmtAngleArcsec, fmtFreq, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
 
-export type ScaleMode = "auto" | "faint" | "peak";
+export type ScaleMode = "auto" | "faint" | "p99.5" | "p99" | "p95" | "minmax";
+
+type FluxUnitId = "Jy" | "mJy" | "uJy" | "nJy";
+const FLUX_UNITS: Array<{ id: FluxUnitId; label: string; factor: number }> = [
+  { id: "Jy", label: "Jy", factor: 1 },
+  { id: "mJy", label: "mJy", factor: 1e3 },
+  { id: "uJy", label: "µJy", factor: 1e6 },
+  { id: "nJy", label: "nJy", factor: 1e9 },
+];
+
+function pickFluxUnit(refJy: number): FluxUnitId {
+  const a = Math.abs(refJy);
+  if (a >= 1) return "Jy";
+  if (a >= 1e-3) return "mJy";
+  if (a >= 1e-6) return "uJy";
+  return "nJy";
+}
+
+function fmtEditableNumber(val: number): string {
+  if (!Number.isFinite(val)) return "";
+  if (Math.abs(val) < 1e-12) return "0";
+  return String(Number(val.toPrecision(4)));
+}
+
+const SCALE_PRESETS: Array<{ id: ScaleMode; label: string; title: string }> = [
+  {
+    id: "auto",
+    label: "Auto",
+    title: "asinh: noise-anchored to peak (β = 3σ); sqrt/linear: 99.97th percentile",
+  },
+  {
+    id: "faint",
+    label: "Faint",
+    title: "vmax = 25σ: emphasises faint emission and noise texture",
+  },
+  {
+    id: "p99.5",
+    label: "99.5%",
+    title: "CARTA/DS9 99.5% clip (0.25th–99.75th percentile)",
+  },
+  {
+    id: "p99",
+    label: "99%",
+    title: "CARTA/DS9 99% clip (0.5th–99.5th percentile)",
+  },
+  {
+    id: "p95",
+    label: "95%",
+    title: "CARTA/DS9 95% clip (2.5th–97.5th percentile)",
+  },
+  {
+    id: "minmax",
+    label: "Min–Max",
+    title: "100% full image range (min to peak)",
+  },
+];
 
 /** Display state lifted to App so it survives tab switches and re-renders. */
 export interface SkyDisplay {
@@ -242,6 +297,10 @@ export function SkyPreviewTab({
 
   const [boxPx, setBoxPx] = useState(520);
   const [cursorInfo, setCursorInfo] = useState<CursorReadout | null>(null);
+  const [userFluxUnit, setUserFluxUnit] = useState<FluxUnitId | null>(null);
+  const [editingBound, setEditingBound] = useState<"min" | "max" | null>(null);
+  const [minDraft, setMinDraft] = useState("");
+  const [maxDraft, setMaxDraft] = useState("");
   const set = (patch: Partial<SkyDisplay>) => onDisplayChange((d) => ({ ...d, ...patch }));
   const { colormap, stretch, scaleMode, gain, lock } = display;
 
@@ -277,7 +336,7 @@ export function SkyPreviewTab({
     );
   }, [preview, boxPx]);
 
-  // Robust image statistics (peak, 99.97th percentile, min) for the scale presets.
+  // Robust image statistics & CARTA/DS9 clip percentiles for the scale presets.
   const stats = useMemo(() => {
     if (!preview) return null;
     const { data } = preview;
@@ -292,10 +351,32 @@ export function SkyPreviewTab({
       if (v < min) min = v;
       if (i % stride === 0) finite.push(v);
     }
-    if (!finite.length) return { peak: 1e-6, p9997: 1e-6, min: 0 };
+    if (!finite.length) {
+      return {
+        peak: 1e-6,
+        min: 0,
+        p9997: 1e-6,
+        q0025: 0,
+        q9975: 1e-6,
+        q005: 0,
+        q995: 1e-6,
+        q025: 0,
+        q975: 1e-6,
+      };
+    }
     const sorted = Float32Array.from(finite).sort();
-    const p9997 = sorted[Math.min(sorted.length - 1, Math.floor(sorted.length * 0.9997))];
-    return { peak, p9997, min };
+    const at = (frac: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * frac)))];
+    return {
+      peak,
+      min,
+      p9997: at(0.9997),
+      q0025: at(0.0025),
+      q9975: at(0.9975),
+      q005: at(0.005),
+      q995: at(0.995),
+      q025: at(0.025),
+      q975: at(0.975),
+    };
   }, [preview]);
 
   const sigma = preview?.meta.sigma_jy ?? 0;
@@ -305,6 +386,28 @@ export function SkyPreviewTab({
   /** Unlocked scale for a given preset mode and gain. */
   const presetScale = (mode: ScaleMode, g: number): { vmin: number; vmax: number; beta: number } => {
     if (!stats) return { vmin: 0, vmax: 1, beta: 1 / 300 };
+    if (mode === "p99.5" || mode === "p99" || mode === "p95") {
+      const [loRaw, hiRaw] =
+        mode === "p99.5"
+          ? [stats.q0025, stats.q9975]
+          : mode === "p99"
+            ? [stats.q005, stats.q995]
+            : [stats.q025, stats.q975];
+      if (isSignedStokes) {
+        const half = Math.max(Math.abs(loRaw), Math.abs(hiRaw), 3 * sigma, 1e-9) * g;
+        return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
+      }
+      const vmin = loRaw;
+      const base = hiRaw > vmin ? hiRaw : vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
+      const vmax = vmin + (base - vmin) * g;
+      return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
+    }
+    if (mode === "minmax") {
+      const vmin = stats.min;
+      const base = stats.peak > vmin ? stats.peak : vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
+      const vmax = vmin + (base - vmin) * g;
+      return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
+    }
     if (isSignedStokes) {
       const absPeak = Math.max(Math.abs(stats.peak), Math.abs(stats.min), 5 * sigma, 1e-9);
       const half = (mode === "faint" && sigma > 0 ? 25 * sigma : absPeak) * g;
@@ -313,8 +416,7 @@ export function SkyPreviewTab({
     const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, stats.min);
     let base: number;
     const robust = sigma > 0 ? Math.min(stats.peak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.peak);
-    if (mode === "peak") base = stats.peak;
-    else if (mode === "faint" && sigma > 0) base = 25 * sigma;
+    if (mode === "faint" && sigma > 0) base = 25 * sigma;
     // Auto: the noise-anchored asinh already compresses bright cores, so it can
     // span to the peak; sqrt/linear need a robust (99.97th percentile) clip.
     else base = stretch === "asinh" ? stats.peak : robust;
@@ -327,8 +429,25 @@ export function SkyPreviewTab({
   const phys = lock ?? auto;
   const scale: DisplayScale = { ...phys, stretch };
 
+  const activeUnitId: FluxUnitId = userFluxUnit ?? pickFluxUnit(Math.max(Math.abs(scale.vmin), Math.abs(scale.vmax)));
+  const activeUnit = FLUX_UNITS.find((u) => u.id === activeUnitId) ?? FLUX_UNITS[0];
+
+  const commitManualBound = (which: "min" | "max", raw: string) => {
+    const parsed = Number(raw.trim().replace(/−/g, "-"));
+    if (!Number.isFinite(parsed)) return;
+    const valJy = parsed / activeUnit.factor;
+    const nextMin = which === "min" ? valJy : scale.vmin;
+    const nextMax = which === "max" ? valJy : scale.vmax;
+    if (!(nextMax > nextMin)) return;
+    onDisplayChange((d) => ({
+      ...d,
+      lock: { vmin: nextMin, vmax: nextMax, beta: noiseAnchoredBeta(nextMin, nextMax, sigma) },
+    }));
+  };
+
   const applyPreset = (mode: ScaleMode) => {
-    onDisplayChange((d) => ({ ...d, scaleMode: mode, gain: 1, lock: d.lock ? presetScale(mode, 1) : null }));
+    setUserFluxUnit(null);
+    onDisplayChange((d) => ({ ...d, scaleMode: mode, gain: 1, lock: null }));
   };
   const resetScale = () => applyPreset("auto");
   const toggleLock = () => onDisplayChange((d) => ({ ...d, lock: d.lock ? null : { ...phys } }));
@@ -1057,37 +1176,115 @@ export function SkyPreviewTab({
                 </select>
               </label>
             </div>
-            <div className="sky-side-row">
-              <div className="seg" role="group" aria-label="Scale preset">
-                <button className={scaleMode === "auto" && gain === 1 ? "active" : ""} onClick={() => applyPreset("auto")}
-                  title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
-                  Auto
+            <div className="sky-clip-grid" role="group" aria-label="Scale clip preset">
+              {SCALE_PRESETS.map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  className={`sky-clip-btn ${!lock && scaleMode === p.id && gain === 1 ? "active" : ""}`}
+                  disabled={p.id === "faint" && !(sigma > 0)}
+                  onClick={() => applyPreset(p.id)}
+                  title={p.title}
+                >
+                  {p.label}
                 </button>
-                <button className={scaleMode === "faint" && gain === 1 ? "active" : ""} onClick={() => applyPreset("faint")}
-                  disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
-                  Faint
-                </button>
-                <button className={scaleMode === "peak" && gain === 1 ? "active" : ""} onClick={() => applyPreset("peak")}
-                  title="vmax = image peak">
-                  Peak
-                </button>
-              </div>
+              ))}
+            </div>
+            <div className="sky-bounds-grid">
+              <label className="sky-side-field">
+                <span>Min</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  className="mono sky-bound-input"
+                  disabled={!meta}
+                  aria-label="Minimum display flux"
+                  value={editingBound === "min" ? minDraft : meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : ""}
+                  onFocus={() => {
+                    setMinDraft(meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : "");
+                    setEditingBound("min");
+                  }}
+                  onChange={(e) => setMinDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      commitManualBound("min", minDraft);
+                      setEditingBound(null);
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      setEditingBound(null);
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  onBlur={() => {
+                    if (editingBound === "min") {
+                      commitManualBound("min", minDraft);
+                      setEditingBound(null);
+                    }
+                  }}
+                />
+              </label>
+              <label className="sky-side-field">
+                <span>Max</span>
+                <input
+                  type="text"
+                  inputMode="decimal"
+                  className="mono sky-bound-input"
+                  disabled={!meta}
+                  aria-label="Maximum display flux"
+                  value={editingBound === "max" ? maxDraft : meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : ""}
+                  onFocus={() => {
+                    setMaxDraft(meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : "");
+                    setEditingBound("max");
+                  }}
+                  onChange={(e) => setMaxDraft(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      commitManualBound("max", maxDraft);
+                      setEditingBound(null);
+                      e.currentTarget.blur();
+                    } else if (e.key === "Escape") {
+                      setEditingBound(null);
+                      e.currentTarget.blur();
+                    }
+                  }}
+                  onBlur={() => {
+                    if (editingBound === "max") {
+                      commitManualBound("max", maxDraft);
+                      setEditingBound(null);
+                    }
+                  }}
+                />
+              </label>
+              <label className="sky-side-field">
+                <span>Unit</span>
+                <select
+                  className="select-sm sky-unit-select"
+                  aria-label="Display flux unit"
+                  title={`Flux unit (${meta?.unit === "Jy/pixel" ? "per pixel" : "per beam"})`}
+                  value={activeUnit.id}
+                  onChange={(e) => setUserFluxUnit(e.target.value as FluxUnitId)}
+                >
+                  {FLUX_UNITS.map((u) => (
+                    <option key={u.id} value={u.id}>{u.label}</option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <div className="sky-side-row sky-side-nowrap">
+              <span className="sky-side-meta mono">
+                {meta && stretch === "asinh"
+                  ? `β ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`
+                  : meta ? `${meta.unit}` : ""}
+              </span>
               <TogglePill
                 on={!!lock}
                 onClick={toggleLock}
                 label={lock ? "Locked" : "Lock"}
                 title={lock
-                  ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
-                  : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
+                  ? "Scale frozen in physical units across zooms, channels, views and edits. Click to unlock."
+                  : "Freeze the current [min, max, β] in physical units"}
               />
             </div>
-            {meta && (
-              <div className="sky-side-meta mono">
-                {fmtJy(scale.vmin)} … {fmtJy(scale.vmax, "/b")}
-                {stretch === "asinh" && ` · β ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`}
-                {lock ? " · 🔒" : ""}
-              </div>
-            )}
           </div>
 
           <div className="sky-side-section">

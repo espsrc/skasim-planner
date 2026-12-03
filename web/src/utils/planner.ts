@@ -422,23 +422,55 @@ export type ManagedWscleanKey =
 
 const VALUE_FLAG_TO_KEY: Record<string, ManagedWscleanKey> = {
   "-niter": "clean_iterations",
+  "--niter": "clean_iterations",
   "-mgain": "mgain",
+  "--mgain": "mgain",
   "-auto-mask": "auto_mask",
+  "--auto-mask": "auto_mask",
   "-auto-threshold": "auto_threshold",
+  "--auto-threshold": "auto_threshold",
   "-channels-out": "channels_out",
+  "--channels-out": "channels_out",
 };
 
-const BOOL_FLAG_TO_KEY: Record<string, "multiscale" | "join_channels" | "local_rms"> = {
-  "-multiscale": "multiscale",
-  "-join-channels": "join_channels",
-  "-local-rms": "local_rms",
+const BOOL_FLAG_TO_ENTRY: Record<string, { key: "multiscale" | "join_channels" | "local_rms"; value: boolean }> = {
+  "-multiscale": { key: "multiscale", value: true },
+  "--multiscale": { key: "multiscale", value: true },
+  "-no-multiscale": { key: "multiscale", value: false },
+  "--no-multiscale": { key: "multiscale", value: false },
+  "-join-channels": { key: "join_channels", value: true },
+  "--join-channels": { key: "join_channels", value: true },
+  "-no-join-channels": { key: "join_channels", value: false },
+  "--no-join-channels": { key: "join_channels", value: false },
+  "-local-rms": { key: "local_rms", value: true },
+  "--local-rms": { key: "local_rms", value: true },
+  "-no-local-rms": { key: "local_rms", value: false },
+  "--no-local-rms": { key: "local_rms", value: false },
 };
+
+const ALL_MANAGED_KEYS: readonly ManagedWscleanKey[] = [
+  "clean_iterations",
+  "mgain",
+  "auto_mask",
+  "auto_threshold",
+  "channels_out",
+  "multiscale",
+  "join_channels",
+  "local_rms",
+];
 
 function tokenizeFlags(text: string): string[] {
   const tokens: string[] = [];
   const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
   for (const m of text.matchAll(re)) {
-    tokens.push(m[0]);
+    const raw = m[0];
+    // Split --flag=value or -flag=value for managed flags
+    const eq = raw.match(/^(--?[a-z][a-z0-9-]*)=(.+)$/i);
+    if (eq && (VALUE_FLAG_TO_KEY[eq[1].toLowerCase()] || BOOL_FLAG_TO_ENTRY[eq[1].toLowerCase()])) {
+      tokens.push(eq[1], eq[2]);
+    } else {
+      tokens.push(raw);
+    }
   }
   return tokens;
 }
@@ -460,13 +492,111 @@ export function stripManagedWscleanFlags(
       if (i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) i++;
       continue;
     }
-    const boolKey = BOOL_FLAG_TO_KEY[low];
-    if (boolKey && drop.has(boolKey)) {
+    const boolEntry = BOOL_FLAG_TO_ENTRY[low];
+    if (boolEntry && drop.has(boolEntry.key)) {
       continue;
     }
     out.push(tok);
   }
   return out.join(" ");
+}
+
+/** Format all non-default managed WSClean fields + passthrough extra flags, one flag per line. */
+export function formatWscleanFlagsLines(
+  pass: ImagingPassConfig,
+  extra: string | null | undefined,
+): string {
+  const lines: string[] = [];
+  if (pass.clean_iterations != null && pass.clean_iterations !== 5000) {
+    lines.push(`-niter ${pass.clean_iterations}`);
+  }
+  if (pass.mgain != null) {
+    lines.push(`-mgain ${pass.mgain}`);
+  }
+  if (pass.auto_mask != null) {
+    lines.push(`-auto-mask ${pass.auto_mask}`);
+  }
+  if (pass.auto_threshold != null) {
+    lines.push(`-auto-threshold ${pass.auto_threshold}`);
+  }
+  if (pass.channels_out != null) {
+    lines.push(`-channels-out ${pass.channels_out}`);
+  }
+  if (pass.multiscale === true) {
+    lines.push("-multiscale");
+  }
+  if (pass.join_channels === false) {
+    lines.push("-no-join-channels");
+  }
+  if (pass.local_rms === false) {
+    lines.push("-no-local-rms");
+  }
+  const cleanExtra = stripManagedWscleanFlags(extra, ALL_MANAGED_KEYS);
+  if (cleanExtra) {
+    const tokens = tokenizeFlags(cleanExtra);
+    let current: string[] = [];
+    for (const tok of tokens) {
+      if (/^--?[a-z]/i.test(tok) && current.length) {
+        lines.push(current.join(" "));
+        current = [tok];
+      } else {
+        current.push(tok);
+      }
+    }
+    if (current.length) lines.push(current.join(" "));
+  }
+  return lines.join("\n");
+}
+
+/** Parse the multiline WSClean flags editor back into full managed pass fields + passthrough extra_flags.
+ * Managed flags omitted from the editor reset back to their defaults; half-typed managed flags are ignored
+ * while editing so the backend never receives invalid tokens. */
+export function parseWscleanFlagsEditor(text: string): {
+  patch: Partial<ImagingPassConfig>;
+  cleanedExtra: string;
+} {
+  const tokens = tokenizeFlags(text);
+  const patch: Partial<ImagingPassConfig> = {
+    clean_iterations: 5000,
+    mgain: null,
+    auto_mask: null,
+    auto_threshold: null,
+    channels_out: null,
+    multiscale: false,
+    join_channels: null,
+    local_rms: null,
+  };
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const low = tok.toLowerCase();
+    const valKey = VALUE_FLAG_TO_KEY[low];
+    if (valKey) {
+      if (i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) {
+        const num = Number(tokens[i + 1]);
+        if (Number.isFinite(num)) {
+          if (valKey === "clean_iterations" && Number.isInteger(num) && num >= 0) {
+            patch.clean_iterations = num;
+          } else if (valKey === "channels_out" && Number.isInteger(num) && num >= 1) {
+            patch.channels_out = num;
+          } else if (valKey === "mgain" && num > 0 && num <= 1) {
+            patch.mgain = num;
+          } else if ((valKey === "auto_mask" || valKey === "auto_threshold") && num >= 0) {
+            patch[valKey] = num;
+          }
+        }
+        i++;
+      }
+      continue;
+    }
+    const boolEntry = BOOL_FLAG_TO_ENTRY[low];
+    if (boolEntry) {
+      patch[boolEntry.key] = boolEntry.value;
+      continue;
+    }
+    kept.push(tok);
+  }
+  return { patch, cleanedExtra: kept.join(" ") };
 }
 
 /** Extract any valid managed WSClean flags typed into extra_flags into structured pass fields. */
@@ -502,9 +632,9 @@ export function syncExtraWscleanFlags(extra: string): {
         }
       }
     }
-    const boolKey = BOOL_FLAG_TO_KEY[low];
-    if (boolKey) {
-      patch[boolKey] = true;
+    const boolEntry = BOOL_FLAG_TO_ENTRY[low];
+    if (boolEntry) {
+      patch[boolEntry.key] = boolEntry.value;
       continue;
     }
     kept.push(tok);

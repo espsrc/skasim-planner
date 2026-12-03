@@ -1563,6 +1563,83 @@ label.field strong {
   flex-wrap: nowrap;
 }
 
+.sky-clip-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 3px;
+}
+
+.sky-clip-btn {
+  appearance: none;
+  border: 1px solid var(--border);
+  background: var(--bg-subtle);
+  color: var(--ink-muted);
+  border-radius: 5px;
+  padding: 3px 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s, color 0.12s, border-color 0.12s;
+}
+.sky-clip-btn:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--accent);
+}
+.sky-clip-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 600;
+}
+.sky-clip-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.sky-bounds-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr 56px;
+  gap: 5px;
+  align-items: end;
+}
+
+.sky-bound-input {
+  width: 100%;
+  min-width: 0;
+  padding: 3px 5px;
+  font-size: 10.5px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--bg);
+  color: var(--ink);
+}
+
+.sky-unit-select {
+  padding: 3px 4px;
+  font-size: 10.5px;
+}
+
+.wsclean-flags-box {
+  width: 100%;
+  min-height: 62px;
+  padding: 6px 8px;
+  font-size: 11.5px;
+  line-height: 1.45;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--bg);
+  color: var(--ink);
+  resize: vertical;
+  white-space: pre;
+  overflow-x: auto;
+}
+.wsclean-flags-box:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 18%, transparent);
+}
+
 .sky-side-meta {
   font-size: 10.5px;
   line-height: 1.35;
