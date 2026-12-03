@@ -29,8 +29,11 @@ import {
   spectralGrid,
   spectralPair,
   stationNoun,
+  stripManagedWscleanFlags,
   switchObservatory,
+  syncExtraWscleanFlags,
   telescopeKey,
+  type ManagedWscleanKey,
   type ModelSkyBounds,
   type SpectralPair,
 } from "../utils/planner";
@@ -242,7 +245,7 @@ export function SetupPanel({
   bandExcludedCount = 0,
 }: Props) {
   const [open, setOpen] = useState<Record<SetupSection, boolean>>(DEFAULT_OPEN);
-  const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("line");
+  const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("continuum");
   const panelRef = useRef<HTMLElement>(null);
   const [sefdBusy, setSefdBusy] = useState(false);
   const [sefdError, setSefdError] = useState<string | null>(null);
@@ -362,16 +365,41 @@ export function SetupPanel({
   const restLineMhz = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
   const redshift = Math.max(0, restLineMhz / Math.max(obs.frequency_mhz, 1e-3) - 1);
 
+  const MANAGED_WSCLEAN_KEYS: readonly ManagedWscleanKey[] = [
+    "clean_iterations",
+    "mgain",
+    "auto_mask",
+    "auto_threshold",
+    "channels_out",
+    "multiscale",
+    "join_channels",
+    "local_rms",
+  ];
+
   const updatePass = (patch: Partial<ImagingPassConfig>) => {
-    onChange((prev) => ({
-      ...prev,
-      config: {
-        ...prev.config,
-        imaging: prev.config.imaging.map((p) =>
-          p.tag === prev.active_tag ? { ...p, ...patch } : p,
-        ),
-      },
-    }));
+    const touchedManaged = MANAGED_WSCLEAN_KEYS.filter((k) => k in patch);
+    onChange((prev) => {
+      const nextExtra =
+        touchedManaged.length && prev.extra_flags[prev.active_tag]
+          ? {
+              ...prev.extra_flags,
+              [prev.active_tag]: stripManagedWscleanFlags(
+                prev.extra_flags[prev.active_tag],
+                touchedManaged,
+              ),
+            }
+          : prev.extra_flags;
+      return {
+        ...prev,
+        extra_flags: nextExtra,
+        config: {
+          ...prev.config,
+          imaging: prev.config.imaging.map((p) =>
+            p.tag === prev.active_tag ? { ...p, ...patch } : p,
+          ),
+        },
+      };
+    });
   };
 
   const geometry = estimate?.active_tag === activePass?.tag ? estimate?.geometry : undefined;
@@ -1558,9 +1586,6 @@ export function SetupPanel({
               <button className="chip" onClick={addPass}>
                 + Add
               </button>
-              <button className="chip" onClick={suggestPass} disabled={!geometry} title="Suggest FoV and pixels for this pass from the PSF and primary beam">
-                Suggest FoV
-              </button>
               {state.config.imaging.length > 1 && (
                 <button className="chip btn-danger" onClick={() => removePass(activePass.tag)}>
                   − Remove
@@ -1640,30 +1665,41 @@ export function SetupPanel({
                 </label>
               )}
             </div>
-            <div className="geometry-actions">
+            <div className="geometry-actions" role="group" aria-label="Auto-fill image geometry">
               <button
-                className="btn btn-sm"
+                type="button"
+                className="btn btn-sm btn-geom"
                 disabled={!(pbForPass && pbForPass > 0)}
                 onClick={setFovToPb}
                 title={pbForPass
-                  ? `Set the FoV to the primary-beam FWHM (${fmtDeg(pbForPass)} at ${fmtFreq(obs.frequency_mhz)})`
+                  ? `Set FoV to the primary-beam FWHM (${fmtDeg(pbForPass)} at ${fmtFreq(obs.frequency_mhz)})`
                   : "Waiting for the estimate of this pass"}
               >
-                FoV = PB{pbForPass ? ` (${fmtDeg(pbForPass)})` : ""}
+                FoV{pbForPass ? ` (${fmtDeg(pbForPass)})` : ""}
               </button>
               <button
-                className="btn btn-sm"
+                type="button"
+                className="btn btn-sm btn-geom"
                 disabled={!(psfMinForPass && psfMinForPass > 0)}
                 onClick={setDefaultCell}
                 title={psfMinForPass
-                  ? `Switch to FoV + Cell with cell = PSF minor axis / 5 = ${fmtAngleArcsec(psfMinForPass / 5)}; ` +
+                  ? `Set cell = PSF minor axis / 5 = ${fmtAngleArcsec(psfMinForPass / 5)}; ` +
                     "SKASim derives the next power-of-two pixel count" +
                     (cellFixGeometry(psfMinForPass).trimmed
                       ? ` (FoV trimmed to ${fmtDeg(cellFixGeometry(psfMinForPass).fov)} to stay within ${MAX_IMAGE_PX.toLocaleString()} px)`
                       : "")
                   : "Waiting for the estimate of this pass"}
               >
-                Cell = PSF/5{psfMinForPass ? ` (${fmtAngleArcsec(psfMinForPass / 5)})` : ""}
+                Cell{psfMinForPass ? ` (${fmtAngleArcsec(psfMinForPass / 5)})` : ""}
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-geom btn-geom-primary"
+                disabled={!geometry}
+                onClick={suggestPass}
+                title="Suggest both FoV (from primary beam) and cell/pixels (from PSF)"
+              >
+                FoV + Cell
               </button>
             </div>
             <output className="derived-value">
@@ -1742,14 +1778,6 @@ export function SetupPanel({
                 </div>
               </div>
             )}
-            <label className="field">
-              CLEAN iterations
-              <BufferedNumberInput integer min={0} max={100_000_000} step={1000} value={activePass.clean_iterations ?? 5000}
-                disabled={activePass.imager === "oskar-dirty"}
-                data-field="clean_iterations"
-                onCommit={(n) => updatePass({ clean_iterations: n })} />
-            </label>
-
             <div className="field">
               <label>
                 Briggs robust: <strong>{(activePass.robust ?? 0).toFixed(2)}</strong>
@@ -1766,6 +1794,124 @@ export function SetupPanel({
               />
             </div>
 
+            {activePass.imager === "wsclean" && (() => {
+              const advSummary = [
+                activePass.clean_iterations != null && activePass.clean_iterations !== 5000
+                  ? `${activePass.clean_iterations.toLocaleString()} iter`
+                  : null,
+                activePass.mgain != null ? `mgain ${activePass.mgain}` : null,
+                activePass.multiscale ? "multiscale" : null,
+                activePass.channels_out != null ? `${activePass.channels_out} ch` : null,
+              ].filter(Boolean);
+              return (
+                <details className="adv-params">
+                  <summary>
+                    <span>Additional WSClean parameters</span>
+                    {advSummary.length > 0 && (
+                      <span className="adv-params-summary">{advSummary.join(" · ")}</span>
+                    )}
+                  </summary>
+                  <div className="adv-params-body">
+                    <div className="field-row">
+                      <label className="field">
+                        CLEAN iterations
+                        <BufferedNumberInput
+                          integer
+                          min={0}
+                          max={100_000_000}
+                          step={1000}
+                          value={activePass.clean_iterations ?? 5000}
+                          data-field="clean_iterations"
+                          onCommit={(n) => updatePass({ clean_iterations: n })}
+                        />
+                      </label>
+                      <label className="field">
+                        mgain
+                        <BufferedNumberInput
+                          min={0.01}
+                          max={1}
+                          step={0.1}
+                          allowEmpty
+                          placeholder="0.8"
+                          value={activePass.mgain ?? null}
+                          onClear={() => updatePass({ mgain: null })}
+                          onCommit={(v) => updatePass({ mgain: v })}
+                        />
+                      </label>
+                    </div>
+                    <div className="field-row">
+                      <label className="field">
+                        Auto-mask (σ)
+                        <BufferedNumberInput
+                          min={0}
+                          step={0.5}
+                          allowEmpty
+                          placeholder="3.0"
+                          value={activePass.auto_mask ?? null}
+                          onClear={() => updatePass({ auto_mask: null })}
+                          onCommit={(v) => updatePass({ auto_mask: v })}
+                        />
+                      </label>
+                      <label className="field">
+                        Auto-threshold (σ)
+                        <BufferedNumberInput
+                          min={0}
+                          step={0.5}
+                          allowEmpty
+                          placeholder="1.0"
+                          value={activePass.auto_threshold ?? null}
+                          onClear={() => updatePass({ auto_threshold: null })}
+                          onCommit={(v) => updatePass({ auto_threshold: v })}
+                        />
+                      </label>
+                    </div>
+                    <div className="field-row">
+                      <label className="field">
+                        Channels out
+                        <BufferedNumberInput
+                          integer
+                          min={1}
+                          max={16384}
+                          step={1}
+                          allowEmpty
+                          placeholder="auto"
+                          value={activePass.channels_out ?? null}
+                          onClear={() => updatePass({ channels_out: null })}
+                          onCommit={(v) => updatePass({ channels_out: v })}
+                        />
+                      </label>
+                      <div className="adv-checks">
+                        <label className="check-label">
+                          <input
+                            type="checkbox"
+                            checked={activePass.multiscale === true}
+                            onChange={(e) => updatePass({ multiscale: e.target.checked })}
+                          />
+                          Multiscale
+                        </label>
+                        <label className="check-label">
+                          <input
+                            type="checkbox"
+                            checked={activePass.join_channels !== false}
+                            onChange={(e) => updatePass({ join_channels: e.target.checked })}
+                          />
+                          Join channels
+                        </label>
+                        <label className="check-label">
+                          <input
+                            type="checkbox"
+                            checked={activePass.local_rms === true}
+                            onChange={(e) => updatePass({ local_rms: e.target.checked })}
+                          />
+                          Local RMS
+                        </label>
+                      </div>
+                    </div>
+                  </div>
+                </details>
+              );
+            })()}
+
             <div className="field">
               <label>Extra WSClean flags (e.g. -taper-gaussian 6asec)</label>
               <BufferedTextInput
@@ -1775,13 +1921,25 @@ export function SetupPanel({
                 data-field="extra_flags"
                 onCommit={(text) => {
                   const tag = activePass.tag;
+                  const { patch, cleanedExtra } = syncExtraWscleanFlags(text);
+                  const hasPatch = Object.keys(patch).length > 0;
                   onChange((prev) => ({
                     ...prev,
-                    extra_flags: { ...prev.extra_flags, [tag]: text },
+                    extra_flags: { ...prev.extra_flags, [tag]: cleanedExtra },
+                    ...(hasPatch
+                      ? {
+                          config: {
+                            ...prev.config,
+                            imaging: prev.config.imaging.map((p) =>
+                              p.tag === tag ? { ...p, ...patch } : p,
+                            ),
+                          },
+                        }
+                      : {}),
                   }));
                 }}
-                placeholder="-taper-gaussian 6asec -minuv-l 100"
-                title="Applied on Enter or when leaving the field"
+                placeholder="-pol I -taper-gaussian 6asec -minuv-l 100"
+                title="Applied on Enter or when leaving the field (flags matching the additional parameters above are synced automatically)"
               />
             </div>
           </div>

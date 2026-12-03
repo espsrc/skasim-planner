@@ -35,6 +35,7 @@ import {
   skaInstrumentOf,
   spectralGrid,
   spectralPair,
+  stripManagedWscleanFlags,
   telescopeKey as keyOfTelescope,
   updateSefdForReceiver,
   withUvCut,
@@ -809,13 +810,27 @@ export function App() {
     setFlagState({ telescope: flagKeyFor(config), stations: NO_FLAGS });
     setChannel(null);
     resetSkyView();
+    const ALL_MANAGED_WSCLEAN = [
+      "clean_iterations",
+      "mgain",
+      "auto_mask",
+      "auto_threshold",
+      "channels_out",
+      "multiscale",
+      "join_channels",
+      "local_rms",
+    ] as const;
+    const cleanedFlags: Record<string, string> = {};
+    for (const [k, v] of Object.entries(res.extra_flags ?? {})) {
+      cleanedFlags[k] = stripManagedWscleanFlags(v, ALL_MANAGED_WSCLEAN);
+    }
     updateState((prev) => ({
       ...prev,
       title: rawTitle || prev.title,
       dump_time_s: res.dump_time_s ?? DEFAULT_DUMP_S,
       active_tag: config.imaging[0].tag,
       config,
-      extra_flags: res.extra_flags,
+      extra_flags: cleanedFlags,
     }));
     return res.checks;
   };

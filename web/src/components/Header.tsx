@@ -79,93 +79,28 @@ export function Header({
   const nWarn = checks.filter((c) => c.severity === "warning").length;
 
   return (
-    <header className="app-header">
-      <div className="brand" title="SKASim Planner">
-        <span className="brand-logo-wrap">
-          <img src="/skasim-logo.png" alt="SKASim" className="brand-logo" draggable={false} />
-        </span>
-        <span className="brand-badge">Planner</span>
-      </div>
+    <div className="app-chrome">
+      <header className="app-header">
+        <div className="brand" title="skasim-planner">
+          <span className="brand-mark-wrap">
+            <img src="/skasim-mark.png" alt="" className="brand-mark" draggable={false} />
+          </span>
+          <span className="brand-wordmark" aria-label="skasim-planner">
+            skas<span className="brand-i" aria-hidden="true">ı</span>m
+            <span className="brand-sub">-planner</span>
+          </span>
+        </div>
 
-      <span className="header-divider" aria-hidden />
+        <span className="header-divider" aria-hidden />
 
-      <input
-        className="title-input"
-        value={title}
-        onChange={(e) => onTitleChange(e.target.value)}
-        aria-label="Observation plan title"
-      />
+        <input
+          className="title-input"
+          value={title}
+          onChange={(e) => onTitleChange(e.target.value)}
+          aria-label="Observation plan title"
+        />
 
-      <div className="kpi-strip">
-        <Kpi
-          label="Cont. rms"
-          metric={kpis?.continuum_rms_jy}
-          value={kpis ? fmtJy(kpis.continuum_rms_jy.value, "/b") : "—"}
-          hint="Weighted continuum image rms over the full band (pass weighting included)"
-          showProvText={showProvText}
-        />
-        <Kpi
-          label="Chan. rms"
-          metric={kpis?.channel_rms_jy}
-          value={kpis ? fmtJy(kpis.channel_rms_jy.value, "/b") : "—"}
-          hint={estimate ? `Per-channel image rms (Δν = ${Number((estimate.grid.channel_width_mhz * 1000).toPrecision(4))} kHz)` : "Per-channel image rms"}
-          showProvText={showProvText}
-        />
-        <Kpi
-          label="ΔT_b"
-          metric={kpis?.brightness_temp_k}
-          value={kpis ? fmtKelvin(kpis.brightness_temp_k.value) : "—"}
-          hint="Brightness-temperature rms of the image noise: ΔT_b = σ λ² / (2 k_B Ω_beam), Ω_beam = 1.133 θ_maj θ_min"
-          showProvText={showProvText}
-        />
-        <Kpi
-          label={`PSF (${estimate?.active_tag ?? "pass"})`}
-          metric={kpis?.psf_maj_arcsec}
-          value={kpis ? `${fmtAngleArcsec(kpis.psf_maj_arcsec.value)} × ${fmtAngleArcsec(kpis.psf_min_arcsec.value)}` : "—"}
-          hint={kpis ? `Synthesised beam FWHM, PA ${kpis.psf_pa_deg.value.toFixed(0)}°` : "Synthesised beam FWHM"}
-          showProvText={showProvText}
-        />
-        <Kpi
-          label="PB FWHM"
-          metric={kpis?.pb_fwhm_deg}
-          value={kpis ? fmtDeg(kpis.pb_fwhm_deg.value) : "—"}
-          hint="Primary-beam full width at half maximum at the band centre"
-          showProvText={showProvText}
-        />
-        <Kpi
-          label="LAS"
-          metric={kpis?.las_arcsec}
-          value={kpis ? fmtAngleArcsec(kpis.las_arcsec.value) : "—"}
-          hint="Largest angular scale recoverable from the shortest baseline"
-          showProvText={showProvText}
-        />
-        <Kpi
-          label="Transit el."
-          metric={track ? {
-            provenance: "estimate",
-            formula: "sin(el_max) = sin φ sin δ + cos φ cos δ (site latitude φ, target declination δ)",
-          } : undefined}
-          value={track ? `${track.transit_deg.toFixed(1)}°` : "—"}
-          tone={transitTone}
-          hint={track
-            ? track.transit_deg <= 0
-              ? `Target never rises above the horizon${siteLabel ? ` at ${siteLabel}` : " at this site"}`
-              : track.fraction_below_limit > 0
-                ? `${(track.fraction_below_limit * 100).toFixed(0)}% of the track is below the ${track.min_el_deg}° elevation limit${siteLabel ? ` at ${siteLabel}` : ""}`
-                : `Whole track above the ${track.min_el_deg}° elevation limit${siteLabel ? ` at ${siteLabel}` : ""}`
-            : "Maximum elevation at transit"}
-          showProvText={showProvText}
-        />
-        <Kpi
-          label="MS size"
-          metric={kpis?.ms_size_bytes}
-          value={kpis ? fmtBytes(kpis.ms_size_bytes.value) : "—"}
-          hint="Estimated Measurement Set size of the full SKASim run"
-          showProvText={showProvText}
-        />
-      </div>
-
-      <div className="header-actions">
+        <div className="header-actions">
         <span
           className={`sync-dot ${busy ? "busy" : ""}`}
           role="status"
@@ -331,5 +266,77 @@ export function Header({
         )}
       </div>
     </header>
+
+      <div className="kpi-bar" role="region" aria-label="Key observation metrics">
+        <div className="kpi-strip">
+          <Kpi
+            label="Cont. rms"
+            metric={kpis?.continuum_rms_jy}
+            value={kpis ? fmtJy(kpis.continuum_rms_jy.value, "/b") : "—"}
+            hint="Weighted continuum image rms over the full band (pass weighting included)"
+            showProvText={showProvText}
+          />
+          <Kpi
+            label="Chan. rms"
+            metric={kpis?.channel_rms_jy}
+            value={kpis ? fmtJy(kpis.channel_rms_jy.value, "/b") : "—"}
+            hint={estimate ? `Per-channel image rms (Δν = ${Number((estimate.grid.channel_width_mhz * 1000).toPrecision(4))} kHz)` : "Per-channel image rms"}
+            showProvText={showProvText}
+          />
+          <Kpi
+            label="ΔT_b"
+            metric={kpis?.brightness_temp_k}
+            value={kpis ? fmtKelvin(kpis.brightness_temp_k.value) : "—"}
+            hint="Brightness-temperature rms of the image noise: ΔT_b = σ λ² / (2 k_B Ω_beam), Ω_beam = 1.133 θ_maj θ_min"
+            showProvText={showProvText}
+          />
+          <Kpi
+            label={`PSF (${estimate?.active_tag ?? "pass"})`}
+            metric={kpis?.psf_maj_arcsec}
+            value={kpis ? `${fmtAngleArcsec(kpis.psf_maj_arcsec.value)} × ${fmtAngleArcsec(kpis.psf_min_arcsec.value)}` : "—"}
+            hint={kpis ? `Synthesised beam FWHM, PA ${kpis.psf_pa_deg.value.toFixed(0)}°` : "Synthesised beam FWHM"}
+            showProvText={showProvText}
+          />
+          <Kpi
+            label="PB FWHM"
+            metric={kpis?.pb_fwhm_deg}
+            value={kpis ? fmtDeg(kpis.pb_fwhm_deg.value) : "—"}
+            hint="Primary-beam full width at half maximum at the band centre"
+            showProvText={showProvText}
+          />
+          <Kpi
+            label="LAS"
+            metric={kpis?.las_arcsec}
+            value={kpis ? fmtAngleArcsec(kpis.las_arcsec.value) : "—"}
+            hint="Largest angular scale recoverable from the shortest baseline"
+            showProvText={showProvText}
+          />
+          <Kpi
+            label="Transit el."
+            metric={track ? {
+              provenance: "estimate",
+              formula: "sin(el_max) = sin φ sin δ + cos φ cos δ (site latitude φ, target declination δ)",
+            } : undefined}
+            value={track ? `${track.transit_deg.toFixed(1)}°` : "—"}
+            tone={transitTone}
+            hint={track
+              ? track.transit_deg <= 0
+                ? `Target never rises above the horizon${siteLabel ? ` at ${siteLabel}` : " at this site"}`
+                : track.fraction_below_limit > 0
+                  ? `${(track.fraction_below_limit * 100).toFixed(0)}% of the track is below the ${track.min_el_deg}° elevation limit${siteLabel ? ` at ${siteLabel}` : ""}`
+                  : `Whole track above the ${track.min_el_deg}° elevation limit${siteLabel ? ` at ${siteLabel}` : ""}`
+              : "Maximum elevation at transit"}
+            showProvText={showProvText}
+          />
+          <Kpi
+            label="MS size"
+            metric={kpis?.ms_size_bytes}
+            value={kpis ? fmtBytes(kpis.ms_size_bytes.value) : "—"}
+            hint="Estimated Measurement Set size of the full SKASim run"
+            showProvText={showProvText}
+          />
+        </div>
+      </div>
+    </div>
   );
 }

@@ -178,7 +178,7 @@ button:focus-visible,
 
 .app-shell {
   display: grid;
-  grid-template-rows: 58px 1fr;
+  grid-template-rows: auto 1fr;
   height: 100vh;
   overflow: hidden;
 }
@@ -205,59 +205,81 @@ button:focus-visible,
 /* ------------------------------------------------------------------ */
 /* Header                                                              */
 /* ------------------------------------------------------------------ */
+.app-chrome {
+  display: flex;
+  flex-direction: column;
+  z-index: 20;
+  min-width: 0;
+  background: var(--bg);
+}
 .app-header {
   display: flex;
   align-items: center;
   gap: 14px;
-  padding: 0 16px;
+  height: 54px;
+  padding: 0 18px;
   background: var(--bg);
-  border-bottom: 1px solid var(--border);
-  z-index: 20;
+  border-bottom: 1px solid var(--border-soft);
   min-width: 0;
 }
 
 .brand {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
   flex: none;
   white-space: nowrap;
-}
-.brand-logo-wrap {
-  display: inline-flex;
-  align-items: center;
-  line-height: 0;
-  border-radius: 7px;
-  transition: background 0.15s;
-}
-.brand-logo {
-  display: block;
-  height: 34px;
-  width: auto;
-  /* the PNG carries generous transparent margins: trim them visually */
-  margin: -2px -4px;
   user-select: none;
 }
-[data-theme="dark"] .brand-logo-wrap {
-  background: rgba(248, 250, 252, 0.94);
-  padding: 2px 8px;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 3px rgba(0, 0, 0, 0.35);
-}
-[data-theme="dark"] .brand-logo {
-  height: 30px;
-}
-.brand-badge {
+.brand-mark-wrap {
   display: inline-flex;
   align-items: center;
-  height: 20px;
-  padding: 0 8px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.01em;
+  justify-content: center;
+  line-height: 0;
+  border-radius: 8px;
+  transition: background 0.15s;
+}
+.brand-mark {
+  display: block;
+  height: 40px;
+  width: auto;
+  user-select: none;
+}
+[data-theme="dark"] .brand-mark-wrap {
+  background: rgba(248, 250, 252, 0.92);
+  padding: 3px 6px;
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 1px 3px rgba(0, 0, 0, 0.35);
+}
+[data-theme="dark"] .brand-mark {
+  height: 34px;
+}
+.brand-wordmark {
+  font-size: 22px;
+  font-weight: 400;
+  letter-spacing: -0.025em;
+  line-height: 1;
+  color: var(--ink);
+  display: inline-flex;
+  align-items: baseline;
+}
+.brand-i {
+  position: relative;
+  display: inline-block;
+}
+.brand-i::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 0.06em;
+  width: 0.18em;
+  height: 0.18em;
+  transform: translateX(-50%);
+  background: #a23131;
+  border-radius: 1px;
+}
+.brand-sub {
+  font-weight: 300;
   color: var(--accent);
-  background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
 }
 
 .header-divider {
@@ -272,12 +294,12 @@ button:focus-visible,
   background: transparent;
   color: var(--ink);
   font-weight: 600;
-  font-size: 13.5px;
-  padding: 5px 8px;
+  font-size: 14px;
+  padding: 5px 10px;
   border-radius: var(--radius-sm);
-  width: 220px;
-  min-width: 110px;
-  flex: 0 1 220px;
+  flex: 1 1 220px;
+  min-width: 140px;
+  max-width: 460px;
   text-overflow: ellipsis;
 }
 .title-input:hover {
@@ -290,17 +312,23 @@ button:focus-visible,
   outline: none;
 }
 
-.kpi-strip {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-  flex: 1;
+.kpi-bar {
+  background: var(--panel);
+  border-bottom: 1px solid var(--border);
+  padding: 0 14px;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
 }
-.kpi-strip::-webkit-scrollbar {
+.kpi-bar::-webkit-scrollbar {
   display: none;
+}
+
+.kpi-strip {
+  display: grid;
+  grid-template-columns: repeat(8, minmax(112px, 1fr));
+  align-items: stretch;
+  min-width: 0;
 }
 
 .kpi-item {
@@ -308,9 +336,8 @@ button:focus-visible,
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 1px;
-  padding: 4px 11px;
-  border-radius: 8px;
+  gap: 2px;
+  padding: 7px 14px;
   white-space: nowrap;
   cursor: default;
   transition: background 0.12s;
@@ -318,43 +345,49 @@ button:focus-visible,
 .kpi-item + .kpi-item::before {
   content: "";
   position: absolute;
-  left: -1px;
-  top: 9px;
-  bottom: 9px;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
   width: 1px;
-  background: var(--border-soft);
+  background: var(--border);
 }
 .kpi-item:hover {
   background: var(--hover);
 }
 .kpi-label {
-  font-size: 11px;
-  font-weight: 500;
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.025em;
+  text-transform: uppercase;
   color: var(--ink-muted);
   display: flex;
   align-items: center;
   gap: 5px;
 }
 .kpi-val {
-  font-size: 13.5px;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
   color: var(--ink);
 }
 .kpi-item.kpi-warn {
   background: var(--amber-soft);
+  box-shadow: inset 0 -2px 0 var(--amber);
 }
 .kpi-item.kpi-warn .kpi-val {
   color: var(--amber-ink);
 }
 .kpi-item.kpi-err {
   background: var(--red-soft);
+  box-shadow: inset 0 -2px 0 var(--red);
 }
 .kpi-item.kpi-err .kpi-val {
   color: var(--red);
 }
 
 .header-actions {
+  margin-left: auto;
   display: flex;
   align-items: center;
   gap: 6px;
@@ -1986,12 +2019,95 @@ label.field strong {
 }
 
 /* ------------------------------------------------------------------ */
-/* Setup: imaging geometry one-click defaults                           */
+/* Setup: imaging geometry one-click defaults & collapsible WSClean    */
 /* ------------------------------------------------------------------ */
 .geometry-actions {
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 6px;
+}
+.btn-geom {
+  width: 100%;
+  background: var(--panel-alt);
+  border-color: var(--border-strong);
+  font-weight: 600;
+  padding: 0 6px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.btn-geom:hover:not(:disabled) {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.btn-geom-primary {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.btn-geom-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+  color: var(--accent-ink);
+}
+
+.adv-params {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--panel);
+  overflow: hidden;
+}
+.adv-params > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-muted);
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+.adv-params > summary::-webkit-details-marker {
+  display: none;
+}
+.adv-params > summary::before {
+  content: "▸";
+  font-size: 11px;
+  margin-right: 4px;
+  color: var(--ink-faint);
+}
+.adv-params[open] > summary::before {
+  content: "▾";
+}
+.adv-params > summary:hover {
+  color: var(--ink);
+  background: var(--hover);
+}
+.adv-params-summary {
+  margin-left: auto;
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--ink-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.adv-params-body {
+  padding: 10px;
+  border-top: 1px solid var(--border-soft);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg);
+}
+.adv-checks {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 4px;
 }
 
 /* ------------------------------------------------------------------ */

@@ -1,5 +1,6 @@
 import type {
   EstimateResponse,
+  ImagingPassConfig,
   ImportedSimConfig,
   PlannerState,
   ReceiverBand,
@@ -402,6 +403,112 @@ export function withUvCut(flags: string | null | undefined, min: number | null, 
   if (min != null && min > 0) parts.push(`-minuv-l ${fmt(min)}`);
   if (max != null && max > 0) parts.push(`-maxuv-l ${fmt(max)}`);
   return parts.filter(Boolean).join(" ");
+}
+
+/* ------------------------------------------------------------------ */
+/* Collision-free sync between structured WSClean fields & extra_flags */
+/* ------------------------------------------------------------------ */
+
+export type ManagedWscleanKey =
+  | "clean_iterations"
+  | "mgain"
+  | "auto_mask"
+  | "auto_threshold"
+  | "channels_out"
+  | "multiscale"
+  | "join_channels"
+  | "local_rms";
+
+const VALUE_FLAG_TO_KEY: Record<string, ManagedWscleanKey> = {
+  "-niter": "clean_iterations",
+  "-mgain": "mgain",
+  "-auto-mask": "auto_mask",
+  "-auto-threshold": "auto_threshold",
+  "-channels-out": "channels_out",
+};
+
+const BOOL_FLAG_TO_KEY: Record<string, "multiscale" | "join_channels" | "local_rms"> = {
+  "-multiscale": "multiscale",
+  "-join-channels": "join_channels",
+  "-local-rms": "local_rms",
+};
+
+function tokenizeFlags(text: string): string[] {
+  const tokens: string[] = [];
+  const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
+  for (const m of text.matchAll(re)) {
+    tokens.push(m[0]);
+  }
+  return tokens;
+}
+
+/** Strip specific managed WSClean flags from an extra_flags string so form fields never collide. */
+export function stripManagedWscleanFlags(
+  extra: string | null | undefined,
+  keys: readonly ManagedWscleanKey[],
+): string {
+  if (!extra?.trim() || !keys.length) return extra?.trim() ?? "";
+  const drop = new Set<ManagedWscleanKey>(keys);
+  const tokens = tokenizeFlags(extra);
+  const out: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const low = tok.toLowerCase();
+    const valKey = VALUE_FLAG_TO_KEY[low];
+    if (valKey && drop.has(valKey)) {
+      if (i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) i++;
+      continue;
+    }
+    const boolKey = BOOL_FLAG_TO_KEY[low];
+    if (boolKey && drop.has(boolKey)) {
+      continue;
+    }
+    out.push(tok);
+  }
+  return out.join(" ");
+}
+
+/** Extract any valid managed WSClean flags typed into extra_flags into structured pass fields. */
+export function syncExtraWscleanFlags(extra: string): {
+  patch: Partial<ImagingPassConfig>;
+  cleanedExtra: string;
+} {
+  const tokens = tokenizeFlags(extra);
+  const patch: Partial<ImagingPassConfig> = {};
+  const kept: string[] = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    const low = tok.toLowerCase();
+    const valKey = VALUE_FLAG_TO_KEY[low];
+    if (valKey && i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) {
+      const raw = tokens[i + 1];
+      const num = Number(raw);
+      if (Number.isFinite(num)) {
+        if ((valKey === "clean_iterations" || valKey === "channels_out") && Number.isInteger(num) && num >= 0) {
+          patch[valKey] = num;
+          i++;
+          continue;
+        }
+        if (valKey === "mgain" && num > 0 && num <= 1) {
+          patch.mgain = num;
+          i++;
+          continue;
+        }
+        if ((valKey === "auto_mask" || valKey === "auto_threshold") && num >= 0) {
+          patch[valKey] = num;
+          i++;
+          continue;
+        }
+      }
+    }
+    const boolKey = BOOL_FLAG_TO_KEY[low];
+    if (boolKey) {
+      patch[boolKey] = true;
+      continue;
+    }
+    kept.push(tok);
+  }
+  return { patch, cleanedExtra: kept.join(" ") };
 }
 
 /* ------------------------------------------------------------------ */

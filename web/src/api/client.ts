@@ -132,6 +132,12 @@ export interface ImagingPassConfig {
   cell_size_arcsec?: number | null;
   robust?: number;
   clean_iterations?: number;
+  mgain?: number | null;
+  auto_mask?: number | null;
+  auto_threshold?: number | null;
+  multiscale?: boolean | null;
+  multiscale_scales?: number[] | null;
+  channels_out?: number | null;
   wsclean_command?: string;
   local_rms?: boolean | null;
   join_channels?: boolean | null;
