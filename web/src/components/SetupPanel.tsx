@@ -77,6 +77,27 @@ const TIME_TICKS: Array<[number, string]> = [
 
 type SolveStatus = { kind: "busy" | "ok" | "err"; text: string } | null;
 
+/** Crosshair reticle icon for pointing the phase centre at a sky model. */
+function IconCrosshair() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true">
+      <circle cx="8" cy="8" r="4.2" />
+      <circle cx="8" cy="8" r="1" fill="currentColor" stroke="none" />
+      <path d="M8 1.5v2.2M8 12.3v2.2M1.5 8h2.2M12.3 8h2.2" />
+    </svg>
+  );
+}
+
+/** Open viewfinder corner brackets around a target dot for setting centre + FoV. */
+function IconFrameFov() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2.2 5.4V3.2a1 1 0 0 1 1-1h2.2M10.6 2.2h2.2a1 1 0 0 1 1 1v2.2M13.8 10.6v2.2a1 1 0 0 1-1 1h-2.2M5.4 13.8H3.2a1 1 0 0 1-1-1v-2.2" />
+      <circle cx="8" cy="8" r="1.8" />
+    </svg>
+  );
+}
+
 interface FsEntryLike {
   isFile: boolean;
   isDirectory: boolean;
@@ -245,8 +266,6 @@ export function SetupPanel({
   }, [focusRequest]);
   const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
-  const [modelTargetChoice, setModelTargetChoice] = useState<string>("auto");
-  const seenModelsRef = useRef<Set<string>>(new Set(models.map((m) => m.model_id)));
   const [rmsMicro, setRmsMicro] = useState(5);
   const rmsRef = useRef(5);
   const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
@@ -261,18 +280,6 @@ export function SetupPanel({
     setTargetInput(state.config.center ?? "");
     setTargetMsg(null);
   }, [state.config.center]);
-
-  // Auto-select any newly added user FITS/catalogue model so "Set centre" / "Centre + FoV" targets it immediately.
-  useEffect(() => {
-    let newestUser: string | null = null;
-    for (const m of models) {
-      if (!seenModelsRef.current.has(m.model_id) && !m.demo && m.center_ra_deg != null && m.center_dec_deg != null) {
-        newestUser = m.model_id;
-      }
-      seenModelsRef.current.add(m.model_id);
-    }
-    if (newestUser) setModelTargetChoice(newestUser);
-  }, [models]);
 
   const toggle = (k: SetupSection) => setOpen((o) => ({ ...o, [k]: !o[k] }));
   const allOpen = Object.values(open).every(Boolean);
@@ -527,34 +534,6 @@ export function SetupPanel({
       setTargetMsg(e instanceof Error ? e.message : "Invalid RA/Dec coordinates");
     }
   };
-
-  const positionedModels = models.filter(
-    (m) => m.center_ra_deg != null && m.center_dec_deg != null &&
-      Number.isFinite(m.center_ra_deg) && Number.isFinite(m.center_dec_deg),
-  );
-  const userPositionedModels = positionedModels.filter((m) => !m.demo);
-  const demoPositionedModels = positionedModels.filter((m) => m.demo);
-  const enabledUserModels = userPositionedModels.filter((m) => m.enabled);
-  const enabledPositionedModels = positionedModels.filter((m) => m.enabled);
-
-  const effectiveModelChoice = (() => {
-    if (modelTargetChoice === "__user__" && enabledUserModels.length >= 2) return "__user__";
-    if (modelTargetChoice === "__enabled__" && enabledPositionedModels.length >= 2) return "__enabled__";
-    if (positionedModels.some((m) => m.model_id === modelTargetChoice)) return modelTargetChoice;
-    if (userPositionedModels.length === 1) return userPositionedModels[0].model_id;
-    if (enabledUserModels.length >= 2) return "__user__";
-    if (userPositionedModels.length > 1) return userPositionedModels[userPositionedModels.length - 1].model_id;
-    if (enabledPositionedModels.length >= 2) return "__enabled__";
-    return positionedModels[0]?.model_id ?? "";
-  })();
-
-  const selectedModelBounds: ModelSkyBounds | null = (() => {
-    if (!effectiveModelChoice) return null;
-    if (effectiveModelChoice === "__user__") return combinedModelBounds(enabledUserModels);
-    if (effectiveModelChoice === "__enabled__") return combinedModelBounds(enabledPositionedModels);
-    const hit = positionedModels.find((m) => m.model_id === effectiveModelChoice);
-    return hit ? combinedModelBounds([hit]) : null;
-  })();
 
   const applyModelBounds = (bounds: ModelSkyBounds | null, includeFov: boolean) => {
     if (!bounds) return;
@@ -1303,64 +1282,6 @@ export function SetupPanel({
               {targetMsg && <span className="field-note warn">{targetMsg}</span>}
             </div>
 
-            {positionedModels.length > 0 && (
-              <div className="field">
-                <label>Set phase centre / FoV from sky models</label>
-                <select
-                  aria-label="Sky model source for phase centre and FoV"
-                  value={effectiveModelChoice}
-                  onChange={(e) => setModelTargetChoice(e.target.value)}
-                >
-                  {enabledUserModels.length >= 2 && (
-                    <option value="__user__">
-                      All enabled user models ({enabledUserModels.length})
-                    </option>
-                  )}
-                  {enabledPositionedModels.length >= 2 && (
-                    <option value="__enabled__">
-                      All enabled models ({enabledPositionedModels.length})
-                    </option>
-                  )}
-                  {userPositionedModels.map((m) => (
-                    <option key={m.model_id} value={m.model_id}>
-                      {m.name} ({fmtRaDecShort(m.center_ra_deg!, m.center_dec_deg!)}
-                      {m.model_fov_deg != null ? ` · ${Number(m.model_fov_deg.toPrecision(3))}°` : ""})
-                    </option>
-                  ))}
-                  {demoPositionedModels.map((m) => (
-                    <option key={m.model_id} value={m.model_id}>
-                      {m.name} [demo] ({fmtRaDecShort(m.center_ra_deg!, m.center_dec_deg!)}
-                      {m.model_fov_deg != null ? ` · ${Number(m.model_fov_deg.toPrecision(3))}°` : ""})
-                    </option>
-                  ))}
-                </select>
-                <div className="button-row" style={{ marginTop: 4 }}>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!selectedModelBounds}
-                    title={selectedModelBounds ? `Set phase centre to ${selectedModelBounds.centerStr}` : undefined}
-                    onClick={() => applyModelBounds(selectedModelBounds, false)}
-                  >
-                    ⌖ Set centre
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={!selectedModelBounds || selectedModelBounds.fovDeg == null}
-                    title={
-                      selectedModelBounds?.fovDeg != null
-                        ? `Set phase centre to ${selectedModelBounds.centerStr} and active pass FoV to ${Number(selectedModelBounds.fovDeg.toPrecision(4))}°`
-                        : "Selected model is a single point source (no angular span for FoV)"
-                    }
-                    onClick={() => applyModelBounds(selectedModelBounds, true)}
-                  >
-                    ⊡ Centre + FoV{selectedModelBounds?.fovDeg != null ? ` (${Number(selectedModelBounds.fovDeg.toPrecision(3))}°)` : ""}
-                  </button>
-                </div>
-              </div>
-            )}
-
             <div className="section-divider" />
             <div
               className={`dropzone ${dragOver ? "over" : ""}`}
@@ -1475,17 +1396,28 @@ export function SetupPanel({
                     </button>
                     <span className="model-size">{m.size_token}</span>
                     {mBounds && (
-                      <button
-                        type="button"
-                        className="btn btn-sm btn-ghost"
-                        title={`Point phase centre at ${m.name} (${mBounds.centerStr})`}
-                        onClick={() => {
-                          setModelTargetChoice(m.model_id);
-                          applyModelBounds(mBounds, false);
-                        }}
-                      >
-                        ⌖
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost model-action-icon"
+                          aria-label={`Set phase centre to ${m.name}`}
+                          title={`Set phase centre to ${m.name} (${mBounds.centerStr})`}
+                          onClick={() => applyModelBounds(mBounds, false)}
+                        >
+                          <IconCrosshair />
+                        </button>
+                        {mBounds.fovDeg != null && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost model-action-icon"
+                            aria-label={`Set phase centre and FoV to ${m.name}`}
+                            title={`Set phase centre to ${m.name} (${mBounds.centerStr}) and FoV to ${Number(mBounds.fovDeg.toPrecision(3))}°`}
+                            onClick={() => applyModelBounds(mBounds, true)}
+                          >
+                            <IconFrameFov />
+                          </button>
+                        )}
+                      </>
                     )}
                     {m.kind === "component_sky_model" && (
                       <button className="btn btn-sm btn-ghost" title="Download SKASim catalogue JSON"
@@ -1527,23 +1459,17 @@ export function SetupPanel({
                             <button
                               type="button"
                               className="btn btn-sm"
-                              onClick={() => {
-                                setModelTargetChoice(m.model_id);
-                                applyModelBounds(mBounds, false);
-                              }}
+                              onClick={() => applyModelBounds(mBounds, false)}
                             >
-                              ⌖ Set centre
+                              <IconCrosshair /> Set centre
                             </button>
                             {mBounds.fovDeg != null && (
                               <button
                                 type="button"
                                 className="btn btn-sm"
-                                onClick={() => {
-                                  setModelTargetChoice(m.model_id);
-                                  applyModelBounds(mBounds, true);
-                                }}
+                                onClick={() => applyModelBounds(mBounds, true)}
                               >
-                                ⊡ Centre + FoV
+                                <IconFrameFov /> Centre + FoV
                               </button>
                             )}
                           </div>

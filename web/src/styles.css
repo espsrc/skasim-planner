@@ -1766,6 +1766,10 @@ label.field strong {
   color: var(--ink-faint);
   font-family: var(--mono);
 }
+.model-action-icon {
+  padding: 0 5px;
+  flex: none;
+}
 .model-details {
   font-size: 11.5px;
   color: var(--ink-muted);
