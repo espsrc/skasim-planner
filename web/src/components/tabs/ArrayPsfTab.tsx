@@ -149,7 +149,7 @@ export function ArrayPsfTab({
   uvCutDisabledReason = null,
 }: Props) {
   const [layoutSpan, setLayoutSpan] = useState<LayoutSpan>("full");
-  const [hoverStation, setHoverStation] = useState<{ idx: number; x: number; y: number } | null>(null);
+  const [hoverStation, setHoverStation] = useState<{ idx: number; group: number[]; x: number; y: number } | null>(null);
   const [flagNote, setFlagNote] = useState<string | null>(null);
   const stationGeom = useRef<StationGeom | null>(null);
   const hoverIdx = hoverStation?.idx ?? null;
@@ -297,19 +297,27 @@ export function ArrayPsfTab({
     setFlagNote(note ?? null);
     onFlaggedChange([...next].sort((a, b) => a - b));
   };
-  const toggleStation = (idx: number) => {
-    if (bandSet.has(idx)) {
-      setFlagNote(`${stationKind(idx)} — no receiver in this band`);
+  const toggleStations = (indices: number[]) => {
+    const eligible = indices.filter((i) => !bandSet.has(i));
+    if (!eligible.length) {
+      if (indices.length) setFlagNote(`${stationKind(indices[0])} — no receiver in this band`);
       return;
     }
     const next = new Set(flaggedSet);
-    if (next.has(idx)) next.delete(idx);
-    else next.add(idx);
-    commitFlags(next);
+    const shouldFlag = eligible.some((i) => !next.has(i));
+    for (const i of eligible) {
+      if (shouldFlag) next.add(i);
+      else next.delete(i);
+    }
+    const note =
+      eligible.length > 1
+        ? `${shouldFlag ? "Flagged" : "Unflagged"} ${eligible.length} co-located ${unit} at this site (zoom in to select individually).`
+        : undefined;
+    commitFlags(next, note);
   };
   const unflagAll = () => commitFlags(new Set());
 
-  /** Nearest in-view station within HIT_RADIUS_PX of the pointer (CSS px). */
+  /** Nearest in-view station within HIT_RADIUS_PX, plus any co-located stations stacked within 2.5 px. */
   const stationAt = (ev: ReactMouseEvent<HTMLCanvasElement>) => {
     const g = stationGeom.current;
     if (!g || !telescope) return null;
@@ -326,16 +334,33 @@ export function ArrayPsfTab({
         best = i;
       }
     }
-    return best >= 0 ? { idx: best, x, y } : null;
+    if (best < 0) return null;
+    const bx = g.cx + telescope.e[best] * g.scale;
+    const by = g.cy - telescope.n[best] * g.scale;
+    const group: number[] = [];
+    for (let i = 0; i < telescope.e.length; i++) {
+      const px = g.cx + telescope.e[i] * g.scale;
+      const py = g.cy - telescope.n[i] * g.scale;
+      if (Math.hypot(px - bx, py - by) <= 2.5) group.push(i);
+    }
+    return { idx: best, group: group.length ? group : [best], x, y };
   };
   const hoverInfo = hoverStation && telescope && hoverStation.idx < telescope.e.length
-    ? {
-        ...hoverStation,
-        kind: stationKind(hoverStation.idx),
-        km: Math.hypot(telescope.e[hoverStation.idx], telescope.n[hoverStation.idx]) / 1000,
-        flagged: flaggedSet.has(hoverStation.idx),
-        excluded: bandSet.has(hoverStation.idx),
-      }
+    ? (() => {
+        const eligible = hoverStation.group.filter((i) => !bandSet.has(i));
+        const nFlaggedInGroup = eligible.filter((i) => flaggedSet.has(i)).length;
+        const allExcluded = eligible.length === 0;
+        const allFlagged = !allExcluded && nFlaggedInGroup === eligible.length;
+        return {
+          ...hoverStation,
+          kind: stationKind(hoverStation.idx),
+          km: Math.hypot(telescope.e[hoverStation.idx], telescope.n[hoverStation.idx]) / 1000,
+          flagged: allFlagged,
+          nFlaggedInGroup,
+          nEligible: eligible.length,
+          excluded: allExcluded,
+        };
+      })()
     : null;
   const arrBox = squareBox(arrSize.width, arrSize.height, LAYOUT_MARGINS);
   const uvBox = squareBox(uvSize.width, uvSize.height, LAYOUT_MARGINS);
@@ -358,9 +383,9 @@ export function ArrayPsfTab({
       bandHiMhz > 0 ? pos((activeBmaxM * bandHiMhz * 1e6) / C_M_S) : null,
     ].filter((v): v is number => v != null);
     if (!los.length || !his.length) return null;
-    // The natural range only ever widens for one array & band, so thumbs never jump
-    // when the backend reports cut-dependent extrema.
-    const key = `${telescope?.key ?? telescope?.name}|${telescope?.telescope_version ?? ""}|${bandLoMhz.toFixed(3)}|${bandHiMhz.toFixed(3)}`;
+    // The natural range only ever widens for one active array & band, so thumbs never jump
+    // when the backend reports cut-dependent extrema — but resets when station flags change B_max.
+    const key = `${telescope?.key ?? telescope?.name}|${telescope?.telescope_version ?? ""}|${bandLoMhz.toFixed(3)}|${bandHiMhz.toFixed(3)}|${Math.round(activeBmaxM)}|${Math.round(activeBminM)}`;
     const prev = uvRangeMemo.current?.key === key ? uvRangeMemo.current : null;
     const lo = Math.min(...los, prev?.lo ?? Infinity);
     const hi = Math.max(...his, prev?.hi ?? 0);
@@ -990,7 +1015,7 @@ export function ArrayPsfTab({
               onMouseLeave={() => setHoverStation(null)}
               onClick={(ev) => {
                 const hit = stationAt(ev);
-                if (hit) toggleStation(hit.idx);
+                if (hit) toggleStations(hit.group);
               }}
             />
             {hoverInfo && (
@@ -1001,13 +1026,25 @@ export function ArrayPsfTab({
                   top: Math.max(4, hoverInfo.y - 44),
                 }}
               >
-                <b>#{hoverInfo.idx}</b> · {hoverInfo.kind}{hoverInfo.flagged && !hoverInfo.excluded ? " · flagged" : ""}
+                <b>
+                  {hoverInfo.group.length > 1
+                    ? `${hoverInfo.group.length} stacked (${hoverInfo.group.slice(0, 3).map((i) => `#${i}`).join(", ")}${hoverInfo.group.length > 3 ? "…" : ""})`
+                    : `#${hoverInfo.idx}`}
+                </b>{" "}
+                · {hoverInfo.kind}
+                {hoverInfo.flagged && !hoverInfo.excluded
+                  ? " · flagged"
+                  : hoverInfo.nFlaggedInGroup > 0 && hoverInfo.nFlaggedInGroup < hoverInfo.nEligible
+                    ? ` · ${hoverInfo.nFlaggedInGroup}/${hoverInfo.nEligible} flagged`
+                    : ""}
                 <br />
                 {hoverInfo.km < 1 ? `${(hoverInfo.km * 1000).toFixed(0)} m` : `${hoverInfo.km.toFixed(2)} km`} from centre ·{" "}
                 <i>
                   {hoverInfo.excluded
                     ? `${stationKind(hoverInfo.idx)} — no receiver in this band`
-                    : `click to ${hoverInfo.flagged ? "unflag" : "flag"}`}
+                    : hoverInfo.group.length > 1
+                      ? `click to ${hoverInfo.flagged ? "unflag" : "flag"} all ${hoverInfo.nEligible}`
+                      : `click to ${hoverInfo.flagged ? "unflag" : "flag"}`}
                 </i>
               </span>
             )}

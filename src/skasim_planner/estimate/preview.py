@@ -5,10 +5,11 @@ from functools import lru_cache
 
 import numpy as np
 
+from ..flags import pass_imaging_flags
 from ..provenance import Provenance
 from .projection import lm_to_radec, off_deg
 from .psf import grid_visibilities, gridding_response
-from .smearing import _block_reduce, catalogue_flux, primary_beam
+from .smearing import _block_reduce, catalogue_flux, primary_beam, stokes_flux_columns
 from .uv import ARCSEC
 
 FWHM_TO_SIGMA = 1 / np.sqrt(8 * np.log(2))
@@ -272,7 +273,7 @@ def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
     return x0, x1, y0, y1
 
 
-def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
+def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"):
     out = np.zeros((n, n))
     ra0 = float(run.center.ra.deg)
     dec0 = float(run.center.dec.deg)
@@ -290,10 +291,11 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
                     if not np.isfinite(east) or min(x, y) < -30 or max(x, y) > n + 30:
                         continue
                     flux = sum(
-                        w * catalogue_flux(s, run, east, north, f * 1e6, pb)
+                        w * catalogue_flux(s, run, east, north, f * 1e6, pb, stokes=stokes)
                         for f, w in zip(freqs, shares, strict=True)
                     )
-                    _splat(out, x, y, flux)
+                    if flux:
+                        _splat(out, x, y, flux)
                 continue
             east_all, north_all = off_deg(cols.ra, cols.dec, ra0, dec0)
             x_all, y_all = pixel(east_all, north_all)
@@ -303,16 +305,20 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
                 & (np.minimum(x_all, y_all) >= -30)
                 & (np.maximum(x_all, y_all) <= n + 30)
             )
+            if stokes == "V":
+                keep &= cols.flux_v != 0
+            elif stokes in ("Q", "U"):
+                keep &= (cols.flux_q != 0) | (cols.flux_u != 0)
             if not keep.any():
                 continue
-            xk, yk = x_all[keep], y_all[keep]
-            ek, nk = east_all[keep], north_all[keep]
-            ik = cols.flux_i[keep]
-            rfk = cols.ref_freq[keep]
-            alk = cols.spec_index[keep]
-            majk = cols.major_axis[keep]
-            mink = cols.minor_axis[keep]
-            pak = cols.pa[keep]
+            keep_idx = np.flatnonzero(keep)
+            xk, yk = x_all[keep_idx], y_all[keep_idx]
+            ek, nk = east_all[keep_idx], north_all[keep_idx]
+            rfk = cols.ref_freq[keep_idx]
+            alk = cols.spec_index[keep_idx]
+            majk = cols.major_axis[keep_idx]
+            mink = cols.minor_axis[keep_idx]
+            pak = cols.pa[keep_idx]
 
             f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
             sh = np.asarray(shares, dtype=np.float64)
@@ -326,10 +332,12 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
             step = 8192
             for s0 in range(0, len(xk), step):
                 sl = slice(s0, s0 + step)
+                sub_idx = keep_idx[sl]
                 ref_b = rfk[sl]
                 safe_ref = np.where(ref_b > 0, ref_b, 1.0)
                 ratio = np.where(ref_b > 0, f_hz[:, None] / safe_ref, 1.0)
-                spec = ik[sl] * (ratio ** alk[sl])
+                base_stokes = stokes_flux_columns(cols, sub_idx, f_hz, stokes)
+                spec = base_stokes * (ratio ** alk[sl])
                 if sigma2 is not None:
                     spec *= np.exp(-r2[sl][None, :] / sigma2[:, None])
                 flux_vis[sl] = sh @ spec
@@ -358,6 +366,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb):
                 )
                 if norm:
                     out[np.ix_(ys, xs)] += flux * g / norm
+            continue
+
+        if stokes != "I":
+            # Image/cube models currently carry Stokes I only.
             continue
 
         area = abs(np.linalg.det(m.wcs.pixel_scale_matrix))
@@ -554,6 +566,13 @@ class SkyPreview:
     channel: int | None
     gridding: str
     provenance: Provenance = Provenance.ESTIMATE
+    stokes: str = "I"
+    beam_maj_arcsec: float | None = None
+    beam_min_arcsec: float | None = None
+    beam_pa_deg: float | None = None
+
+
+_STOKES_SEED_OFFSET = {"I": 0, "Q": 100_000, "U": 200_000, "V": 300_000}
 
 
 def render_sky_preview(
@@ -580,19 +599,44 @@ def render_sky_preview(
     """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid)."""
     if not 2 <= size <= 512 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
         raise ValueError("Invalid preview size, zoom or view")
+    pflags = pass_imaging_flags(run, tag)
+    stokes = pflags.pol
     ef = run.geometries[tag].effective_fov_deg
     cs = ef / (size * zoom)
     cl, cm = (np.floor(c / cs + 0.5) * cs for c in (center_l_deg, center_m_deg))
     freqs, shares = spec_freqs(run, weights, channel)
     beam_scale = run.channel_frequencies_mhz.mean() / freqs[0] if channel is not None else 1.0
+    if view == "restored" and pflags.beam_size > 0:
+        eff_maj = eff_min = float(pflags.beam_size)
+        eff_pa = 0.0
+    else:
+        eff_maj = float(psf.maj_arcsec * beam_scale)
+        eff_min = float(psf.min_arcsec * beam_scale)
+        eff_pa = float(psf.pa_deg)
     observed = view in ("restored", "dirty")
     n = size * 2 if observed else size
     plane = model_plane(
-        run, run.models if models is None else models, freqs, shares, n, cs, cl, cm, view != "model"
+        run,
+        run.models if models is None else models,
+        freqs,
+        shares,
+        n,
+        cs,
+        cl,
+        cm,
+        view != "model",
+        stokes=stokes,
     )
     if models is None and not run.models and len(run.config.source_flux_jy or ()) == 1:
-        # A generated singleton is represented at the resolved phase centre.
-        _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, run.config.source_flux_jy[0])
+        gen_flux = {
+            "I": run.config.source_flux_jy,
+            "Q": run.config.stokes_q_jy,
+            "U": run.config.stokes_u_jy,
+            "V": run.config.stokes_v_jy,
+        }.get(stokes)
+        if gen_flux and len(gen_flux) == 1 and gen_flux[0]:
+            # A generated singleton is represented at the resolved phase centre.
+            _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, gen_flux[0])
     sigma = expected_sigma = 0.0
     if observed:
         if noise is None:
@@ -640,13 +684,8 @@ def render_sky_preview(
                 transfer = np.fft.fft2(np.fft.ifft2(transfer).real / np.outer(response, response))
             transfer *= box
         else:
-            a, b = (
-                np.array([psf.maj_arcsec, psf.min_arcsec])
-                * FWHM_TO_SIGMA
-                * beam_scale
-                / (cs * 3600)
-            )
-            pa = np.deg2rad(psf.pa_deg)
+            a, b = np.array([eff_maj, eff_min]) * FWHM_TO_SIGMA / (cs * 3600)
+            pa = np.deg2rad(eff_pa)
             transfer = np.fft.fft2(_restoring_kernel(n, a, b, pa)).real
         crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
         plane = np.fft.ifft2(np.fft.fft2(plane) * transfer).real[crop, crop]
@@ -654,8 +693,9 @@ def render_sky_preview(
             rms = continuum_rms_jy * (np.sqrt(run.grid.n_channels) if channel is not None else 1)
             if channel is not None and channel_rms_jy is not None:
                 rms = channel_rms_jy
+            pol_seed = seed + _STOKES_SEED_OFFSET.get(stokes, 0)
             white = white_noise(
-                size, cs, ef, cl, cm, seed + (1000 + channel if channel is not None else 0)
+                size, cs, ef, cl, cm, pol_seed + (1000 + channel if channel is not None else 0)
             )
             tn = np.sqrt(g2) * box * n / (cs / (ef / 256))
             residual = np.fft.ifft2(np.fft.fft2(white) * tn).real[crop, crop] * (rms / np.sqrt(sn))
@@ -666,7 +706,7 @@ def render_sky_preview(
         plane.astype("f4"),
         sigma,
         expected_sigma,
-        observed and psf.min_arcsec * beam_scale < 2 * cs * 3600,
+        observed and eff_min < 2 * cs * 3600,
         cs * 3600,
         cl,
         cm,
@@ -677,4 +717,8 @@ def render_sky_preview(
         cs * size,
         channel,
         gridding,
+        stokes=stokes,
+        beam_maj_arcsec=eff_maj,
+        beam_min_arcsec=eff_min,
+        beam_pa_deg=eff_pa,
     )

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { PreviewResult, PreviewView } from "../../api/client";
+import type { ImagingPassConfig, PreviewResult, PreviewView } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import {
   noiseAnchoredBeta,
@@ -45,12 +45,25 @@ export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
   showBeam: true,
 };
 
-const CONTOURS: Array<{ k: number; color: string; dash: number[]; label: string }> = [
-  { k: 3, color: "#22d3ee", dash: [], label: "3σ" },
-  { k: 5, color: "#facc15", dash: [], label: "5σ" },
-  { k: 10, color: "#ffffff", dash: [], label: "10σ" },
+const CONTOUR_LADDERS: number[][] = [
+  [3, 5, 10],
+  [10, 30, 100],
+  [30, 100, 300],
+  [100, 300, 1000],
 ];
-const NEG_CONTOUR = { k: -3, color: "#67e8f9", dash: [4, 3], label: "−3σ" };
+const CONTOUR_COLORS = ["#22d3ee", "#facc15", "#ffffff"];
+const NEG_CONTOUR_COLORS = ["#67e8f9", "#fde047", "#e2e8f0"];
+
+function passStokesFromFlags(pass: ImagingPassConfig, extra: string | undefined): string | null {
+  const combined = `${pass.wsclean_command ?? ""} ${extra ?? ""}`;
+  const m = combined.match(/(?:^|\s)-pol\s+(\S+)/i);
+  if (!m) return null;
+  const tok = m[1].toUpperCase().replace(/,/g, "");
+  for (const ch of tok) {
+    if ("IQUV".includes(ch)) return ch;
+  }
+  return null;
+}
 
 const CBAR_W = 16;
 /** Maximum sky-preview zoom (backend /api/preview accepts zoom ≤ 256). */
@@ -62,6 +75,10 @@ const GAIN_MAX = 10 ** 0.7;
 interface Props {
   preview: PreviewResult | null;
   busy: boolean;
+  imagingPasses: ImagingPassConfig[];
+  activeTag: string;
+  extraFlags: Record<string, string>;
+  onSelectPass: (tag: string) => void;
   view: PreviewView;
   onViewChange: (v: PreviewView) => void;
   channel: number | null;
@@ -89,6 +106,10 @@ function fmtJyList(values: number[], suffix = "/b"): string {
 export function SkyPreviewTab({
   preview,
   busy,
+  imagingPasses,
+  activeTag,
+  extraFlags,
+  onSelectPass,
   view,
   onViewChange,
   channel,
@@ -152,10 +173,17 @@ export function SkyPreviewTab({
   }, [preview]);
 
   const sigma = preview?.meta.sigma_jy ?? 0;
+  const stokes = preview?.meta.stokes ?? "I";
+  const isSignedStokes = stokes === "Q" || stokes === "U" || stokes === "V";
 
   /** Unlocked scale for a given preset mode and gain. */
   const presetScale = (mode: ScaleMode, g: number): { vmin: number; vmax: number; beta: number } => {
     if (!stats) return { vmin: 0, vmax: 1, beta: 1 / 300 };
+    if (isSignedStokes) {
+      const absPeak = Math.max(Math.abs(stats.peak), Math.abs(stats.min), 5 * sigma, 1e-9);
+      const half = (mode === "faint" && sigma > 0 ? 25 * sigma : absPeak) * g;
+      return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
+    }
     const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, stats.min);
     let base: number;
     const robust = sigma > 0 ? Math.min(stats.peak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.peak);
@@ -179,9 +207,56 @@ export function SkyPreviewTab({
   const resetScale = () => applyPreset("auto");
   const toggleLock = () => onDisplayChange((d) => ({ ...d, lock: d.lock ? null : { ...phys } }));
 
-  const contourLevels = sigma > 0 && (preview?.meta.view === "restored" || preview?.meta.view === "dirty")
-    ? [...CONTOURS, ...(display.showNegContour ? [NEG_CONTOUR] : [])]
-    : [];
+  // Adapt contour ladder in confusion-limited fields (avoid solid contour spaghetti when >12%
+  // of pixels exceed 3σ), and include symmetric negative dashed contours for signed Stokes Q/U/V.
+  const contourLevels = useMemo(() => {
+    if (!(sigma > 0) || !preview || (preview.meta.view !== "restored" && preview.meta.view !== "dirty")) {
+      return [] as Array<{ k: number; color: string; dash: number[]; label: string }>;
+    }
+    const { data } = preview;
+    const step = Math.max(1, Math.floor(data.length / 16384));
+    let nValid = 0;
+    for (let i = 0; i < data.length; i += step) {
+      if (Number.isFinite(data[i])) nValid++;
+    }
+    let ladder = CONTOUR_LADDERS[0];
+    if (nValid > 0) {
+      for (const cand of CONTOUR_LADDERS) {
+        const thresh = cand[0] * sigma;
+        let above = 0;
+        for (let i = 0; i < data.length; i += step) {
+          const v = data[i];
+          if (Number.isFinite(v) && (isSignedStokes ? Math.abs(v) >= thresh : v >= thresh)) {
+            above++;
+          }
+        }
+        ladder = cand;
+        if (above / nValid <= 0.12) break;
+      }
+    }
+    const pos = ladder.map((k, idx) => ({
+      k,
+      color: CONTOUR_COLORS[idx] ?? "#ffffff",
+      dash: [] as number[],
+      label: `${k}σ`,
+    }));
+    if (isSignedStokes) {
+      const neg = ladder.map((k, idx) => ({
+        k: -k,
+        color: NEG_CONTOUR_COLORS[idx] ?? "#e2e8f0",
+        dash: [4, 3],
+        label: `−${k}σ`,
+      }));
+      return [...pos, ...neg];
+    }
+    if (display.showNegContour) {
+      return [
+        ...pos,
+        { k: -ladder[0], color: NEG_CONTOUR_COLORS[0], dash: [4, 3], label: `−${ladder[0]}σ` },
+      ];
+    }
+    return pos;
+  }, [preview, sigma, isSignedStokes, display.showNegContour]);
 
   // Draw sky image + vector overlays at native DPR.
   useEffect(() => {
@@ -250,7 +325,10 @@ export function SkyPreviewTab({
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       ctx.fillStyle = "rgba(147,197,253,0.95)";
       ctx.font = "bold 11px sans-serif";
-      ctx.fillText(`image "${meta.active_tag}"`, x1 + 5, y1 + 14);
+      const polTag = meta.stokes && (meta.stokes !== "I" || imagingPasses.length > 1)
+        ? ` · Stokes ${meta.stokes}`
+        : "";
+      ctx.fillText(`image "${meta.active_tag}"${polTag}`, x1 + 5, y1 + 14);
       ctx.restore();
     }
 
@@ -345,8 +423,8 @@ export function SkyPreviewTab({
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, boxPx, stretch, scale.vmin, scale.vmax, scale.beta, display.showPb, display.showFov,
-    display.showFootprints, display.showContours, display.showNegContour, display.showBeam]);
+  }, [preview, boxPx, stretch, scale.vmin, scale.vmax, scale.beta, contourLevels, imagingPasses.length,
+    display.showPb, display.showFov, display.showFootprints, display.showContours, display.showNegContour, display.showBeam]);
 
   // Colour bar: plain LUT gradient; ticks are placed with the exact same transfer t(v).
   useEffect(() => {
@@ -485,6 +563,23 @@ export function SkyPreviewTab({
         {/* Row 1 — left: image product & spectral selection · right: overlays & output */}
         <div className="toolbar-row">
           <div className="toolbar-cluster">
+            {imagingPasses.length > 1 && (
+              <div className="seg" role="group" aria-label="Imaging pass">
+                {imagingPasses.map((p) => {
+                  const pol = passStokesFromFlags(p, extraFlags[p.tag]);
+                  return (
+                    <button
+                      key={p.tag}
+                      className={activeTag === p.tag ? "active" : ""}
+                      onClick={() => onSelectPass(p.tag)}
+                      title={`Switch Sky preview to imaging pass "${p.tag}"${pol ? ` (Stokes ${pol})` : ""}`}
+                    >
+                      {p.tag}{pol ? ` (${pol})` : ""}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
             <div className="seg" role="group" aria-label="Image product">
               {(
                 [
@@ -535,11 +630,15 @@ export function SkyPreviewTab({
               <TogglePill on={display.showFootprints} onClick={() => set({ showFootprints: !display.showFootprints })} label="Models" title="Sky-model footprints" />
               <TogglePill on={display.showContours} onClick={() => set({ showContours: !display.showContours })} label="Contours" title="3σ / 5σ / 10σ contours" />
               <TogglePill
-                on={display.showNegContour && display.showContours}
-                disabled={!display.showContours}
+                on={(isSignedStokes || display.showNegContour) && display.showContours}
+                disabled={!display.showContours || isSignedStokes}
                 onClick={() => set({ showNegContour: !display.showNegContour })}
-                label="−3σ"
-                title="Dashed −3σ contour (needs contours on)"
+                label={isSignedStokes ? "±σ" : "−σ"}
+                title={
+                  isSignedStokes
+                    ? "Symmetric negative dashed contours are enabled automatically for Stokes Q/U/V"
+                    : "Dashed negative contour (needs contours on)"
+                }
               />
               <TogglePill on={display.showBeam} onClick={() => set({ showBeam: !display.showBeam })} label="Beam" title="Synthesised beam, scale bar & N/E compass" />
             </div>
@@ -733,13 +832,22 @@ export function SkyPreviewTab({
         {meta && display.showContours && contourLevels.length > 0 ? (
           <span className="contour-legend">
             <span>
-              Contours: {contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ ={" "}
-              <b className="mono">{fmtJyList(contourLevels.map((l) => l.k * meta.sigma_jy))}</b>
+              Contours:{" "}
+              {isSignedStokes
+                ? `±(${contourLevels.filter((l) => l.k > 0).map((l) => l.k).join(", ")})σ = ±`
+                : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
+              <b className="mono">
+                {fmtJyList(
+                  (isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map(
+                    (l) => l.k * meta.sigma_jy,
+                  ),
+                )}
+              </b>
             </span>
-            {contourLevels.map((l) => (
+            {(isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map((l) => (
               <span key={l.label} className="contour-key" style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}>
                 <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
-                {l.label}
+                {isSignedStokes ? `±${l.label}` : l.label}
               </span>
             ))}
           </span>

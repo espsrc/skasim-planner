@@ -83,6 +83,10 @@ class SourceColumns:
     ra: NDArray[np.float64]
     dec: NDArray[np.float64]
     flux_i: NDArray[np.float64]
+    flux_q: NDArray[np.float64]
+    flux_u: NDArray[np.float64]
+    flux_v: NDArray[np.float64]
+    rot_meas: NDArray[np.float64]
     ref_freq: NDArray[np.float64]
     spec_index: NDArray[np.float64]
     major_axis: NDArray[np.float64]
@@ -125,6 +129,10 @@ class SkyModelDescriptor:
         ra = np.fromiter((s.ra for s in src), dtype=np.float64, count=len(src))
         dec = np.fromiter((s.dec for s in src), dtype=np.float64, count=len(src))
         flux_i = np.fromiter((s.I for s in src), dtype=np.float64, count=len(src))
+        flux_q = np.fromiter((s.Q for s in src), dtype=np.float64, count=len(src))
+        flux_u = np.fromiter((s.U for s in src), dtype=np.float64, count=len(src))
+        flux_v = np.fromiter((s.V for s in src), dtype=np.float64, count=len(src))
+        rot_meas = np.fromiter((s.rot_meas for s in src), dtype=np.float64, count=len(src))
         ref_freq = np.fromiter((s.ref_freq for s in src), dtype=np.float64, count=len(src))
         spec_index = np.fromiter((s.spec_index for s in src), dtype=np.float64, count=len(src))
         major_axis = np.fromiter((s.major_axis for s in src), dtype=np.float64, count=len(src))
@@ -134,6 +142,10 @@ class SkyModelDescriptor:
             ra=ra,
             dec=dec,
             flux_i=flux_i,
+            flux_q=flux_q,
+            flux_u=flux_u,
+            flux_v=flux_v,
+            rot_meas=rot_meas,
             ref_freq=ref_freq,
             spec_index=spec_index,
             major_axis=major_axis,

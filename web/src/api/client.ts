@@ -349,6 +349,7 @@ export interface PreviewMeta {
   fov_deg: number;
   active_fov_deg: number;
   active_tag: string;
+  stokes?: string;
   pb_fwhm_deg: number;
   simulation_fov_deg: number;
   center_ra_deg: number;

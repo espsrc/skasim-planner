@@ -35,6 +35,8 @@ class ParsedExtra:
     managed: list[str] = field(default_factory=list)
     bad: list[str] = field(default_factory=list)
     taper: float = 0.0  # arcsec
+    beam_size: float = 0.0  # arcsec (WSClean -beam-size circular restoring beam)
+    pol: str = "I"  # Stokes polarization (I, Q, U, V)
     minuv: float = 0.0  # wavelengths
     maxuv: float = 0.0  # wavelengths
 
@@ -120,6 +122,17 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
             if flag == "-taper-gaussian":
                 (value,) = args
                 result.taper = _angle_arcsec(value)
+            if flag == "-beam-size":
+                (value,) = args
+                beam = _angle_arcsec(value)
+                if beam <= 0:
+                    raise ValueError("Expected a positive beam size")
+                result.beam_size = beam
+            if flag == "-pol":
+                (value,) = args
+                tokens_pol = [ch for ch in value.upper().replace(",", "") if ch in "IQUV"]
+                if tokens_pol:
+                    result.pol = tokens_pol[0]
             if flag in {"-minuv-l", "-maxuv-l"}:
                 (value,) = args
                 uv = _number(value)
@@ -239,3 +252,14 @@ def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[Diagn
                 f"SKASim adds {' and '.join(defaults)} unless explicitly disabled.",
             )
     return checks
+
+
+def pass_imaging_flags(run: Any, tag: str) -> ParsedExtra:
+    """Parse WSClean flags for `tag` from both `wsclean_command` and `extra_flags`."""
+    blk = next((b for b in run.config.imaging if b.tag == tag), None)
+    if blk is None or blk.imager != "wsclean":
+        return ParsedExtra()
+    from_cmd = extra_from_import(blk).extra
+    extra = (run.extra_flags or {}).get(tag, "")
+    combined = f"{from_cmd} {extra}".strip()
+    return parse_extra(combined) if combined else ParsedExtra()

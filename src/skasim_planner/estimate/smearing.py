@@ -6,7 +6,9 @@ from math import erf
 
 import numpy as np
 
+from ..flags import pass_imaging_flags
 from ..provenance import DiagnosticCheck
+from ..registry import C_M_S
 from ..skasim_adapter import DUMP_TIME_S
 from .projection import off_deg
 
@@ -93,10 +95,41 @@ def primary_beam(run, east, north, f_hz):
     return np.exp(-np.where(np.isfinite(radius2), radius2, np.inf) / run.beam.sigma_rad(f_hz) ** 2)
 
 
-def catalogue_flux(source, run, east, north, f_hz, pb=True):
+def _stokes_flux_scalar(source, f_hz: float, stokes: str = "I") -> float:
+    if stokes == "I":
+        return float(source.I)
+    if stokes == "V":
+        return float(source.V)
+    q0, u0 = float(source.Q), float(source.U)
+    if source.rot_meas and f_hz > 0:
+        lam2 = (C_M_S / f_hz) ** 2
+        ang = 2.0 * float(source.rot_meas) * lam2
+        c, s = float(np.cos(ang)), float(np.sin(ang))
+        return q0 * c - u0 * s if stokes == "Q" else q0 * s + u0 * c
+    return q0 if stokes == "Q" else u0
+
+
+def stokes_flux_columns(cols, keep, f_hz: np.ndarray, stokes: str = "I") -> np.ndarray:
+    """Return `(n_freq, n_src)` unscaled Stokes flux matrix for `cols[keep]`."""
+    if stokes == "I":
+        return cols.flux_i[keep][None, :]
+    if stokes == "V":
+        return cols.flux_v[keep][None, :]
+    q0 = cols.flux_q[keep][None, :]
+    u0 = cols.flux_u[keep][None, :]
+    rm = cols.rot_meas[keep]
+    if np.any(rm != 0):
+        lam2 = (C_M_S / np.maximum(f_hz, 1.0)) ** 2
+        ang = 2.0 * lam2[:, None] * rm[None, :]
+        c, s = np.cos(ang), np.sin(ang)
+        return q0 * c - u0 * s if stokes == "Q" else q0 * s + u0 * c
+    return q0 if stokes == "Q" else u0
+
+
+def catalogue_flux(source, run, east, north, f_hz, pb=True, stokes: str = "I"):
     ref = source.ref_freq or f_hz
     return (
-        source.I
+        _stokes_flux_scalar(source, f_hz, stokes)
         * (f_hz / ref) ** source.spec_index
         * (primary_beam(run, east, north, f_hz) if pb else 1)
     )
@@ -308,7 +341,12 @@ class Detectability:
 
 def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel_rms):
     f = run.channel_frequencies_mhz.mean() * 1e6
-    area = psf.maj_arcsec * psf.min_arcsec
+    pflags = pass_imaging_flags(run, tag)
+    stokes = pflags.pol
+    beam_maj = pflags.beam_size if pflags.beam_size > 0 else psf.maj_arcsec
+    beam_min = pflags.beam_size if pflags.beam_size > 0 else psf.min_arcsec
+    beam_pa = 0.0 if pflags.beam_size > 0 else float(getattr(psf, "pa_deg", 0.0))
+    area = beam_maj * beam_min
     peak = extent = 0.0
     count = None
     rms = channel_rms if run.spectral_modes[tag] == "cube" else continuum_rms
@@ -327,28 +365,35 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                 ek, nk = east[keep], north[keep]
                 maj = cols.major_axis[keep]
                 mn = cols.minor_axis[keep]
-                angle = np.deg2rad(cols.pa[keep] - psf.pa_deg)
+                angle = np.deg2rad(cols.pa[keep] - beam_pa)
                 major2, minor2 = maj**2, mn**2
                 c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
                 det = (
                     area**2
                     + major2 * minor2
-                    + psf.maj_arcsec**2 * (major2 * s2 + minor2 * c2)
-                    + psf.min_arcsec**2 * (major2 * c2 + minor2 * s2)
+                    + beam_maj**2 * (major2 * s2 + minor2 * c2)
+                    + beam_min**2 * (major2 * c2 + minor2 * s2)
                 )
                 ref = cols.ref_freq[keep]
                 safe_ref = np.where(ref > 0, ref, f)
                 r2 = np.deg2rad(ek) ** 2 + np.deg2rad(nk) ** 2
                 pb = np.exp(-r2 / run.beam.sigma_rad(f) ** 2)
+                base_flux = stokes_flux_columns(cols, keep, np.array([f]), stokes)[0]
                 values = (
-                    cols.flux_i[keep]
+                    base_flux
                     * ((f / safe_ref) ** cols.spec_index[keep])
                     * pb
                     * (area / np.sqrt(det))
                 )
-                peak = float(np.max(values))
-                if rms:
-                    count = int(np.count_nonzero(values >= 5 * rms))
+                if stokes == "I":
+                    peak = float(np.max(values))
+                    if rms:
+                        count = int(np.count_nonzero(values >= 5 * rms))
+                else:
+                    abs_v = np.abs(values)
+                    peak = float(abs_v.max())
+                    if rms:
+                        count = int(np.count_nonzero(abs_v >= 5 * rms))
                 extent = float(np.max(maj))
         else:
             for s in model.sources:
@@ -358,20 +403,24 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                     or max(abs(east), abs(north)) > run.geometries[tag].effective_fov_deg / 2
                 ):
                     continue
-                angle = np.deg2rad(s.pa - psf.pa_deg)
+                angle = np.deg2rad(s.pa - beam_pa)
                 major2, minor2 = s.major_axis**2, s.minor_axis**2
                 c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
                 det = (
                     area**2
                     + major2 * minor2
-                    + psf.maj_arcsec**2 * (major2 * s2 + minor2 * c2)
-                    + psf.min_arcsec**2 * (major2 * c2 + minor2 * s2)
+                    + beam_maj**2 * (major2 * s2 + minor2 * c2)
+                    + beam_min**2 * (major2 * c2 + minor2 * s2)
                 )
-                value = catalogue_flux(s, run, east, north, f) * area / np.sqrt(det)
-                peak = max(peak, value)
+                value = catalogue_flux(s, run, east, north, f, stokes=stokes) * area / np.sqrt(det)
+                mag = value if stokes == "I" else abs(value)
+                peak = max(peak, mag)
                 if rms:
-                    count += int(value >= 5 * rms)
+                    count += int(mag >= 5 * rms)
                 extent = max(extent, s.major_axis)
+    elif stokes != "I":
+        # Image/cube models currently carry Stokes I only.
+        peak = 0.0
     else:
         shape = model.spatial_shape
         stride = max(1, (max(shape) + 511) // 512)

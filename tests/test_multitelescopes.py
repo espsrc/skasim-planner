@@ -334,4 +334,4 @@ def test_model_intrinsic_center_and_fov(client):
         },
     ).json()["model"]
     assert min(wrap["center_ra_deg"], 360.0 - wrap["center_ra_deg"]) < 1e-3
-    assert wrap["model_fov_deg"] == pytest.approx(0.4 * 1.10, rel=0.02)
+    assert wrap["model_fov_deg"] == pytest.approx(0.4, rel=0.02)

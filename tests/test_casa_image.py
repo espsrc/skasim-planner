@@ -505,3 +505,135 @@ def test_auto_pair_stokes_i_alpha_and_tt0_tt1_and_browser_json_import(
         assert not any(c["code"] == "missing_model_file" for c in body["checks"])
         assert [m["name"] for m in body["models"]] == ["gal.model"]
         assert "models" not in body["config"]
+
+
+def test_stokes_v_preview_and_exact_catalogue_fov(tmp_path: Path) -> None:
+    # Two polarized sources inside a 1.0 x 1.0 deg box with one bright unpolarized extended
+    # source near the edge: Stokes V excludes I, uses -beam-size, and FoV stays ~1 deg.
+    rows = [
+        {
+            "ra": 150.0,
+            "dec": -30.0,
+            "I": 0.01,
+            "Q": 0.0,
+            "U": 0.0,
+            "V": 0.004,
+            "ref_freq": 175e6,
+            "spec_index": 0.0,
+            "rot_meas": 0.0,
+            "major_axis": 0.0,
+            "minor_axis": 0.0,
+            "pa": 0.0,
+            "true_redshift": 0.0,
+            "obs_redshift": 0.0,
+        },
+        {
+            "ra": 150.1,
+            "dec": -30.1,
+            "I": 0.01,
+            "Q": 0.0,
+            "U": 0.0,
+            "V": -0.003,
+            "ref_freq": 175e6,
+            "spec_index": 0.0,
+            "rot_meas": 0.0,
+            "major_axis": 0.0,
+            "minor_axis": 0.0,
+            "pa": 0.0,
+            "true_redshift": 0.0,
+            "obs_redshift": 0.0,
+        },
+        # Corners defining a 1.0 x 1.0 deg footprint (cos(-30 deg) = 0.866025), including a
+        # 600" extended unpolarized Stokes I source that must NOT bloat model_fov_deg.
+        {
+            "ra": 150.0 - 0.5 / np.cos(np.deg2rad(-30.0)),
+            "dec": -30.5,
+            "I": 2.0,
+            "Q": 0.0,
+            "U": 0.0,
+            "V": 0.0,
+            "ref_freq": 175e6,
+            "spec_index": 0.0,
+            "rot_meas": 0.0,
+            "major_axis": 600.0,
+            "minor_axis": 300.0,
+            "pa": 0.0,
+            "true_redshift": 0.0,
+            "obs_redshift": 0.0,
+        },
+        {
+            "ra": 150.0 + 0.5 / np.cos(np.deg2rad(-30.0)),
+            "dec": -29.5,
+            "I": 1.5,
+            "Q": 0.0,
+            "U": 0.0,
+            "V": 0.0,
+            "ref_freq": 175e6,
+            "spec_index": 0.0,
+            "rot_meas": 0.0,
+            "major_axis": 0.0,
+            "minor_axis": 0.0,
+            "pa": 0.0,
+            "true_redshift": 0.0,
+            "obs_redshift": 0.0,
+        },
+    ]
+    cat = tmp_path / "stokes_iv.json"
+    cat.write_text(json.dumps(rows))
+
+    with TestClient(create_app(allow_local_paths=True)) as client:
+        up = client.post("/api/models/local", json={"path": str(cat)})
+        assert up.status_code == 200, up.text
+        sid = up.json()["session_id"]
+        model = up.json()["model"]
+        assert model["model_fov_deg"] == pytest.approx(1.0, abs=0.02)
+        assert model["center_ra_deg"] == pytest.approx(150.0, abs=0.02)
+        assert model["center_dec_deg"] == pytest.approx(-30.0, abs=0.02)
+
+        cfg = {
+            "telescope": "SKA-LOW-AAstar",
+            "center": "10h00m00s -30d00m00s",
+            "observation": {
+                "frequency_mhz": 175.0,
+                "bandwidth_mhz": 50.0,
+                "n_channels": 8,
+                "observation_time_s": 600,
+            },
+            "imaging": [
+                {
+                    "tag": "stokes-i",
+                    "imager": "wsclean",
+                    "wsclean_command": "wsclean -pol I -beam-size 20",
+                    "pixels": 900,
+                    "fov_deg": 1.0,
+                },
+                {
+                    "tag": "stokes-v",
+                    "imager": "wsclean",
+                    "wsclean_command": "wsclean -pol V -beam-size 20",
+                    "pixels": 900,
+                    "fov_deg": 1.0,
+                },
+            ],
+        }
+        base = {
+            "config": cfg,
+            "session_id": sid,
+            "model_ids": [model["model_id"]],
+            "view": "restored",
+            "size": 128,
+            "zoom": 1.0,
+            "noise": False,
+        }
+        r_i = client.post("/api/preview", json={**base, "active_tag": "stokes-i"})
+        r_v = client.post("/api/preview", json={**base, "active_tag": "stokes-v"})
+        assert r_i.status_code == 200 and r_v.status_code == 200
+        meta_i = json.loads(r_i.headers["x-preview-meta"])
+        meta_v = json.loads(r_v.headers["x-preview-meta"])
+        assert meta_i["stokes"] == "I" and meta_v["stokes"] == "V"
+        assert meta_v["psf_maj_arcsec"] == pytest.approx(20.0)
+        assert meta_v["psf_min_arcsec"] == pytest.approx(20.0)
+        # Stokes I sees bright ~1.5-2 Jy sources; Stokes V sees only +/-mJy V sources.
+        assert meta_i["vmax"] > 0.2
+        assert 0.0005 < meta_v["vmax"] < 0.01
+        assert -0.01 < meta_v["vmin"] < -0.0003

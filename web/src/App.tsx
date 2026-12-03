@@ -1200,6 +1200,13 @@ export function App() {
               <SkyPreviewTab
                 preview={preview}
                 busy={busyPreview}
+                imagingPasses={state.config.imaging}
+                activeTag={state.active_tag}
+                extraFlags={state.extra_flags}
+                onSelectPass={(tag) => {
+                  setSkyDisplay((d) => (d.lock ? { ...d, lock: null } : d));
+                  updateState((prev) => (prev.active_tag === tag ? prev : { ...prev, active_tag: tag }));
+                }}
                 view={view}
                 onViewChange={setView}
                 channel={activeChannel}

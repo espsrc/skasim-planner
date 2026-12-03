@@ -25,7 +25,7 @@ from ..estimate import (
     estimate_observation,
 )
 from ..estimate.preview import render_sky_preview
-from ..estimate.projection import off_deg
+from ..estimate.projection import lm_to_radec, off_deg
 from ..estimate.psf import PSFDetail, compute_psf
 from ..estimate.sensitivity import solve_time_for_rms
 from ..estimate.smearing import apparent_spectrum
@@ -257,7 +257,7 @@ def _model_intrinsic_geometry(
             if valid.any():
                 half_span = float(max(np.max(np.abs(l_deg[valid])), np.max(np.abs(m_deg[valid]))))
                 if half_span > 0:
-                    fov_deg = float(np.clip(2.0 * half_span * 1.02, 0.001, 180.0))
+                    fov_deg = float(np.clip(2.0 * half_span, 0.001, 180.0))
     elif d.kind == "component_sky_model" and d.source_columns is not None:
         cols = d.source_columns
         ra_arr = cols.ra % 360.0
@@ -269,23 +269,35 @@ def _model_intrinsic_geometry(
         vz = float(np.mean(np.sin(dec_rad)))
         norm = float(np.hypot(np.hypot(vx, vy), vz))
         if norm > 1e-9:
-            ra_deg = float(np.rad2deg(np.arctan2(vy, vx)) % 360.0)
-            dec_deg = float(np.rad2deg(np.arcsin(np.clip(vz / norm, -1.0, 1.0))))
+            ra_mean = float(np.rad2deg(np.arctan2(vy, vx)) % 360.0)
+            dec_mean = float(np.rad2deg(np.arcsin(np.clip(vz / norm, -1.0, 1.0))))
         else:
-            ra_deg = float(ra_arr[0])
-            dec_deg = float(dec_arr[0])
-        l_deg, m_deg = off_deg(ra_arr, dec_arr, ra_deg, dec_deg)
-        maj_deg = cols.major_axis / 3600.0
+            ra_mean = float(ra_arr[0])
+            dec_mean = float(dec_arr[0])
+        l_deg, m_deg = off_deg(ra_arr, dec_arr, ra_mean, dec_mean)
         valid = np.isfinite(l_deg) & np.isfinite(m_deg)
         if valid.any():
-            half_span = float(
-                max(
-                    np.max(np.abs(l_deg[valid]) + maj_deg[valid]),
-                    np.max(np.abs(m_deg[valid]) + maj_deg[valid]),
-                )
+            lv, mv = l_deg[valid], m_deg[valid]
+            l_min, l_max = float(np.min(lv)), float(np.max(lv))
+            m_min, m_max = float(np.min(mv)), float(np.max(mv))
+            mid_ra, mid_dec = lm_to_radec(
+                0.5 * (l_min + l_max), 0.5 * (m_min + m_max), ra_mean, dec_mean
             )
-            if half_span >= 1e-4:
-                fov_deg = float(np.clip(2.0 * half_span * 1.10, 0.001, 180.0))
+            if np.isfinite(mid_ra) and np.isfinite(mid_dec):
+                ra_deg = float(mid_ra % 360.0)
+                dec_deg = float(mid_dec)
+            else:
+                ra_deg, dec_deg = ra_mean, dec_mean
+            span = max(l_max - l_min, m_max - m_min)
+            if span >= 1e-4:
+                fov_deg = float(np.clip(span, 0.001, 180.0))
+            else:
+                # Single extended Gaussian (zero position spread): frame ~3× FWHM.
+                max_maj_deg = float(np.max(cols.major_axis[valid])) / 3600.0
+                if max_maj_deg >= 1e-4:
+                    fov_deg = float(np.clip(3.0 * max_maj_deg, 0.001, 180.0))
+        else:
+            ra_deg, dec_deg = ra_mean, dec_mean
     if ra_deg is None or dec_deg is None:
         return None, None, None, None
     center_str = SkyCoord(ra_deg, dec_deg, unit="deg").to_string("hmsdms", precision=2)
@@ -1347,13 +1359,18 @@ def build_router() -> APIRouter:
             "fov_deg": float(prev.fov_deg),
             "active_fov_deg": float(geo.effective_fov_deg),
             "active_tag": tag,
+            "stokes": prev.stokes,
             "pb_fwhm_deg": float(run.beam.power_fwhm_deg(freq_hz)),
             "simulation_fov_deg": float(run.simulation_fov_deg),
             "center_ra_deg": float(run.center.ra.deg),
             "center_dec_deg": float(run.center.dec.deg),
-            "psf_maj_arcsec": float(psf.maj_arcsec * scale),
-            "psf_min_arcsec": float(psf.min_arcsec * scale),
-            "psf_pa_deg": float(psf.pa_deg),
+            "psf_maj_arcsec": float(
+                prev.beam_maj_arcsec if prev.beam_maj_arcsec is not None else psf.maj_arcsec * scale
+            ),
+            "psf_min_arcsec": float(
+                prev.beam_min_arcsec if prev.beam_min_arcsec is not None else psf.min_arcsec * scale
+            ),
+            "psf_pa_deg": float(prev.beam_pa_deg if prev.beam_pa_deg is not None else psf.pa_deg),
             "unit": prev.unit,
             "view": prev.view,
             "gridding": prev.gridding,
