@@ -1670,8 +1670,41 @@ label.field strong {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: 4px 6px;
   font-size: 10.5px;
+}
+
+.sky-contour-chip {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-soft);
+  border-radius: 4px;
+  padding: 1px 4px;
+}
+
+.sky-contour-rm {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ink-muted);
+  cursor: pointer;
+  font-size: 11px;
+  line-height: 1;
+  padding: 0 1px;
+  margin-left: 1px;
+}
+.sky-contour-rm:hover {
+  color: var(--err);
+}
+
+.sky-contour-add {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 2px;
+}
+.sky-contour-add input {
+  flex: 1;
+  min-width: 0;
 }
 
 .sky-img-meta {

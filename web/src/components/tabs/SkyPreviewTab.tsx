@@ -87,6 +87,8 @@ export interface SkyDisplay {
   showFootprints: boolean;
   showContours: boolean;
   showNegContour: boolean;
+  /** Custom positive σ contour levels, or null to use the automatic confusion-aware ladder. */
+  customContours: number[] | null;
   showBeam: boolean;
 }
 
@@ -101,6 +103,7 @@ export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
   showFootprints: true,
   showContours: true,
   showNegContour: false,
+  customContours: null,
   showBeam: true,
 };
 
@@ -211,8 +214,8 @@ const CONTOUR_LADDERS: number[][] = [
   [30, 100, 300],
   [100, 300, 1000],
 ];
-const CONTOUR_COLORS = ["#22d3ee", "#facc15", "#ffffff"];
-const NEG_CONTOUR_COLORS = ["#67e8f9", "#fde047", "#e2e8f0"];
+const CONTOUR_COLORS = ["#22d3ee", "#facc15", "#ffffff", "#fb923c", "#f472b6", "#a3e635"];
+const NEG_CONTOUR_COLORS = ["#67e8f9", "#fde047", "#e2e8f0", "#fdba74", "#f9a8d4", "#bef264"];
 
 function passStokesFromFlags(pass: ImagingPassConfig, extra: string | undefined): string | null {
   const combined = `${pass.wsclean_command ?? ""} ${extra ?? ""}`;
@@ -301,6 +304,7 @@ export function SkyPreviewTab({
   const [editingBound, setEditingBound] = useState<"min" | "max" | null>(null);
   const [minDraft, setMinDraft] = useState("");
   const [maxDraft, setMaxDraft] = useState("");
+  const [contourInput, setContourInput] = useState("");
   const set = (patch: Partial<SkyDisplay>) => onDisplayChange((d) => ({ ...d, ...patch }));
   const { colormap, stretch, scaleMode, gain, lock } = display;
 
@@ -453,10 +457,11 @@ export function SkyPreviewTab({
   const toggleLock = () => onDisplayChange((d) => ({ ...d, lock: d.lock ? null : { ...phys } }));
 
   // Adapt contour ladder in confusion-limited fields (avoid solid contour spaghetti when >12%
-  // of pixels exceed 3σ), and include symmetric negative dashed contours for signed Stokes Q/U/V.
-  const contourLevels = useMemo(() => {
+  // of pixels exceed 3σ), or use user-edited σ levels; include symmetric negative dashed contours
+  // for signed Stokes Q/U/V.
+  const autoLadder = useMemo(() => {
     if (!(sigma > 0) || !preview || (preview.meta.view !== "restored" && preview.meta.view !== "dirty")) {
-      return [] as Array<{ k: number; color: string; dash: number[]; label: string }>;
+      return CONTOUR_LADDERS[0];
     }
     const { data } = preview;
     const step = Math.max(1, Math.floor(data.length / 16384));
@@ -479,16 +484,27 @@ export function SkyPreviewTab({
         if (above / nValid <= 0.12) break;
       }
     }
+    return ladder;
+  }, [preview, sigma, isSignedStokes]);
+
+  const activeContourSigmas = display.customContours !== null ? display.customContours : autoLadder;
+
+  const contourLevels = useMemo(() => {
+    if (!(sigma > 0) || !preview || (preview.meta.view !== "restored" && preview.meta.view !== "dirty")) {
+      return [] as Array<{ k: number; color: string; dash: number[]; label: string }>;
+    }
+    const ladder = activeContourSigmas;
+    if (!ladder.length) return [] as Array<{ k: number; color: string; dash: number[]; label: string }>;
     const pos = ladder.map((k, idx) => ({
       k,
-      color: CONTOUR_COLORS[idx] ?? "#ffffff",
+      color: CONTOUR_COLORS[idx % CONTOUR_COLORS.length],
       dash: [] as number[],
       label: `${k}σ`,
     }));
     if (isSignedStokes) {
       const neg = ladder.map((k, idx) => ({
         k: -k,
-        color: NEG_CONTOUR_COLORS[idx] ?? "#e2e8f0",
+        color: NEG_CONTOUR_COLORS[idx % NEG_CONTOUR_COLORS.length],
         dash: [4, 3],
         label: `−${k}σ`,
       }));
@@ -501,7 +517,23 @@ export function SkyPreviewTab({
       ];
     }
     return pos;
-  }, [preview, sigma, isSignedStokes, display.showNegContour]);
+  }, [preview, sigma, isSignedStokes, display.showNegContour, activeContourSigmas]);
+
+  const addContourLevels = () => {
+    const tokens = contourInput.split(/[\s,;]+/).filter(Boolean);
+    const nums = tokens
+      .map((t) => Number(t.replace(/σ$/i, "")))
+      .filter((n) => Number.isFinite(n) && n > 0);
+    if (!nums.length) return;
+    const merged = Array.from(new Set([...activeContourSigmas, ...nums])).sort((a, b) => a - b);
+    set({ customContours: merged, showContours: true });
+    setContourInput("");
+  };
+
+  const removeContourLevel = (k: number) => {
+    const next = activeContourSigmas.filter((v) => v !== k);
+    set({ customContours: next });
+  };
 
   // Draw sky image + vector overlays at native DPR.
   useEffect(() => {
@@ -1406,27 +1438,86 @@ export function SkyPreviewTab({
 
           <div className="sky-side-section">
             <div className="sky-side-head">Contours &amp; image</div>
-            {meta && display.showContours && contourLevels.length > 0 ? (
+            {meta && meta.sigma_jy > 0 && (meta.view === "restored" || meta.view === "dirty") ? (
               <div className="sky-contours-box">
-                <div className="sky-side-meta">
-                  {isSignedStokes
-                    ? `±(${contourLevels.filter((l) => l.k > 0).map((l) => l.k).join(", ")})σ = ±`
-                    : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
-                  <b className="mono">
-                    {fmtJyList(
-                      (isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map(
-                        (l) => l.k * meta.sigma_jy,
-                      ),
-                    )}
-                  </b>
-                </div>
-                <div className="sky-contour-keys">
-                  {(isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map((l) => (
-                    <span key={l.label} className="contour-key" style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}>
-                      <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
-                      {isSignedStokes ? `±${l.label}` : l.label}
-                    </span>
-                  ))}
+                {display.showContours && contourLevels.length > 0 ? (
+                  <>
+                    <div className="sky-side-meta">
+                      {isSignedStokes
+                        ? `±(${contourLevels.filter((l) => l.k > 0).map((l) => l.k).join(", ")})σ = ±`
+                        : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
+                      <b className="mono">
+                        {fmtJyList(
+                          (isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map(
+                            (l) => l.k * meta.sigma_jy,
+                          ),
+                        )}
+                      </b>
+                    </div>
+                    <div className="sky-contour-keys">
+                      {(isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map((l) => (
+                        <span
+                          key={l.label}
+                          className="contour-key sky-contour-chip"
+                          style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}
+                        >
+                          <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
+                          <span>{isSignedStokes ? `±${l.label}` : l.label}</span>
+                          {l.k > 0 && (
+                            <button
+                              type="button"
+                              className="sky-contour-rm"
+                              aria-label={`Remove ${l.label} contour`}
+                              title={`Remove ${l.label} contour`}
+                              onClick={() => removeContourLevel(l.k)}
+                            >
+                              ×
+                            </button>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  </>
+                ) : (
+                  <div className="sky-side-meta">
+                    {display.showContours ? "No contour levels set." : "Contours off."}
+                  </div>
+                )}
+                <div className="sky-contour-add">
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    className="mono sky-bound-input"
+                    placeholder="Add σ (e.g. 20)"
+                    aria-label="Add contour sigma level"
+                    value={contourInput}
+                    onChange={(e) => setContourInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        addContourLevels();
+                      }
+                    }}
+                  />
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={!contourInput.trim()}
+                    onClick={addContourLevels}
+                    title="Add one or more σ levels (e.g. 20 or 5, 15, 50)"
+                  >
+                    Add
+                  </button>
+                  {display.customContours !== null && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => set({ customContours: null })}
+                      title="Restore automatic σ contour levels"
+                    >
+                      Auto
+                    </button>
+                  )}
                 </div>
               </div>
             ) : (
