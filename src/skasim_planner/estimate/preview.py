@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 from functools import lru_cache
+import io
 
+from astropy.io import fits
 import numpy as np
 
 from ..flags import pass_imaging_flags
@@ -722,3 +724,250 @@ def render_sky_preview(
         beam_min_arcsec=eff_min,
         beam_pa_deg=eff_pa,
     )
+
+
+MAX_FITS_CUBE_VOXELS = 64_000_000  # 256 MB float32 ceiling
+
+
+def render_sky_preview_fits(
+    run,
+    tag,
+    psf,
+    weights,
+    continuum_rms_jy,
+    channel_rms_jy=None,
+    size=256,
+    zoom=1.0,
+    center_l_deg=0.0,
+    center_m_deg=0.0,
+    view="restored",
+    channel=None,
+    noise=None,
+    seed=1,
+    models=None,
+    gridding="kaiser_bessel",
+    exact=False,
+    uv_grid_cache=None,
+) -> tuple[bytes, bool, int]:
+    """Render the displayed sky preview viewport as a FITS image (2D) or spectral cube (3D).
+
+    Automatically exports a 3D `(n_channels, size, size)` spectral cube whenever the
+    active imaging pass uses `spectral_mode == "cube"` and `n_channels > 1`; otherwise
+    exports the exact 2D image shown on screen. Returns `(fits_bytes, is_cube, n_channels)`.
+    """
+    is_cube = run.spectral_modes.get(tag) == "cube" and run.grid.n_channels > 1
+    pflags = pass_imaging_flags(run, tag)
+    stokes = pflags.pol
+    ra0 = float(run.center.ra.deg)
+    dec0 = float(run.center.dec.deg)
+
+    if not is_cube:
+        prev = render_sky_preview(
+            run,
+            tag,
+            psf,
+            weights,
+            continuum_rms_jy,
+            channel_rms_jy=channel_rms_jy,
+            size=size,
+            zoom=zoom,
+            center_l_deg=center_l_deg,
+            center_m_deg=center_m_deg,
+            view=view,
+            channel=channel,
+            noise=noise,
+            seed=seed,
+            models=models,
+            gridding=gridding,
+            exact=exact,
+            uv_grid_cache=uv_grid_cache,
+        )
+        cs = prev.cell_arcsec / 3600.0
+        cl, cm = prev.center_l_deg, prev.center_m_deg
+        data = np.ascontiguousarray(prev.image[::-1, :], dtype=np.float32)
+        freq_hz = (
+            float(prev.frequencies_mhz[0]) * 1e6
+            if channel is not None
+            else float(run.config.observation.frequency_mhz) * 1e6
+        )
+        unit = prev.unit
+        eff_maj = prev.beam_maj_arcsec
+        eff_min = prev.beam_min_arcsec
+        eff_pa = prev.beam_pa_deg
+        n_out_chan = 1
+    else:
+        n_chan = int(run.grid.n_channels)
+        if n_chan * size * size > MAX_FITS_CUBE_VOXELS:
+            mb = (n_chan * size * size * 4) / (1024**2)
+            raise ValueError(
+                f"FITS cube would be {mb:.0f} MB ({n_chan} × {size} × {size}); "
+                "switch preview resolution to 256 px or reduce the channel count."
+            )
+        if not 2 <= size <= 512 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
+            raise ValueError("Invalid preview size, zoom or view")
+        ef = run.geometries[tag].effective_fov_deg
+        cs = ef / (size * zoom)
+        cl, cm = (float(np.floor(c / cs + 0.5) * cs) for c in (center_l_deg, center_m_deg))
+        observed = view in ("restored", "dirty")
+        n = size * 2 if observed else size
+        crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
+        active_models = run.models if models is None else models
+        all_freqs = run.channel_frequencies_mhz
+        mean_freq = float(all_freqs.mean())
+        narrow = run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz
+
+        if noise is None:
+            cfg = run.config
+            use_noise = cfg.noise_injection.enabled or cfg.noise_rms_start is not None
+        else:
+            use_noise = bool(noise)
+        if observed and use_noise and continuum_rms_jy is None:
+            raise ValueError("OSKAR telescope-model noise requires a simulation")
+
+        unit = "Jy/beam" if observed else "Jy/pixel"
+        eff_maj = float(pflags.beam_size) if (view == "restored" and pflags.beam_size > 0) else float(psf.maj_arcsec)
+        eff_min = float(pflags.beam_size) if (view == "restored" and pflags.beam_size > 0) else float(psf.min_arcsec)
+        eff_pa = 0.0 if (view == "restored" and pflags.beam_size > 0) else float(psf.pa_deg)
+
+        k = np.fft.fftfreq(n)
+        box = np.outer(np.sinc(k), np.sinc(k))
+        half = n // 2 + 1
+        box_r = box[:, :half]
+        resp = gridding_response(k, gridding) if (observed and view == "dirty" and gridding != "nearest") else None
+        resp_outer = np.outer(resp, resp) if resp is not None else None
+        pol_seed = seed + _STOKES_SEED_OFFSET.get(stokes, 0)
+        chan_rms = (
+            channel_rms_jy
+            if channel_rms_jy is not None
+            else (continuum_rms_jy * np.sqrt(n_chan) if continuum_rms_jy is not None else 0.0)
+        )
+
+        # Cache per-subband UV grids & restoring kernels so cubes export quickly.
+        local_uv: dict[tuple, tuple] = {}
+        local_kernel: dict[float, np.ndarray] = {}
+
+        def _get_uv(f_key_mhz: float):
+            key = (view, n, cs, use_noise, (f_key_mhz,))
+            if key in local_uv:
+                return local_uv[key]
+
+            def build_grid():
+                return grid_visibilities(
+                    run,
+                    weights,
+                    n,
+                    cs * 3600 / ARCSEC,
+                    gridding,
+                    exact,
+                    noise=use_noise,
+                    clip=True,
+                    imaging=view == "dirty",
+                    frequencies_mhz=(f_key_mhz,),
+                )[:4]
+
+            val = build_grid() if uv_grid_cache is None else uv_grid_cache(key, build_grid)
+            local_uv[key] = val
+            return val
+
+        def _get_restoring(scale_factor: float) -> np.ndarray:
+            q = round(scale_factor, 3)
+            if q not in local_kernel:
+                maj = eff_maj if pflags.beam_size > 0 else psf.maj_arcsec * q
+                mn = eff_min if pflags.beam_size > 0 else psf.min_arcsec * q
+                a, b = np.array([maj, mn]) * FWHM_TO_SIGMA / (cs * 3600)
+                kern = _restoring_kernel(n, a, b, np.deg2rad(eff_pa))
+                local_kernel[q] = np.fft.rfft2(kern).real
+            return local_kernel[q]
+
+        subband_freqs = weights.frequencies_mhz
+        cube = np.empty((n_chan, size, size), dtype=np.float32)
+        gen_flux = {
+            "I": run.config.source_flux_jy,
+            "Q": run.config.stokes_q_jy,
+            "U": run.config.stokes_u_jy,
+            "V": run.config.stokes_v_jy,
+        }.get(stokes)
+        singleton_val = gen_flux[0] if (models is None and not run.models and gen_flux and len(gen_flux) == 1 and gen_flux[0]) else 0.0
+
+        for ch in range(n_chan):
+            f_ch = float(all_freqs[ch])
+            plane = model_plane(
+                run,
+                active_models,
+                np.array([f_ch]),
+                np.array([1.0]),
+                n,
+                cs,
+                cl,
+                cm,
+                view != "model",
+                stokes=stokes,
+            )
+            if singleton_val:
+                _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_val)
+            if observed:
+                f_grid = mean_freq if narrow else float(subband_freqs[int(np.abs(subband_freqs - f_ch).argmin())])
+                if view == "dirty" or use_noise:
+                    g, sw, g2, sn = _get_uv(f_grid)
+                if view == "dirty":
+                    transfer_full = g * (n * n / sw)
+                    if resp_outer is not None:
+                        transfer_full = np.fft.fft2(np.fft.ifft2(transfer_full).real / resp_outer)
+                    transfer_r = transfer_full[:, :half] * box_r
+                else:
+                    scale_f = 1.0 if narrow else (mean_freq / f_ch)
+                    transfer_r = _get_restoring(scale_f)
+                plane = np.fft.irfft2(np.fft.rfft2(plane) * transfer_r, s=(n, n))[crop, crop]
+                if use_noise:
+                    rng = np.random.default_rng(pol_seed + 1000 + ch)
+                    white = rng.standard_normal((n, n))
+                    tn_r = np.sqrt(g2[:, :half]) * box_r
+                    residual = np.fft.irfft2(np.fft.rfft2(white) * tn_r, s=(n, n))[crop, crop] * (
+                        n * chan_rms / np.sqrt(sn)
+                    )
+                    plane = plane + residual
+            cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
+
+        data = cube
+        freq_hz = float(all_freqs[0]) * 1e6
+        n_out_chan = n_chan
+
+    hdu = fits.PrimaryHDU(data=data)
+    hdr = hdu.header
+    hdr["BUNIT"] = (unit, "Brightness unit")
+    hdr["CTYPE1"] = ("RA---SIN", "Right Ascension (orthographic SIN)")
+    hdr["CUNIT1"] = "deg"
+    hdr["CRVAL1"] = (ra0, "[deg] Phase centre RA")
+    hdr["CRPIX1"] = (float(size // 2) + cl / cs + 1.0, "Reference pixel on axis 1")
+    hdr["CDELT1"] = (-float(cs), "[deg] Pixel scale on axis 1")
+    hdr["CTYPE2"] = ("DEC--SIN", "Declination (orthographic SIN)")
+    hdr["CUNIT2"] = "deg"
+    hdr["CRVAL2"] = (dec0, "[deg] Phase centre Dec")
+    hdr["CRPIX2"] = (float(size - size // 2) - cm / cs, "Reference pixel on axis 2")
+    hdr["CDELT2"] = (float(cs), "[deg] Pixel scale on axis 2")
+    hdr["RADESYS"] = "ICRS"
+    hdr["EQUINOX"] = 2000.0
+    hdr["SPECSYS"] = "TOPOCENT"
+    if is_cube:
+        df_hz = float(run.grid.channel_width_mhz) * 1e6
+        hdr["CTYPE3"] = ("FREQ", "Observed frequency")
+        hdr["CUNIT3"] = "Hz"
+        hdr["CRPIX3"] = 1.0
+        hdr["CRVAL3"] = (freq_hz, "[Hz] Frequency of channel 1")
+        hdr["CDELT3"] = (df_hz, "[Hz] Channel width")
+    else:
+        hdr["RESTFRQ"] = (freq_hz, "[Hz] Reference frequency")
+    if view in ("restored", "dirty") and eff_maj is not None and eff_min is not None:
+        hdr["BMAJ"] = (float(eff_maj) / 3600.0, "[deg] Beam major FWHM")
+        hdr["BMIN"] = (float(eff_min) / 3600.0, "[deg] Beam minor FWHM")
+        hdr["BPA"] = (float(eff_pa or 0.0), "[deg] Beam position angle")
+    hdr["TELESCOP"] = run.array.name
+    hdr["STOKES"] = (stokes, "Stokes parameter")
+    hdr["ORIGIN"] = "skasim-planner"
+    hdr["COMMENT"] = (
+        f"skasim-planner preview export: tag={tag}, view={view}, "
+        f"zoom={zoom:g}, gridding={gridding}"
+    )
+    buf = io.BytesIO()
+    hdu.writeto(buf)
+    return buf.getvalue(), is_cube, n_out_chan

@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import threading
 import time
 from collections import OrderedDict, deque
@@ -24,7 +25,7 @@ from ..estimate import (
     _sensitivity,
     estimate_observation,
 )
-from ..estimate.preview import render_sky_preview
+from ..estimate.preview import render_sky_preview, render_sky_preview_fits
 from ..estimate.projection import lm_to_radec, off_deg
 from ..estimate.psf import PSFDetail, compute_psf
 from ..estimate.sensitivity import solve_time_for_rms
@@ -1397,6 +1398,61 @@ def build_router() -> APIRouter:
             if await request.is_disconnected():
                 return Response(status_code=499)
             return await run_in_threadpool(_sync_preview, req, store)
+
+    def _sync_preview_fits(req: PreviewRequest, store: SessionStore) -> Response:
+        run, _ = _resolve_from_request(req, store)
+        tag = req.active_tag or run.config.imaging[0].tag
+        explicit_flux = req.config.get("source_flux_jy") is not None
+        session_managed = req.session_id is not None or req.model_ids is not None
+        try:
+            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
+            fits_bytes, is_cube, n_chan = render_sky_preview_fits(
+                run,
+                tag,
+                psf,
+                weights,
+                cont_rms,
+                channel_rms_jy=chan_rms,
+                gridding=req.gridding,
+                exact=req.exact,
+                size=req.size,
+                zoom=req.zoom,
+                center_l_deg=req.center_l_deg,
+                center_m_deg=req.center_m_deg,
+                view=req.view,
+                channel=req.channel,
+                noise=req.noise,
+                seed=req.seed,
+                models=run.models if (session_managed and not explicit_flux) else None,
+                uv_grid_cache=partial(
+                    _cached_preview_grid, _geometry_key(run, tag, req.gridding, req.exact)
+                ),
+            )
+        except (ValueError, KeyError, StopIteration) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_") or "pass"
+        kind = "cube" if is_cube else (f"ch{req.channel + 1}" if req.channel is not None else "2d")
+        filename = f"skasim-{safe_tag}-{req.view}-{kind}.fits"
+        return Response(
+            content=fits_bytes,
+            media_type="application/fits",
+            headers={
+                "Content-Disposition": f'attachment; filename="{filename}"',
+                "X-Fits-Cube": "1" if is_cube else "0",
+                "X-Fits-Channels": str(n_chan),
+                "Access-Control-Expose-Headers": "Content-Disposition, X-Fits-Cube, X-Fits-Channels",
+            },
+        )
+
+    @router.post("/preview/fits")
+    async def api_preview_fits(req: PreviewRequest, request: Request) -> Response:
+        store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return Response(status_code=499)
+            return await run_in_threadpool(_sync_preview_fits, req, store)
 
     @router.get("/models/{model_id}/catalogue")
     def catalogue(model_id: str, session_id: str, request: Request):

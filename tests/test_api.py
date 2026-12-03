@@ -351,3 +351,85 @@ def test_band5_reports_active_stations_and_uv_range(frequency):
         assert uv["umax_lambda"] <= uv["qmax_lambda"]
         psf = client.post("/api/psf", json=req).json()
         assert (psf["minuv_lambda"], psf["maxuv_lambda"]) == (500, 50000)
+
+
+def test_preview_fits_export_2d_and_cube():
+    import io
+
+    from astropy.io import fits
+    from astropy.wcs import WCS
+
+    with TestClient(create_app()) as client:
+        req = _default_payload(client)
+        req["config"]["observation"].update(
+            observation_time_s=64,
+            bandwidth_mhz=1.6,
+            channel_width_mhz=0.2,  # 8 channels for a fast cube test
+        )
+        # 1. Panned & zoomed 2D continuum export
+        p2d = {
+            **req,
+            "active_tag": "cont",
+            "view": "restored",
+            "size": 64,
+            "zoom": 4.0,
+            "center_l_deg": 0.04,
+            "center_m_deg": -0.02,
+            "seed": 7,
+        }
+        raw = client.post("/api/preview", json=p2d)
+        assert raw.status_code == 200, raw.text
+        meta = json.loads(raw.headers["X-Preview-Meta"])
+        screen = np.frombuffer(raw.content, dtype=np.float32).reshape(64, 64)
+
+        r2d = client.post("/api/preview/fits", json=p2d)
+        assert r2d.status_code == 200, r2d.text
+        assert r2d.headers["X-Fits-Cube"] == "0"
+        assert "filename=" in r2d.headers["Content-Disposition"]
+        with fits.open(io.BytesIO(r2d.content)) as hdul:
+            hdr = hdul[0].header
+            data = hdul[0].data
+            assert data.shape == (64, 64)
+            # FITS flips row 0 to bottom (North up); pixels must match the screen exactly.
+            np.testing.assert_array_equal(data, screen[::-1, :])
+            assert hdr["BUNIT"] == "Jy/beam"
+            assert hdr["BMAJ"] > 0 and hdr["BMIN"] > 0
+            assert hdr["CTYPE1"] == "RA---SIN" and hdr["CTYPE2"] == "DEC--SIN"
+            wcs = WCS(hdr)
+            # CRPIX (1-based) maps back to the exact phase centre even when panned.
+            ra_c, dec_c = wcs.pixel_to_world_values(hdr["CRPIX1"] - 1.0, hdr["CRPIX2"] - 1.0)
+            assert float(ra_c) == pytest.approx(meta["center_ra_deg"], abs=1e-6)
+            assert float(dec_c) == pytest.approx(meta["center_dec_deg"], abs=1e-6)
+
+        # 2. Automatic 3D spectral cube export when active imaging pass is spectral_mode="cube"
+        pcube = {
+            **req,
+            "active_tag": "hi",
+            "view": "restored",
+            "size": 64,
+            "zoom": 2.0,
+            "center_l_deg": -0.005,
+            "center_m_deg": 0.005,
+            "seed": 11,
+        }
+        r3d = client.post("/api/preview/fits", json=pcube)
+        assert r3d.status_code == 200, r3d.text
+        assert r3d.headers["X-Fits-Cube"] == "1"
+        assert r3d.headers["X-Fits-Channels"] == "8"
+        with fits.open(io.BytesIO(r3d.content)) as hdul:
+            hdr = hdul[0].header
+            cube = hdul[0].data
+            assert cube.shape == (8, 64, 64)
+            assert hdr["CTYPE3"] == "FREQ"
+            assert hdr["CDELT3"] == pytest.approx(0.2e6, rel=1e-6)
+            assert np.all(np.isfinite(cube))
+            # Channels should have independent noise realizations
+            assert not np.allclose(cube[0], cube[1])
+            # Signal peak and per-channel thermal noise should match single-channel preview
+            ch0 = client.post("/api/preview", json={**pcube, "channel": 0})
+            ch0_arr = np.frombuffer(ch0.content, dtype=np.float32).reshape(64, 64)
+            ch0_sigma = json.loads(ch0.headers["X-Preview-Meta"])["expected_sigma_jy"]
+            assert float(cube[0].max()) == pytest.approx(float(ch0_arr.max()), rel=0.02)
+            assert float(np.std(cube[1] - cube[0]) / np.sqrt(2)) == pytest.approx(
+                ch0_sigma, rel=0.25
+            )

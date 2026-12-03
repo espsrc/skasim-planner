@@ -68,9 +68,9 @@ interface AxisGeometry {
 }
 
 function chooseOffsetUnit(fovDeg: number): AxisUnit {
-  if (fovDeg >= 2.0) return { label: "°", scale: 1 };
-  if (fovDeg >= 2 / 60) return { label: "′", scale: 60 };
-  if (fovDeg >= 2 / 3600) return { label: "″", scale: 3600 };
+  if (fovDeg >= 2.0) return { label: "deg", scale: 1 };
+  if (fovDeg >= 2 / 60) return { label: "arcmin", scale: 60 };
+  if (fovDeg >= 2 / 3600) return { label: "arcsec", scale: 3600 };
   return { label: "mas", scale: 3_600_000 };
 }
 
@@ -144,8 +144,8 @@ interface CursorReadout {
   outside?: boolean;
 }
 
-const AXIS_LEFT = 42;
-const AXIS_BOTTOM = 22;
+const AXIS_LEFT = 56;
+const AXIS_BOTTOM = 26;
 const CBAR_W = 14;
 const CBAR_BLOCK = 84;
 const SIDE_W = 238;
@@ -195,9 +195,12 @@ interface Props {
   centerM: number;
   onZoomPan: (zoom: number, l: number, m: number) => void;
   onNewNoise: () => void;
+  onDownloadFits: () => void;
+  fitsBusy?: boolean;
+  isCubePass?: boolean;
   display: SkyDisplay;
   onDisplayChange: (updater: (d: SkyDisplay) => SkyDisplay) => void;
-  onResetView: () => void;
+  onResetView?: () => void;
 }
 
 /** Format several flux levels with a shared unit: "14.0, 23.3, 46.6 µJy/b". */
@@ -226,9 +229,11 @@ export function SkyPreviewTab({
   centerM,
   onZoomPan,
   onNewNoise,
+  onDownloadFits,
+  fitsBusy = false,
+  isCubePass = false,
   display,
   onDisplayChange,
-  onResetView,
 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -909,23 +914,6 @@ export function SkyPreviewTab({
               />
               <TogglePill on={display.showBeam} onClick={() => set({ showBeam: !display.showBeam })} label="Beam" title="Synthesised beam, scale bar & N/E compass" />
             </div>
-            <span className="toolbar-sep" />
-            <select
-              value={size}
-              onChange={(e) => onSizeChange(Number(e.target.value))}
-              className="select-sm"
-              aria-label="Preview resolution"
-              title="Preview grid size"
-            >
-              <option value={256}>256 px</option>
-              <option value={512}>512 px</option>
-            </select>
-            <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
-              New noise
-            </button>
-            <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)} title="Download the sky image as PNG">
-              PNG
-            </button>
           </div>
         </div>
       </div>
@@ -988,7 +976,7 @@ export function SkyPreviewTab({
               style={{ width: AXIS_LEFT, height: AXIS_BOTTOM }}
               title="Axis offsets relative to phase centre (ΔRA East-left, ΔDec North-up)"
             >
-              {axisGeom ? `Δ(${axisGeom.unit.label})` : ""}
+              {axisGeom ? `Δ ${axisGeom.unit.label}` : ""}
             </div>
 
             {/* Bottom axis: ΔRA relative to phase centre (East left) */}
@@ -1104,7 +1092,7 @@ export function SkyPreviewTab({
 
           <div className="sky-side-section">
             <div className="sky-side-head">View &amp; zoom</div>
-            <div className="sky-side-row">
+            <div className="sky-side-row sky-side-nowrap">
               <div className="seg" role="group" aria-label="Zoom" title="Zoom (mouse wheel zooms about cursor)">
                 <button
                   aria-label="Zoom out"
@@ -1132,9 +1120,6 @@ export function SkyPreviewTab({
               >
                 ◎ Centre
               </button>
-              <button className="btn btn-sm btn-ghost" onClick={onResetView} title="Zoom 1×, phase centre, unlock & reset scale">
-                ↺
-              </button>
             </div>
             <select
               className="select-sm sky-side-full"
@@ -1156,6 +1141,47 @@ export function SkyPreviewTab({
                 <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
               ))}
             </select>
+          </div>
+
+          <div className="sky-side-section">
+            <div className="sky-side-head">Preview &amp; export</div>
+            <div className="sky-side-row sky-side-nowrap">
+              <select
+                value={size}
+                onChange={(e) => onSizeChange(Number(e.target.value))}
+                className="select-sm"
+                aria-label="Preview resolution"
+                title="Preview grid size (pixels)"
+              >
+                <option value={256}>256 px</option>
+                <option value={512}>512 px</option>
+              </select>
+              <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
+                New noise
+              </button>
+            </div>
+            <div className="sky-side-grid2">
+              <button
+                className="btn btn-sm"
+                disabled={!preview}
+                onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}
+                title="Download the displayed sky image as PNG"
+              >
+                PNG
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={!preview || fitsBusy}
+                onClick={onDownloadFits}
+                title={
+                  isCubePass && nChannels > 1
+                    ? `Download displayed screen region as a 3D FITS spectral cube (${nChannels} ch, ${size}×${size})`
+                    : `Download displayed screen region as a 2D FITS image (${size}×${size})`
+                }
+              >
+                {fitsBusy ? "FITS…" : isCubePass && nChannels > 1 ? "FITS cube" : "FITS"}
+              </button>
+            </div>
           </div>
 
           <div className="sky-side-section">

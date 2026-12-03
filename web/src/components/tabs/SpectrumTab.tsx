@@ -772,14 +772,6 @@ export function SpectrumTab({
         </span>
       </div>
 
-      <div className="guide-banner">
-        <span>
-          <b>Top strip:</b> drag inside the amber band to slide it · drag its <b>left/right edge</b> handles to resize the
-          bandwidth · click outside it to recentre ·{" "}
-          <b>Bottom plot:</b> hover to inspect flux &amp; velocity, click to select the Sky Preview channel
-        </span>
-      </div>
-
       <div className="plot-card">
         <div className="plot-card-head">
           <span>Receiver coverage &amp; observed band</span>

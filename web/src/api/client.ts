@@ -618,6 +618,21 @@ export const api = {
     return { data: new Float32Array(buf), meta };
   },
 
+  previewFits: async (body: Record<string, unknown>): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetch("/api/preview/fits", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(formatApiError(await res.text(), res.status));
+    }
+    const cd = res.headers.get("Content-Disposition") ?? "";
+    const match = cd.match(/filename="?([^"]+)"?/i);
+    const filename = match?.[1] ?? "skasim-preview.fits";
+    return { blob: await res.blob(), filename };
+  },
+
   generateSefd: (body: {
     telescope: string;
     telescope_version?: string | null;

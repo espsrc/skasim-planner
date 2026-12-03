@@ -608,12 +608,42 @@ export function App() {
     setCenterM((m) => (Math.abs(m) > half ? 0 : m));
   }, [activeFovDeg]);
 
+  const [fitsBusy, setFitsBusy] = useState(false);
+
   const resetSkyView = useCallback(() => {
     setZoom(1);
     setCenterL(0);
     setCenterM(0);
     setSkyDisplay((d) => ({ ...d, scaleMode: "auto", gain: 1, lock: null }));
   }, []);
+
+  const handleDownloadPreviewFits = useCallback(async () => {
+    if (!baseRequest || blocked || fitsBusy) return;
+    setFitsBusy(true);
+    try {
+      const { blob, filename } = await api.previewFits({
+        ...baseRequest,
+        view,
+        size: previewSize,
+        zoom,
+        center_l_deg: centerL,
+        center_m_deg: centerM,
+        seed: noiseSeed,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (e) {
+      showError("other", e);
+    } finally {
+      setFitsBusy(false);
+    }
+  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, showError]);
 
   const handleResetAll = async () => {
     if (!presets) return;
@@ -1241,6 +1271,11 @@ export function App() {
                 centerM={centerM}
                 onZoomPan={handleZoomPan}
                 onNewNoise={() => setNoiseSeed((s) => s + 1)}
+                onDownloadFits={() => void handleDownloadPreviewFits()}
+                fitsBusy={fitsBusy}
+                isCubePass={
+                  state.config.imaging.find((p) => p.tag === state.active_tag)?.spectral_mode === "cube"
+                }
                 display={skyDisplay}
                 onDisplayChange={setSkyDisplay}
                 onResetView={resetSkyView}
