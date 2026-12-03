@@ -1131,6 +1131,7 @@ export function App() {
           }}
           onOpenBuilder={(m) => setBuilderTarget(m ?? "new")}
           onApplyQuickPreset={applyQuickPreset}
+          onRecenterSky={() => { setZoom(1.0); setCenterL(0.0); setCenterM(0.0); }}
           activeStations={activeStations}
           bandExcludedCount={bandExcludedStations.length}
         />

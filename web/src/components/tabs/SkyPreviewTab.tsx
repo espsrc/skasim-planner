@@ -295,30 +295,105 @@ export function SkyPreviewTab({
       }
     }
 
+    // Active imaging pass FoV box coordinates (computed early so PB labels avoid the FoV tag)
+    let fovBox: [number, number, number, number] | null = null;
+    if (display.showFov && meta.active_fov_deg > 0) {
+      const half = meta.active_fov_deg / 2;
+      const [x1, y1] = lmToCanvas(half, half);
+      const [x2, y2] = lmToCanvas(-half, -half);
+      fovBox = [x1, y1, x2, y2];
+    }
+
     if (display.showPb && meta.pb_fwhm_deg > 0) {
       const [cx, cy] = lmToCanvas(0, 0);
       const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
+      const nearX = Math.max(0, Math.min(boxPx, cx));
+      const nearY = Math.max(0, Math.min(boxPx, cy));
+      const minDist = Math.hypot(cx - nearX, cy - nearY);
+      const maxDist = Math.max(
+        Math.hypot(cx, cy),
+        Math.hypot(boxPx - cx, cy),
+        Math.hypot(cx, boxPx - cy),
+        Math.hypot(boxPx - cx, boxPx - cy),
+      );
+      const avoid: Array<[number, number, number, number]> = [];
+      if (display.showBeam) {
+        avoid.push([boxPx - 64, 0, boxPx, 52]); // N/E compass
+        avoid.push([0, boxPx - 64, 64, boxPx]); // beam ellipse
+        avoid.push([boxPx - 145, boxPx - 36, boxPx, boxPx]); // scale bar
+      }
+      if (fovBox) {
+        const fx = Math.max(0, fovBox[0]);
+        const fy = Math.max(0, fovBox[1]);
+        avoid.push([fx, fy, fx + 170, fy + 22]); // image "<tag>" label
+      }
+      const overlapsAvoid = (x1: number, y1: number, x2: number, y2: number) =>
+        avoid.some(([ax1, ay1, ax2, ay2]) => x1 < ax2 && x2 > ax1 && y1 < ay2 && y2 > ay1);
+      const sinHorizonDeg = 180 / Math.PI;
+
       ctx.save();
-      ctx.strokeStyle = "rgba(255,255,255,0.65)";
-      ctx.fillStyle = "rgba(255,255,255,0.85)";
       ctx.font = "11px sans-serif";
+      const th = 11;
       for (const power of [0.5, 0.1]) {
-        const rPx = halfPowerRadius * Math.sqrt(Math.log2(1 / power)) / degPerPx;
+        const rSinDeg = halfPowerRadius * Math.sqrt(Math.log2(1 / power));
+        if (!(rSinDeg > 0) || rSinDeg >= sinHorizonDeg) continue;
+        const rPx = rSinDeg / degPerPx;
+        if (rPx < minDist - 1 || rPx > maxDist + 1) continue;
+
+        ctx.strokeStyle = "rgba(255,255,255,0.65)";
         ctx.setLineDash(power === 0.5 ? [6, 4] : [1, 3]);
         ctx.lineWidth = power === 0.5 ? 1.2 : 0.8;
         ctx.beginPath();
         ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
         ctx.stroke();
-        ctx.fillText(`PB ${power * 100}%`, cx + rPx * 0.72, cy - rPx * 0.72);
+
+        // Place the ring label on a visible arc segment, inside the canvas and clear of HUD overlays.
+        const label = `PB ${Math.round(power * 100)}%`;
+        const tw = ctx.measureText(label).width;
+        const preferOutside = rPx < 64;
+        const dirs = preferOutside ? [1, -1] : [-1, 1];
+        const prefAngle = -Math.PI / 4; // upper-right when comfortably inside
+        let best: { lx: number; ly: number; score: number } | null = null;
+        for (let k = 0; k < 72; k++) {
+          const theta = -Math.PI + (k * 2 * Math.PI) / 72;
+          const cos = Math.cos(theta);
+          const sin = Math.sin(theta);
+          const px = cx + rPx * cos;
+          const py = cy + rPx * sin;
+          if (px < 3 || px > boxPx - 3 || py < 3 || py > boxPx - 3) continue;
+          const angDist = Math.abs(Math.atan2(Math.sin(theta - prefAngle), Math.cos(theta - prefAngle)));
+          for (let dIdx = 0; dIdx < dirs.length; dIdx++) {
+            const dir = dirs[dIdx];
+            const ox = dir * cos;
+            const oy = dir * sin;
+            const pad = 5;
+            const ax = px + ox * pad;
+            const ay = py + oy * pad;
+            const lx = ox < -0.2 ? ax - tw : ox > 0.2 ? ax : ax - tw / 2;
+            const ly = oy > 0.2 ? ay + th : oy < -0.2 ? ay : ay + th / 2;
+            if (lx < 6 || lx + tw > boxPx - 6 || ly - th < 6 || ly > boxPx - 6) continue;
+            const hitHud = overlapsAvoid(lx, ly - th, lx + tw, ly);
+            const score = (hitHud ? 100 : 0) + dIdx * 10 + angDist;
+            if (!best || score < best.score) best = { lx, ly, score };
+          }
+        }
+        if (best) {
+          ctx.setLineDash([]);
+          ctx.lineJoin = "round";
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = "rgba(0,0,0,0.65)";
+          ctx.strokeText(label, best.lx, best.ly);
+          ctx.fillStyle = "rgba(255,255,255,0.9)";
+          ctx.fillText(label, best.lx, best.ly);
+          avoid.push([best.lx - 2, best.ly - th - 2, best.lx + tw + 2, best.ly + 2]);
+        }
       }
       ctx.restore();
     }
 
     // Active imaging pass FoV box
-    if (display.showFov && meta.active_fov_deg > 0) {
-      const half = meta.active_fov_deg / 2;
-      const [x1, y1] = lmToCanvas(half, half);
-      const [x2, y2] = lmToCanvas(-half, -half);
+    if (fovBox) {
+      const [x1, y1, x2, y2] = fovBox;
       ctx.save();
       ctx.strokeStyle = "rgba(147,197,253,0.85)";
       ctx.lineWidth = 1.2;

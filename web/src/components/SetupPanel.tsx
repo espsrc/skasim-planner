@@ -212,6 +212,8 @@ interface Props {
   onDeleteModel: (modelId: string) => Promise<void>;
   onOpenBuilder: (editModel?: StoredModelInfo) => void;
   onApplyQuickPreset: (kind: QuickPresetKind) => void;
+  /** Reset sky preview zoom/pan to frame the active phase centre and FoV. */
+  onRecenterSky?: () => void;
   /** Stations used after user flags and receiver-band exclusions (null while loading). */
   activeStations?: number | null;
   /** Stations excluded because they lack the selected band's receiver. */
@@ -241,6 +243,7 @@ export function SetupPanel({
   onDeleteModel,
   onOpenBuilder,
   onApplyQuickPreset,
+  onRecenterSky,
   activeStations = null,
   bandExcludedCount = 0,
 }: Props) {
@@ -567,6 +570,7 @@ export function SetupPanel({
     if (!bounds) return;
     setTargetInput(bounds.centerStr);
     setTargetMsg(null);
+    onRecenterSky?.();
     onChange((prev) => {
       let imaging = prev.config.imaging;
       if (includeFov && bounds.fovDeg != null && bounds.fovDeg > 0) {
@@ -1428,8 +1432,8 @@ export function SetupPanel({
                         <button
                           type="button"
                           className="btn btn-sm btn-ghost model-action-icon"
-                          aria-label={`Set phase centre to ${m.name}`}
-                          title={`Set phase centre to ${m.name} (${mBounds.centerStr})`}
+                          aria-label={`Fix phase centre to ${m.name}`}
+                          title={`Fix phase centre to ${m.name} (${mBounds.centerStr})`}
                           onClick={() => applyModelBounds(mBounds, false)}
                         >
                           <IconCrosshair />
@@ -1438,20 +1442,14 @@ export function SetupPanel({
                           <button
                             type="button"
                             className="btn btn-sm btn-ghost model-action-icon"
-                            aria-label={`Set phase centre and FoV to ${m.name}`}
-                            title={`Set phase centre to ${m.name} (${mBounds.centerStr}) and FoV to ${Number(mBounds.fovDeg.toPrecision(3))}°`}
+                            aria-label={`Fix phase centre & FoV to ${m.name}`}
+                            title={`Fix phase centre & FoV to ${m.name} (${mBounds.centerStr}, ${Number(mBounds.fovDeg.toPrecision(3))}°)`}
                             onClick={() => applyModelBounds(mBounds, true)}
                           >
                             <IconFrameFov />
                           </button>
                         )}
                       </>
-                    )}
-                    {m.kind === "component_sky_model" && (
-                      <button className="btn btn-sm btn-ghost" title="Download SKASim catalogue JSON"
-                        disabled={!sessionId} onClick={() => void downloadCatalogue(m)}>
-                        JSON
-                      </button>
                     )}
                     {m.inline_sources && (
                       <button
@@ -1487,20 +1485,46 @@ export function SetupPanel({
                             <button
                               type="button"
                               className="btn btn-sm"
+                              title={`Fix phase centre to ${m.name} (${mBounds.centerStr})`}
                               onClick={() => applyModelBounds(mBounds, false)}
                             >
-                              <IconCrosshair /> Set centre
+                              <IconCrosshair /> Fix centre
                             </button>
                             {mBounds.fovDeg != null && (
                               <button
                                 type="button"
                                 className="btn btn-sm"
+                                title={`Fix phase centre & FoV to ${m.name} (${mBounds.centerStr}, ${Number(mBounds.fovDeg.toPrecision(3))}°)`}
                                 onClick={() => applyModelBounds(mBounds, true)}
                               >
-                                <IconFrameFov /> Centre + FoV
+                                <IconFrameFov /> Fix centre &amp; FoV
+                              </button>
+                            )}
+                            {m.kind === "component_sky_model" && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                title={`Download SKASim catalogue JSON for ${m.name}`}
+                                disabled={!sessionId}
+                                onClick={() => void downloadCatalogue(m)}
+                              >
+                                Download JSON
                               </button>
                             )}
                           </div>
+                        </div>
+                      )}
+                      {!mBounds && m.kind === "component_sky_model" && (
+                        <div className="button-row" style={{ marginTop: 4 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            title={`Download SKASim catalogue JSON for ${m.name}`}
+                            disabled={!sessionId}
+                            onClick={() => void downloadCatalogue(m)}
+                          >
+                            Download JSON
+                          </button>
                         </div>
                       )}
                       {det && (
