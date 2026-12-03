@@ -236,6 +236,7 @@ const SKASIM_EXAMPLE_TUNING: Record<string, ExampleTuning> = {
   "SKA-LOW": { freq: 200, bw: 300 },
   MeerKAT: { freq: 1284, bw: 856 },
   VLA: { freq: 1500, bw: 1000 },
+  "e-MERLIN": { freq: 1510, bw: 512 },
   LOFAR: { freq: 144, bw: 24 },
 };
 

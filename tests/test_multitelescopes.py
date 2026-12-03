@@ -112,14 +112,15 @@ def test_lband_sensitivity(name, n, dish, jy, low):
 
 def test_emerlin_discovery_and_preview(client, layout_env, tmp_path):
     arr = get_array("e-merlin")
-    assert not arr.has_layout
+    assert arr.has_layout
+    assert arr.n_stations == 7 and arr.dish_diameter_m == 25
+    assert arr.bmin_m == pytest.approx(424.6, abs=1.0)
+    assert arr.bmax_m == pytest.approx(217_480.0, rel=1e-3)
     req = {
         "config": config(
             "e-merlin", noise_injection={"enabled": True, "sefd_file": arr.default_sefd_file}
         )
     }
-    response = client.post("/api/estimate", json=req)
-    assert response.status_code == 422 and "Karabo 0.34.0" in response.json()["detail"]
     response = client.post(
         "/api/sefd/generate", json={"telescope": "e-merlin", "frequency_mhz": 1400}
     )
@@ -135,12 +136,7 @@ def test_emerlin_discovery_and_preview(client, layout_env, tmp_path):
     ]
     sefd = np.array([a["sefd_jy"] for a in ants])
     np.testing.assert_array_equal(sefd, [350, 175, 400, 450, 400, 40, 400])
-    xyz = write_layout(tmp_path / "emerlin.tm", 7)
-    layout_env.setenv("SKASIM_TM_DIR", str(tmp_path))
-    _arrays.cache_clear()
     run = resolve_run(req["config"])
-    assert run.array.has_layout and run.array.dish_diameter_m == 25
-    np.testing.assert_array_equal(run.array.e, xyz[:, 0])
     i, j = np.triu_indices(7, 1)
     w = 1 / (sefd[i] * sefd[j])
     assert (sefd[2] / sefd[5]) ** 2 == 100
@@ -152,6 +148,13 @@ def test_emerlin_discovery_and_preview(client, layout_env, tmp_path):
     for route in ("estimate", "psf", "preview"):
         response = client.post(f"/api/{route}", json=req)
         assert response.status_code == 200, response.text
+    # Explicit SKASIM_TM_DIR still overrides the temporarily bundled layout.
+    xyz = write_layout(tmp_path / "emerlin.tm", 7)
+    layout_env.setenv("SKASIM_TM_DIR", str(tmp_path))
+    _arrays.cache_clear()
+    override_run = resolve_run(req["config"])
+    assert override_run.array.has_layout and override_run.array.dish_diameter_m == 25
+    np.testing.assert_array_equal(override_run.array.e, xyz[:, 0])
 
 
 @pytest.mark.parametrize("name", ["LOFAR", "ATCA:6a", "ALMA"])

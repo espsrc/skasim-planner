@@ -180,29 +180,34 @@ def build_registry_snapshot(
                 **tm_info,
             }
 
-    # Record the e-MERLIN SEFD table even when Karabo lacks the layout.
+    # Record e-MERLIN even when Karabo does not yet ship its .tm layout.
+    # Preserve a temporarily bundled layout until SKASim/Karabo includes e-MERLIN.tm.
     present_tels = {a.get("telescope", k).upper() for k, a in arrays.items()}
     if "E-MERLIN" not in present_tels and "e-MERLIN" in diameters:
-        emerlin_sefd = sefd_tables.get("data/sefd/emerlin-sefd.json")
-        arrays["e-MERLIN"] = {
-            "telescope": "e-MERLIN",
-            "version": None,
-            "diameter_m": diameters["e-MERLIN"],
-            "has_layout": False,
-            "missing_layout_reason": (
-                "SKASim defines e-MERLIN's 25 m diameter and 7-station SEFD table "
-                "(data/sefd/emerlin-sefd.json), but Karabo 0.34.0 does not yet include an "
-                "e-MERLIN OSKAR .tm station layout (see SKASim commit 7770612). "
-                "Supply a .tm directory via SKASIM_TM_DIR or --tm-dir to enable it automatically."
-            ),
-            "lon": None,
-            "lat": None,
-            "n": emerlin_sefd["n_stations"] if emerlin_sefd else 0,
-            "e": [],
-            "nn": [],
-            "u": [],
-            "types": None,
-        }
+        prev_emerlin = existing.get("e-MERLIN")
+        if prev_emerlin and prev_emerlin.get("has_layout"):
+            arrays["e-MERLIN"] = {**prev_emerlin, "diameter_m": diameters["e-MERLIN"]}
+        else:
+            emerlin_sefd = sefd_tables.get("data/sefd/emerlin-sefd.json")
+            arrays["e-MERLIN"] = {
+                "telescope": "e-MERLIN",
+                "version": None,
+                "diameter_m": diameters["e-MERLIN"],
+                "has_layout": False,
+                "missing_layout_reason": (
+                    "SKASim defines e-MERLIN's 25 m diameter and 7-station SEFD table "
+                    "(data/sefd/emerlin-sefd.json), but Karabo 0.34.0 does not yet include an "
+                    "e-MERLIN OSKAR .tm station layout (see SKASim commit 7770612). "
+                    "Supply a .tm directory via SKASIM_TM_DIR or --tm-dir to enable it automatically."
+                ),
+                "lon": None,
+                "lat": None,
+                "n": emerlin_sefd["n_stations"] if emerlin_sefd else 0,
+                "e": [],
+                "nn": [],
+                "u": [],
+                "types": None,
+            }
 
     return arrays, {"diameters_m": diameters, "sefd_tables": sefd_tables}
 
