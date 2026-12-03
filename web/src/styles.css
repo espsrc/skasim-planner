@@ -1707,10 +1707,39 @@ label.field strong {
   min-width: 0;
 }
 
-.sky-img-meta {
-  padding-top: 5px;
+.sky-preview-stats {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding-top: 6px;
   border-top: 1px solid var(--border-soft);
+}
+
+.sky-stat-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  padding: 3px 5px;
+  min-width: 0;
+}
+
+.sky-stat-cell > span {
+  font-size: 9px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ink-muted);
+}
+
+.sky-stat-cell > strong {
   font-size: 10px;
+  font-weight: 600;
+  color: var(--ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sky-badge {

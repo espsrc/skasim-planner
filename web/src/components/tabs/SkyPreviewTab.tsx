@@ -1178,6 +1178,59 @@ export function SkyPreviewTab({
         {/* Right vertical inspector panel: colour/stretch, view/zoom, cursor & contours */}
         <aside className="sky-side" aria-label="Sky display controls and readouts">
           <div className="sky-side-section">
+            <div className="sky-side-head">View &amp; zoom</div>
+            <div className="sky-side-row sky-side-nowrap">
+              <div className="seg" role="group" aria-label="Zoom" title="Zoom (mouse wheel zooms about cursor)">
+                <button
+                  aria-label="Zoom out"
+                  disabled={zoom <= 1}
+                  onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}
+                >
+                  −
+                </button>
+                <button className="seg-readout" onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">
+                  {zoom.toFixed(0)}×
+                </button>
+                <button
+                  aria-label="Zoom in"
+                  disabled={zoom >= MAX_SKY_ZOOM}
+                  onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}
+                >
+                  +
+                </button>
+              </div>
+              <button
+                className="btn btn-sm btn-ghost"
+                disabled={atPhaseCentre}
+                onClick={() => onZoomPan(zoom, 0, 0)}
+                title="Recentre on phase centre (keeps zoom)"
+              >
+                ◎ Centre
+              </button>
+            </div>
+            <select
+              className="select-sm sky-side-full"
+              aria-label="Centre on model"
+              value=""
+              disabled={!preview?.meta.footprints.length}
+              onChange={(e) => {
+                const m = preview?.meta;
+                const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
+                if (!m || !model) return;
+                const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
+                const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
+                const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
+                onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
+              }}
+            >
+              <option value="">Go to model…</option>
+              {preview?.meta.footprints.map((fp) => (
+                <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
+              ))}
+            </select>
+          </div>
+
+          <div className="sky-side-section">
             <div className="sky-side-head">Display &amp; colour</div>
             <div className="sky-side-grid2">
               <label className="sky-side-field">
@@ -1320,100 +1373,6 @@ export function SkyPreviewTab({
           </div>
 
           <div className="sky-side-section">
-            <div className="sky-side-head">View &amp; zoom</div>
-            <div className="sky-side-row sky-side-nowrap">
-              <div className="seg" role="group" aria-label="Zoom" title="Zoom (mouse wheel zooms about cursor)">
-                <button
-                  aria-label="Zoom out"
-                  disabled={zoom <= 1}
-                  onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}
-                >
-                  −
-                </button>
-                <button className="seg-readout" onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">
-                  {zoom.toFixed(0)}×
-                </button>
-                <button
-                  aria-label="Zoom in"
-                  disabled={zoom >= MAX_SKY_ZOOM}
-                  onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}
-                >
-                  +
-                </button>
-              </div>
-              <button
-                className="btn btn-sm btn-ghost"
-                disabled={atPhaseCentre}
-                onClick={() => onZoomPan(zoom, 0, 0)}
-                title="Recentre on phase centre (keeps zoom)"
-              >
-                ◎ Centre
-              </button>
-            </div>
-            <select
-              className="select-sm sky-side-full"
-              aria-label="Centre on model"
-              value=""
-              disabled={!preview?.meta.footprints.length}
-              onChange={(e) => {
-                const m = preview?.meta;
-                const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
-                if (!m || !model) return;
-                const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
-                const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
-                const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
-                onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
-              }}
-            >
-              <option value="">Go to model…</option>
-              {preview?.meta.footprints.map((fp) => (
-                <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
-              ))}
-            </select>
-          </div>
-
-          <div className="sky-side-section">
-            <div className="sky-side-head">Preview &amp; export</div>
-            <div className="sky-side-row sky-side-nowrap">
-              <select
-                value={size}
-                onChange={(e) => onSizeChange(Number(e.target.value))}
-                className="select-sm"
-                aria-label="Preview resolution"
-                title="Preview grid size (pixels)"
-              >
-                <option value={256}>256 px</option>
-                <option value={512}>512 px</option>
-              </select>
-              <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
-                New noise
-              </button>
-            </div>
-            <div className="sky-side-grid2">
-              <button
-                className="btn btn-sm"
-                disabled={!preview}
-                onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}
-                title="Download the displayed sky image as PNG"
-              >
-                PNG
-              </button>
-              <button
-                className="btn btn-sm"
-                disabled={!preview || fitsBusy}
-                onClick={onDownloadFits}
-                title={
-                  isCubePass && nChannels > 1
-                    ? `Download displayed screen region as a 3D FITS spectral cube (${nChannels} ch, ${size}×${size})`
-                    : `Download displayed screen region as a 2D FITS image (${size}×${size})`
-                }
-              >
-                {fitsBusy ? "FITS…" : isCubePass && nChannels > 1 ? "FITS cube" : "FITS"}
-              </button>
-            </div>
-          </div>
-
-          <div className="sky-side-section">
             <div className="sky-side-head">Cursor</div>
             {cursorInfo ? (
               cursorInfo.outside ? (
@@ -1437,7 +1396,7 @@ export function SkyPreviewTab({
           </div>
 
           <div className="sky-side-section">
-            <div className="sky-side-head">Contours &amp; image</div>
+            <div className="sky-side-head">Contours</div>
             {meta && meta.sigma_jy > 0 && (meta.view === "restored" || meta.view === "dirty") ? (
               <div className="sky-contours-box">
                 {display.showContours && contourLevels.length > 0 ? (
@@ -1529,11 +1488,63 @@ export function SkyPreviewTab({
                     : "Contours off."}
               </div>
             )}
-            <div className="sky-side-meta sky-img-meta mono">
-              {meta
-                ? `Cell ${fmtAngleArcsec(meta.cell_arcsec)} · σ ${fmtJy(meta.sigma_jy, "/b")} · ${meta.gridding}`
-                : "Loading preview…"}
+          </div>
+
+          <div className="sky-side-section">
+            <div className="sky-side-head">Preview &amp; export</div>
+            <div className="sky-side-row sky-side-nowrap">
+              <select
+                value={size}
+                onChange={(e) => onSizeChange(Number(e.target.value))}
+                className="select-sm"
+                aria-label="Preview resolution"
+                title="Preview grid size (pixels)"
+              >
+                <option value={256}>256 px</option>
+                <option value={512}>512 px</option>
+              </select>
+              <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
+                New noise
+              </button>
             </div>
+            <div className="sky-side-grid2">
+              <button
+                className="btn btn-sm"
+                disabled={!preview}
+                onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}
+                title="Download the displayed sky image as PNG"
+              >
+                PNG
+              </button>
+              <button
+                className="btn btn-sm"
+                disabled={!preview || fitsBusy}
+                onClick={onDownloadFits}
+                title={
+                  isCubePass && nChannels > 1
+                    ? `Download displayed screen region as a 3D FITS spectral cube (${nChannels} ch, ${size}×${size})`
+                    : `Download displayed screen region as a 2D FITS image (${size}×${size})`
+                }
+              >
+                {fitsBusy ? "FITS…" : isCubePass && nChannels > 1 ? "FITS cube" : "FITS"}
+              </button>
+            </div>
+            {meta && (
+              <div className="sky-preview-stats">
+                <div className="sky-stat-cell" title="Display pixel size of the rendered preview">
+                  <span>Cell</span>
+                  <strong className="mono">{fmtAngleArcsec(meta.cell_arcsec)}</strong>
+                </div>
+                <div className="sky-stat-cell" title="Measured thermal noise rms in the displayed preview">
+                  <span>Image σ</span>
+                  <strong className="mono">{meta.sigma_jy > 0 ? fmtJy(meta.sigma_jy, "/b") : "—"}</strong>
+                </div>
+                <div className="sky-stat-cell" title={`UV gridding kernel: ${meta.gridding}`}>
+                  <span>Kernel</span>
+                  <strong className="mono">{meta.gridding === "kaiser_bessel" ? "KB" : meta.gridding}</strong>
+                </div>
+              </div>
+            )}
           </div>
         </aside>
       </div>
