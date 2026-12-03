@@ -117,7 +117,7 @@ export function ConfigTab({
               />
             </div>
             <div className="field">
-              <label>Random seed (SKASim fix/open-issues)</label>
+              <label>Random seed</label>
               <BufferedNumberInput
                 integer
                 min={0}
