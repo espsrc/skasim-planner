@@ -383,12 +383,12 @@ export function App() {
     setUv(null);
   }, [noLayout]);
 
-  // Reset sky pan/zoom when switching telescope (or configuration), target or active imaging pass
+  // Reset sky pan/zoom when switching telescope (or configuration) or target; keep zoom/pan across imaging passes.
   useEffect(() => {
     setZoom(1.0);
     setCenterL(0.0);
     setCenterM(0.0);
-  }, [state?.config.telescope, state?.config.telescope_version, state?.config.center, state?.active_tag]);
+  }, [state?.config.telescope, state?.config.telescope_version, state?.config.center]);
 
   // /api/estimate — immediate on Spectrum/Beam/Config, right after the plots on Sky/Array,
   // and deferred while only the channel index changes (channel scrubbing in Sky preview).
