@@ -2,11 +2,13 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ImagingPassConfig, PreviewResult, PreviewView } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import {
+  COLORMAP_OPTIONS,
   noiseAnchoredBeta,
   paintColorbar,
   renderFloat32ToImageData,
   unitToValue,
   valueToUnit,
+  type ColormapId,
   type DisplayScale,
   type StretchMode,
 } from "../../utils/colormaps";
@@ -18,6 +20,7 @@ export type ScaleMode = "auto" | "faint" | "peak";
 
 /** Display state lifted to App so it survives tab switches and re-renders. */
 export interface SkyDisplay {
+  colormap: ColormapId;
   stretch: StretchMode;
   scaleMode: ScaleMode;
   /** multiplies the (vmax − vmin) span of the chosen scale mode; set by colour-bar drag */
@@ -33,6 +36,7 @@ export interface SkyDisplay {
 }
 
 export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
+  colormap: "inferno",
   stretch: "asinh",
   scaleMode: "auto",
   gain: 1,
@@ -44,6 +48,107 @@ export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
   showNegContour: false,
   showBeam: true,
 };
+
+interface AxisUnit {
+  label: string;
+  scale: number; // unit per degree
+}
+
+interface AxisTick {
+  posPx: number;
+  label: string;
+}
+
+interface AxisGeometry {
+  unit: AxisUnit;
+  xMajor: AxisTick[];
+  xMinorPx: number[];
+  yMajor: AxisTick[];
+  yMinorPx: number[];
+}
+
+function chooseOffsetUnit(fovDeg: number): AxisUnit {
+  if (fovDeg >= 2.0) return { label: "°", scale: 1 };
+  if (fovDeg >= 2 / 60) return { label: "′", scale: 60 };
+  if (fovDeg >= 2 / 3600) return { label: "″", scale: 3600 };
+  return { label: "mas", scale: 3_600_000 };
+}
+
+function computeAxisGeometry(
+  centerLDeg: number,
+  centerMDeg: number,
+  fovDeg: number,
+  boxPx: number,
+): AxisGeometry {
+  const unit = chooseOffsetUnit(fovDeg);
+  const fovU = fovDeg * unit.scale;
+  const rawStep = fovU / 4.5;
+  const exp = Math.floor(Math.log10(Math.max(rawStep, 1e-12)));
+  const base = 10 ** exp;
+  const m = rawStep / base;
+  const mantissa = m <= 1.4 ? 1 : m <= 3.2 ? 2 : m <= 7 ? 5 : 10;
+  const majorStep = mantissa * base;
+  const subdiv = mantissa === 2 ? 4 : 5;
+  const minorStep = majorStep / subdiv;
+  const decimals = Math.max(0, -Math.floor(Math.log10(majorStep) + 1e-9));
+  const degPerPx = fovDeg / boxPx;
+
+  const fmtTick = (val: number) => {
+    if (Math.abs(val) < majorStep * 1e-6) return "0";
+    const s = Math.abs(val).toFixed(decimals);
+    return val < 0 ? `−${s}` : s;
+  };
+
+  const buildAxis = (centerDeg: number) => {
+    const loU = (centerDeg - fovDeg / 2) * unit.scale;
+    const hiU = (centerDeg + fovDeg / 2) * unit.scale;
+    const kMin = Math.ceil(loU / majorStep - 1e-9);
+    const kMax = Math.floor(hiU / majorStep + 1e-9);
+    const major: AxisTick[] = [];
+    for (let k = kMin; k <= kMax; k++) {
+      const val = k * majorStep;
+      const posPx = boxPx / 2 - (val / unit.scale - centerDeg) / degPerPx;
+      if (posPx >= 0.5 && posPx <= boxPx - 0.5) {
+        major.push({ posPx, label: fmtTick(val) });
+      }
+    }
+    const mMin = Math.ceil(loU / minorStep - 1e-9);
+    const mMax = Math.floor(hiU / minorStep + 1e-9);
+    const minorPx: number[] = [];
+    for (let k = mMin; k <= mMax; k++) {
+      if (k % subdiv === 0) continue;
+      const val = k * minorStep;
+      const posPx = boxPx / 2 - (val / unit.scale - centerDeg) / degPerPx;
+      if (posPx >= 1 && posPx <= boxPx - 1) minorPx.push(posPx);
+    }
+    return { major, minorPx };
+  };
+
+  const xAxis = buildAxis(centerLDeg);
+  const yAxis = buildAxis(centerMDeg);
+  return {
+    unit,
+    xMajor: xAxis.major,
+    xMinorPx: xAxis.minorPx,
+    yMajor: yAxis.major,
+    yMinorPx: yAxis.minorPx,
+  };
+}
+
+interface CursorReadout {
+  coords: string;
+  offset: string;
+  flux: string;
+  snr: string | null;
+  pbPct: string;
+  outside?: boolean;
+}
+
+const AXIS_LEFT = 42;
+const AXIS_BOTTOM = 22;
+const CBAR_W = 14;
+const CBAR_BLOCK = 84;
+const SIDE_W = 238;
 
 const CONTOUR_LADDERS: number[][] = [
   [3, 5, 10],
@@ -65,7 +170,6 @@ function passStokesFromFlags(pass: ImagingPassConfig, extra: string | undefined)
   return null;
 }
 
-const CBAR_W = 16;
 /** Maximum sky-preview zoom (backend /api/preview accepts zoom ≤ 256). */
 export const MAX_SKY_ZOOM = 256;
 const MAX_ZOOM_STEP = Math.log2(MAX_SKY_ZOOM);
@@ -132,24 +236,41 @@ export function SkyPreviewTab({
   const dragRef = useRef<{ y: number; gain: number; lockVmax: number | null } | null>(null);
 
   const [boxPx, setBoxPx] = useState(520);
-  const [hoverInfo, setHoverInfo] = useState<string>("Hover over the sky image for coordinates & flux · wheel to zoom · click to recentre");
+  const [cursorInfo, setCursorInfo] = useState<CursorReadout | null>(null);
   const set = (patch: Partial<SkyDisplay>) => onDisplayChange((d) => ({ ...d, ...patch }));
-  const { stretch, scaleMode, gain, lock } = display;
+  const { colormap, stretch, scaleMode, gain, lock } = display;
 
-  // Keep the sky canvas strictly square at any viewport size (room for the colour bar + ticks).
+  // Keep the sky canvas strictly square at any viewport size (room for axes, colour bar & right panel).
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
-        const side = Math.max(260, Math.floor(Math.min(width - 140, height - 8)));
+        const wide = width >= 660;
+        const availW = wide
+          ? width - AXIS_LEFT - CBAR_BLOCK - SIDE_W - 24
+          : width - AXIS_LEFT - CBAR_BLOCK - 14;
+        const availH = wide
+          ? height - AXIS_BOTTOM - 4
+          : Math.max(240, height - AXIS_BOTTOM - 210);
+        const side = Math.max(220, Math.floor(Math.min(availW, availH)));
         setBoxPx(side);
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  const axisGeom = useMemo(() => {
+    if (!preview || !(preview.meta.fov_deg > 0)) return null;
+    return computeAxisGeometry(
+      preview.meta.center_l_deg,
+      preview.meta.center_m_deg,
+      preview.meta.fov_deg,
+      boxPx,
+    );
+  }, [preview, boxPx]);
 
   // Robust image statistics (peak, 99.97th percentile, min) for the scale presets.
   const stats = useMemo(() => {
@@ -275,7 +396,7 @@ export function SkyPreviewTab({
     off.height = imgSize;
     const octx = off.getContext("2d");
     if (!octx) return;
-    octx.putImageData(renderFloat32ToImageData(data, imgSize, scale), 0, 0);
+    octx.putImageData(renderFloat32ToImageData(data, imgSize, scale, colormap), 0, 0);
 
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.imageSmoothingEnabled = false;
@@ -447,9 +568,17 @@ export function SkyPreviewTab({
       ctx.save();
       const cx = boxPx - 26;
       const cy = 34;
-      ctx.strokeStyle = "rgba(255,255,255,0.85)";
-      ctx.fillStyle = "rgba(255,255,255,0.9)";
-      ctx.lineWidth = 1.3;
+      ctx.lineCap = "round";
+      ctx.strokeStyle = "rgba(0,0,0,0.6)";
+      ctx.lineWidth = 3.2;
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx, cy - 18);
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(cx - 18, cy);
+      ctx.stroke();
+      ctx.strokeStyle = "rgba(255,255,255,0.9)";
+      ctx.lineWidth = 1.4;
       ctx.beginPath();
       ctx.moveTo(cx, cy);
       ctx.lineTo(cx, cy - 18);
@@ -457,6 +586,12 @@ export function SkyPreviewTab({
       ctx.lineTo(cx - 18, cy);
       ctx.stroke();
       ctx.font = "10px sans-serif";
+      ctx.lineJoin = "round";
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = "rgba(0,0,0,0.65)";
+      ctx.strokeText("N", cx - 3, cy - 21);
+      ctx.strokeText("E", cx - 28, cy + 3);
+      ctx.fillStyle = "rgba(255,255,255,0.95)";
       ctx.fillText("N", cx - 3, cy - 21);
       ctx.fillText("E", cx - 28, cy + 3);
 
@@ -477,36 +612,84 @@ export function SkyPreviewTab({
 
       // Scale bar (bottom-right)
       const targetArcsec = meta.fov_deg * 3600 * 0.2;
-      const nice = [0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800];
+      const nice = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800];
       const barArcsec = nice.reduce((a, b) => (Math.abs(b - targetArcsec) < Math.abs(a - targetArcsec) ? b : a));
       const barPx = (barArcsec / 3600) / degPerPx;
       if (barPx > 15 && barPx < boxPx * 0.45) {
         ctx.save();
-        ctx.strokeStyle = "#fff";
-        ctx.fillStyle = "#fff";
-        ctx.lineWidth = 2;
         const x2 = boxPx - 14;
         const y = boxPx - 16;
+        ctx.lineCap = "round";
+        ctx.strokeStyle = "rgba(0,0,0,0.6)";
+        ctx.lineWidth = 4;
+        ctx.beginPath();
+        ctx.moveTo(x2 - barPx, y);
+        ctx.lineTo(x2, y);
+        ctx.stroke();
+        ctx.strokeStyle = "#fff";
+        ctx.lineWidth = 2;
         ctx.beginPath();
         ctx.moveTo(x2 - barPx, y);
         ctx.lineTo(x2, y);
         ctx.stroke();
         ctx.font = "11px sans-serif";
         ctx.textAlign = "right";
+        ctx.lineJoin = "round";
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "rgba(0,0,0,0.65)";
+        ctx.strokeText(fmtAngleArcsec(barArcsec), x2, y - 5);
+        ctx.fillStyle = "#fff";
         ctx.fillText(fmtAngleArcsec(barArcsec), x2, y - 5);
         ctx.restore();
       }
     }
+
+    // Inward phase-centre-relative axis ticks on all four edges (major + minor)
+    if (axisGeom) {
+      const drawTick = (x1: number, y1: number, x2: number, y2: number) => {
+        ctx.strokeStyle = "rgba(0,0,0,0.58)";
+        ctx.lineWidth = 2.6;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+        ctx.strokeStyle = "rgba(255,255,255,0.88)";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.moveTo(x1, y1);
+        ctx.lineTo(x2, y2);
+        ctx.stroke();
+      };
+      ctx.save();
+      ctx.setLineDash([]);
+      for (const tk of axisGeom.xMajor) {
+        drawTick(tk.posPx, 0, tk.posPx, 6);
+        drawTick(tk.posPx, boxPx, tk.posPx, boxPx - 6);
+      }
+      for (const px of axisGeom.xMinorPx) {
+        drawTick(px, 0, px, 3);
+        drawTick(px, boxPx, px, boxPx - 3);
+      }
+      for (const tk of axisGeom.yMajor) {
+        drawTick(0, tk.posPx, 6, tk.posPx);
+        drawTick(boxPx, tk.posPx, boxPx - 6, tk.posPx);
+      }
+      for (const py of axisGeom.yMinorPx) {
+        drawTick(0, py, 3, py);
+        drawTick(boxPx, py, boxPx - 3, py);
+      }
+      ctx.restore();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, boxPx, stretch, scale.vmin, scale.vmax, scale.beta, contourLevels, imagingPasses.length,
+  }, [preview, boxPx, colormap, stretch, scale.vmin, scale.vmax, scale.beta, contourLevels, axisGeom, imagingPasses.length,
     display.showPb, display.showFov, display.showFootprints, display.showContours, display.showNegContour, display.showBeam]);
 
   // Colour bar: plain LUT gradient; ticks are placed with the exact same transfer t(v).
   useEffect(() => {
     const c = cbarRef.current;
     if (!c) return;
-    paintColorbar(c, CBAR_W, boxPx);
-  }, [boxPx]);
+    paintColorbar(c, CBAR_W, boxPx, colormap);
+  }, [boxPx, colormap]);
 
   const cbarTicks = useMemo(() => {
     const major = [
@@ -543,15 +726,25 @@ export function SkyPreviewTab({
     const mDeg = meta.center_m_deg - (y - rect.height / 2) * degPerPx;
     const coords = lmToRadec(lDeg, mDeg, meta.center_ra_deg, meta.center_dec_deg);
     if (!coords) {
-      setHoverInfo("Outside the SIN projection");
+      setCursorInfo({ coords: "Outside SIN projection", offset: "", flux: "", snr: null, pbPct: "", outside: true });
       return;
     }
     const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
     const pbGain = halfPowerRadius > 0 ? 2 ** (-((Math.hypot(lDeg, mDeg) / halfPowerRadius) ** 2)) : 1;
-    const snr = meta.sigma_jy > 0 ? ` (${(val / meta.sigma_jy).toFixed(1)}σ)` : "";
-    setHoverInfo(
-      `${fmtRaDec(...coords)} · ${fmtJy(val, meta.unit === "Jy/beam" ? "/b" : "/px")}${snr} · PB ${(pbGain * 100).toFixed(0)}%`,
-    );
+    const unit = chooseOffsetUnit(meta.fov_deg);
+    const fmtOff = (deg: number) => {
+      const v = deg * unit.scale;
+      const abs = Math.abs(v);
+      const dec = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+      return `${v >= 0 ? "+" : "−"}${abs.toFixed(dec)}`;
+    };
+    setCursorInfo({
+      coords: fmtRaDec(...coords),
+      offset: `Δl ${fmtOff(lDeg)}, Δm ${fmtOff(mDeg)} ${unit.label}`,
+      flux: fmtJy(val, meta.unit === "Jy/beam" ? "/b" : "/px"),
+      snr: meta.sigma_jy > 0 ? `${(val / meta.sigma_jy).toFixed(1)}σ` : null,
+      pbPct: `${(pbGain * 100).toFixed(0)}%`,
+    });
   };
 
   useEffect(() => {
@@ -634,8 +827,8 @@ export function SkyPreviewTab({
 
   return (
     <div className="sky-tab">
+      {/* Single compact top bar: product, spectral selection, overlays & export */}
       <div className="sky-toolbar">
-        {/* Row 1 — left: image product & spectral selection · right: overlays & output */}
         <div className="toolbar-row">
           <div className="toolbar-cluster">
             {imagingPasses.length > 1 && (
@@ -698,7 +891,6 @@ export function SkyPreviewTab({
           </div>
 
           <div className="toolbar-cluster">
-            <span className="toolbar-label">Overlays</span>
             <div className="pill-group" role="group" aria-label="Overlays">
               <TogglePill on={display.showPb} onClick={() => set({ showPb: !display.showPb })} label="PB" title="Primary-beam 50% / 10% rings" />
               <TogglePill on={display.showFov} onClick={() => set({ showFov: !display.showFov })} label="FoV" title="Active imaging-pass field of view" />
@@ -736,76 +928,216 @@ export function SkyPreviewTab({
             </button>
           </div>
         </div>
+      </div>
 
-        {/* Row 2 — left: display stretch & scale · right: zoom & centring */}
-        <div className="toolbar-row">
-          <div className="toolbar-cluster">
-            <span className="toolbar-label">Stretch</span>
-            <select
-              value={stretch}
-              onChange={(e) => set({ stretch: e.target.value as StretchMode })}
-              className="select-sm"
-              aria-label="Display stretch"
-              title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
+      {/* Main viewport: sky plot with phase-centre axes + colour bar + right vertical control/readout panel */}
+      <div className="sky-stage" ref={stageRef}>
+        <div className="sky-plot-group">
+          <div className="sky-axes-grid">
+            {/* Left axis: ΔDec relative to phase centre (North up) */}
+            <div
+              className="sky-axis-y"
+              style={{ width: AXIS_LEFT, height: boxPx }}
+              title="Declination offset relative to phase centre (North up)"
             >
-              <option value="asinh">asinh (β = 3σ)</option>
-              <option value="sqrt">sqrt</option>
-              <option value="linear">linear</option>
-            </select>
-            <div className="seg" role="group" aria-label="Scale preset">
-              <button className={scaleMode === "auto" && gain === 1 ? "active" : ""} onClick={() => applyPreset("auto")}
-                title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
-                Auto
-              </button>
-              <button className={scaleMode === "faint" && gain === 1 ? "active" : ""} onClick={() => applyPreset("faint")}
-                disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
-                Faint
-              </button>
-              <button className={scaleMode === "peak" && gain === 1 ? "active" : ""} onClick={() => applyPreset("peak")}
-                title="vmax = image peak">
-                Peak
-              </button>
+              {axisGeom?.yMajor.map((tk) =>
+                tk.posPx >= 8 && tk.posPx <= boxPx - 8 ? (
+                  <span key={`y-${tk.label}-${tk.posPx.toFixed(1)}`} className="sky-tick-y" style={{ top: tk.posPx }}>
+                    {tk.label}
+                  </span>
+                ) : null,
+              )}
             </div>
-            <TogglePill
-              on={!!lock}
-              onClick={toggleLock}
-              label={lock ? "Scale locked" : "Lock scale"}
-              title={lock
-                ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
-                : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
-            />
+
+            {/* Square sky canvas */}
+            <div className="sky-canvas-wrap" style={{ width: boxPx, height: boxPx }}>
+              <canvas
+                ref={canvasRef}
+                style={{ width: boxPx, height: boxPx, display: "block", cursor: preview ? "crosshair" : "default" }}
+                onMouseMove={handleMouseMove}
+                onMouseLeave={() => setCursorInfo(null)}
+                onClick={handleClick}
+              />
+              {meta?.pixel_averaged && (
+                <button
+                  type="button"
+                  className="sky-badge"
+                  style={{ zIndex: 5 }}
+                  disabled={!canZoomToBeam}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (canZoomToBeam) onZoomPan(beamZoom, centerL, centerM);
+                  }}
+                  title={
+                    `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
+                    `${pixelDilution ? `${pixelDilution.toFixed(0)}× ` : ""}larger than the ${fmtAngleArcsec(meta.psf_maj_arcsec)} × ` +
+                    `${fmtAngleArcsec(meta.psf_min_arcsec)} synthesised beam. Noise averages down by √N but compact sources are ` +
+                    `diluted by N, so their S/N drops by ≈ √N. Zoom in until the beam spans ≥ 2 pixels to see faint ` +
+                    `beam-scale sources and their σ contours at full sensitivity.`
+                  }
+                >
+                  Pixel-averaged{canZoomToBeam ? " · click to zoom" : ""}
+                </button>
+              )}
+              {busy && <span className="busy-pill">Rendering…</span>}
+            </div>
+
+            {/* Shared axis unit indicator in bottom-left dead corner */}
+            <div
+              className="sky-axis-corner"
+              style={{ width: AXIS_LEFT, height: AXIS_BOTTOM }}
+              title="Axis offsets relative to phase centre (ΔRA East-left, ΔDec North-up)"
+            >
+              {axisGeom ? `Δ(${axisGeom.unit.label})` : ""}
+            </div>
+
+            {/* Bottom axis: ΔRA relative to phase centre (East left) */}
+            <div
+              className="sky-axis-x"
+              style={{ width: boxPx, height: AXIS_BOTTOM }}
+              title="Right Ascension offset relative to phase centre (East left)"
+            >
+              {axisGeom?.xMajor.map((tk) =>
+                tk.posPx >= 16 && tk.posPx <= boxPx - 16 ? (
+                  <span key={`x-${tk.label}-${tk.posPx.toFixed(1)}`} className="sky-tick-x" style={{ left: tk.posPx }}>
+                    {tk.label}
+                  </span>
+                ) : null,
+              )}
+            </div>
           </div>
 
-          <div className="toolbar-cluster">
-            <div className="seg" role="group" aria-label="Zoom" title="Zoom (the mouse wheel also zooms about the cursor)">
+          {/* Draggable vertical colour bar with transfer-exact ticks */}
+          <div className="cbar-wrap" style={{ height: boxPx, width: CBAR_BLOCK, marginBottom: AXIS_BOTTOM }}>
+            <canvas
+              ref={cbarRef}
+              title="Drag up/down to raise/lower vmax (logarithmic) · double-click to reset"
+              style={{
+                width: CBAR_W,
+                height: boxPx,
+                borderRadius: 2,
+                outline: "1px solid var(--border)",
+                cursor: "ns-resize",
+                touchAction: "none",
+              }}
+              onPointerDown={onCbarDown}
+              onPointerMove={onCbarMove}
+              onPointerUp={onCbarUp}
+              onPointerCancel={onCbarUp}
+              onDoubleClick={resetScale}
+            />
+            <div className="cbar-ticks">
+              {cbarTicks.map((tk) => (
+                <span key={`${tk.cls}-${tk.label}-${tk.t.toFixed(4)}`} className={`cbar-tick ${tk.cls}`} style={{ top: `${(1 - tk.t) * 100}%` }}>
+                  {tk.label}
+                </span>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        {/* Right vertical inspector panel: colour/stretch, view/zoom, cursor & contours */}
+        <aside className="sky-side" aria-label="Sky display controls and readouts">
+          <div className="sky-side-section">
+            <div className="sky-side-head">Display &amp; colour</div>
+            <div className="sky-side-grid2">
+              <label className="sky-side-field">
+                <span>Colour</span>
+                <select
+                  value={colormap}
+                  onChange={(e) => set({ colormap: e.target.value as ColormapId })}
+                  className="select-sm"
+                  aria-label="Colour map"
+                >
+                  {COLORMAP_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>{opt.label}</option>
+                  ))}
+                </select>
+              </label>
+              <label className="sky-side-field">
+                <span>Stretch</span>
+                <select
+                  value={stretch}
+                  onChange={(e) => set({ stretch: e.target.value as StretchMode })}
+                  className="select-sm"
+                  aria-label="Display stretch"
+                  title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
+                >
+                  <option value="asinh">asinh (3σ)</option>
+                  <option value="sqrt">sqrt</option>
+                  <option value="linear">linear</option>
+                </select>
+              </label>
+            </div>
+            <div className="sky-side-row">
+              <div className="seg" role="group" aria-label="Scale preset">
+                <button className={scaleMode === "auto" && gain === 1 ? "active" : ""} onClick={() => applyPreset("auto")}
+                  title="asinh: vmax = peak (β = 3σ keeps noise visible); sqrt/linear: vmax = 99.97th percentile (≥ 10σ). vmin = −2.5σ">
+                  Auto
+                </button>
+                <button className={scaleMode === "faint" && gain === 1 ? "active" : ""} onClick={() => applyPreset("faint")}
+                  disabled={!(sigma > 0)} title="vmax = 25σ: emphasises faint emission and noise texture">
+                  Faint
+                </button>
+                <button className={scaleMode === "peak" && gain === 1 ? "active" : ""} onClick={() => applyPreset("peak")}
+                  title="vmax = image peak">
+                  Peak
+                </button>
+              </div>
+              <TogglePill
+                on={!!lock}
+                onClick={toggleLock}
+                label={lock ? "Locked" : "Lock"}
+                title={lock
+                  ? "Scale frozen in physical Jy/beam across zooms, channels, views and parameter changes. Click to return to auto scaling."
+                  : "Freeze the current [vmin, vmax, β] in physical Jy/beam"}
+              />
+            </div>
+            {meta && (
+              <div className="sky-side-meta mono">
+                {fmtJy(scale.vmin)} … {fmtJy(scale.vmax, "/b")}
+                {stretch === "asinh" && ` · β ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`}
+                {lock ? " · 🔒" : ""}
+              </div>
+            )}
+          </div>
+
+          <div className="sky-side-section">
+            <div className="sky-side-head">View &amp; zoom</div>
+            <div className="sky-side-row">
+              <div className="seg" role="group" aria-label="Zoom" title="Zoom (mouse wheel zooms about cursor)">
+                <button
+                  aria-label="Zoom out"
+                  disabled={zoom <= 1}
+                  onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}
+                >
+                  −
+                </button>
+                <button className="seg-readout" onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">
+                  {zoom.toFixed(0)}×
+                </button>
+                <button
+                  aria-label="Zoom in"
+                  disabled={zoom >= MAX_SKY_ZOOM}
+                  onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}
+                >
+                  +
+                </button>
+              </div>
               <button
-                aria-label="Zoom out"
-                disabled={zoom <= 1}
-                onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}
+                className="btn btn-sm btn-ghost"
+                disabled={atPhaseCentre}
+                onClick={() => onZoomPan(zoom, 0, 0)}
+                title="Recentre on phase centre (keeps zoom)"
               >
-                −
+                ◎ Centre
               </button>
-              <button className="seg-readout" onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps the centre)">
-                {zoom.toFixed(0)}×
-              </button>
-              <button
-                aria-label="Zoom in"
-                disabled={zoom >= MAX_SKY_ZOOM}
-                onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}
-              >
-                +
+              <button className="btn btn-sm btn-ghost" onClick={onResetView} title="Zoom 1×, phase centre, unlock & reset scale">
+                ↺
               </button>
             </div>
-            <button
-              className="btn btn-sm btn-ghost"
-              disabled={atPhaseCentre}
-              onClick={() => onZoomPan(zoom, 0, 0)}
-              title="Recentre on the phase centre (keeps the current zoom)"
-            >
-              ◎ Centre
-            </button>
             <select
-              className="select-sm"
+              className="select-sm sky-side-full"
               aria-label="Centre on model"
               value=""
               disabled={!preview?.meta.footprints.length}
@@ -824,123 +1156,72 @@ export function SkyPreviewTab({
                 <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
               ))}
             </select>
-            <button className="btn btn-sm btn-ghost" onClick={onResetView} title="Zoom 1×, phase centre, unlock and reset the colour scale">
-              ↺ Reset view
-            </button>
           </div>
-        </div>
-      </div>
 
-      <div className="sky-stage" ref={stageRef}>
-        <div className="sky-canvas-wrap" style={{ width: boxPx, height: boxPx }}>
-          <canvas
-            ref={canvasRef}
-            style={{ width: boxPx, height: boxPx, display: "block", cursor: preview ? "crosshair" : "default" }}
-            onMouseMove={handleMouseMove}
-            onClick={handleClick}
-          />
-          {meta?.pixel_averaged && (
-            <button
-              type="button"
-              className="sky-badge"
-              style={{ zIndex: 5 }}
-              disabled={!canZoomToBeam}
-              onClick={(e) => {
-                e.stopPropagation();
-                if (canZoomToBeam) onZoomPan(beamZoom, centerL, centerM);
-              }}
-              title={
-                `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
-                `${pixelDilution ? `${pixelDilution.toFixed(0)}× ` : ""}larger than the ${fmtAngleArcsec(meta.psf_maj_arcsec)} × ` +
-                `${fmtAngleArcsec(meta.psf_min_arcsec)} synthesised beam. Noise averages down by √N but compact sources are ` +
-                `diluted by N, so their S/N drops by ≈ √N. Zoom in until the beam spans ≥ 2 pixels to see faint ` +
-                `beam-scale sources and their σ contours at full sensitivity.`
-              }
-            >
-              Pixel-averaged ({fmtAngleArcsec(meta.cell_arcsec)}/pix){canZoomToBeam ? " · click here to zoom" : ""}
-            </button>
-          )}
-          {busy && <span className="busy-pill">Rendering…</span>}
-        </div>
-
-        {/* Draggable vertical colour bar with transfer-exact ticks */}
-        <div className="cbar-wrap" style={{ height: boxPx, width: 116 }}>
-          <canvas
-            ref={cbarRef}
-            title="Drag up/down to raise/lower vmax (logarithmic) · double-click to reset"
-            style={{
-              width: CBAR_W,
-              height: boxPx,
-              borderRadius: 2,
-              outline: "1px solid var(--border)",
-              cursor: "ns-resize",
-              touchAction: "none",
-            }}
-            onPointerDown={onCbarDown}
-            onPointerMove={onCbarMove}
-            onPointerUp={onCbarUp}
-            onPointerCancel={onCbarUp}
-            onDoubleClick={resetScale}
-          />
-          <div className="cbar-ticks">
-            {cbarTicks.map((tk) => (
-              <span key={`${tk.cls}-${tk.label}-${tk.t.toFixed(4)}`} className={`cbar-tick ${tk.cls}`} style={{ top: `${(1 - tk.t) * 100}%` }}>
-                {tk.label}
-              </span>
-            ))}
+          <div className="sky-side-section">
+            <div className="sky-side-head">Cursor</div>
+            {cursorInfo ? (
+              cursorInfo.outside ? (
+                <div className="sky-side-meta">Outside SIN projection</div>
+              ) : (
+                <div className="sky-cursor-grid mono">
+                  <div>{cursorInfo.coords}</div>
+                  <div className="sky-side-muted">{cursorInfo.offset}</div>
+                  <div>
+                    <strong>{cursorInfo.flux}</strong>
+                    {cursorInfo.snr && <span className="sky-side-muted"> ({cursorInfo.snr})</span>}
+                    <span className="sky-side-muted"> · PB {cursorInfo.pbPct}</span>
+                  </div>
+                </div>
+              )
+            ) : (
+              <div className="sky-side-meta">
+                Hover image for coordinates, flux &amp; PB · wheel zoom · click recentre
+              </div>
+            )}
           </div>
-        </div>
-      </div>
 
-      <div className="sky-readouts">
-      <div className="readout-bar">
-        <span className="mono">{hoverInfo}</span>
-        {meta && (
-          <span>
-            Scale {fmtJy(scale.vmin)} … {fmtJy(scale.vmax, "/b")}
-            {stretch === "asinh" && ` · β = ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`}
-            {lock ? " · 🔒 locked" : ""}
-          </span>
-        )}
-      </div>
-      <div className="readout-bar">
-        {meta && display.showContours && contourLevels.length > 0 ? (
-          <span className="contour-legend">
-            <span>
-              Contours:{" "}
-              {isSignedStokes
-                ? `±(${contourLevels.filter((l) => l.k > 0).map((l) => l.k).join(", ")})σ = ±`
-                : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
-              <b className="mono">
-                {fmtJyList(
-                  (isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map(
-                    (l) => l.k * meta.sigma_jy,
-                  ),
-                )}
-              </b>
-            </span>
-            {(isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map((l) => (
-              <span key={l.label} className="contour-key" style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}>
-                <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
-                {isSignedStokes ? `±${l.label}` : l.label}
-              </span>
-            ))}
-          </span>
-        ) : (
-          <span>
-            {meta && meta.sigma_jy <= 0
-              ? "Contours need a noisy image (Restored/Dirty with thermal noise enabled)."
-              : meta && (meta.view === "model" || meta.view === "apparent")
-                ? "Contours are drawn on Restored and Dirty images."
-                : "Contours off."}
-          </span>
-        )}
-        <span>
-          {meta
-            ? `Display cell ${fmtAngleArcsec(meta.cell_arcsec)} · image σ ${fmtJy(meta.sigma_jy, "/b")} · kernel ${meta.gridding}`
-            : "Loading preview…"}
-        </span>
-      </div>
+          <div className="sky-side-section">
+            <div className="sky-side-head">Contours &amp; image</div>
+            {meta && display.showContours && contourLevels.length > 0 ? (
+              <div className="sky-contours-box">
+                <div className="sky-side-meta">
+                  {isSignedStokes
+                    ? `±(${contourLevels.filter((l) => l.k > 0).map((l) => l.k).join(", ")})σ = ±`
+                    : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
+                  <b className="mono">
+                    {fmtJyList(
+                      (isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map(
+                        (l) => l.k * meta.sigma_jy,
+                      ),
+                    )}
+                  </b>
+                </div>
+                <div className="sky-contour-keys">
+                  {(isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map((l) => (
+                    <span key={l.label} className="contour-key" style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}>
+                      <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
+                      {isSignedStokes ? `±${l.label}` : l.label}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            ) : (
+              <div className="sky-side-meta">
+                {meta && meta.sigma_jy <= 0
+                  ? "Contours need thermal noise."
+                  : meta && (meta.view === "model" || meta.view === "apparent")
+                    ? "Contours shown on Restored / Dirty."
+                    : "Contours off."}
+              </div>
+            )}
+            <div className="sky-side-meta sky-img-meta mono">
+              {meta
+                ? `Cell ${fmtAngleArcsec(meta.cell_arcsec)} · σ ${fmtJy(meta.sigma_jy, "/b")} · ${meta.gridding}`
+                : "Loading preview…"}
+            </div>
+          </div>
+        </aside>
       </div>
     </div>
   );
