@@ -1765,17 +1765,8 @@ export function SetupPanel({
               </div>
             )}
             {fovMismatch != null && (
-              <div className="inline-hint" role="note">
-                <span>
-                  FoV {fmtDeg(fov)} is {fovMismatch < 1 ? `only ${(fovMismatch * 100).toPrecision(2)}%` : `${fovMismatch.toPrecision(2)}×`}{" "}
-                  of the {currentTel?.label ?? ""} primary beam FWHM ({fmtDeg(pbFwhmDeg)}) at {fmtFreq(obs.frequency_mhz)}.
-                  {fovMismatch < 1 ? " Most of the beam will be outside the image." : " Most of the image will lie far outside the beam."}
-                </span>
-                <div className="hint-actions">
-                  <button className="btn btn-sm" onClick={suggestPass} title="Set FoV and pixel count from the PSF and primary beam">
-                    Suggest FoV &amp; pixels
-                  </button>
-                </div>
+              <div className="field-note warn" role="note">
+                FoV is {fovMismatch < 1 ? `${(fovMismatch * 100).toPrecision(2)}%` : `${fovMismatch.toPrecision(2)}×`} of PB ({fmtDeg(pbFwhmDeg)})
               </div>
             )}
             <div className="field">

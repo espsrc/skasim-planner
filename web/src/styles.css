@@ -205,13 +205,6 @@ button:focus-visible,
 /* ------------------------------------------------------------------ */
 /* Header                                                              */
 /* ------------------------------------------------------------------ */
-.app-chrome {
-  display: flex;
-  flex-direction: column;
-  z-index: 20;
-  min-width: 0;
-  background: var(--bg);
-}
 .app-header {
   display: flex;
   align-items: center;
@@ -219,7 +212,8 @@ button:focus-visible,
   height: 54px;
   padding: 0 18px;
   background: var(--bg);
-  border-bottom: 1px solid var(--border-soft);
+  border-bottom: 1px solid var(--border);
+  z-index: 20;
   min-width: 0;
 }
 
@@ -312,23 +306,28 @@ button:focus-visible,
   outline: none;
 }
 
-.kpi-bar {
-  background: var(--panel);
-  border-bottom: 1px solid var(--border);
-  padding: 0 14px;
+.tab-kpis {
+  margin-left: auto;
+  display: flex;
+  align-items: center;
   min-width: 0;
   overflow-x: auto;
   scrollbar-width: none;
+  padding: 5px 0;
 }
-.kpi-bar::-webkit-scrollbar {
+.tab-kpis::-webkit-scrollbar {
   display: none;
 }
 
 .kpi-strip {
-  display: grid;
-  grid-template-columns: repeat(8, minmax(112px, 1fr));
+  display: inline-flex;
   align-items: stretch;
-  min-width: 0;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: var(--shadow-xs);
+  overflow: hidden;
+  flex: none;
 }
 
 .kpi-item {
@@ -336,8 +335,8 @@ button:focus-visible,
   display: flex;
   flex-direction: column;
   justify-content: center;
-  gap: 2px;
-  padding: 7px 14px;
+  gap: 1px;
+  padding: 4px 11px;
   white-space: nowrap;
   cursor: default;
   transition: background 0.12s;
@@ -346,8 +345,8 @@ button:focus-visible,
   content: "";
   position: absolute;
   left: 0;
-  top: 8px;
-  bottom: 8px;
+  top: 7px;
+  bottom: 7px;
   width: 1px;
   background: var(--border);
 }
@@ -355,21 +354,23 @@ button:focus-visible,
   background: var(--hover);
 }
 .kpi-label {
-  font-size: 10.5px;
+  font-size: 9.5px;
   font-weight: 600;
-  letter-spacing: 0.025em;
+  letter-spacing: 0.03em;
   text-transform: uppercase;
   color: var(--ink-muted);
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
+  line-height: 1.1;
 }
 .kpi-val {
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.01em;
   color: var(--ink);
+  line-height: 1.25;
 }
 .kpi-item.kpi-warn {
   background: var(--amber-soft);
@@ -598,14 +599,19 @@ button:focus-visible,
 .tab-bar {
   display: flex;
   align-items: stretch;
-  gap: 4px;
+  gap: 14px;
   padding: 0 18px;
   border-bottom: 1px solid var(--border);
   background: var(--bg);
-  height: 46px;
+  min-height: 50px;
   flex-shrink: 0;
-  overflow-x: auto;
-  scrollbar-width: none;
+  min-width: 0;
+}
+.tab-list {
+  display: flex;
+  align-items: stretch;
+  gap: 2px;
+  flex: none;
 }
 .tab-btn {
   position: relative;

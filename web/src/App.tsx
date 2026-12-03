@@ -16,7 +16,7 @@ import {
   type UvResponse,
 } from "./api/client";
 import { DetailsDrawer } from "./components/DetailsDrawer";
-import { Header } from "./components/Header";
+import { Header, KpiStrip } from "./components/Header";
 import { SetupPanel, type QuickPresetKind, type SetupSection } from "./components/SetupPanel";
 import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
@@ -1079,7 +1079,6 @@ export function App() {
         title={state.title}
         onTitleChange={(t) => updateState((p) => ({ ...p, title: t }))}
         estimate={estimate}
-        siteLabel={currentTel ? `${observatoryOf(currentTel)} (lat ${currentTel.lat_deg >= 0 ? "+" : "−"}${Math.abs(currentTel.lat_deg).toFixed(1)}°)` : undefined}
         busy={busyEstimate || busyPreview}
         drawerOpen={drawerOpen}
         onToggleDrawer={() => setDrawerOpen((o) => !o)}
@@ -1155,17 +1154,24 @@ export function App() {
         />
 
         <main className="workspace">
-          <nav className="tab-bar">
-            {TABS.map((t) => (
-              <button
-                key={t.id}
-                className={`tab-btn ${tab === t.id ? "active" : ""}`}
-                onClick={() => setTab(t.id)}
-              >
-                {t.label}
-              </button>
-            ))}
-          </nav>
+          <div className="tab-bar">
+            <nav className="tab-list" aria-label="Workspace views">
+              {TABS.map((t) => (
+                <button
+                  key={t.id}
+                  className={`tab-btn ${tab === t.id ? "active" : ""}`}
+                  onClick={() => setTab(t.id)}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </nav>
+            <KpiStrip
+              estimate={estimate}
+              siteLabel={currentTel ? `${observatoryOf(currentTel)} (lat ${currentTel.lat_deg >= 0 ? "+" : "−"}${Math.abs(currentTel.lat_deg).toFixed(1)}°)` : undefined}
+              showProvText={showProvText}
+            />
+          </div>
 
           {errorBanner && (
             <div className="error-banner" role="alert">
