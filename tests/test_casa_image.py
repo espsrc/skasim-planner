@@ -412,3 +412,96 @@ def test_skasim_config_json_rejected_as_catalogue_and_imported_via_config_endpoi
         assert len(data["models"]) == 1
         assert data["models"][0]["name"] == "sky_model.json"
         assert data["models"][0]["n_sources"] == 1
+
+
+def test_auto_pair_stokes_i_alpha_and_tt0_tt1_and_browser_json_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from astropy.io import fits
+
+    def _write_fits(path: Path, arr: np.ndarray, bunit: str) -> Path:
+        hdu = fits.PrimaryHDU(arr.astype(np.float32))
+        h = hdu.header
+        h["CTYPE1"] = "RA---SIN"
+        h["CTYPE2"] = "DEC--SIN"
+        h["CRVAL1"] = 150.0
+        h["CRVAL2"] = -30.0
+        h["CDELT1"] = -1.0 / 3600.0
+        h["CDELT2"] = 1.0 / 3600.0
+        h["CRPIX1"] = 8.5
+        h["CRPIX2"] = 8.5
+        if bunit:
+            h["BUNIT"] = bunit
+        hdu.writeto(path, overwrite=True)
+        return path
+
+    img = np.ones((16, 16), dtype=np.float32) * 0.5
+    alpha = np.full((16, 16), -0.75, dtype=np.float32)
+    i_fits = _write_fits(tmp_path / "src_i.fits", img, "Jy/pixel")
+    a_fits = _write_fits(tmp_path / "src_alpha.fits", alpha, "")
+    tt0_dir = write_synthetic_casa_image(tmp_path / "gal.tt0", img, ref_freq_hz=5.0e9)
+    tt1_dir = write_synthetic_casa_image(tmp_path / "gal.tt1", img * -0.7, ref_freq_hz=5.0e9)
+
+    # Also test browser-uploaded SKASim config JSON (raw_json + filename, NO config_path):
+    # backend locates sub/run.json from cwd and resolves data/gal.tt0 without errors.
+    sub = tmp_path / "case_run"
+    (sub / "data").mkdir(parents=True)
+    write_synthetic_casa_image(sub / "data" / "gal.model", img, ref_freq_hz=5.0e9)
+    cfg_file = sub / "my_run.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "title": "Auto-resolved config",
+                "telescope": "SKA-MID-AAstar",
+                "models": [
+                    {
+                        "type": "casa_taylor_terms",
+                        "tt0": "data/gal.model",
+                        "reference_frequency_hz": 5.0e9,
+                    }
+                ],
+                "observation": {"frequency_mhz": 5000.0, "bandwidth_mhz": 1000.0, "n_channels": 8},
+                "imaging": [{"tag": "cont", "imager": "wsclean", "pixels": 256, "fov_deg": 0.05}],
+            }
+        )
+    )
+    monkeypatch.chdir(tmp_path)
+
+    with TestClient(create_app(allow_local_paths=True)) as client:
+        # Reverse order upload: alpha first, then Stokes I -> auto-pairs into 1 model.
+        r1 = client.post(
+            "/api/models",
+            files={"file": ("src_alpha.fits", a_fits.read_bytes(), "application/octet-stream")},
+        )
+        assert r1.status_code == 200, r1.text
+        sid = r1.json()["session_id"]
+        r2 = client.post(
+            "/api/models",
+            data={"session_id": sid},
+            files={"file": ("src_i.fits", i_fits.read_bytes(), "application/octet-stream")},
+        )
+        assert r2.status_code == 200, r2.text
+        assert r2.json()["model"]["kind"] == "continuum_i_alpha"
+        assert r2.json()["model"]["has_alpha"] is True
+        assert len(r2.json()["models"]) == 1
+
+        # Auto-pair CASA .tt0 + .tt1 without explicit attach_to_model_id.
+        r3 = client.post("/api/models/local", json={"session_id": sid, "path": str(tt0_dir)})
+        assert r3.status_code == 200, r3.text
+        r4 = client.post("/api/models/local", json={"session_id": sid, "path": str(tt1_dir)})
+        assert r4.status_code == 200, r4.text
+        assert r4.json()["model"]["kind"] == "casa_taylor_terms"
+        assert r4.json()["model"]["has_alpha"] is True
+        assert len(r4.json()["models"]) == 2
+
+        # Browser upload of my_run.json (only raw_json + filename) auto-locates sub/data/gal.model,
+        # emits no missing_model_file error, and starts a clean demo-free session with gal.model.
+        imp = client.post(
+            "/api/config/import",
+            json={"raw_json": cfg_file.read_text(), "filename": cfg_file.name},
+        )
+        assert imp.status_code == 200, imp.text
+        body = imp.json()
+        assert not any(c["code"] == "missing_model_file" for c in body["checks"])
+        assert [m["name"] for m in body["models"]] == ["gal.model"]
+        assert "models" not in body["config"]

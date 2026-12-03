@@ -364,6 +364,97 @@ class SessionStore:
             return bucket.session_id, parent
 
         desc = _load_by_kind(path, kind, display_name, reference_frequency_hz)
+        # Transparently pair companion spectral-index maps (alpha FITS or CASA .tt1) with a
+        # matching Stokes I / CASA .tt0 model already in the session — in either upload order.
+        if kind == "auto" and desc.spatial_shape is not None:
+            if desc.kind == "alpha":
+                target = next(
+                    (
+                        m
+                        for m in reversed(list(bucket.models.values()))
+                        if not m.descriptor.demo
+                        and m.descriptor.kind == "static_stokes_maps"
+                        and m.file_path is not None
+                        and m.descriptor.alpha is None
+                        and m.descriptor.spatial_shape == desc.spatial_shape
+                    ),
+                    None,
+                )
+                if target is not None:
+                    return self._register_path(
+                        bucket,
+                        model_id=model_id,
+                        path=path,
+                        display_name=display_name,
+                        kind=kind,
+                        reference_frequency_hz=reference_frequency_hz,
+                        attach_to_model_id=target.model_id,
+                    )
+            elif desc.kind == "casa_taylor_terms" and _is_tt1_name(display_name):
+                target = next(
+                    (
+                        m
+                        for m in reversed(list(bucket.models.values()))
+                        if not m.descriptor.demo
+                        and m.descriptor.kind == "casa_taylor_terms"
+                        and m.file_path is not None
+                        and m.descriptor.alpha is None
+                        and m.descriptor.spatial_shape == desc.spatial_shape
+                    ),
+                    None,
+                )
+                if target is not None:
+                    return self._register_path(
+                        bucket,
+                        model_id=model_id,
+                        path=path,
+                        display_name=display_name,
+                        kind=kind,
+                        reference_frequency_hz=reference_frequency_hz,
+                        attach_to_model_id=target.model_id,
+                    )
+            elif desc.kind == "static_stokes_maps":
+                orphan_alpha = next(
+                    (
+                        m
+                        for m in reversed(list(bucket.models.values()))
+                        if not m.descriptor.demo
+                        and m.descriptor.kind == "alpha"
+                        and m.file_path is not None
+                        and m.descriptor.spatial_shape == desc.spatial_shape
+                    ),
+                    None,
+                )
+                if orphan_alpha is not None and orphan_alpha.file_path is not None:
+                    paired = load_continuum_i_alpha(
+                        path,
+                        orphan_alpha.file_path,
+                        reference_frequency_hz=reference_frequency_hz
+                        or desc.reference_frequency_hz
+                        or 1.4e9,
+                        name=desc.name,
+                    )
+                    alpha_owned = (
+                        _path_bytes(orphan_alpha.file_path)
+                        if orphan_alpha.file_path.parent == bucket.root_dir
+                        else 0
+                    )
+                    size = path_bytes + alpha_owned
+                    self._check_size(bucket, [size], replacing=[orphan_alpha.model_id])
+                    bucket.models.pop(orphan_alpha.model_id, None)
+                    entry = StoredModel(
+                        storage_bytes=size,
+                        session_dir=bucket.root_dir,
+                        model_id=model_id,
+                        descriptor=paired,
+                        enabled=True,
+                        color_index=orphan_alpha.color_index,
+                        file_path=path,
+                        alpha_path=orphan_alpha.file_path,
+                    )
+                    bucket.models[model_id] = entry
+                    return bucket.session_id, entry
+
         self._check_size(bucket, [path_bytes])
         color = bucket.next_color % 6
         bucket.next_color += 1
@@ -483,6 +574,18 @@ def _is_safe_id(value: str) -> bool:
     return 1 <= len(value) <= 64 and all(c.isalnum() or c in "-_" for c in value)
 
 
+def _is_tt1_name(name: str) -> bool:
+    low = name.strip().lower().rstrip("/")
+    return low.endswith((".tt1", "_tt1", "-tt1"))
+
+
+def _is_alpha_filename(name: str) -> bool:
+    low = name.lower()
+    return any(
+        tok in low for tok in ("alpha", "spidx", "sp_idx", "spectral_index", "spectral-index")
+    )
+
+
 def _load_by_kind(
     path: Path,
     kind: str,
@@ -493,9 +596,8 @@ def _load_by_kind(
         return load_casa_image(path, reference_frequency_hz=reference_frequency_hz, name=name)
     if name == "table.dat" or name.startswith("table.f"):
         raise ValueError(
-            f"{name!r} is an internal file of a CASA image directory — use 'CASA .model folder', "
-            "drag the whole .model directory onto the dropzone, or paste its folder path in "
-            "'Load directly from server disk'."
+            f"{name!r} is an internal file of a CASA image directory — drop the whole .model "
+            "folder, use 'browse folder', or paste the folder path."
         )
     suffix = path.suffix.lower()
     if kind == "catalogue" or (kind == "auto" and suffix in {".json", ".csv", ".txt"}):
@@ -525,8 +627,8 @@ def _load_by_kind(
         )
     if has_spectral_axis:
         return load_spectral_cube(path, name=name)
-    bunit = str(header.get("BUNIT", "")).strip()
-    if kind == "auto" and bunit == "" and "alpha" in name.lower():
+    bunit = str(header.get("BUNIT", "")).strip().lower()
+    if kind == "auto" and bunit in {"", "1", "dimensionless", "none"} and _is_alpha_filename(name):
         return load_alpha_fits(path, name=name)
     desc = load_stokes_i_fits(path, name=name)
     if reference_frequency_hz is not None and desc.reference_frequency_hz is None:

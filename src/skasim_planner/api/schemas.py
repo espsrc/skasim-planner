@@ -95,6 +95,7 @@ class ConfigExportRequest(BaseModel):
 
 class ConfigImportRequest(BaseModel):
     raw_json: str | None = None
+    filename: str | None = None
     config_path: str | None = None
     session_id: str | None = None
 

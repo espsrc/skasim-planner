@@ -175,17 +175,15 @@ interface Props {
   onLineNameChange: (name: string) => void;
   onReceiverChange: Props["onChange"];
   sessionId: string | null;
-  demosOffTarget: boolean;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   onResolveTarget: (query: string) => Promise<void>;
   onSolveTime: (targetRmsJy: number, mode: SolveMode) => Promise<SolveOutcome>;
-  onUploadFile: (file: File, attachToId?: string) => Promise<void>;
-  onUploadDirectory: (
-    entries: Array<{ file: File; relpath: string }>,
+  onUploadFiles: (files: File[], attachToId?: string) => Promise<void>;
+  onUploadDirectories: (
+    dirBatches: Array<Array<{ file: File; relpath: string }>>,
     attachToId?: string,
   ) => Promise<void>;
   onAttachLocalPath: (path: string, attachToId?: string) => Promise<boolean>;
-  onLoadDemos: () => Promise<void>;
   onToggleModel: (modelId: string, enabled: boolean) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
   onOpenBuilder: (editModel?: StoredModelInfo) => void;
@@ -209,14 +207,12 @@ export function SetupPanel({
   onLineNameChange,
   onReceiverChange,
   sessionId,
-  demosOffTarget,
   onChange,
   onResolveTarget,
   onSolveTime,
-  onUploadFile,
-  onUploadDirectory,
+  onUploadFiles,
+  onUploadDirectories,
   onAttachLocalPath,
-  onLoadDemos,
   onToggleModel,
   onDeleteModel,
   onOpenBuilder,
@@ -230,7 +226,6 @@ export function SetupPanel({
   const [sefdBusy, setSefdBusy] = useState(false);
   const [sefdError, setSefdError] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
-  const [demosBusy, setDemosBusy] = useState(false);
   const focusedSection = focusRequest?.section;
   useEffect(() => {
     if (!focusRequest) return;
@@ -674,18 +669,6 @@ export function SetupPanel({
     }
   };
 
-  const refreshDemos = async () => {
-    setModelError(null);
-    setDemosBusy(true);
-    try {
-      await onLoadDemos();
-    } catch (e) {
-      setModelError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setDemosBusy(false);
-    }
-  };
-
   const downloadCatalogue = async (model: StoredModelInfo) => {
     if (!sessionId) return;
     setModelError(null);
@@ -700,40 +683,32 @@ export function SetupPanel({
 
   return (
     <aside className="setup-panel" ref={panelRef}>
-      {/* One-click starter presets for fast exploration */}
-      <div className="quick-setups">
-        <div className="quick-setups-head">
-          <span className="quick-setups-label">Quick setups</span>
-          <button
-            type="button"
-            className="link-btn"
-            onClick={() => setAllOpen(!allOpen)}
-            title={allOpen ? "Collapse every section" : "Expand every section"}
-          >
-            {allOpen ? "Collapse all" : "Expand all"}
-          </button>
-        </div>
-        <div className="chip-row">
-          <button className="chip" onClick={() => onApplyQuickPreset("mid_hi")}>
-            MID AA* HI
-          </button>
-          <button className="chip" onClick={() => onApplyQuickPreset("mid_cont")}>
-            MID AA2 continuum
-          </button>
-          <button className="chip" onClick={() => onApplyQuickPreset("low_full")}>
-            LOW AA* full band
-          </button>
-          {hasMeerKAT && (
-            <button className="chip" onClick={() => onApplyQuickPreset("meerkat_l")} title="MeerKAT L-band continuum (1284 MHz, 856 MHz BW)">
-              MeerKAT L
-            </button>
-          )}
-          {hasVla && (
-            <button className="chip" onClick={() => onApplyQuickPreset("vla_a")} title="VLA A-configuration L-band continuum on COSMOS">
-              VLA-A
-            </button>
-          )}
-        </div>
+      {/* Single-line starter preset selector + collapse/expand all */}
+      <div className="quick-setups-bar">
+        <select
+          className="select-sm quick-setup-select"
+          aria-label="Quick setup"
+          value=""
+          onChange={(e) => {
+            const val = e.target.value as QuickPresetKind | "";
+            if (val) onApplyQuickPreset(val);
+          }}
+        >
+          <option value="">Quick setup…</option>
+          <option value="mid_hi">MID AA* HI</option>
+          <option value="mid_cont">MID AA2 continuum</option>
+          <option value="low_full">LOW AA* full band</option>
+          {hasMeerKAT && <option value="meerkat_l">MeerKAT L-band continuum</option>}
+          {hasVla && <option value="vla_a">VLA-A L-band continuum</option>}
+        </select>
+        <button
+          type="button"
+          className="link-btn"
+          onClick={() => setAllOpen(!allOpen)}
+          title={allOpen ? "Collapse every section" : "Expand every section"}
+        >
+          {allOpen ? "Collapse all" : "Expand all"}
+        </button>
       </div>
 
       {/* 1. Telescope */}
@@ -1399,94 +1374,80 @@ export function SetupPanel({
                 setDragOver(false);
                 const readDrop = captureDroppedPayload(e.dataTransfer);
                 void readDrop().then(({ directories, files }) => {
-                  directories.forEach((entries) => void onUploadDirectory(entries));
-                  files.forEach((f) => void onUploadFile(f));
+                  if (files.length) void onUploadFiles(files);
+                  if (directories.length) void onUploadDirectories(directories);
                 });
               }}
             >
-              <label className="dropzone-label">
+              <div className="dropzone-label">
                 <span className="dropzone-icon" aria-hidden>⤒</span>
                 <span>
-                  Drop FITS / JSON / CSV or CASA <code>.model</code> folder, or <u>browse files</u>
+                  Drop models or{" "}
+                  <label className="dropzone-link" title="Select one or more FITS images/cubes, α maps, or JSON/CSV catalogues">
+                    <u>browse files</u>
+                    <input
+                      type="file"
+                      accept=".fits,.fit,.fts,.json,.csv,.txt"
+                      multiple
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        const list = Array.from(e.target.files ?? []);
+                        if (list.length) void onUploadFiles(list);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                  {" / "}
+                  <label className="dropzone-link" title="Select a CASA image directory (.model, .image, .tt0, .tt1)">
+                    <u>folder</u>
+                    <input
+                      type="file"
+                      {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                      multiple
+                      style={{ display: "none" }}
+                      onChange={(e) => {
+                        const entries = filesToDirEntries(e.target.files);
+                        if (entries.length) void onUploadDirectories([entries]);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
                 </span>
-                <input
-                  type="file"
-                  accept=".fits,.fit,.fts,.json,.csv,.txt"
-                  multiple
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    Array.from(e.target.files ?? []).forEach((f) => void onUploadFile(f));
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-            </div>
-
-            <div className="button-row">
-              <label
-                className="btn btn-sm"
-                title="Select a CASA image directory (.model, .image, .tt0) directly without opening its inner files"
-              >
-                + CASA .model folder
-                <input
-                  type="file"
-                  {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
-                  multiple
-                  style={{ display: "none" }}
-                  onChange={(e) => {
-                    const entries = filesToDirEntries(e.target.files);
-                    if (entries.length) void onUploadDirectory(entries);
-                    e.target.value = "";
-                  }}
-                />
-              </label>
-              <button className="btn btn-sm btn-primary" onClick={() => onOpenBuilder()}>
-                + Build sources
-              </button>
-              <button className={`btn btn-sm ${demosOffTarget ? "btn-primary" : ""}`} disabled={demosBusy}
-                onClick={() => void refreshDemos()}>
-                {demosBusy ? "Loading demos…" : demosOffTarget ? "Re-centre demos on target" : "Reset demos"}
-              </button>
+              </div>
             </div>
 
             {allowLocalPaths && (
-              <div className="field">
-                <label htmlFor="server-model-path">
-                  Load directly from server disk
-                  <span className="label-aside">
-                    no upload copy · for &gt;256 MB cubes or CASA .model dirs
-                  </span>
-                </label>
-                <div className="inline-fields">
-                  <input
-                    id="server-model-path"
-                    value={localPath}
-                    onChange={(e) => setLocalPath(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === "Enter" && localPath.trim()) {
-                        e.preventDefault();
-                        const p = localPath.trim();
-                        void onAttachLocalPath(p).then((ok) => {
-                          if (ok) setLocalPath("");
-                        });
-                      }
-                    }}
-                    placeholder="/path/to/cube.fits, catalogue.json, or source.model"
-                    style={{ flex: 1 }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!localPath.trim()}
-                    title="Read a FITS image/cube, catalogue, or CASA .model directory directly from the server's disk without uploading a copy"
-                    onClick={async () => {
-                      const ok = await onAttachLocalPath(localPath.trim());
-                      if (ok) setLocalPath("");
-                    }}
-                  >
-                    Load path
-                  </button>
-                </div>
+              <div className="inline-fields">
+                <input
+                  id="server-model-path"
+                  aria-label="Server model path"
+                  value={localPath}
+                  onChange={(e) => setLocalPath(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && localPath.trim()) {
+                      e.preventDefault();
+                      const p = localPath.trim();
+                      void onAttachLocalPath(p).then((ok) => {
+                        if (ok) setLocalPath("");
+                      });
+                    }
+                  }}
+                  placeholder="Or path on server (FITS, cube, catalogue, .model)…"
+                  title="Read directly from server disk without uploading (comma-separated for image + spectral index)"
+                  style={{ flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={!localPath.trim()}
+                  title="Read directly from server disk without uploading a copy"
+                  onClick={async () => {
+                    const ok = await onAttachLocalPath(localPath.trim());
+                    if (ok) setLocalPath("");
+                  }}
+                >
+                  Add
+                </button>
               </div>
             )}
 
@@ -1608,7 +1569,7 @@ export function SetupPanel({
                             style={{ display: "none" }}
                             onChange={(e) => {
                               const f = e.target.files?.[0];
-                              if (f) void onUploadFile(f, m.model_id);
+                              if (f) void onUploadFiles([f], m.model_id);
                               e.target.value = "";
                             }}
                           />
@@ -1628,7 +1589,7 @@ export function SetupPanel({
                             style={{ display: "none" }}
                             onChange={(e) => {
                               const entries = filesToDirEntries(e.target.files);
-                              if (entries.length) void onUploadDirectory(entries, m.model_id);
+                              if (entries.length) void onUploadDirectories([entries], m.model_id);
                               e.target.value = "";
                             }}
                           />

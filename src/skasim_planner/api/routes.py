@@ -5,8 +5,10 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import threading
-from collections import OrderedDict
+import time
+from collections import OrderedDict, deque
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
@@ -449,6 +451,141 @@ def _default_worked_example() -> dict[str, Any]:
     }
 
 
+_SKIP_SCAN_DIRS = frozenset(
+    {
+        ".git",
+        ".venv",
+        "venv",
+        "node_modules",
+        "__pycache__",
+        ".mypy_cache",
+        ".pytest_cache",
+        ".ruff_cache",
+        "miniconda3",
+        "micromamba",
+        "conda",
+        "anaconda3",
+        "mambaforge",
+        "site-packages",
+        "software",
+        "software_build",
+        "build",
+        "dist",
+    }
+)
+
+
+def _extract_relative_model_paths(parsed: Any) -> list[str]:
+    if not isinstance(parsed, dict):
+        return []
+    paths: list[str] = []
+    for entry in parsed.get("models") or []:
+        if not isinstance(entry, dict):
+            continue
+        for key in (
+            "path",
+            "cube",
+            "stokes_i",
+            "stokes_q",
+            "stokes_u",
+            "stokes_v",
+            "alpha",
+            "tt0",
+            "tt1",
+        ):
+            val = entry.get(key)
+            if isinstance(val, str) and val and not Path(val).expanduser().is_absolute():
+                paths.append(val)
+    for key in ("sky_file", "fits_image"):
+        val = parsed.get(key)
+        if isinstance(val, str) and val and not Path(val).expanduser().is_absolute():
+            paths.append(val)
+    return paths
+
+
+def _locate_config_base_dir(
+    *,
+    filename: str | None,
+    raw_text: str,
+    rel_paths: list[str],
+    search_roots: list[Path] | None = None,
+    max_depth: int = 3,
+    max_dirs: int = 600,
+    timeout_s: float = 0.4,
+) -> Path | None:
+    """Fast bounded BFS to locate a browser-uploaded config's directory on local disk."""
+    if not filename and not rel_paths:
+        return None
+    safe_name = Path(filename).name if filename else None
+    cwd = Path.cwd().resolve()
+    if rel_paths and all((cwd / rp).exists() for rp in rel_paths):
+        return cwd
+    if (
+        safe_name
+        and (cwd / safe_name).is_file()
+        and (not rel_paths or all((cwd / rp).exists() for rp in rel_paths))
+    ):
+        return cwd
+
+    if search_roots is None:
+        roots: list[Path] = []
+        for candidate in (cwd, cwd.parent, cwd.parent.parent, Path.home()):
+            try:
+                rp = candidate.resolve()
+            except OSError:
+                continue
+            if rp.is_dir() and rp != rp.parent and rp not in roots:
+                roots.append(rp)
+    else:
+        roots = [Path(r).resolve() for r in search_roots if Path(r).is_dir()]
+
+    deadline = time.monotonic() + timeout_s
+    q: deque[tuple[Path, int]] = deque()
+    seen: set[Path] = set()
+    for r in roots:
+        if r not in seen:
+            seen.add(r)
+            q.append((r, 0))
+
+    fallback: Path | None = None
+    scanned = 0
+    while q and scanned < max_dirs and time.monotonic() < deadline:
+        dp, depth = q.popleft()
+        scanned += 1
+        models_ok = bool(rel_paths) and all((dp / rp).exists() for rp in rel_paths)
+        if safe_name and (dp / safe_name).is_file():
+            cfg_candidate = dp / safe_name
+            if models_ok:
+                return dp
+            try:
+                if cfg_candidate.stat().st_size <= 512 * 1024:
+                    if cfg_candidate.read_text(encoding="utf-8") == raw_text:
+                        return dp
+            except OSError:
+                pass
+        elif models_ok and fallback is None:
+            fallback = dp
+            if not safe_name:
+                return dp
+        if depth >= max_depth:
+            continue
+        try:
+            with os.scandir(dp) as it:
+                for entry in it:
+                    if (
+                        not entry.name.startswith(".")
+                        and entry.name not in _SKIP_SCAN_DIRS
+                        and entry.is_dir(follow_symlinks=False)
+                    ):
+                        ep = Path(entry.path)
+                        if ep not in seen:
+                            seen.add(ep)
+                            q.append((ep, depth + 1))
+        except OSError:
+            continue
+    return fallback
+
+
 def build_router() -> APIRouter:
     router = APIRouter(prefix="/api")
 
@@ -600,11 +737,18 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        bucket = store.get(sid)
         return {
             "session_id": sid,
             "model": _serialize_stored_model(
                 entry, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
             ),
+            "models": [
+                _serialize_stored_model(
+                    m, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
+                )
+                for m in (bucket.models.values() if bucket else [entry])
+            ],
         }
 
     @router.post("/models/upload-dir")
@@ -650,11 +794,18 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        bucket = store.get(sid)
         return {
             "session_id": sid,
             "model": _serialize_stored_model(
                 entry, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
             ),
+            "models": [
+                _serialize_stored_model(
+                    m, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
+                )
+                for m in (bucket.models.values() if bucket else [entry])
+            ],
         }
 
     @router.post("/models/local")
@@ -676,7 +827,14 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        return {"session_id": sid, "model": _serialize_stored_model(entry)}
+        bucket = store.get(sid)
+        return {
+            "session_id": sid,
+            "model": _serialize_stored_model(entry),
+            "models": [
+                _serialize_stored_model(m) for m in (bucket.models.values() if bucket else [entry])
+            ],
+        }
 
     @router.post("/models/builder")
     def upsert_builder_model(req: InlineBuilderRequest, request: Request) -> dict[str, Any]:
@@ -1375,6 +1533,16 @@ def build_router() -> APIRouter:
                 )
                 sanitized_text = json.dumps(parsed_raw)
 
+        # In localhost mode, if the browser uploaded a config JSON without its parent path,
+        # look for the matching directory on disk so relative sky models resolve automatically.
+        if not req.config_path and store.allow_local_paths:
+            rel_paths = _extract_relative_model_paths(parsed_raw)
+            located = _locate_config_base_dir(
+                filename=req.filename, raw_text=raw_text, rel_paths=rel_paths
+            )
+            if located is not None:
+                base_dir = located
+
         try:
             cfg, checks = import_skasim_config(
                 sanitized_text,
@@ -1385,6 +1553,16 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         checks = [*extra_checks, *checks]
         config = cfg.model_dump(mode="json", exclude_none=True, exclude_unset=True)
+        # Resolve a relative SEFD file on disk if it exists under base_dir.
+        ni = config.get("noise_injection")
+        if (
+            isinstance(ni, dict)
+            and isinstance(ni.get("sefd_file"), str)
+            and store.allow_local_paths
+        ):
+            sf = Path(ni["sefd_file"]).expanduser()
+            if not sf.is_absolute() and (base_dir / sf).is_file():
+                ni["sefd_file"] = str((base_dir / sf).resolve())
         flags = {}
         for block, imaging in zip(config.get("imaging", []), cfg.imaging, strict=False):
             if imaging.imager == "wsclean":
@@ -1401,11 +1579,22 @@ def build_router() -> APIRouter:
         if dump_time_s is not None:
             out["dump_time_s"] = dump_time_s
 
-        # When importing from a server config path, attach its resolved sky models into a fresh
-        # session bucket so the Sky Models sidebar and Sky Preview work out of the box.
-        if req.config_path and (cfg.models or cfg.sky_file or cfg.fits_image):
-            sid: str | None = None
-            loaded_models: list[StoredModel] = []
+        # Always start from a clean session (no demo models) on config import, and in localhost
+        # mode automatically load any file-backed models found on disk under base_dir.
+        fresh_bucket = store.get_or_create(None)
+        sid: str | None = fresh_bucket.session_id
+        loaded_models: list[StoredModel] = []
+        has_file_models = bool(
+            any(
+                (entry.type == "component_sky_model" and entry.path)
+                or entry.type
+                in ("spectral_cube", "static_stokes_maps", "continuum_i_alpha", "casa_taylor_terms")
+                for entry in cfg.models
+            )
+            or cfg.sky_file
+            or cfg.fits_image
+        )
+        if store.allow_local_paths and has_file_models:
             try:
                 for entry in cfg.models:
                     if entry.type == "component_sky_model" and entry.path:
@@ -1464,23 +1653,18 @@ def build_router() -> APIRouter:
                         sid, path_str=str(base_dir / cfg.fits_image), kind="auto"
                     )
                     loaded_models.append(m)
-            except (FileNotFoundError, ValueError, SessionLimitError) as exc:
-                checks.append(
-                    DiagnosticCheck(
-                        severity=CheckSeverity.WARNING,
-                        source="SKASim config",
-                        message=f"Could not pre-load model file from {base_dir}: {exc}",
-                        field="models",
-                        code="import_model_load_failed",
-                    )
-                )
-                out["checks"] = [_check_dict(c) for c in checks]
+            except (FileNotFoundError, ValueError, SessionLimitError):
+                # Keep config["models"] and checks intact if any model file is genuinely missing.
+                for m in loaded_models:
+                    if sid:
+                        store.delete_model(sid, m.model_id)
+                loaded_models = []
             else:
-                if sid and loaded_models:
+                if loaded_models:
                     for k in ("models", "sky_file", "fits_image"):
                         config.pop(k, None)
-                    out["session_id"] = sid
-                    out["models"] = [_serialize_stored_model(m) for m in loaded_models]
+        out["session_id"] = sid
+        out["models"] = [_serialize_stored_model(m) for m in loaded_models]
         return out
 
     @router.post("/export/summary")

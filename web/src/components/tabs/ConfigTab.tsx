@@ -16,7 +16,7 @@ interface Props {
   modelIds: string[];
   allowLocalPaths: boolean;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
-  onImportConfig: (rawJson: string) => Promise<DiagnosticCheck[]>;
+  onImportConfig: (rawJson: string, filename?: string) => Promise<DiagnosticCheck[]>;
   onImportConfigPath: (path: string) => Promise<DiagnosticCheck[]>;
   onExportSummaryMd: () => void;
   onExportSummaryJson: () => void;
@@ -64,10 +64,10 @@ export function ConfigTab({
     };
   }, [state.config, state.extra_flags, sessionId, modelIds]);
 
-  const handleImport = async (raw: string) => {
+  const handleImport = async (raw: string, filename?: string) => {
     setImportErr(null);
     try {
-      const checks = await onImportConfig(raw);
+      const checks = await onImportConfig(raw, filename);
       setImportChecks(checks);
     } catch (e) {
       setImportErr(e instanceof Error ? e.message : String(e));
@@ -183,7 +183,7 @@ export function ConfigTab({
                     if (!f) return;
                     const txt = await f.text();
                     setImportText(txt);
-                    await handleImport(txt);
+                    await handleImport(txt, f.name);
                     e.target.value = "";
                   }}
                 />

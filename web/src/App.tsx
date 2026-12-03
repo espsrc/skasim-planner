@@ -39,7 +39,6 @@ import {
   updateSefdForReceiver,
   withUvCut,
 } from "./utils/planner";
-import { skySeparationDeg } from "./utils/skyProjection";
 
 type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
 
@@ -652,65 +651,101 @@ export function App() {
     }
   };
 
-  const handleUploadFile = async (file: File, attachToId?: string) => {
-    try {
-      const res = await api.uploadModel(file, {
-        sessionId,
-        attachToModelId: attachToId,
-        centerRaDeg: estimate?.center_ra_deg,
-        centerDecDeg: estimate?.center_dec_deg,
-      });
-      setSessionId(res.session_id);
-      setModels((prev) => {
-        const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
-        if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
-        return [...prev, res.model];
-      });
-    } catch (e) {
-      setErrorBanner(e instanceof Error ? e.message : String(e));
+  const applyModelResponse = (res: {
+    session_id: string;
+    model: StoredModelInfo;
+    models?: StoredModelInfo[];
+  }) => {
+    setSessionId(res.session_id);
+    if (res.models) {
+      setModels(res.models);
+      return;
+    }
+    setModels((prev) => {
+      const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
+      if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
+      return [...prev, res.model];
+    });
+  };
+
+  const isCompanionName = (name: string) =>
+    /(?:alpha|spidx|sp_idx|spectral[_-]?index|(?:[._-]tt1)$)/i.test(name.replace(/\/+$/, ""));
+
+  const handleUploadFiles = async (files: File[], attachToId?: string) => {
+    // Upload primary Stokes I / cube / catalogue files before companion alpha maps so they pair.
+    const ordered = [...files].sort(
+      (a, b) => Number(isCompanionName(a.name)) - Number(isCompanionName(b.name)),
+    );
+    let sid = sessionId;
+    for (const file of ordered) {
+      try {
+        const res = await api.uploadModel(file, {
+          sessionId: sid,
+          attachToModelId: attachToId,
+          centerRaDeg: estimate?.center_ra_deg,
+          centerDecDeg: estimate?.center_dec_deg,
+        });
+        sid = res.session_id;
+        applyModelResponse(res);
+      } catch (e) {
+        setErrorBanner(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
-  const handleUploadDirectory = async (
-    entries: Array<{ file: File; relpath: string }>,
+  const handleUploadDirectories = async (
+    dirBatches: Array<Array<{ file: File; relpath: string }>>,
     attachToId?: string,
   ) => {
-    try {
-      const res = await api.uploadModelDirectory(entries, {
-        sessionId,
-        attachToModelId: attachToId,
-        centerRaDeg: estimate?.center_ra_deg,
-        centerDecDeg: estimate?.center_dec_deg,
-      });
-      setSessionId(res.session_id);
-      setModels((prev) => {
-        const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
-        if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
-        return [...prev, res.model];
-      });
-    } catch (e) {
-      setErrorBanner(e instanceof Error ? e.message : String(e));
+    const dirNameOf = (entries: Array<{ file: File; relpath: string }>) =>
+      (entries[0]?.relpath.split("/")[0] ?? entries[0]?.file.name ?? "");
+    const ordered = [...dirBatches].sort(
+      (a, b) => Number(isCompanionName(dirNameOf(a))) - Number(isCompanionName(dirNameOf(b))),
+    );
+    let sid = sessionId;
+    for (const entries of ordered) {
+      if (!entries.length) continue;
+      try {
+        const res = await api.uploadModelDirectory(entries, {
+          sessionId: sid,
+          attachToModelId: attachToId,
+          centerRaDeg: estimate?.center_ra_deg,
+          centerDecDeg: estimate?.center_dec_deg,
+        });
+        sid = res.session_id;
+        applyModelResponse(res);
+      } catch (e) {
+        setErrorBanner(e instanceof Error ? e.message : String(e));
+      }
     }
   };
 
-  const handleAttachLocalPath = async (path: string, attachToId?: string): Promise<boolean> => {
-    try {
-      const res = await api.attachLocalModel({
-        session_id: sessionId,
-        path,
-        attach_to_model_id: attachToId ?? null,
-      });
-      setSessionId(res.session_id);
-      setModels((prev) => {
-        const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
-        if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
-        return [...prev, res.model];
-      });
-      return true;
-    } catch (e) {
-      setErrorBanner(e instanceof Error ? e.message : String(e));
-      return false;
+  const handleAttachLocalPath = async (rawPath: string, attachToId?: string): Promise<boolean> => {
+    const parts = rawPath
+      .split(/[\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!parts.length) return false;
+    const ordered = [...parts].sort(
+      (a, b) => Number(isCompanionName(a)) - Number(isCompanionName(b)),
+    );
+    let sid = sessionId;
+    let allOk = true;
+    for (const path of ordered) {
+      try {
+        const res = await api.attachLocalModel({
+          session_id: sid,
+          path,
+          attach_to_model_id: attachToId ?? null,
+        });
+        sid = res.session_id;
+        applyModelResponse(res);
+      } catch (e) {
+        setErrorBanner(e instanceof Error ? e.message : String(e));
+        allOk = false;
+      }
     }
+    return allOk;
   };
 
   const handleSaveBuilder = async (name: string, sources: InlineSourceInput[]) => {
@@ -758,16 +793,18 @@ export function App() {
   };
 
   const applyImportedConfig = async (
-    payload: string | { raw_json?: string; config_path?: string; session_id?: string | null },
+    payload:
+      | string
+      | { raw_json?: string; filename?: string; config_path?: string; session_id?: string | null },
   ) => {
     const res = await api.importConfig(payload);
     const rawTitle = (res.config as { title?: string }).title;
     const config = editableConfig(res.config);
-    if (res.session_id && res.models) {
+    if (res.session_id != null) {
       setSessionId(res.session_id);
-      setModels(res.models);
+      setModels(res.models ?? []);
     } else {
-      setModels((prev) => prev.map((m) => (m.demo ? { ...m, enabled: false } : m)));
+      setModels((prev) => prev.filter((m) => !m.demo));
     }
     setFlagState({ telescope: flagKeyFor(config), stations: NO_FLAGS });
     setChannel(null);
@@ -786,7 +823,7 @@ export function App() {
   const handleImportConfigFile = async (file: File) => {
     try {
       const txt = await file.text();
-      await applyImportedConfig(txt);
+      await applyImportedConfig({ raw_json: txt, filename: file.name });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
@@ -1062,31 +1099,12 @@ export function App() {
           onLineNameChange={setLineName}
           onReceiverChange={updateReceiver}
           sessionId={sessionId}
-          demosOffTarget={!!estimate && (
-            skySeparationDeg(estimate.center_ra_deg, estimate.center_dec_deg, ...demoCenter) >
-              estimate.geometry.effective_fov_deg / 2
-          )}
           onChange={updateState}
           onResolveTarget={handleResolveTarget}
           onSolveTime={handleSolveTime}
-          onUploadFile={handleUploadFile}
-          onUploadDirectory={handleUploadDirectory}
+          onUploadFiles={handleUploadFiles}
+          onUploadDirectories={handleUploadDirectories}
           onAttachLocalPath={handleAttachLocalPath}
-          onLoadDemos={async () => {
-            const configCenter = state.config.center;
-            const target = configCenter ? await api.resolveName(configCenter, false) : {
-              resolved: !!estimate,
-              ra_deg: estimate?.center_ra_deg,
-              dec_deg: estimate?.center_dec_deg,
-            };
-            if (!target.resolved || target.ra_deg == null || target.dec_deg == null) {
-              throw new Error("Resolve the target before re-centring demos.");
-            }
-            const res = await api.loadDemos(sessionId, target.ra_deg, target.dec_deg);
-            setDemoCenter([target.ra_deg, target.dec_deg]);
-            setSessionId(res.session_id);
-            setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
-          }}
           onToggleModel={async (mid, enabled) => {
             if (!sessionId) return;
             const res = await api.toggleModel(mid, sessionId, enabled);
@@ -1305,7 +1323,9 @@ export function App() {
                 modelIds={enabledModelIds}
                 allowLocalPaths={allowLocalPaths}
                 onChange={updateState}
-                onImportConfig={(raw) => applyImportedConfig(raw)}
+                onImportConfig={(raw, filename) =>
+                  applyImportedConfig({ raw_json: raw, filename })
+                }
                 onImportConfigPath={(config_path) =>
                   applyImportedConfig({ config_path, session_id: sessionId })
                 }

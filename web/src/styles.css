@@ -697,21 +697,17 @@ button:focus-visible,
 /* ------------------------------------------------------------------ */
 /* Setup sidebar: quick setups + collapsible numbered sections          */
 /* ------------------------------------------------------------------ */
-.quick-setups {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  padding: 0 2px 2px;
-}
-.quick-setups-head {
+.quick-setups-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px 2px;
 }
-.quick-setups-label {
-  font-size: 11.5px;
-  font-weight: 600;
-  color: var(--ink-muted);
+.quick-setup-select {
+  flex: 1;
+  min-width: 0;
+  max-width: none;
 }
 .link-btn {
   border: none;
@@ -1717,6 +1713,8 @@ label.field strong {
   flex-direction: column;
   align-items: center;
   gap: 3px;
+}
+.dropzone-link {
   cursor: pointer;
 }
 .dropzone-icon {

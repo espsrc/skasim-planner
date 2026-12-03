@@ -480,10 +480,13 @@ export const api = {
     if (opts.attachToModelId) fd.append("attach_to_model_id", opts.attachToModelId);
     if (opts.centerRaDeg != null) fd.append("center_ra_deg", String(opts.centerRaDeg));
     if (opts.centerDecDeg != null) fd.append("center_dec_deg", String(opts.centerDecDeg));
-    return jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models", {
-      method: "POST",
-      body: fd,
-    });
+    return jsonReq<{ session_id: string; model: StoredModelInfo; models?: StoredModelInfo[] }>(
+      "/api/models",
+      {
+        method: "POST",
+        body: fd,
+      },
+    );
   },
 
   uploadModelDirectory: async (
@@ -506,10 +509,13 @@ export const api = {
     if (opts.attachToModelId) fd.append("attach_to_model_id", opts.attachToModelId);
     if (opts.centerRaDeg != null) fd.append("center_ra_deg", String(opts.centerRaDeg));
     if (opts.centerDecDeg != null) fd.append("center_dec_deg", String(opts.centerDecDeg));
-    return jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models/upload-dir", {
-      method: "POST",
-      body: fd,
-    });
+    return jsonReq<{ session_id: string; model: StoredModelInfo; models?: StoredModelInfo[] }>(
+      "/api/models/upload-dir",
+      {
+        method: "POST",
+        body: fd,
+      },
+    );
   },
 
   attachLocalModel: (body: {
@@ -518,11 +524,14 @@ export const api = {
     kind?: string;
     attach_to_model_id?: string | null;
   }) =>
-    jsonReq<{ session_id: string; model: StoredModelInfo }>("/api/models/local", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    }),
+    jsonReq<{ session_id: string; model: StoredModelInfo; models?: StoredModelInfo[] }>(
+      "/api/models/local",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    ),
 
   upsertBuilderModel: (body: {
     session_id: string | null;
@@ -634,7 +643,9 @@ export const api = {
     }),
 
   importConfig: (
-    payload: string | { raw_json?: string; config_path?: string; session_id?: string | null },
+    payload:
+      | string
+      | { raw_json?: string; filename?: string; config_path?: string; session_id?: string | null },
   ) =>
     jsonReq<{
       config: ImportedSimConfig;
