@@ -495,3 +495,143 @@ def test_wsclean_export_dedup_and_astra_physics_refinements(client, config):
     # 4. Clipped narrow rotated restoring beam (sigmas 10, 0.05 px at PA 45 deg, n=64)
     kern_rot = np.fft.fftshift(_restoring_kernel(64, 10.0, 0.05, np.deg2rad(45.0)))
     assert float(kern_rot[32, 32]) == pytest.approx(0.16712, rel=0.02)
+
+
+def test_final_astra_and_opus_verification_guards(tmp_path, monkeypatch):
+    import os
+    import tempfile
+    import time
+    from types import SimpleNamespace
+
+    from astropy.wcs import WCS
+
+    from skasim_planner.api.routes import _apply_extra_fields
+    from skasim_planner.api.session import SessionLimitError
+    from skasim_planner.estimate.smearing import _convolved_peak_jy_per_beam, model_detectability
+    from skasim_planner.models import SkyModelDescriptor
+    from skasim_planner.skasim_adapter import SimConfig, export_skasim_config, resolve_run
+
+    # 1. Live SessionStore flock prevents second store startup from deleting active directory
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    store_a = SessionStore()
+    try:
+        sid_a, _ = store_a.add_uploaded_file(
+            None, filename="live.csv", content=b"ra,dec,I\n150,-30,1\n"
+        )
+        stale_ts = time.time() - 4 * 3600
+        os.utime(store_a._base_dir, (stale_ts, stale_ts))
+        store_b = SessionStore()
+        try:
+            assert store_a._base_dir.exists()
+            assert store_a.get(sid_a) is not None
+        finally:
+            store_b.close()
+    finally:
+        store_a.close()
+
+    # 2. Active upload pinning prevents max_sessions eviction from deleting in-flight bucket
+    pinned_store = SessionStore(max_sessions=1, base_dir=tmp_path / "pinned")
+    try:
+        b1 = pinned_store.get_or_create("s1")
+        b1.active_ops = 1
+        with pytest.raises(SessionLimitError):
+            pinned_store.get_or_create("s2")
+        assert b1.root_dir.exists()
+        b1.active_ops = 0
+    finally:
+        pinned_store.close()
+
+    # 3. DNS-rebinding Host header cannot resolve config-embedded local model paths
+    priv = tmp_path / "priv.csv"
+    priv.write_text("ra,dec,I\n150.0,-30.0,5.0\n")
+    with TestClient(create_app(allow_local_paths=True)) as local_client:
+        cfg_local = {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h00m00s -30d00m00s",
+            "observation": {
+                "frequency_mhz": 1393.24,
+                "bandwidth_mhz": 25.0,
+                "n_channels": 8,
+                "observation_time_s": 60,
+            },
+            "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 0.7, "pixels": 512}],
+            "models": [{"type": "component_sky_model", "path": str(priv)}],
+        }
+        r_spoof = local_client.post(
+            "/api/estimate", json={"config": cfg_local}, headers={"Host": "attacker.example:8081"}
+        ).json()
+        r_ok = local_client.post(
+            "/api/estimate", json={"config": cfg_local}, headers={"Host": "127.0.0.1:8081"}
+        ).json()
+        assert r_spoof["detectability"] == []
+        assert len(r_ok["detectability"]) == 1
+
+    # 4. WSClean managed_fields parity & preservation of original wsclean_command fields on export
+    base_cfg = {
+        "telescope": "SKA-MID-AAstar",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {
+            "frequency_mhz": 1393.24,
+            "bandwidth_mhz": 25.0,
+            "n_channels": 8,
+            "observation_time_s": 600,
+        },
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "fov_deg": 0.7,
+                "pixels": 1024,
+                "robust": -0.5,
+                "wsclean_command": (
+                    "wsclean -mgain 0.3 -niter 123 -padding 1.8 -taper-gaussian 5asec"
+                ),
+            }
+        ],
+    }
+    est_applied = _apply_extra_fields(base_cfg, {"cont": "-weight briggs 0.5"})
+    exp_applied = json.loads(
+        export_skasim_config(
+            SimConfig.model_validate(base_cfg), extra_flags={"cont": "-weight briggs 0.5"}
+        )
+    )
+    assert est_applied["imaging"][0]["robust"] == pytest.approx(0.5)
+    assert exp_applied["imaging"][0]["robust"] == pytest.approx(0.5)
+
+    exp_keep = json.loads(
+        export_skasim_config(SimConfig.model_validate(base_cfg), extra_flags={"cont": "-pol Q"})
+    )["imaging"][0]
+    assert exp_keep["mgain"] == pytest.approx(0.3)
+    assert exp_keep["clean_iterations"] == 123
+    assert exp_keep["padding"] == pytest.approx(1.8)
+    assert "-taper-gaussian 5asec" in exp_keep["wsclean_command"]
+    assert "-pol Q" in exp_keep["wsclean_command"]
+
+    # 5. Undersampled 10" x 0.1" elliptical beam solid angle & fast 4096^2 coarse-to-fine peak
+    sheet = np.ones((96, 96), dtype=np.float32)
+    pk = _convolved_peak_jy_per_beam(sheet, (-1.0, 0.0, 0.0, 1.0), 1.0, 10.0, 0.1, 30.0)
+    assert pk == pytest.approx(np.pi * 10.0 * 0.1 / (4.0 * np.log(2.0)), rel=1e-3)
+
+    w4k = WCS(naxis=2)
+    w4k.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    w4k.wcs.crval = [150.0, -30.0]
+    w4k.wcs.crpix = [2048.5, 2048.5]
+    w4k.wcs.cdelt = [-0.5 / 3600.0, 0.5 / 3600.0]
+    arr4k = np.zeros((4096, 4096), dtype=np.float32)
+    arr4k[2048, 2048] = 1.0
+    m4k = SkyModelDescriptor(
+        kind="static_stokes_maps", name="pt4k", data=arr4k, wcs=w4k, bunit="Jy/pixel"
+    )
+    run4k = resolve_run(base_cfg)
+    t0 = time.perf_counter()
+    det4k = model_detectability(
+        m4k,
+        run4k,
+        "cont",
+        SimpleNamespace(maj_arcsec=2.4, min_arcsec=2.2, pa_deg=15.0),
+        60.0,
+        1e-4,
+        1e-4,
+    )
+    assert time.perf_counter() - t0 < 1.5
+    assert det4k.peak_jy_per_beam == pytest.approx(1.0, rel=0.03)

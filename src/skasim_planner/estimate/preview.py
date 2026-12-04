@@ -177,7 +177,7 @@ def _fast_primary_beam(run, east, north, f_hz):
     return primary_beam(run, east, north, f_hz)
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=2)
 def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
     """Reuse the inverse sky projection across channels of a loaded FITS model."""
     offsets = (np.arange(n) - n // 2) * cs
@@ -206,7 +206,7 @@ def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=2)
 def _cached_fits_bilerp(
     wcs, ny_m: int, nx_m: int, n: int, cs: float, cl: float, cm: float, ra0: float, dec0: float
 ):
@@ -227,7 +227,7 @@ def _cached_fits_bilerp(
         if len(i):
             dst_parts.append(np.flatnonzero(keep).astype(np.int32))
             src_parts.append(((j - jmin) * sub_nx + (i - imin)).astype(np.int32))
-            w_parts.append(np.asarray(coeff, dtype=np.float64))
+            w_parts.append(np.asarray(coeff, dtype=np.float32))
     return (
         east,
         north,
@@ -239,7 +239,7 @@ def _cached_fits_bilerp(
     )
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=8)
 def _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg):
     cols = (
         np.arange(x0, x1, dtype=np.float64)
@@ -263,7 +263,7 @@ def _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg):
     return ("exact", cols, rows, e, n)
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=8)
 def _subgrid_offsets_cached(wcs, x0, x1, y0, y1, stride, dx_q, dy_q, ra_deg, dec_deg):
     base = _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg)
     if base[0] == "grid":

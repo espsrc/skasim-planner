@@ -414,13 +414,15 @@ def _extract_casa_wcs_and_axes(
         wcs.wcs.ctype = [f"RA---{proj}", f"DEC--{proj}"]
         wcs.wcs.radesys = "FK4"
         wcs.wcs.equinox = 1950.0
-    elif system == "J2000":
+    elif system in ("J2000", "ICRS"):
+        # Radio-interferometric CASA/WSClean "J2000" phase centres share the ICRF/ICRS tie
+        # with FITS headers lacking RADESYS and SKASim sky catalogues (avoiding a ~23 mas FK5 bias).
+        wcs.wcs.ctype = [f"RA---{proj}", f"DEC--{proj}"]
+        wcs.wcs.radesys = "ICRS"
+    elif system == "FK5":
         wcs.wcs.ctype = [f"RA---{proj}", f"DEC--{proj}"]
         wcs.wcs.radesys = "FK5"
         wcs.wcs.equinox = 2000.0
-    elif system == "ICRS":
-        wcs.wcs.ctype = [f"RA---{proj}", f"DEC--{proj}"]
-        wcs.wcs.radesys = "ICRS"
     else:
         raise ValueError(f"Unsupported CASA direction coordinate system {system!r}.")
     wcs.wcs.crval = [

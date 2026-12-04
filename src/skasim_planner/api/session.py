@@ -12,6 +12,11 @@ import uuid
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None  # type: ignore[assignment]
+
 from ..models import (
     InlineSourceInput,
     SkyModelDescriptor,
@@ -60,6 +65,7 @@ class SessionBucket:
     last_access: float = field(default_factory=time.monotonic)
     models: dict[str, StoredModel] = field(default_factory=dict)
     next_color: int = 0
+    active_ops: int = 0
 
 
 class SessionStore:
@@ -89,6 +95,7 @@ class SessionStore:
         self.ttl_seconds = float(ttl_seconds)
         self.allow_local_paths = bool(allow_local_paths)
         self._owns_base = base_dir is None
+        self._owner_lock_fd: int | None = None
         if base_dir is None:
             _sweep_orphan_temp_dirs(max_age_s=max(self.ttl_seconds * 2.0, 7200.0))
         self._base_dir = (
@@ -97,6 +104,17 @@ class SessionStore:
             else Path(tempfile.mkdtemp(prefix="skasim_planner_sessions_"))
         )
         self._base_dir.mkdir(parents=True, exist_ok=True)
+        if self._owns_base and fcntl is not None:
+            try:
+                lock_path = self._base_dir / ".owner.lock"
+                fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+                self._owner_lock_fd = fd
+            except OSError:
+                if self._owner_lock_fd is not None:
+                    os.close(self._owner_lock_fd)
+                    self._owner_lock_fd = None
         self._sessions: dict[str, SessionBucket] = {}
         self._lock = threading.RLock()
 
@@ -108,6 +126,12 @@ class SessionStore:
             self._sessions.clear()
             if self._owns_base:
                 shutil.rmtree(self._base_dir, ignore_errors=True)
+            if self._owner_lock_fd is not None:
+                try:
+                    os.close(self._owner_lock_fd)
+                except OSError:
+                    pass
+                self._owner_lock_fd = None
 
     def cleanup_expired(self) -> int:
         """Remove expired sessions and return how many were purged."""
@@ -117,7 +141,7 @@ class SessionStore:
             expired = [
                 sid
                 for sid, bucket in self._sessions.items()
-                if now - bucket.last_access > self.ttl_seconds
+                if bucket.active_ops == 0 and now - bucket.last_access > self.ttl_seconds
             ]
             for sid in expired:
                 bucket = self._sessions.pop(sid)
@@ -134,7 +158,12 @@ class SessionStore:
                 return bucket
             sid = session_id if (session_id and _is_safe_id(session_id)) else uuid.uuid4().hex
             if len(self._sessions) >= self.max_sessions:
-                oldest = min(self._sessions.values(), key=lambda item: item.last_access)
+                evictable = [b for b in self._sessions.values() if b.active_ops == 0]
+                if not evictable:
+                    raise SessionLimitError(
+                        "Maximum concurrent active session uploads reached; retry shortly."
+                    )
+                oldest = min(evictable, key=lambda item: item.last_access)
                 del self._sessions[oldest.session_id]
                 shutil.rmtree(oldest.root_dir, ignore_errors=True)
             root = self._base_dir / sid
@@ -231,24 +260,25 @@ class SessionStore:
             bucket = self.get_or_create(session_id)
             if attach_to_model_id is None:
                 self._check_size(bucket, [len(content)])
+            bucket.active_ops += 1
             sid = bucket.session_id
             dest = bucket.root_dir / f"{model_id}_{safe_name}"
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content)
-            preloaded = (
-                None
-                if attach_to_model_id is not None
-                else _load_by_kind(
-                    dest,
-                    kind,
-                    safe_name,
-                    reference_frequency_hz,
-                    max_bytes=self.max_session_bytes,
-                )
+            eff_attach, preloaded, paired_desc = self._prepare_registration_unlocked(
+                sid,
+                dest,
+                safe_name,
+                kind,
+                reference_frequency_hz,
+                attach_to_model_id,
             )
             with self._lock:
-                bucket = self.get_or_create(sid)
+                live = self._sessions.get(sid)
+                if live is not bucket:
+                    raise SessionLimitError("Session was closed during upload; retry.")
+                bucket.last_access = time.monotonic()
                 return self._register_path(
                     bucket,
                     model_id=model_id,
@@ -256,12 +286,16 @@ class SessionStore:
                     display_name=safe_name,
                     kind=kind,
                     reference_frequency_hz=reference_frequency_hz,
-                    attach_to_model_id=attach_to_model_id,
+                    attach_to_model_id=eff_attach,
                     preloaded_desc=preloaded,
+                    preloaded_paired=paired_desc,
                 )
         except Exception:
             dest.unlink(missing_ok=True)
             raise
+        finally:
+            with self._lock:
+                bucket.active_ops = max(0, bucket.active_ops - 1)
 
     def add_uploaded_directory(
         self,
@@ -298,6 +332,7 @@ class SessionStore:
             bucket = self.get_or_create(session_id)
             if attach_to_model_id is None:
                 self._check_size(bucket, [total_bytes])
+            bucket.active_ops += 1
             sid = bucket.session_id
             dest_dir = bucket.root_dir / f"{model_id}_{safe_dir}"
         try:
@@ -307,19 +342,19 @@ class SessionStore:
                 target = dest_dir.joinpath(*sub_parts)
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(data)
-            preloaded = (
-                None
-                if attach_to_model_id is not None
-                else _load_by_kind(
-                    dest_dir,
-                    kind,
-                    safe_dir,
-                    reference_frequency_hz,
-                    max_bytes=self.max_session_bytes,
-                )
+            eff_attach, preloaded, paired_desc = self._prepare_registration_unlocked(
+                sid,
+                dest_dir,
+                safe_dir,
+                kind,
+                reference_frequency_hz,
+                attach_to_model_id,
             )
             with self._lock:
-                bucket = self.get_or_create(sid)
+                live = self._sessions.get(sid)
+                if live is not bucket:
+                    raise SessionLimitError("Session was closed during upload; retry.")
+                bucket.last_access = time.monotonic()
                 return self._register_path(
                     bucket,
                     model_id=model_id,
@@ -327,12 +362,16 @@ class SessionStore:
                     display_name=safe_dir,
                     kind=kind,
                     reference_frequency_hz=reference_frequency_hz,
-                    attach_to_model_id=attach_to_model_id,
+                    attach_to_model_id=eff_attach,
                     preloaded_desc=preloaded,
+                    preloaded_paired=paired_desc,
                 )
         except Exception:
             shutil.rmtree(dest_dir, ignore_errors=True)
             raise
+        finally:
+            with self._lock:
+                bucket.active_ops = max(0, bucket.active_ops - 1)
 
     def add_local_path(
         self,
@@ -353,29 +392,181 @@ class SessionStore:
         if not (path.is_file() or is_casa_image_dir(path)):
             raise FileNotFoundError(f"Model file or CASA .model/.image directory not found: {path}")
         model_id = uuid.uuid4().hex[:12]
-        preloaded = (
-            None
-            if attach_to_model_id is not None
-            else _load_by_kind(
-                path,
-                kind,
-                path.name,
-                reference_frequency_hz,
-                max_bytes=self.max_session_bytes,
-            )
-        )
         with self._lock:
             bucket = self.get_or_create(session_id)
-            return self._register_path(
-                bucket,
-                model_id=model_id,
-                path=path,
-                display_name=path.name,
-                kind=kind,
-                reference_frequency_hz=reference_frequency_hz,
-                attach_to_model_id=attach_to_model_id,
-                preloaded_desc=preloaded,
+            bucket.active_ops += 1
+            sid = bucket.session_id
+        try:
+            eff_attach, preloaded, paired_desc = self._prepare_registration_unlocked(
+                sid,
+                path,
+                path.name,
+                kind,
+                reference_frequency_hz,
+                attach_to_model_id,
             )
+            with self._lock:
+                live = self._sessions.get(sid)
+                if live is not bucket:
+                    raise SessionLimitError("Session was closed during load; retry.")
+                bucket.last_access = time.monotonic()
+                return self._register_path(
+                    bucket,
+                    model_id=model_id,
+                    path=path,
+                    display_name=path.name,
+                    kind=kind,
+                    reference_frequency_hz=reference_frequency_hz,
+                    attach_to_model_id=eff_attach,
+                    preloaded_desc=preloaded,
+                    preloaded_paired=paired_desc,
+                )
+        finally:
+            with self._lock:
+                bucket.active_ops = max(0, bucket.active_ops - 1)
+
+    def _decode_companion_unlocked(
+        self,
+        parent_path: Path,
+        parent_kind: str,
+        parent_ref_freq: float | None,
+        parent_name: str,
+        alpha_or_tt1_path: Path,
+        reference_frequency_hz: float | None,
+    ) -> SkyModelDescriptor:
+        from ..models.loaders import FITSByteLimitError
+
+        try:
+            if parent_kind == "casa_taylor_terms" or is_casa_image_dir(parent_path):
+                return load_casa_image(
+                    parent_path,
+                    tt1_dir=alpha_or_tt1_path,
+                    reference_frequency_hz=reference_frequency_hz or parent_ref_freq,
+                    name=parent_name,
+                )
+            return load_continuum_i_alpha(
+                parent_path,
+                alpha_or_tt1_path,
+                reference_frequency_hz=reference_frequency_hz or parent_ref_freq or 1.4e9,
+                name=parent_name,
+                max_bytes=self.max_session_bytes,
+            )
+        except FITSByteLimitError as exc:
+            raise SessionLimitError(str(exc)) from exc
+
+    def _prepare_registration_unlocked(
+        self,
+        sid: str,
+        path: Path,
+        display_name: str,
+        kind: str,
+        reference_frequency_hz: float | None,
+        attach_to_model_id: str | None,
+    ) -> tuple[str | None, SkyModelDescriptor | None, tuple[str, SkyModelDescriptor] | None]:
+        """Decode primary and companion/auto-paired FITS/CASA payloads outside `self._lock`."""
+        from ..models.loaders import _matching_celestial_wcs
+
+        if attach_to_model_id is not None:
+            with self._lock:
+                bucket = self._sessions.get(sid)
+                parent = bucket.models.get(attach_to_model_id) if bucket else None
+                if parent is None or parent.file_path is None:
+                    raise KeyError(
+                        f"Cannot attach companion map: target model {attach_to_model_id!r} "
+                        "not found."
+                    )
+                p_path = parent.file_path
+                p_kind = parent.descriptor.kind
+                p_ref = parent.descriptor.reference_frequency_hz
+                p_name = parent.descriptor.name
+            paired = self._decode_companion_unlocked(
+                p_path, p_kind, p_ref, p_name, path, reference_frequency_hz
+            )
+            return attach_to_model_id, None, (attach_to_model_id, paired)
+
+        desc = _load_by_kind(
+            path,
+            kind,
+            display_name,
+            reference_frequency_hz,
+            max_bytes=self.max_session_bytes,
+        )
+        if kind == "auto" and desc.spatial_shape is not None and desc.wcs is not None:
+            with self._lock:
+                bucket = self._sessions.get(sid)
+                snapshot = list(reversed(list(bucket.models.values()))) if bucket else []
+            if desc.kind == "alpha":
+                cands = [
+                    m
+                    for m in snapshot
+                    if not m.descriptor.demo
+                    and m.descriptor.kind == "static_stokes_maps"
+                    and m.file_path is not None
+                    and m.descriptor.alpha is None
+                    and m.descriptor.spatial_shape == desc.spatial_shape
+                    and m.descriptor.wcs is not None
+                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                ]
+                if len(cands) == 1 and cands[0].file_path is not None:
+                    t = cands[0]
+                    assert t.file_path is not None
+                    paired = self._decode_companion_unlocked(
+                        t.file_path,
+                        t.descriptor.kind,
+                        t.descriptor.reference_frequency_hz,
+                        t.descriptor.name,
+                        path,
+                        reference_frequency_hz,
+                    )
+                    return t.model_id, desc, (t.model_id, paired)
+            elif desc.kind == "casa_taylor_terms" and _is_tt1_name(display_name):
+                cands = [
+                    m
+                    for m in snapshot
+                    if not m.descriptor.demo
+                    and m.descriptor.kind == "casa_taylor_terms"
+                    and m.file_path is not None
+                    and m.descriptor.alpha is None
+                    and m.descriptor.spatial_shape == desc.spatial_shape
+                    and m.descriptor.wcs is not None
+                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                ]
+                if len(cands) == 1 and cands[0].file_path is not None:
+                    t = cands[0]
+                    assert t.file_path is not None
+                    paired = self._decode_companion_unlocked(
+                        t.file_path,
+                        t.descriptor.kind,
+                        t.descriptor.reference_frequency_hz,
+                        t.descriptor.name,
+                        path,
+                        reference_frequency_hz,
+                    )
+                    return t.model_id, desc, (t.model_id, paired)
+            elif desc.kind == "static_stokes_maps":
+                cands = [
+                    m
+                    for m in snapshot
+                    if not m.descriptor.demo
+                    and m.descriptor.kind == "alpha"
+                    and m.file_path is not None
+                    and m.descriptor.spatial_shape == desc.spatial_shape
+                    and m.descriptor.wcs is not None
+                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                ]
+                if len(cands) == 1 and cands[0].file_path is not None:
+                    orphan = cands[0]
+                    assert orphan.file_path is not None
+                    paired = self._decode_companion_unlocked(
+                        path,
+                        desc.kind,
+                        desc.reference_frequency_hz,
+                        desc.name,
+                        orphan.file_path,
+                        reference_frequency_hz,
+                    )
+                    return None, desc, (orphan.model_id, paired)
+        return None, desc, None
 
     def _register_path(
         self,
@@ -388,6 +579,7 @@ class SessionStore:
         reference_frequency_hz: float | None,
         attach_to_model_id: str | None,
         preloaded_desc: SkyModelDescriptor | None = None,
+        preloaded_paired: tuple[str, SkyModelDescriptor] | None = None,
     ) -> tuple[str, StoredModel]:
         from ..models.loaders import FITSByteLimitError, _matching_celestial_wcs
 
@@ -399,28 +591,31 @@ class SessionStore:
                 raise KeyError(
                     f"Cannot attach companion map: target model {attach_to_model_id!r} not found."
                 )
-            try:
-                if parent.descriptor.kind == "casa_taylor_terms" or is_casa_image_dir(
-                    parent.file_path
-                ):
-                    desc = load_casa_image(
-                        parent.file_path,
-                        tt1_dir=path,
-                        reference_frequency_hz=(
-                            reference_frequency_hz or parent.descriptor.reference_frequency_hz
-                        ),
-                        name=parent.descriptor.name,
-                    )
-                else:
-                    desc = load_continuum_i_alpha(
-                        parent.file_path,
-                        path,
-                        reference_frequency_hz=reference_frequency_hz or 1.4e9,
-                        name=parent.descriptor.name,
-                        max_bytes=self.max_session_bytes,
-                    )
-            except FITSByteLimitError as exc:
-                raise SessionLimitError(str(exc)) from exc
+            if preloaded_paired is not None and preloaded_paired[0] == attach_to_model_id:
+                desc = preloaded_paired[1]
+            else:
+                try:
+                    if parent.descriptor.kind == "casa_taylor_terms" or is_casa_image_dir(
+                        parent.file_path
+                    ):
+                        desc = load_casa_image(
+                            parent.file_path,
+                            tt1_dir=path,
+                            reference_frequency_hz=(
+                                reference_frequency_hz or parent.descriptor.reference_frequency_hz
+                            ),
+                            name=parent.descriptor.name,
+                        )
+                    else:
+                        desc = load_continuum_i_alpha(
+                            parent.file_path,
+                            path,
+                            reference_frequency_hz=reference_frequency_hz or 1.4e9,
+                            name=parent.descriptor.name,
+                            max_bytes=self.max_session_bytes,
+                        )
+                except FITSByteLimitError as exc:
+                    raise SessionLimitError(str(exc)) from exc
             parent_owned = (
                 _path_bytes(parent.file_path) if parent.file_path.parent == bucket.root_dir else 0
             )
@@ -506,18 +701,24 @@ class SessionStore:
                 if len(candidates) == 1 and candidates[0].file_path is not None:
                     orphan_alpha = candidates[0]
                     assert orphan_alpha.file_path is not None
-                    try:
-                        paired = load_continuum_i_alpha(
-                            path,
-                            orphan_alpha.file_path,
-                            reference_frequency_hz=reference_frequency_hz
-                            or desc.reference_frequency_hz
-                            or 1.4e9,
-                            name=desc.name,
-                            max_bytes=self.max_session_bytes,
-                        )
-                    except FITSByteLimitError as exc:
-                        raise SessionLimitError(str(exc)) from exc
+                    if (
+                        preloaded_paired is not None
+                        and preloaded_paired[0] == orphan_alpha.model_id
+                    ):
+                        paired = preloaded_paired[1]
+                    else:
+                        try:
+                            paired = load_continuum_i_alpha(
+                                path,
+                                orphan_alpha.file_path,
+                                reference_frequency_hz=reference_frequency_hz
+                                or desc.reference_frequency_hz
+                                or 1.4e9,
+                                name=desc.name,
+                                max_bytes=self.max_session_bytes,
+                            )
+                        except FITSByteLimitError as exc:
+                            raise SessionLimitError(str(exc)) from exc
                     alpha_owned = (
                         _path_bytes(orphan_alpha.file_path)
                         if orphan_alpha.file_path.parent == bucket.root_dir
@@ -690,8 +891,25 @@ def _sweep_orphan_temp_dirs(*, max_age_s: float) -> None:
                 continue
             if uid is not None and st.st_uid != uid:
                 continue
-            if now - st.st_mtime > max_age_s:
+            if now - st.st_mtime <= max_age_s:
+                continue
+            if fcntl is None:
+                continue
+            lock_fd: int | None = None
+            try:
+                lock_fd = os.open(str(child / ".owner.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                # Lock acquired -> no live SessionStore process owns this directory.
                 shutil.rmtree(child, ignore_errors=True)
+            except OSError:
+                # Active server holds the exclusive flock -> leave untouched!
+                continue
+            finally:
+                if lock_fd is not None:
+                    try:
+                        os.close(lock_fd)
+                    except OSError:
+                        pass
     except OSError:
         pass
 

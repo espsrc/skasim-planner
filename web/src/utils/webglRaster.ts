@@ -103,6 +103,51 @@ interface GlResources {
 }
 
 const LUT_ATLAS = buildColormapTextureRgba();
+let webgl2ProbeResult: boolean | null = null;
+
+function canUseWebGL2Shaders(): boolean {
+  if (webgl2ProbeResult !== null) return webgl2ProbeResult;
+  if (typeof document === "undefined") return false;
+  try {
+    const probe = document.createElement("canvas");
+    probe.width = 1;
+    probe.height = 1;
+    const gl = probe.getContext("webgl2");
+    if (!gl) {
+      webgl2ProbeResult = false;
+      return false;
+    }
+    if (gl.isContextLost()) {
+      // Transient context loss; allow real canvas to attach contextrestored listener.
+      return true;
+    }
+    const vs = gl.createShader(gl.VERTEX_SHADER);
+    const fs = gl.createShader(gl.FRAGMENT_SHADER);
+    const prog = gl.createProgram();
+    let ok = false;
+    if (vs && fs && prog) {
+      gl.shaderSource(vs, VERT_SRC);
+      gl.compileShader(vs);
+      gl.shaderSource(fs, FRAG_SRC);
+      gl.compileShader(fs);
+      if (gl.getShaderParameter(vs, gl.COMPILE_STATUS) && gl.getShaderParameter(fs, gl.COMPILE_STATUS)) {
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        ok = Boolean(gl.getProgramParameter(prog, gl.LINK_STATUS));
+      }
+    }
+    if (vs) gl.deleteShader(vs);
+    if (fs) gl.deleteShader(fs);
+    if (prog) gl.deleteProgram(prog);
+    gl.getExtension("WEBGL_lose_context")?.loseContext();
+    webgl2ProbeResult = ok;
+    return ok;
+  } catch {
+    webgl2ProbeResult = false;
+    return false;
+  }
+}
 
 export class SkyRasterRenderer {
   private readonly canvas: HTMLCanvasElement;
@@ -139,22 +184,29 @@ export class SkyRasterRenderer {
     canvas.addEventListener("webglcontextrestored", this.onContextRestored);
 
     let gl: WebGL2RenderingContext | null = null;
-    try {
-      gl = canvas.getContext("webgl2", {
-        alpha: false,
-        antialias: false,
-        depth: false,
-        stencil: false,
-        preserveDrawingBuffer: true,
-      });
-    } catch {
-      gl = null;
+    if (canUseWebGL2Shaders()) {
+      try {
+        gl = canvas.getContext("webgl2", {
+          alpha: false,
+          antialias: false,
+          depth: false,
+          stencil: false,
+          preserveDrawingBuffer: true,
+        });
+      } catch {
+        gl = null;
+      }
     }
 
-    if (gl && this.initGlResources(gl)) {
+    if (gl) {
       this.gl = gl;
-    } else {
-      this.gl = null;
+      if (gl.isContextLost()) {
+        this.contextLost = true;
+      } else if (!this.initGlResources(gl)) {
+        this.gl = null;
+      }
+    }
+    if (!this.gl) {
       this.ctx2d = canvas.getContext("2d");
     }
   }

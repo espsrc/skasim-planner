@@ -1476,34 +1476,46 @@ def export_skasim_config(
             flags = parse_extra(extra)
             if flags.bad:
                 raise ValueError(f"[{block.tag}] Invalid WSClean arguments {flags.bad!r}.")
+            imported = extra_from_import(block)
+            cmd_parsed = parse_extra(imported.extra)
+            if not cmd_parsed.bad:
+                for k, v in cmd_parsed.managed_fields.items():
+                    imaging.setdefault(k, v)
+                for k, v in cmd_parsed.fields.items():
+                    imaging.setdefault(k, v)
             imaging.update(flags.managed_fields)
             imaging.update(flags.fields)
-            if flags.passthrough:
-                imported = extra_from_import(block)
-                cmd_parsed = parse_extra(imported.extra)
-                merged_groups: list[list[str]] = []
-                seen_flags: dict[str, int] = {}
-                for tokens_src in (cmd_parsed.passthrough, flags.passthrough):
-                    idx_t = 0
-                    while idx_t < len(tokens_src):
-                        fl = tokens_src[idx_t]
+            merged_groups: list[list[str]] = []
+            seen_flags: dict[str, int] = {}
+            for tokens_src in (
+                () if cmd_parsed.bad else cmd_parsed.passthrough,
+                flags.passthrough,
+            ):
+                idx_t = 0
+                while idx_t < len(tokens_src):
+                    fl = tokens_src[idx_t]
+                    idx_t += 1
+                    st = idx_t
+                    while idx_t < len(tokens_src) and not re.match(
+                        r"^-{1,2}(?!(?:inf(?:inity)?|nan)$)[a-z]", tokens_src[idx_t], re.I
+                    ):
                         idx_t += 1
-                        st = idx_t
-                        while idx_t < len(tokens_src) and not re.match(
-                            r"^-{1,2}(?!(?:inf(?:inity)?|nan)$)[a-z]", tokens_src[idx_t], re.I
-                        ):
-                            idx_t += 1
-                        grp = [fl, *tokens_src[st:idx_t]]
-                        key_fl = fl.lower()
-                        if key_fl in seen_flags:
-                            merged_groups[seen_flags[key_fl]] = grp
-                        else:
-                            seen_flags[key_fl] = len(merged_groups)
-                            merged_groups.append(grp)
-                flat_pass = [tok for grp in merged_groups for tok in grp]
-                imaging["wsclean_command"] = shlex.join(
-                    [*split_wsclean_command(imported.cmd), *flat_pass]
-                )
+                    grp = [fl, *tokens_src[st:idx_t]]
+                    key_fl = fl.lower()
+                    if key_fl in seen_flags:
+                        merged_groups[seen_flags[key_fl]] = grp
+                    else:
+                        seen_flags[key_fl] = len(merged_groups)
+                        merged_groups.append(grp)
+            flat_pass = [tok for grp in merged_groups for tok in grp]
+            base_tokens = split_wsclean_command(imported.cmd)
+            if flat_pass:
+                imaging["wsclean_command"] = shlex.join([*base_tokens, *flat_pass])
+            elif "wsclean_command" in imaging and not cmd_parsed.bad:
+                if base_tokens == ["wsclean"]:
+                    imaging.pop("wsclean_command", None)
+                else:
+                    imaging["wsclean_command"] = shlex.join(base_tokens)
         if remaining:
             raise ValueError(f"Unknown imaging tags {', '.join(remaining)}.")
     # Revalidate any first-class fields populated from WSClean flags.

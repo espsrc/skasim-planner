@@ -538,12 +538,13 @@ def _apply_extra_fields(
             continue
         parsed = parse_extra(extra)
         if not parsed.bad:
+            block.update(parsed.managed_fields)
             block.update(parsed.fields)
     return cfg
 
 
 def _resolve_from_request(
-    req: ObservationRequest, store: SessionStore
+    req: ObservationRequest, store: SessionStore, *, allow_external_paths: bool = False
 ) -> tuple[ResolvedRun, list[StoredModel]]:
     cfg = _apply_extra_fields(req.config, req.extra_flags)
     stored = store.selected_entries(req.session_id, req.model_ids)
@@ -556,7 +557,7 @@ def _resolve_from_request(
             dump_time_s=req.dump_time_s,
             low_model=req.low_model,
             models=descriptors,
-            allow_external_paths=store.allow_local_paths,
+            allow_external_paths=allow_external_paths,
             extra_flags=req.extra_flags,
             legacy_half_channel_offset=req.legacy_half_channel_offset,
         )
@@ -1066,7 +1067,8 @@ def build_router() -> APIRouter:
     @router.post("/resolve")
     def api_resolve(req: ObservationRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
-        run, _ = _resolve_from_request(req, store)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         freq = run.config.observation.frequency_mhz
         return {
             "telescope": run.array.name,
@@ -1114,8 +1116,10 @@ def build_router() -> APIRouter:
             "checks": [_check_dict(c) for c in run.checks],
         }
 
-    def _sync_estimate(req: ObservationRequest, store: SessionStore) -> dict[str, Any]:
-        run, stored = _resolve_from_request(req, store)
+    def _sync_estimate(
+        req: ObservationRequest, store: SessionStore, trusted_local: bool
+    ) -> dict[str, Any]:
+        run, stored = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
             est = estimate_observation(
@@ -1379,13 +1383,16 @@ def build_router() -> APIRouter:
     @router.post("/estimate")
     async def api_estimate(req: ObservationRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return {}
-            return await run_in_threadpool(_sync_estimate, req, store)
+            return await run_in_threadpool(_sync_estimate, req, store, trusted_local)
 
-    def _sync_solve_time(req: SolveTimeRequest, store: SessionStore) -> dict[str, Any]:
-        run, _ = _resolve_from_request(req, store)
+    def _sync_solve_time(
+        req: SolveTimeRequest, store: SessionStore, trusted_local: bool
+    ) -> dict[str, Any]:
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
             est = estimate_observation(
@@ -1425,13 +1432,16 @@ def build_router() -> APIRouter:
     @router.post("/solve-time")
     async def api_solve_time(req: SolveTimeRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return {}
-            return await run_in_threadpool(_sync_solve_time, req, store)
+            return await run_in_threadpool(_sync_solve_time, req, store, trusted_local)
 
-    def _sync_psf(req: ObservationRequest, store: SessionStore) -> dict[str, Any]:
-        run, _ = _resolve_from_request(req, store)
+    def _sync_psf(
+        req: ObservationRequest, store: SessionStore, trusted_local: bool
+    ) -> dict[str, Any]:
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
             _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
@@ -1468,13 +1478,16 @@ def build_router() -> APIRouter:
     @router.post("/psf")
     async def api_psf(req: ObservationRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return {}
-            return await run_in_threadpool(_sync_psf, req, store)
+            return await run_in_threadpool(_sync_psf, req, store, trusted_local)
 
-    def _sync_uv(req: ObservationRequest, store: SessionStore) -> dict[str, Any]:
-        run, _ = _resolve_from_request(req, store)
+    def _sync_uv(
+        req: ObservationRequest, store: SessionStore, trusted_local: bool
+    ) -> dict[str, Any]:
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
             run.imaging_geometry(tag)
@@ -1512,13 +1525,14 @@ def build_router() -> APIRouter:
     @router.post("/uv")
     async def api_uv(req: ObservationRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return {}
-            return await run_in_threadpool(_sync_uv, req, store)
+            return await run_in_threadpool(_sync_uv, req, store, trusted_local)
 
-    def _sync_preview(req: PreviewRequest, store: SessionStore) -> Response:
-        run, stored = _resolve_from_request(req, store)
+    def _sync_preview(req: PreviewRequest, store: SessionStore, trusted_local: bool) -> Response:
+        run, stored = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         explicit_flux = req.config.get("source_flux_jy") is not None
         session_managed = req.session_id is not None or req.model_ids is not None
@@ -1629,13 +1643,16 @@ def build_router() -> APIRouter:
     @router.post("/preview")
     async def api_preview(req: PreviewRequest, request: Request) -> Response:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return Response(status_code=499)
-            return await run_in_threadpool(_sync_preview, req, store)
+            return await run_in_threadpool(_sync_preview, req, store, trusted_local)
 
-    def _sync_preview_fits(req: PreviewRequest, store: SessionStore) -> Response:
-        run, _ = _resolve_from_request(req, store)
+    def _sync_preview_fits(
+        req: PreviewRequest, store: SessionStore, trusted_local: bool
+    ) -> Response:
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         explicit_flux = req.config.get("source_flux_jy") is not None
         session_managed = req.session_id is not None or req.model_ids is not None
@@ -1685,10 +1702,11 @@ def build_router() -> APIRouter:
     @router.post("/preview/fits")
     async def api_preview_fits(req: PreviewRequest, request: Request) -> Response:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _export_semaphore(request):
             if await request.is_disconnected():
                 return Response(status_code=499)
-            return await run_in_threadpool(_sync_preview_fits, req, store)
+            return await run_in_threadpool(_sync_preview_fits, req, store, trusted_local)
 
     @router.get("/models/{model_id}/catalogue")
     def catalogue(model_id: str, session_id: str, request: Request):
@@ -1875,6 +1893,24 @@ def build_router() -> APIRouter:
         for block, imaging in zip(config.get("imaging", []), cfg.imaging, strict=False):
             if imaging.imager == "wsclean":
                 imported = extra_from_import(block)
+                cmd_parsed = parse_extra(imported.extra)
+                if not cmd_parsed.bad and cmd_parsed.managed_fields:
+                    for mk, mv in cmd_parsed.managed_fields.items():
+                        prev_val = block.get(mk)
+                        if prev_val is not None and prev_val != mv:
+                            checks.append(
+                                DiagnosticCheck(
+                                    severity=CheckSeverity.WARNING,
+                                    source="SKASim config",
+                                    message=(
+                                        f"[{imaging.tag}] wsclean_command overrides "
+                                        f"{mk}={prev_val!r} with {mv!r}; synchronized."
+                                    ),
+                                    field=f"imaging.{imaging.tag}.{mk}",
+                                    code="wsclean_command_override",
+                                )
+                            )
+                        block[mk] = mv
                 flags[imaging.tag] = imported.extra
                 if "wsclean_command" in block:
                     block["wsclean_command"] = imported.cmd
@@ -1976,8 +2012,10 @@ def build_router() -> APIRouter:
         out["models"] = [_serialize_stored_model(m) for m in loaded_models]
         return out
 
-    def _sync_export_summary(req: SummaryExportRequest, store: SessionStore) -> Response:
-        run, _ = _resolve_from_request(req, store)
+    def _sync_export_summary(
+        req: SummaryExportRequest, store: SessionStore, trusted_local: bool
+    ) -> Response:
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
             est = estimate_observation(
@@ -2007,10 +2045,11 @@ def build_router() -> APIRouter:
     @router.post("/export/summary")
     async def api_export_summary(req: SummaryExportRequest, request: Request) -> Response:
         store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return Response(status_code=499)
-            return await run_in_threadpool(_sync_export_summary, req, store)
+            return await run_in_threadpool(_sync_export_summary, req, store, trusted_local)
 
     @router.post("/session/export")
     def api_session_export(req: SessionExportRequest) -> dict[str, Any]:

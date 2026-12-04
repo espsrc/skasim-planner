@@ -578,6 +578,7 @@ export function App() {
       inFlightPrevRef.current.ctrl.abort();
       inFlightPrevRef.current = null;
       queuedChannelRef.current = undefined;
+      setBusyPreview(false);
     }
     const cache = previewCacheRef.current!;
 
@@ -680,7 +681,6 @@ export function App() {
       queuedChannelRef.current = undefined;
       const targetKey: PreviewKey = { ...key, channel: targetCh };
       const targetCacheKey = makePreviewCacheKey(baseSig, targetCh);
-      lastPrev.current = targetKey;
       setBusyPreview(true);
       api
         .preview(
@@ -699,6 +699,7 @@ export function App() {
         .then((res) => {
           if (ctrl.signal.aborted || inFlightPrevRef.current?.ctrl !== ctrl) return;
           cache.set(targetCacheKey, res);
+          lastPrev.current = targetKey;
           setPreview(res);
           clearError("preview");
 
