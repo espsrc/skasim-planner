@@ -2054,6 +2054,24 @@ label.field strong {
   flex: none;
   color: var(--ink-muted);
 }
+.sky-readout-stats sub {
+  font-size: 0.75em;
+  vertical-align: -0.2em;
+  line-height: 0;
+}
+/* The σ that anchors the colour scale and contours */
+.sky-readout-stats .sky-readout-ref {
+  color: var(--ink);
+}
+.sky-sigma-ref-label {
+  font-size: 11px;
+  color: var(--ink-muted);
+  flex: none;
+}
+.sky-sigma-ref .sky-side-meta {
+  margin-left: auto;
+  white-space: nowrap;
+}
 
 /* Inspector: docked column or floating panel */
 .sky-inspector {
@@ -2139,6 +2157,41 @@ label.field strong {
 .insp-row .switch-row {
   flex: none;
   gap: 8px;
+}
+.insp-note {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+.insp-note p {
+  margin: 0 0 3px;
+}
+.insp-note p:last-child {
+  margin-bottom: 0;
+}
+.insp-h3-tagged {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.insp-experimental {
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--amber-ink) 35%, transparent);
+  background: color-mix(in srgb, var(--amber-ink) 10%, transparent);
+  color: var(--amber-ink);
+  font-size: 10.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+}
+.sky-readout-tag {
+  padding: 0 6px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
 }
 .insp-sub {
   display: flex;

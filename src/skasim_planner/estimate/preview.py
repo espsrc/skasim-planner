@@ -688,12 +688,17 @@ _WHITE_RFFT_CACHE: OrderedDict[tuple[int, float, float, float, float, int], np.n
 )
 
 
-def _dirty_channel_grid_freq(f_ch: float, mean_freq: float) -> float:
-    """Quantize dirty-beam UV frequency into 0.5% (+/-0.25%) logarithmic slabs."""
-    bucket = round(float(np.log(f_ch / mean_freq)) / 0.005)
+def _dirty_channel_grid_freq(f_ch: float, mean_freq: float, step: float = 0.005) -> float:
+    """Quantize dirty-beam UV frequency into logarithmic slabs (default 0.5%, +/-0.25%)."""
+    bucket = round(float(np.log(f_ch / mean_freq)) / step)
     if bucket == 0:
         return float(mean_freq)
-    return round(float(mean_freq * np.exp(bucket * 0.005)), 6)
+    return round(float(mean_freq * np.exp(bucket * step)), 6)
+
+
+def _uv_grid_key(imaging, n, cs, noise, freqs):
+    """Cache key of a preview uv grid: imaging (dirty-beam) and/or noise-power grids."""
+    return ("imaging" if imaging else "noise", n, cs, bool(noise), freqs)
 
 
 def _cached_dirty_transfer_r32(
@@ -775,6 +780,8 @@ class SkyPreview:
     beam_maj_arcsec: float | None = None
     beam_min_arcsec: float | None = None
     beam_pa_deg: float | None = None
+    # residuals.ResidualLayer: always in the dirty view, in the restored view with CLEAN residuals
+    residuals: object | None = None
 
 
 _STOKES_SEED_OFFSET = {"I": 0, "Q": 100_000, "U": 200_000, "V": 300_000}
@@ -800,8 +807,16 @@ def render_sky_preview(
     gridding="kaiser_bessel",
     exact=False,
     uv_grid_cache=None,
+    residuals=False,
 ):
-    """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid)."""
+    """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid).
+
+    The dirty view always renders the whole sky through the dirty beam on padded grids (see
+    `residuals.py`): every source out to 1.5 image widths, compact sources placed exactly. It
+    does not depend on `residuals`. With `residuals`, the restored view restores only the flux
+    CLEAN removes and adds what it leaves behind (flux outside the imaged field and inside flux
+    below the estimated CLEAN depth) convolved with the dirty beam.
+    """
     if not 2 <= size <= 512 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
         raise ValueError("Invalid preview size, zoom or view")
     pflags = pass_imaging_flags(run, tag)
@@ -820,19 +835,50 @@ def render_sky_preview(
         eff_pa = float(psf.pa_deg)
     observed = view in ("restored", "dirty")
     n = size * 2 if observed else size
-    plane = model_plane(
-        run,
-        run.models if models is None else models,
-        freqs,
-        shares,
-        n,
-        cs,
-        cl,
-        cm,
-        view != "model",
-        stokes=stokes,
-    )
-    if models is None and not run.models and len(run.config.source_flux_jy or ()) == 1:
+    sky = run.models if models is None else models
+    split = ctx = None
+    if view == "dirty" or (residuals and view == "restored"):
+        from .residuals import SplitContext, generated_singleton, prepare_split
+
+        if models is None and not run.models:
+            single = generated_singleton(run, stokes)
+            sky = tuple(sky) + ((single,) if single is not None else ())
+        sim_noise = run.config.noise_injection.enabled or run.config.noise_rms_start is not None
+        rms_sim = 0.0
+        if sim_noise and continuum_rms_jy is not None:
+            per_channel = np.sqrt(run.grid.n_channels) if channel is not None else 1
+            rms_sim = continuum_rms_jy * per_channel
+            if channel is not None and channel_rms_jy is not None:
+                rms_sim = channel_rms_jy
+        ctx = SplitContext(
+            run,
+            tag,
+            weights,
+            tuple(float(f) for f in freqs),
+            tuple(float(s) for s in shares),
+            stokes,
+            (eff_maj, eff_min, eff_pa),
+            (
+                float(psf.maj_arcsec * beam_scale),
+                float(psf.min_arcsec * beam_scale),
+                float(psf.pa_deg),
+            ),
+            gridding=gridding,
+            exact=exact,
+            channel_freq_mhz=float(freqs[0]) if channel is not None else None,
+            grid_cache=uv_grid_cache,
+        )
+        split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
+    if split is not None and view == "restored":
+        from .residuals import cleaned_plane
+
+        plane = cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes)
+    elif split is not None:
+        plane = None  # the dirty view is drawn entirely by the residual layer
+    else:
+        plane = model_plane(run, sky, freqs, shares, n, cs, cl, cm, view != "model", stokes=stokes)
+    singleton = models is None and not run.models and len(run.config.source_flux_jy or ()) == 1
+    if singleton and split is None:  # in the full-sky path the split carries the singleton
         gen_flux = {
             "I": run.config.source_flux_jy,
             "Q": run.config.stokes_q_jy,
@@ -843,6 +889,7 @@ def render_sky_preview(
             # A generated singleton is represented at the resolved phase centre.
             _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, gen_flux[0])
     sigma = expected_sigma = 0.0
+    layer = None
     if observed:
         if noise is None:
             cfg = run.config
@@ -850,7 +897,8 @@ def render_sky_preview(
         if noise and continuum_rms_jy is None:
             raise ValueError("OSKAR telescope-model noise requires a simulation")
         box_r32, box_sq32, _ = _grid_box_and_response(n, gridding)
-        if view == "dirty" or noise:
+        crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
+        if noise:
             grid_freqs = None
             if channel is not None:
                 mean_f = float(run.channel_frequencies_mhz.mean())
@@ -870,29 +918,28 @@ def render_sky_preview(
                     cs * 3600 / ARCSEC,
                     gridding,
                     exact,
-                    noise=noise,
+                    noise=True,
                     clip=True,
-                    imaging=view == "dirty",
+                    imaging=False,
                     frequencies_mhz=grid_freqs,
+                    rescale_gain=True,
                 )[:4]
 
-            if uv_grid_cache is None:
-                g, sw, g2, sn = build_grid()
-            else:
-                g, sw, g2, sn = uv_grid_cache((view, n, cs, noise, grid_freqs), build_grid)
-        if view == "dirty":
-            transfer_r = _cached_dirty_transfer_r32(
-                g, sw, gridding, cache=uv_grid_cache is not None
-            )
-        else:
+            key = _uv_grid_key(False, n, cs, True, grid_freqs)
+            _, _, g2, sn = build_grid() if uv_grid_cache is None else uv_grid_cache(key, build_grid)
+        if view == "restored":
             a, b = np.array([eff_maj, eff_min]) * FWHM_TO_SIGMA / (cs * 3600)
             pa = float(np.deg2rad(eff_pa))
             transfer_r = _restoring_transfer_r32(
                 n, float(f"{float(a):.10g}"), float(f"{float(b):.10g}"), round(pa, 9)
             )
-        crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
-        plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
-        plane = np.fft.irfft2(plane_rfft * transfer_r, s=(n, n))[crop, crop]
+            plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
+            plane = np.fft.irfft2(plane_rfft * transfer_r, s=(n, n))[crop, crop]
+        if split is not None:
+            from .residuals import residual_layer
+
+            layer = residual_layer(ctx, split, size=size, cs=cs, cl=cl, cm=cm)
+            plane = layer.image if plane is None else plane + layer.image
         if noise:
             rms = continuum_rms_jy * (np.sqrt(run.grid.n_channels) if channel is not None else 1)
             if channel is not None and channel_rms_jy is not None:
@@ -929,6 +976,7 @@ def render_sky_preview(
         beam_maj_arcsec=eff_maj,
         beam_min_arcsec=eff_min,
         beam_pa_deg=eff_pa,
+        residuals=layer,
     )
 
 
@@ -954,12 +1002,21 @@ def render_sky_preview_fits(
     gridding="kaiser_bessel",
     exact=False,
     uv_grid_cache=None,
+    residuals=False,
 ) -> tuple[bytes, bool, int]:
     """Render the displayed sky preview viewport as a FITS image (2D) or spectral cube (3D).
 
     Automatically exports a 3D `(n_channels, size, size)` spectral cube whenever the
     active imaging pass uses `spectral_mode == "cube"` and `n_channels > 1`; otherwise
-    exports the exact 2D image shown on screen. Returns `(fits_bytes, is_cube, n_channels)`.
+    exports the exact 2D image shown on screen (`render_sky_preview`, including the full-sky
+    dirty view and, with `residuals`, the CLEAN residual layer). Returns
+    `(fits_bytes, is_cube, n_channels)`.
+
+    Cubes use the per-channel plain path: the model plane on the 2x padded preview grid
+    convolved with one dirty (or restoring) transfer per channel. A per-channel full-sky
+    rendering would cost one padded sidelobe grid per channel, so a dirty cube omits sources
+    beyond the padded preview grid, places point sources with the bilinear splat, and never
+    includes CLEAN residuals. The header says so (HISTORY).
     """
     is_cube = run.spectral_modes.get(tag) == "cube" and run.grid.n_channels > 1
     pflags = pass_imaging_flags(run, tag)
@@ -988,6 +1045,7 @@ def render_sky_preview_fits(
             gridding=gridding,
             exact=exact,
             uv_grid_cache=uv_grid_cache,
+            residuals=residuals,
         )
         cs = prev.cell_arcsec / 3600.0
         cl, cm = prev.center_l_deg, prev.center_m_deg
@@ -1075,7 +1133,7 @@ def render_sky_preview_fits(
         local_kernel: OrderedDict[float, np.ndarray] = OrderedDict()
 
         def _get_uv(f_key_mhz: float):
-            key = (view, n, cs, use_noise, (f_key_mhz,))
+            key = _uv_grid_key(view == "dirty", n, cs, use_noise, (f_key_mhz,))
             if key in local_uv:
                 local_uv.move_to_end(key)
                 return local_uv[key]
@@ -1092,6 +1150,7 @@ def render_sky_preview_fits(
                     clip=True,
                     imaging=view == "dirty",
                     frequencies_mhz=(f_key_mhz,),
+                    rescale_gain=True,
                 )[:4]
 
             val = build_grid() if uv_grid_cache is None else uv_grid_cache(key, build_grid)
@@ -1265,6 +1324,13 @@ def render_sky_preview_fits(
         f"skasim-planner preview export: tag={tag}, view={view}, "
         f"stokes={stokes}, zoom={zoom:g}, gridding={gridding}"
     )
+    if is_cube and view == "dirty":
+        hdr["HISTORY"] = "Dirty cube: per-channel preview path. Sources beyond the 2x padded"
+        hdr["HISTORY"] = "preview grid are omitted (the 2D dirty view draws them)."
+    elif is_cube and residuals and view == "restored":
+        hdr["HISTORY"] = "Cube export does not include the CLEAN residual layer."
+    elif residuals and view == "restored":
+        hdr["HISTORY"] = "Includes the estimated CLEAN residual layer (experimental)."
     buf = io.BytesIO()
     hdul = fits.HDUList([hdu, beams_hdu]) if beams_hdu is not None else fits.HDUList([hdu])
     hdul.writeto(buf)

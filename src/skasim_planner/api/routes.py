@@ -165,7 +165,8 @@ _UV_CACHE_MAX = 16
 
 _PREVIEW_GRIDS: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
 _PREVIEW_GRIDS_BYTES = 0
-_PREVIEW_GRIDS_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB byte-bounded cache (~32-64 float32 grids)
+# Byte-bounded cache: preview grids plus the larger sidelobe grids of the CLEAN residual layer.
+_PREVIEW_GRIDS_MAX_BYTES = 192 * 1024 * 1024
 _PREVIEW_INFLIGHT: dict[tuple[Any, ...], threading.Lock] = {}
 _PREVIEW_GRID_LOCK = threading.Lock()
 
@@ -180,12 +181,76 @@ _SPECTRUM_CACHE: WeakKeyDictionary[SkyModelDescriptor, dict[tuple[Any, ...], lis
 
 
 def _grid_tuple_bytes(built: Any) -> int:
+    """Approximate size of a cached preview grid: a bare array or a tuple holding arrays."""
     total = 256
-    if isinstance(built, tuple):
+    if isinstance(built, np.ndarray):
+        total += int(built.nbytes)
+    elif isinstance(built, tuple):
         for item in built:
             if isinstance(item, np.ndarray):
                 total += int(item.nbytes)
     return total
+
+
+def _residual_meta(layer: Any) -> dict[str, Any] | None:
+    """Summary of the full-sky dirty-beam layer for the preview header (None when not drawn).
+
+    The restored view carries it only with CLEAN residuals on. The dirty view always renders
+    the whole sky through this layer, so it always reports it, whatever the switch: the same
+    numbers either way (`limited_by` "dirty view"), which keeps the outside/dropped source
+    bookkeeping available. There the layer is the whole dirty image rather than something added
+    to it, so its rms and peak are null (they would otherwise inflate the reference sigma).
+    """
+    if layer is None:
+        return None
+
+    def num(value: float) -> float | None:
+        return float(value) if np.isfinite(value) else None
+
+    img = np.asarray(layer.image, dtype=np.float64)
+    depth = layer.depth
+    whole = depth.limited_by == "dirty view"
+    return {
+        "threshold_jy": num(depth.threshold_jy),
+        "limited_by": depth.limited_by,
+        "niter": int(depth.niter),
+        "sigma_jy": num(depth.sigma_jy),
+        "outside_count": int(layer.outside_count),
+        "outside_flux_jy": num(layer.outside_flux_jy),
+        "brightest_outside_jy": num(layer.brightest_outside_jy),
+        "dropped_count": int(layer.dropped_count),
+        "dropped_flux_jy": num(layer.dropped_flux_jy),
+        "layer_rms_jy": None if whole else num(float(img.std())) if img.size else 0.0,
+        "layer_peak_jy": None if whole else num(float(np.abs(img).max())) if img.size else 0.0,
+        "levels": int(layer.levels),
+        "multiscale": bool(layer.multiscale),
+        "uncleaned_fraction": num(layer.uncleaned_fraction),
+    }
+
+
+def _image_sigma_jy(
+    run: ResolvedRun,
+    view: str,
+    channel: int | None,
+    cont_rms: float | None,
+    chan_rms: float | None,
+) -> float:
+    """Thermal rms of the full-resolution image the preview stands for, Jy/beam.
+
+    Independent of zoom and of the preview's display pixel size (unlike the measured
+    `sigma_jy` of the pixel-averaged view), so a colour scale anchored to it stays put when
+    zooming. Mirrors the noise level `render_sky_preview` injects: the channel rms when one
+    channel is shown, otherwise the continuum (band) rms. 0 when the plan simulates no noise
+    and for the model/apparent views, which are in Jy/pixel and carry no noise.
+    """
+    if view not in ("restored", "dirty") or not cont_rms:
+        return 0.0
+    if channel is not None:
+        rms = chan_rms if chan_rms is not None else cont_rms * np.sqrt(run.grid.n_channels)
+    else:
+        rms = cont_rms
+    rms = float(rms)
+    return rms if np.isfinite(rms) and rms > 0 else 0.0
 
 
 def _cached_preview_grid(geometry, sampling, build):
@@ -1592,11 +1657,18 @@ def build_router() -> APIRouter:
                 seed=req.seed,
                 models=run.models if (session_managed and not explicit_flux) else None,
                 uv_grid_cache=partial(_cached_preview_grid, gkey),
+                residuals=req.residuals,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
         arr = np.ascontiguousarray(prev.image, dtype=np.float32)
+        plan_noise = run.config.noise_injection.enabled or run.config.noise_rms_start is not None
+        noise_drawn = (
+            req.view in ("restored", "dirty")
+            and (plan_noise if req.noise is None else req.noise)
+            and bool(cont_rms)
+        )
         chan_freq = float(prev.frequencies_mhz[0]) if req.channel is not None else None
         freq_hz = (chan_freq or run.config.observation.frequency_mhz) * 1e6
         scale = run.channel_frequencies_mhz.mean() / chan_freq if chan_freq else 1.0
@@ -1635,6 +1707,9 @@ def build_router() -> APIRouter:
             "size": int(arr.shape[0]),
             "sigma_jy": _f(prev.sigma_jy),
             "expected_sigma_jy": _f(prev.expected_sigma_jy),
+            # Full-resolution image noise (zoom-independent), whether or not it is drawn.
+            "image_sigma_jy": _image_sigma_jy(run, req.view, req.channel, cont_rms, chan_rms),
+            "noise_drawn": bool(noise_drawn),
             "pixel_averaged": bool(prev.pixel_averaged),
             "cell_arcsec": _f(prev.cell_arcsec),
             "center_l_deg": _f(prev.center_l_deg),
@@ -1663,6 +1738,7 @@ def build_router() -> APIRouter:
             "vmax": float(np.max(arr)) if arr.size else 0.0,
             "footprints": footprints,
             "provenance": Provenance.ESTIMATE.value,
+            "residuals": _residual_meta(prev.residuals),
         }
         return Response(
             content=np.asarray(arr, dtype="<f4").tobytes(),
@@ -1712,6 +1788,7 @@ def build_router() -> APIRouter:
                 seed=req.seed,
                 models=run.models if (session_managed and not explicit_flux) else None,
                 uv_grid_cache=partial(_cached_preview_grid, gkey),
+                residuals=req.residuals,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

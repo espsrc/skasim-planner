@@ -5,10 +5,12 @@ import {
   COLORMAP_OPTIONS,
   noiseAnchoredBeta,
   paintColorbar,
+  referenceSigma,
   unitToValue,
   valueToUnit,
   type ColormapId,
   type DisplayScale,
+  type SigmaRefMode,
   type StretchMode,
 } from "../../utils/colormaps";
 import { contourPath, isDarkColor, strokeWithHalo } from "../../utils/contours";
@@ -101,6 +103,11 @@ export interface SkyDisplay {
   /** One colour for every contour, or null for automatic per-level colours. */
   contourColor: string | null;
   showBeam: boolean;
+  /**
+   * Noise level the Auto scale, β and σ contours are anchored to: "image" is the full-resolution
+   * image σ (zoom-independent, CARTA-like); "display" is the measured σ of the displayed pixels.
+   */
+  sigmaRef: SigmaRefMode;
 }
 
 export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
@@ -120,6 +127,7 @@ export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
   contourStepN: 2,
   contourColor: null,
   showBeam: true,
+  sigmaRef: "image",
 };
 
 interface AxisUnit {
@@ -320,6 +328,10 @@ interface Props {
   centerM: number;
   onZoomPan: (zoom: number, l: number, m: number) => void;
   onNewNoise: () => void;
+  /** Restored view: draw CLEAN residuals (outside sources and flux below the CLEAN depth).
+   * The dirty view always draws every source and does not depend on it. */
+  residuals: boolean;
+  onResidualsChange: (on: boolean) => void;
   onDownloadFits: () => void;
   fitsBusy?: boolean;
   isCubePass?: boolean;
@@ -354,6 +366,8 @@ export function SkyPreviewTab({
   centerM,
   onZoomPan,
   onNewNoise,
+  residuals,
+  onResidualsChange,
   onDownloadFits,
   fitsBusy = false,
   isCubePass = false,
@@ -532,7 +546,12 @@ export function SkyPreviewTab({
     );
   }, [meta, liveView.l, liveView.m, liveFovDeg, boxPx]);
 
-  const sigma = meta?.sigma_jy ?? 0;
+  // Reference σ for the colour scale and contours (see referenceSigma). The image itself stays
+  // pixel-averaged when zoomed out; only the anchoring is zoom-independent in "image" mode.
+  const sigmaRefMode: SigmaRefMode = display.sigmaRef ?? "image";
+  const sigma = referenceSigma(meta, sigmaRefMode);
+  const displaySigma = meta && meta.sigma_jy > 0 ? meta.sigma_jy : 0;
+  const imageSigma = meta?.image_sigma_jy && meta.image_sigma_jy > 0 ? meta.image_sigma_jy : 0;
   const stokes = meta?.stokes ?? "I";
   const isSignedStokes = stokes === "Q" || stokes === "U" || stokes === "V";
 
@@ -540,7 +559,7 @@ export function SkyPreviewTab({
   const histStats = useMemo(() => {
     if (!preview) return null;
     const { data, meta: pm } = preview;
-    const sig = pm.sigma_jy;
+    const sig = referenceSigma(pm, sigmaRefMode);
     const signed = pm.stokes === "Q" || pm.stokes === "U" || pm.stokes === "V";
 
     let min = Infinity;
@@ -780,7 +799,7 @@ export function SkyPreviewTab({
       q975,
       ladder,
     };
-  }, [preview]);
+  }, [preview, sigmaRefMode]);
 
   const stats = histStats;
 
@@ -918,9 +937,9 @@ export function SkyPreviewTab({
     const { data, meta: m } = preview;
     return contourLevels.map((lv) => ({
       ...lv,
-      path: contourPath(data, m.size, 1, lv.k * m.sigma_jy),
+      path: contourPath(data, m.size, 1, lv.k * sigma),
     }));
-  }, [preview, display.showContours, contourLevels]);
+  }, [preview, display.showContours, contourLevels, sigma]);
 
   const addContourLevels = () => {
     const tokens = contourInput.split(/[\s,;]+/).filter(Boolean);
@@ -1386,7 +1405,7 @@ export function SkyPreviewTab({
         coords: coordStr,
         offset: `Δl ${fmtOff(lDeg)}, Δm ${fmtOff(mDeg)} ${unit.label}`,
         flux: Number.isFinite(val) ? fmtJy(val, m.unit === "Jy/beam" ? "/b" : "/px") : "—",
-        snr: Number.isFinite(val) && m.sigma_jy > 0 ? `${(val / m.sigma_jy).toFixed(1)}σ` : null,
+        snr: Number.isFinite(val) && sigma > 0 ? `${(val / sigma).toFixed(1)}σ` : null,
         pbPct: `${(pbGain * 100).toFixed(0)}%`,
       });
     });
@@ -1617,7 +1636,7 @@ export function SkyPreviewTab({
   const contourLevelsShown = isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels;
   const sqrtTop = sigma > 0 ? scale.vmax / sigma : 0;
   const customContourColor = display.contourColor !== null && !CONTOUR_SWATCHES.includes(display.contourColor);
-  const contoursApplicable = !!meta && meta.sigma_jy > 0 && (meta.view === "restored" || meta.view === "dirty");
+  const contoursApplicable = !!meta && sigma > 0 && (meta.view === "restored" || meta.view === "dirty");
 
   return (
     <div className="sky-tab">
@@ -1916,8 +1935,54 @@ export function SkyPreviewTab({
             {meta && (
               <span className="sky-readout-stats">
                 <span title="Display pixel size of the rendered preview">cell {fmtAngleArcsec(meta.cell_arcsec)}</span>
-                <span title="Measured thermal noise rms in the displayed preview">σ {meta.sigma_jy > 0 ? fmtJy(meta.sigma_jy, "/b") : "—"}</span>
+                <span
+                  className={sigmaRefMode === "display" && sigma > 0 ? "sky-readout-ref" : undefined}
+                  title={
+                    "Displayed σ: measured noise rms of the preview pixels as drawn. Zoomed out, each display " +
+                    "pixel averages many beams, so this falls below the image noise." +
+                    (sigmaRefMode === "display" && sigma > 0 ? " Anchors the colour scale and σ contours." : "")
+                  }
+                >
+                  σ<sub>disp</sub> {displaySigma > 0 ? fmtJy(displaySigma, "/b") : "—"}
+                </span>
+                {imageSigma > 0 && (
+                  <span
+                    className={sigmaRefMode === "image" ? "sky-readout-ref" : undefined}
+                    title={
+                      "Image σ: thermal noise of the full-resolution image (the same at every zoom)" +
+                      (meta.noise_drawn === false ? "; preview noise is off, so it is not drawn" : "") +
+                      "." +
+                      (sigmaRefMode === "image"
+                        ? sigma > imageSigma * 1.0005
+                          ? ` Combined in quadrature with the CLEAN residual layer rms, σ = ${fmtJy(sigma, "/b")} anchors the colour scale and σ contours.`
+                          : " Anchors the colour scale and σ contours."
+                        : "")
+                    }
+                  >
+                    σ<sub>img</sub> {fmtJy(imageSigma, "/b")}
+                  </span>
+                )}
                 <span title={`UV gridding kernel: ${meta.gridding}`}>{meta.gridding === "kaiser_bessel" ? "KB" : meta.gridding}</span>
+                {residuals && meta.view === "restored" && meta.residuals && (
+                  <span
+                    className="sky-readout-tag"
+                    title="CLEAN residuals are drawn (Deconvolution in the display panel)"
+                  >
+                    residuals
+                  </span>
+                )}
+                {meta.view === "dirty" && (meta.residuals?.dropped_count ?? 0) > 0 && (
+                  <span
+                    className="sky-readout-tag"
+                    title={
+                      `${meta.residuals!.dropped_count.toLocaleString()} catalogue sources lie beyond 1.5 image widths ` +
+                      `of the phase centre (${fmtJy(meta.residuals!.dropped_flux_jy ?? 0)} after the primary beam) ` +
+                      "and are not drawn. Every source closer in is, including those outside the image."
+                    }
+                  >
+                    {meta.residuals!.dropped_count.toLocaleString()} far src not drawn
+                  </span>
+                )}
               </span>
             )}
           </div>
@@ -1975,6 +2040,45 @@ export function SkyPreviewTab({
                     {p.label}
                   </button>
                 ))}
+              </div>
+              <div className="insp-row sky-sigma-ref">
+                <span
+                  className="sky-sigma-ref-label"
+                  title="σ reference: the noise level that anchors the Auto scale (min −2.5σ, asinh β = 3σ), the colour-bar σ ticks and the σ contours"
+                >
+                  σ ref
+                </span>
+                <div className="seg seg-sm" role="group" aria-label="Noise σ reference">
+                  <button
+                    type="button"
+                    className={sigmaRefMode === "image" ? "active" : ""}
+                    aria-pressed={sigmaRefMode === "image"}
+                    onClick={() => set({ sigmaRef: "image" })}
+                    title={
+                      "Image (default, as in CARTA): σ of the full-resolution image, the same at every zoom. " +
+                      "In the restored view with CLEAN residuals on, their rms is added in quadrature. Zoomed out, the display pixels " +
+                      "average the noise down, so the scale and contours do not change when you zoom."
+                    }
+                  >
+                    Image
+                  </button>
+                  <button
+                    type="button"
+                    className={sigmaRefMode === "display" ? "active" : ""}
+                    aria-pressed={sigmaRefMode === "display"}
+                    onClick={() => set({ sigmaRef: "display" })}
+                    title={
+                      "Display: measured σ of the pixels as drawn. When zoomed out this is smaller than the image " +
+                      "noise (each pixel averages many beams), so faint smooth emission looks brighter and crosses " +
+                      "more σ contours; the scale changes with zoom."
+                    }
+                  >
+                    Display
+                  </button>
+                </div>
+                <span className="sky-side-meta mono" title="σ used for the colour scale and σ contours (Jy/beam)">
+                  {sigma > 0 ? fmtJy(sigma) : "—"}
+                </span>
               </div>
               <div className="sky-bounds-grid">
                 <label className="insp-field">
@@ -2178,8 +2282,8 @@ export function SkyPreviewTab({
                                 colour max ({fmtSigmaK(sqrtTop)}σ){isSignedStokes || display.showNegContour ? ", ± dashed" : ""} ={" "}
                                 <b className="mono">
                                   {activeContourSigmas.length > 1
-                                    ? `${fmtJy(activeContourSigmas[0] * meta.sigma_jy)} … ${fmtJy(activeContourSigmas[activeContourSigmas.length - 1] * meta.sigma_jy, "/b")}`
-                                    : fmtJy(activeContourSigmas[0] * meta.sigma_jy, "/b")}
+                                    ? `${fmtJy(activeContourSigmas[0] * sigma)} … ${fmtJy(activeContourSigmas[activeContourSigmas.length - 1] * sigma, "/b")}`
+                                    : fmtJy(activeContourSigmas[0] * sigma, "/b")}
                                 </b>
                                 {activeContourSigmas.length >= MAX_SQRT_LEVELS && " (capped)"}
                               </>
@@ -2188,7 +2292,7 @@ export function SkyPreviewTab({
                                 {isSignedStokes
                                   ? `±(${contourLevelsShown.map((l) => fmtSigmaK(l.k)).join(", ")})σ = ±`
                                   : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
-                                <b className="mono">{fmtJyList(contourLevelsShown.map((l) => l.k * meta.sigma_jy))}</b>
+                                <b className="mono">{fmtJyList(contourLevelsShown.map((l) => l.k * sigma))}</b>
                               </>
                             )}
                           </div>
@@ -2272,7 +2376,7 @@ export function SkyPreviewTab({
                     </>
                   ) : (
                     <div className="sky-side-meta">
-                      {meta && meta.sigma_jy <= 0
+                      {meta && !(sigma > 0)
                         ? "Contours need thermal noise."
                         : "Contours are drawn on Restored and Dirty."}
                     </div>
@@ -2315,6 +2419,29 @@ export function SkyPreviewTab({
                   </div>
                 </div>
               )}
+            </section>
+
+            <section className="insp-section">
+              <h3 className="insp-h3-tagged">
+                Deconvolution
+                <span className="insp-experimental" title="Experimental: an approximate model of CLEAN residuals, still being validated">
+                  experimental
+                </span>
+              </h3>
+              <Switch
+                on={residuals}
+                onChange={() => onResidualsChange(!residuals)}
+                label="CLEAN residuals"
+                hint="estimate"
+                title={
+                  "Affects the restored view only: it restores just the flux CLEAN removes and adds what " +
+                  "CLEAN leaves behind, convolved with the dirty beam: sources outside the imaged field " +
+                  "(pixels × cell, not the zoomed view) and inside flux below the CLEAN depth. " +
+                  "The dirty view always includes every source, whatever this switch. " +
+                  "Slower: the first render takes a few seconds."
+                }
+              />
+              {residuals && <ResidualSummary meta={meta} view={view} busy={busy} />}
             </section>
 
             <section className="insp-section">
@@ -2366,6 +2493,84 @@ export function SkyPreviewTab({
           </aside>
         )}
       </div>
+    </div>
+  );
+}
+
+/** A fraction as a percentage with two significant digits (0.0034 → "0.34%"). */
+function fmtPercent(fraction: number): string {
+  const pct = fraction * 100;
+  if (pct >= 99.95) return "100%";
+  if (pct < 0.001) return "<0.001%";
+  return `${pct >= 10 ? pct.toFixed(0) : pct.toPrecision(2)}%`;
+}
+
+/** CLEAN depth and outside-source numbers behind the residual layer. */
+function ResidualSummary({
+  meta,
+  view,
+  busy,
+}: {
+  meta: PreviewResult["meta"] | null | undefined;
+  view: PreviewView;
+  busy: boolean;
+}) {
+  if (view !== "restored" && view !== "dirty") {
+    return <p className="insp-note">Applies to the Restored view.</p>;
+  }
+  const r = meta?.residuals;
+  if (!r) {
+    // With the switch on, every restored or dirty preview carries a residual layer (an empty
+    // sky too). A preview without one is from before the switch was turned on: its residuals
+    // request is pending (possibly still in the debounce window, before `busy` is set).
+    return <p className="insp-note">{busy || meta ? "Computing…" : "No preview yet."}</p>;
+  }
+  const sigma = r.sigma_jy && r.sigma_jy > 0 ? r.sigma_jy : null;
+  const depth =
+    r.limited_by === "dirty view"
+      ? "Dirty view: nothing is deconvolved and every source is drawn, whatever this switch."
+      : r.limited_by === "imager"
+        ? "This imager does not deconvolve."
+        : r.threshold_jy == null
+          ? "No CLEAN iterations (niter 0)."
+          : `CLEAN to ${fmtJy(r.threshold_jy, "/b")}${sigma ? ` (${(r.threshold_jy / sigma).toFixed(1)}σ)` : ""}, ` +
+            (r.limited_by === "niter"
+              ? `where ${r.niter.toLocaleString()} iterations run out`
+              : r.limited_by === "auto-threshold"
+                ? "the auto-threshold"
+                : "the -threshold flag");
+  return (
+    <div className="insp-note">
+      <p>{depth}</p>
+      <p>
+        {r.outside_count > 0
+          ? `${r.outside_count.toLocaleString()} ${r.outside_count === 1 ? "source" : "sources"} outside the image, brightest ${fmtJy(r.brightest_outside_jy ?? 0)} after the primary beam.`
+          : "No catalogue sources outside the image."}
+      </p>
+      {r.dropped_count > 0 && (
+        <p>
+          {r.dropped_count.toLocaleString()} beyond 1.5 image widths are not drawn ({fmtJy(r.dropped_flux_jy ?? 0)} in total).
+        </p>
+      )}
+      {r.threshold_jy != null && r.uncleaned_fraction != null && (
+        <p>
+          {r.uncleaned_fraction > 0
+            ? `${fmtPercent(r.uncleaned_fraction)} of the flux inside the image stays uncleaned.`
+            : "No flux inside the image to clean."}
+        </p>
+      )}
+      {r.limited_by !== "dirty view" && r.multiscale && (
+        <p>
+          WSClean is set to multiscale CLEAN, while this estimate assumes Högbom-like CLEAN: the
+          residual of extended emission is a conservative upper bound.
+        </p>
+      )}
+      {r.layer_rms_jy != null && (
+        <p>
+          Residual layer here: rms {fmtJy(r.layer_rms_jy, "/b")}, peak {fmtJy(r.layer_peak_jy ?? 0, "/b")}
+          {sigma ? ` (${((r.layer_peak_jy ?? 0) / sigma).toFixed(1)}σ)` : ""}.
+        </p>
+      )}
     </div>
   );
 }

@@ -1,0 +1,1260 @@
+"""Uncleaned emission in the sky preview: CLEAN depth and sources outside the imaged field.
+
+WSClean deconvolves only inside its image, and only down to a threshold. Flux outside the image
+and the part of the inside flux CLEAN leaves behind stay in the residual, where they appear
+convolved with the dirty beam. This module splits the sky into a cleaned part (restored with the
+clean beam by the preview) and an uncleaned part, and renders the uncleaned part through the
+dirty beam on padded grids whose uv sampling resolves the sidelobes over the whole padded area.
+
+"Outside" always means outside the pass's imaged field (pixels x cell, centred on the phase
+centre), never outside the zoomed preview. The split never depends on the zoom or pan: catalogue
+components are split per component and image models per native pixel, from their brightness in
+the dirty image (what CLEAN thresholds) on a fixed grid that resolves the dirty beam.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import os
+import re
+import threading
+import weakref
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
+
+import numpy as np
+
+from ..flags import pass_imaging_flags
+from ..models.schemas import CatalogSource, SkyModelDescriptor
+from ..provenance import DiagnosticCheck
+from .preview import (
+    FWHM_TO_SIGMA,
+    _cached_dirty_transfer_r32,
+    _dirty_channel_grid_freq,
+    _subgrid_offsets,
+    model_plane,
+)
+from .projection import off_deg, wcs_pixel_to_icrs_deg
+from .psf import grid_visibilities
+from .smearing import smearing, stokes_flux_columns
+
+PAD = 5  # padded grid width in view widths
+ZONE = 1.5  # sources within ZONE view widths of the view centre are rendered on the padded grid
+EXACT_SOURCES = 4000  # compact sources placed exactly in Fourier space per level
+MAX_SAMPLES = 60_000_000  # uv samples gridded for one sidelobe grid
+SPLIT_GRID = 1024  # pixels of the fixed grid on which the CLEAN split is measured
+_UNIT = re.compile(r"^\s*([0-9.eE+-]+)\s*(ujy|µjy|mjy|jy)?\s*$", re.IGNORECASE)
+_UNIT_SCALE = {None: 1.0, "jy": 1.0, "mjy": 1e-3, "ujy": 1e-6, "µjy": 1e-6}
+
+
+# --------------------------------------------------------------------------------------------
+# CLEAN depth
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class CleanSettings:
+    cleans: bool  # False for imagers without deconvolution (oskar-dirty)
+    niter: int
+    gain: float
+    threshold_jy: float  # WSClean -threshold (0: none)
+    auto_threshold: float  # WSClean -auto-threshold in sigma (0: none)
+    multiscale: bool = False  # WSClean -multiscale: the Högbom-like split is an upper bound
+
+
+def _flag_value(tokens: list[str], flag: str) -> str | None:
+    """The value of the last occurrence of `flag`.
+
+    `pass_imaging_flags` appends the pass's extra flags after its `wsclean_command`, and
+    `parse_extra` lets later flags override earlier ones, so the last occurrence wins here too.
+    """
+    for i in range(len(tokens) - 2, -1, -1):
+        if tokens[i] == flag:
+            return tokens[i + 1]
+    return None
+
+
+def clean_settings(run, tag) -> CleanSettings:
+    blk = next(b for b in run.config.imaging if b.tag == tag)
+    if blk.imager != "wsclean":
+        return CleanSettings(False, 0, 0.1, 0.0, 0.0)
+    flags = pass_imaging_flags(run, tag)
+    multiscale = bool(blk.multiscale) or "-multiscale" in flags.passthrough
+    gain, threshold = 0.1, 0.0
+    if (raw := _flag_value(flags.passthrough, "-gain")) is not None:
+        try:
+            gain = min(1.0, max(1e-3, float(raw)))
+        except ValueError:
+            pass
+    if (raw := _flag_value(flags.passthrough, "-threshold")) is not None and (
+        m := _UNIT.match(raw)
+    ):
+        try:
+            threshold = max(
+                0.0, float(m.group(1)) * _UNIT_SCALE[(m.group(2) or "").lower() or None]
+            )
+        except (ValueError, KeyError):
+            pass
+    auto = flags.fields.get("auto_threshold", blk.auto_threshold) or 0.0
+    niter = int(flags.managed_fields.get("clean_iterations", blk.clean_iterations))
+    return CleanSettings(True, max(0, niter), gain, threshold, float(auto), multiscale)
+
+
+@dataclass(frozen=True)
+class CleanDepth:
+    """Residual level (Jy/beam) where CLEAN stops; `inf` means nothing is deconvolved."""
+
+    threshold_jy: float
+    limited_by: str  # "imager", "niter", "threshold", "auto-threshold"
+    niter: int
+    sigma_jy: float
+    # Multiscale CLEAN removes extended emission faster than the Högbom-like model assumed
+    # here, so the extended-emission residual is a conservative upper bound.
+    multiscale: bool = False
+
+
+@lru_cache(maxsize=1)
+def _noise_tail_table():
+    # E[max(0, ln(|n|/T))] for n ~ N(0, 1) equals 2 * integral_t^inf Q(x)/x dx.
+    x = np.linspace(1e-3, 12.0, 6000)
+    q = 0.5 * np.vectorize(math.erfc)(x / math.sqrt(2.0))
+    integrand = q / x
+    tail = np.concatenate(
+        [np.cumsum((integrand[:-1] + integrand[1:])[::-1] * 0.5 * (x[1] - x[0]))[::-1], [0.0]]
+    )
+    return x, 2.0 * tail
+
+
+def _noise_iterations(t_over_sigma: float) -> float:
+    x, tail = _noise_tail_table()
+    if t_over_sigma <= x[0]:
+        # Below the table the integral grows like -ln(t); extend it continuously.
+        return float(tail[0] + 2 * 0.5 * math.log(x[0] / max(t_over_sigma, 1e-12)))
+    return float(np.interp(t_over_sigma, x, tail, right=0.0))
+
+
+def clean_depth(
+    settings: CleanSettings,
+    peaks: np.ndarray,
+    multiplicity: np.ndarray,
+    sigma_jy: float,
+    n_beams: float,
+) -> CleanDepth:
+    """Where CLEAN stops, from its flags and an iteration count.
+
+    A component with residual peak P needs ln(P/T)/(-ln(1-gain)) minor iterations to reach T.
+    Extended emission counts once per beam area. With noise in the image, CLEAN without a
+    threshold also spends iterations on noise peaks: one candidate per beam area, with the
+    expected count from the Gaussian tail. The threshold reached is the deeper of the flag
+    threshold and the level the iteration budget allows, whichever stops CLEAN first.
+    """
+    if not settings.cleans:
+        return CleanDepth(math.inf, "imager", 0, sigma_jy, settings.multiscale)
+    if settings.niter == 0:
+        return CleanDepth(math.inf, "niter", 0, sigma_jy, settings.multiscale)
+    loss = -math.log(1.0 - settings.gain) if settings.gain < 1 else 1.0
+    peaks = np.abs(np.asarray(peaks, dtype=np.float64))
+    mult = np.asarray(multiplicity, dtype=np.float64)
+
+    def iterations(t: float) -> float:
+        n = float(np.sum(mult * np.log(np.maximum(peaks / t, 1.0)))) / loss
+        if sigma_jy > 0:
+            n += n_beams * _noise_iterations(t / sigma_jy) / loss
+        return n
+
+    auto = settings.auto_threshold * sigma_jy if sigma_jy > 0 else 0.0
+    flag_t = max(settings.threshold_jy, auto)
+    flag_name = "auto-threshold" if auto >= settings.threshold_jy and auto > 0 else "threshold"
+    if flag_t > 0 and iterations(flag_t) <= settings.niter:
+        return CleanDepth(flag_t, flag_name, settings.niter, sigma_jy, settings.multiscale)
+    hi = max(float(peaks.max(initial=0.0)), 10 * sigma_jy, flag_t, 1e-12) * 2
+    if iterations(hi) > settings.niter:
+        return CleanDepth(hi, "niter", settings.niter, sigma_jy, settings.multiscale)
+    lo = max(flag_t, hi * 1e-12)
+    for _ in range(80):
+        mid = math.sqrt(lo * hi)
+        if iterations(mid) > settings.niter:
+            lo = mid
+        else:
+            hi = mid
+    return CleanDepth(hi, "niter", settings.niter, sigma_jy, settings.multiscale)
+
+
+# --------------------------------------------------------------------------------------------
+# Catalogue components
+# --------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Components:
+    """All catalogue components, with apparent (beam-attenuated, band-weighted) fluxes."""
+
+    east: np.ndarray  # deg (SIN offsets from the phase centre)
+    north: np.ndarray
+    flux: np.ndarray  # Jy, apparent, signed (Stokes Q/U/V can be negative)
+    major: np.ndarray  # arcsec FWHM
+    minor: np.ndarray
+    pa: np.ndarray  # deg
+    model: np.ndarray  # index into the model tuple
+    row: np.ndarray  # source index within its model
+
+    @property
+    def size(self) -> int:
+        return len(self.flux)
+
+
+def component_table(run, models, freqs, shares, stokes: str) -> Components:
+    ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
+    f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
+    sh = np.asarray(shares, dtype=np.float64)
+    sigma2 = np.array([run.beam.sigma_rad(f) ** 2 for f in f_hz])
+    parts: list[tuple[np.ndarray, ...]] = []
+    for mi, m in enumerate(models):
+        cols = m.source_columns if m.kind == "component_sky_model" else None
+        if cols is None:
+            continue
+        east, north = off_deg(cols.ra, cols.dec, ra0, dec0)
+        ok = np.isfinite(east) & np.isfinite(north)
+        idx = np.flatnonzero(ok)
+        if not len(idx):
+            continue
+        ref = cols.ref_freq[idx]
+        ratio = np.where(ref > 0, f_hz[:, None] / np.where(ref > 0, ref, 1.0), 1.0)
+        spec = stokes_flux_columns(cols, idx, f_hz, stokes) * ratio ** cols.spec_index[idx]
+        r2 = np.deg2rad(east[idx]) ** 2 + np.deg2rad(north[idx]) ** 2
+        spec = spec * np.exp(-r2[None, :] / sigma2[:, None])
+        parts.append(
+            (
+                east[idx],
+                north[idx],
+                sh @ spec,
+                cols.major_axis[idx],
+                cols.minor_axis[idx],
+                cols.pa[idx],
+                np.full(len(idx), mi),
+                idx,
+            )
+        )
+    if not parts:
+        empty = np.zeros(0)
+        return Components(*(empty,) * 6, np.zeros(0, int), np.zeros(0, int))
+    return Components(*(np.concatenate(c) for c in zip(*parts, strict=True)))
+
+
+# --------------------------------------------------------------------------------------------
+# Content keys (stable across requests that rebuild their descriptor tuples)
+# --------------------------------------------------------------------------------------------
+
+_KEY_LOCK = threading.Lock()
+_MODEL_KEYS: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+_FULL_HASH_BYTES = 256 * 2**20
+
+
+def _hash_array(h, arr) -> None:
+    if arr is None:
+        h.update(b"none")
+        return
+    a = np.asarray(arr)
+    h.update(f"{a.shape}{a.dtype}".encode())
+    if a.nbytes <= _FULL_HASH_BYTES:
+        h.update(np.ascontiguousarray(a).tobytes())
+    else:  # very large cubes: a dense sample and per-plane sums
+        flat = a.reshape(-1)
+        h.update(np.ascontiguousarray(flat[:: max(1, flat.size // 4_000_000)]).tobytes())
+        h.update(np.asarray(a.reshape(a.shape[0], -1).sum(axis=1, dtype=np.float64)).tobytes())
+
+
+def model_key(m) -> str:
+    """A content hash of a sky-model descriptor, memoized per descriptor object."""
+    with _KEY_LOCK:
+        hit = _MODEL_KEYS.get(m)
+    if hit is not None:
+        return hit
+    h = hashlib.blake2b(digest_size=16)
+    h.update(str(m.kind).encode())
+    if m.kind == "component_sky_model":
+        cols = m.source_columns
+        if cols is not None:
+            for name in (
+                "ra", "dec", "flux_i", "flux_q", "flux_u", "flux_v", "rot_meas", "ref_freq",
+                "spec_index", "major_axis", "minor_axis", "pa",
+            ):  # fmt: skip
+                _hash_array(h, getattr(cols, name))
+    else:
+        _hash_array(h, m.data)
+        _hash_array(h, m.tt1_data)
+        h.update(b"" if m.wcs is None else m.wcs.to_header_string().encode())
+        h.update(repr((m.reference_frequency_hz, m.bunit)).encode())
+        _hash_array(h, m.frequency_edges_hz)
+        _hash_array(h, m.frequencies_hz)
+        h.update(b"" if m.alpha is None else model_key(m.alpha).encode())
+    key = h.hexdigest()
+    with _KEY_LOCK:
+        _MODEL_KEYS[m] = key
+    return key
+
+
+def _run_key(run) -> tuple:
+    """Pointing, beam, and the time/frequency sampling behind smearing and sidelobe grids."""
+    return (
+        round(float(run.center.ra.deg), 10),
+        round(float(run.center.dec.deg), 10),
+        repr(run.beam),
+        _q(run.dump_time_s, 12),
+        _q(run.grid.channel_width_mhz, 12),
+        int(run.n_timesteps),
+        _q(run.hour_angle_start_rad, 12),
+        _q(run.hour_angle_end_rad, 12),
+    )
+
+
+def _q(x, digits=9):
+    return float(f"{float(x):.{digits}g}")
+
+
+@dataclass(frozen=True, eq=False)
+class SplitContext:
+    """Everything the split and the residual layer depend on, besides the sky."""
+
+    run: object
+    tag: str
+    weights: object
+    freqs: tuple
+    shares: tuple
+    stokes: str
+    beam: tuple  # restoring beam (arcsec, arcsec, deg)
+    psf_beam: tuple  # fitted dirty-beam main lobe at these frequencies (arcsec, arcsec, deg)
+    gridding: str = "kaiser_bessel"
+    exact: bool = False
+    channel_freq_mhz: float | None = None
+    grid_cache: object = None
+
+    @property
+    def half_fov_deg(self) -> float:
+        return self.run.geometries[self.tag].effective_fov_deg / 2
+
+    def key(self) -> tuple:
+        """Content key (weights by identity: callers hold them in a geometry-keyed cache)."""
+        return (
+            _run_key(self.run),
+            id(self.weights),
+            tuple(_q(f, 12) for f in self.freqs),
+            tuple(_q(s, 12) for s in self.shares),
+            self.stokes,
+            tuple(_q(b) for b in self.beam),
+            tuple(_q(b) for b in self.psf_beam),
+            self.gridding,
+            bool(self.exact),
+            None if self.channel_freq_mhz is None else _q(self.channel_freq_mhz, 12),
+            _q(self.half_fov_deg, 12),
+        )
+
+
+class _BoundedCache:
+    """A thread-safe LRU bounded by bytes. Entries keep `weights` alive so `id` keys hold."""
+
+    def __init__(self, max_bytes: int):
+        self.max_bytes = max_bytes
+        self.lock = threading.Lock()
+        self.data: OrderedDict[tuple, tuple] = OrderedDict()
+        self.bytes = 0
+        self.hits = 0
+        self.misses = 0
+
+    def get(self, key, weights):
+        with self.lock:
+            hit = self.data.get(key)
+            if hit is not None and hit[0] is weights:
+                self.data.move_to_end(key)
+                self.hits += 1
+                return hit[1]
+            self.misses += 1
+            return None
+
+    def put(self, key, weights, value, nbytes: int):
+        with self.lock:
+            old = self.data.pop(key, None)
+            if old is not None:
+                self.bytes -= old[2]
+            self.data[key] = (weights, value, nbytes)
+            self.bytes += nbytes
+            while self.bytes > self.max_bytes and len(self.data) > 1:
+                _, (_, _, b) = self.data.popitem(last=False)
+                self.bytes -= b
+
+    def clear(self):
+        with self.lock:
+            self.data.clear()
+            self.bytes = self.hits = self.misses = 0
+
+    def __len__(self):
+        return len(self.data)
+
+
+# --------------------------------------------------------------------------------------------
+# Dirty-image brightness: what CLEAN thresholds
+# --------------------------------------------------------------------------------------------
+
+
+def _split_cell(ctx: SplitContext) -> float:
+    """Cell (deg) with six pixels across the dirty beam's minor axis.
+
+    Fine enough that the grid's uv limit keeps the long baselines that sharpen the dirty peak.
+    """
+    return _q(min(ctx.psf_beam[0], ctx.psf_beam[1]) / 6 / 3600, 4)
+
+
+def _psf_base(ctx: SplitContext, n: int, cs: float) -> np.ndarray:
+    """Centred dirty PSF (unit peak, float32) on an n-grid at cell `cs` (deg)."""
+    run = ctx.run
+    freqs = None
+    if ctx.channel_freq_mhz is not None:
+        mean_f = float(run.channel_frequencies_mhz.mean())
+        freqs = (_dirty_channel_grid_freq(ctx.channel_freq_mhz, mean_f),)
+
+    def build():
+        g, sw = grid_visibilities(
+            run, ctx.weights, n, np.deg2rad(cs), ctx.gridding, ctx.exact, clip=True,
+            frequencies_mhz=freqs, rescale_gain=True,
+        )[:2]  # fmt: skip
+        transfer = _cached_dirty_transfer_r32(g, float(sw), ctx.gridding, cache=False)
+        return np.fft.fftshift(np.fft.irfft2(transfer, s=(n, n))).astype(np.float32)
+
+    key = ("clean-split-psf", n, round(float(cs), 12), freqs)
+    return build() if ctx.grid_cache is None else ctx.grid_cache(key, build)
+
+
+def _split_psf(ctx: SplitContext, level: int):
+    """Dirty PSF image and transfer on the split grid at cell `_split_cell * 2**level`.
+
+    One gridding serves two levels: a grid twice as wide at the finer cell is cropped (level
+    0) or decimated after a [1/4, 1/2, 1/4] smoothing that keeps the peak centred (level 1).
+    """
+    n = SPLIT_GRID
+    big = _psf_base(ctx, 2 * n, _split_cell(ctx) * 2 ** max(0, level - 1))
+    if level == 0:
+        img = big[n // 2 : n // 2 + n, n // 2 : n // 2 + n]
+    else:
+        for axis in (0, 1):
+            big = 0.5 * big + 0.25 * (np.roll(big, 1, axis) + np.roll(big, -1, axis))
+        img = big[::2, ::2]
+    img = np.ascontiguousarray(img, dtype=np.float32)
+    transfer = np.fft.rfft2(np.fft.ifftshift(img)).astype(np.complex64)
+    return img, transfer
+
+
+def component_peaks(comps: Components, beam: tuple[float, float, float]) -> np.ndarray:
+    """Peak brightness (Jy/beam) of each component convolved with the restoring beam."""
+    bmaj, bmin, bpa = beam
+    area = bmaj * bmin
+    angle = np.deg2rad(comps.pa - bpa)
+    major2, minor2 = comps.major**2, comps.minor**2
+    c2, s2 = np.cos(angle) ** 2, np.sin(angle) ** 2
+    det = (
+        area**2
+        + major2 * minor2
+        + bmaj**2 * (major2 * s2 + minor2 * c2)
+        + bmin**2 * (major2 * c2 + minor2 * s2)
+    )
+    return np.abs(comps.flux) * area / np.sqrt(det)
+
+
+def dirty_peak_ratio(psf, cs_arcsec, major, minor, pa) -> np.ndarray:
+    """Peak of each unit-flux Gaussian convolved with the dirty beam (1 for a point source).
+
+    `psf` is the centred dirty PSF on a grid with cell `cs_arcsec`. The peak of a symmetric
+    source through a symmetric beam is its value at the centre, the beam-weighted mean of the
+    source profile. Shapes are quantized (3% in size, 2 deg in PA) before evaluation.
+    """
+    n = psf.shape[0]
+    c = n // 2
+    p0 = float(psf[c, c])
+    out = np.ones(len(major))
+    ext = major > 0.05 * cs_arcsec
+    if not ext.any() or p0 <= 0:
+        return out
+    qa = np.round(np.log(np.maximum(major[ext], 1e-6)) / 0.03)
+    qb = np.round(np.log(np.maximum(minor[ext], 1e-6)) / 0.03)
+    qp = np.round(np.mod(pa[ext], 180.0) / 2.0)
+    shapes, inverse = np.unique(np.stack([qa, qb, qp], axis=1), axis=0, return_inverse=True)
+    ratios = np.empty(len(shapes))
+    for i, (la, lb, lp) in enumerate(shapes):
+        a = math.exp(la * 0.03) / cs_arcsec * FWHM_TO_SIGMA
+        b = max(math.exp(lb * 0.03) / cs_arcsec * FWHM_TO_SIGMA, 0.05)
+        r = min(c - 1, int(math.ceil(5 * a)) + 1)
+        offs = np.arange(-r, r + 1, dtype=np.float64)
+        theta = math.radians(lp * 2.0)
+        p = offs[None, :] * math.sin(theta) + offs[:, None] * math.cos(theta)
+        q = offs[None, :] * math.cos(theta) - offs[:, None] * math.sin(theta)
+        g = np.exp(-0.5 * ((p / a) ** 2 + (q / b) ** 2))
+        patch = psf[c - r : c + r + 1, c - r : c + r + 1]
+        ratios[i] = abs(float((g * patch).sum() / g.sum())) / p0
+    out[ext] = ratios[inverse.ravel()]
+    return out
+
+
+@dataclass
+class _ImageBrightness:
+    """Dirty-image brightness of one image model on its fixed split grid."""
+
+    model: object
+    n: int
+    cs: float
+    cl: float
+    cm: float
+    plane: np.ndarray  # apparent model (Jy/pixel), float32
+    transfer: np.ndarray  # dirty transfer function of the grid (rfft layout)
+    dirty: np.ndarray  # |model ⊛ dirty PSF| (Jy/dirty beam), float32
+    inside: np.ndarray  # grid pixels inside the imaged field
+    gx: np.ndarray  # native pixel centres in split-grid pixels (float32)
+    gy: np.ndarray
+    splits: dict = field(default_factory=dict)  # threshold -> (cleaned, uncleaned) descriptors
+
+    @property
+    def nbytes(self) -> int:
+        arrays = (self.plane, self.transfer, self.dirty, self.inside, self.gx, self.gy)
+        return sum(a.nbytes for a in arrays)
+
+
+def _footprint(m, ra0, dec0):
+    ny, nx = m.spatial_shape
+    xs = np.array([-0.5, nx / 2 - 0.5, nx - 0.5])
+    ys = np.array([-0.5, ny / 2 - 0.5, ny - 0.5])
+    ra, dec = wcs_pixel_to_icrs_deg(m.wcs, xs[None, :], ys[:, None])
+    east, north = off_deg(ra, dec, ra0, dec0)
+    return np.nanmin(east), np.nanmax(east), np.nanmin(north), np.nanmax(north)
+
+
+def _image_brightness(ctx: SplitContext, m) -> _ImageBrightness | None:
+    run = ctx.run
+    ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
+    e0, e1, n0_, n1 = _footprint(m, ra0, dec0)
+    if not all(np.isfinite([e0, e1, n0_, n1])):
+        return None
+    n = SPLIT_GRID
+    extent = max(e1 - e0, n1 - n0_)
+    cs, level = _split_cell(ctx), 0
+    while extent > n * cs / 2:  # keep the dirty sidelobes of the model from wrapping onto it
+        cs, level = cs * 2, level + 1
+    cl = round((e0 + e1) / 2 / cs) * cs
+    cm = round((n0_ + n1) / 2 / cs) * cs
+    plane = model_plane(run, (m,), ctx.freqs, ctx.shares, n, cs, cl, cm, True, stokes="I")
+    _, transfer = _split_psf(ctx, level)
+    plane = plane.astype(np.float32)
+    dirty = np.abs(np.fft.irfft2(np.fft.rfft2(plane) * transfer, s=(n, n)))
+    offs = (np.arange(n) - n // 2) * cs
+    east, north = cl - offs[None, :], cm - offs[:, None]
+    inside = np.maximum(np.abs(east), np.abs(north)) <= ctx.half_fov_deg
+    ny, nx = m.spatial_shape
+    pe, pn = _subgrid_offsets(m.wcs, 0, nx, 0, ny, 1, 0.0, 0.0, ra0, dec0)
+    gx = (n // 2 - (np.asarray(pe) - cl) / cs).astype(np.float32)
+    gy = (n // 2 - (np.asarray(pn) - cm) / cs).astype(np.float32)
+    return _ImageBrightness(
+        m, n, cs, cl, cm, plane, transfer, dirty.astype(np.float32), inside, gx, gy
+    )
+
+
+def _bilinear(grid, gx, gy, fill):
+    """Bilinear samples of `grid` at fractional (column, row) positions; `fill` outside."""
+    n_y, n_x = grid.shape
+    x0 = np.floor(gx).astype(np.int64)
+    y0 = np.floor(gy).astype(np.int64)
+    fx, fy = gx - x0, gy - y0
+    ok = (x0 >= 0) & (y0 >= 0) & (x0 + 1 < n_x) & (y0 + 1 < n_y)
+    x0c, y0c = np.clip(x0, 0, n_x - 2), np.clip(y0, 0, n_y - 2)
+    val = (
+        grid[y0c, x0c] * (1 - fx) * (1 - fy)
+        + grid[y0c, x0c + 1] * fx * (1 - fy)
+        + grid[y0c + 1, x0c] * (1 - fx) * fy
+        + grid[y0c + 1, x0c + 1] * fx * fy
+    )
+    return np.where(ok, val, fill).astype(np.float32)
+
+
+class _ScaledArray:
+    """A model array multiplied lazily by a spatial factor (no copy of a large cube)."""
+
+    def __init__(self, base, factor):
+        self.base = base
+        self.factor = factor  # float32, the model's spatial shape
+        self.shape = base.shape
+        self.ndim = base.ndim
+        self.dtype = base.dtype
+
+    def __getitem__(self, key):
+        key = key if isinstance(key, tuple) else (key,)
+        if len(key) == self.ndim and all(isinstance(k, slice) for k in key[-2:]):
+            return self.base[key] * self.factor[key[-2:]]
+        return np.asarray(self)[key]
+
+    def __array__(self, dtype=None, copy=None):
+        out = np.asarray(self.base) * self.factor
+        return out if dtype is None else out.astype(dtype)
+
+
+def _scaled_image(m, factor) -> SkyModelDescriptor:
+    tt1 = None if m.tt1_data is None else _ScaledArray(m.tt1_data, factor)
+    return replace(m, data=_ScaledArray(m.data, factor), tt1_data=tt1)
+
+
+SPLIT_REFINE = 8  # passes that pull the uncleaned image-model residual down to the depth
+
+
+def _image_split(entry: _ImageBrightness, depth: float):
+    """(cleaned, uncleaned) copies of the model, split per native pixel.
+
+    The uncleaned fraction starts at min(1, T/|dirty|) per pixel. Neighbouring emission with a
+    larger fraction still adds dirty-beam wings, so the residual of that first guess exceeds T
+    near compact structure inside extended emission. CLEAN would keep finding those peaks, so
+    the fraction is lowered where the residual is above T, a few times, until the residual of
+    the uncleaned model is at most about T inside the image (as CLEAN guarantees).
+    """
+    t_key = _q(depth, 12)
+    hit = entry.splits.get(t_key)
+    if hit is not None:
+        return hit
+    with np.errstate(divide="ignore", invalid="ignore"):
+        frac = np.where(entry.dirty > depth, depth / entry.dirty, 1.0).astype(np.float32)
+    frac[~entry.inside] = 1.0
+    n = entry.n
+    for _ in range(SPLIT_REFINE):
+        resid = np.abs(np.fft.irfft2(np.fft.rfft2(entry.plane * frac) * entry.transfer, s=(n, n)))
+        over = entry.inside & (resid > 1.02 * depth)
+        if not over.any():
+            break
+        frac[over] *= (depth / resid[over]).astype(np.float32)
+    unclean = _bilinear(frac, entry.gx, entry.gy, 1.0)
+    m = entry.model
+    inside_flux = float(np.abs(entry.plane[entry.inside]).sum())
+    uncleaned_flux = float(np.abs(entry.plane * frac)[entry.inside].sum())
+    hit = (
+        _scaled_image(m, (1.0 - unclean).astype(np.float32)),
+        _scaled_image(m, unclean),
+        inside_flux,
+        uncleaned_flux,
+    )
+    entry.splits = {t_key: hit}  # one threshold at a time per context
+    return hit
+
+
+_SPLIT_CACHE = _BoundedCache(512 * 2**20)
+
+
+def _cached_split_inputs(ctx: SplitContext, catalogues, images):
+    """Dirty peaks of the catalogue components and dirty brightness of the image models."""
+    key = (
+        "split",
+        ctx.key(),
+        tuple(model_key(m) for m in catalogues),
+        tuple(model_key(m) for m in images),
+    )
+    hit = _SPLIT_CACHE.get(key, ctx.weights)
+    if hit is not None:
+        return hit
+    comps = component_table(ctx.run, catalogues, ctx.freqs, ctx.shares, ctx.stokes)
+    cs = _split_cell(ctx)
+    ratio = np.ones(comps.size)
+    if comps.size and np.any(comps.major > 0):
+        psf, _ = _split_psf(ctx, 0)
+        ratio = dirty_peak_ratio(psf, cs * 3600, comps.major, comps.minor, comps.pa)
+    bright = []
+    if ctx.stokes == "I":  # image and cube models carry Stokes I only
+        bright = [b for m in images if (b := _image_brightness(ctx, m)) is not None]
+    value = (comps, np.abs(comps.flux) * ratio, bright)
+    nbytes = sum(b.nbytes for b in bright) + 10 * 8 * comps.size + 1024
+    _SPLIT_CACHE.put(key, ctx.weights, value, nbytes)
+    return value
+
+
+# --------------------------------------------------------------------------------------------
+# The cleaned / uncleaned split
+# --------------------------------------------------------------------------------------------
+
+
+def _with_scaled_components(model, rows: np.ndarray, factor: np.ndarray):
+    """A copy of a catalogue model whose listed sources have their fluxes scaled."""
+    cols = model.source_columns
+    scale = np.ones(len(cols.flux_i))
+    scale[rows] = factor
+    new_cols = replace(
+        cols,
+        flux_i=cols.flux_i * scale,
+        flux_q=cols.flux_q * scale,
+        flux_u=cols.flux_u * scale,
+        flux_v=cols.flux_v * scale,
+    )
+    copy = replace(model)
+    object.__setattr__(copy, "_source_columns", new_cols)
+    return copy
+
+
+@dataclass
+class Split:
+    """The sky divided by what CLEAN removes.
+
+    `fraction` is the uncleaned fraction of each catalogue component (1 outside the image,
+    min(1, T/P_dirty) inside). Image models are split per native pixel into a cleaned and an
+    uncleaned copy (`cleaned_images` + `uncleaned_images` == the original models).
+    """
+
+    catalogues: tuple
+    comps: Components
+    fraction: np.ndarray
+    depth: CleanDepth
+    beam: tuple[float, float, float]  # restoring beam (arcsec, arcsec, deg)
+    half_fov_deg: float
+    everything: bool  # dirty view: nothing is cleaned
+    cleaned_images: tuple
+    uncleaned_images: tuple
+    key: tuple = ()  # content key of the split (for the level-0 cache)
+    uncleaned_fraction: float = 1.0  # share of the inside apparent flux CLEAN leaves behind
+
+    def inside(self, east, north):
+        return np.maximum(np.abs(east), np.abs(north)) <= self.half_fov_deg
+
+    def component_models(self, weight: np.ndarray, keep: np.ndarray | None = None) -> tuple:
+        """Catalogue copies with source fluxes multiplied by `weight` (0 where not `keep`)."""
+        w = weight if keep is None else np.where(keep, weight, 0.0)
+        out = []
+        for mi, m in enumerate(self.catalogues):
+            if m.source_columns is None:
+                continue
+            sel = self.comps.model == mi
+            out.append(_with_scaled_components(m, self.comps.row[sel], w[sel]))
+        return tuple(out)
+
+
+def _log_histogram(values: np.ndarray, weights: np.ndarray, bins: int = 4000):
+    """Brightnesses compressed to log bins (8 decades below the peak), summing their weights."""
+    ok = (values > 0) & (weights > 0)
+    v, w = values[ok], weights[ok]
+    if not len(v):
+        return np.zeros(0), np.zeros(0)
+    top = math.log(float(v.max()))
+    lo = top - 8 * math.log(10)
+    sel = v > math.exp(lo)
+    counts, edges = np.histogram(np.log(v[sel]), bins=bins, range=(lo, top + 1e-9), weights=w[sel])
+    keep = counts > 0
+    centres = np.exp(0.5 * (edges[:-1] + edges[1:]))
+    return centres[keep], counts[keep]
+
+
+def prepare_split(ctx: SplitContext, models, sigma_jy: float, *, dirty: bool = False) -> Split:
+    """Estimate the CLEAN depth for this pass and split the sky at it.
+
+    `sigma_jy` is the image noise of the simulation (0 without injected noise). The dirty view
+    deconvolves nothing: every source is uncleaned.
+    """
+    run, tag = ctx.run, ctx.tag
+    settings = clean_settings(run, tag)
+    catalogues = tuple(m for m in models if m.kind == "component_sky_model")
+    images = tuple(m for m in models if m.kind != "component_sky_model")
+    half = ctx.half_fov_deg
+    base_key = (ctx.key(), tuple(model_key(m) for m in models))
+    if dirty or not settings.cleans or settings.niter == 0:
+        comps = component_table(run, catalogues, ctx.freqs, ctx.shares, ctx.stokes)
+        if dirty:
+            depth = CleanDepth(math.inf, "dirty view", 0, sigma_jy, settings.multiscale)
+        else:
+            depth = clean_depth(settings, np.zeros(0), np.zeros(0), sigma_jy, 0.0)
+        # Nothing is cleaned: all the flux inside the image stays, if there is any.
+        inside = np.maximum(np.abs(comps.east), np.abs(comps.north)) <= half
+        has_flux = bool(images) or bool(np.any(comps.flux[inside] != 0))
+        return Split(
+            catalogues, comps, np.ones(comps.size), depth, ctx.beam, half, dirty, (), images,
+            (*base_key, math.inf, dirty), 1.0 if has_flux else 0.0,
+        )  # fmt: skip
+    comps, p_dirty, bright = _cached_split_inputs(ctx, catalogues, images)
+    inside = np.maximum(np.abs(comps.east), np.abs(comps.north)) <= half
+    bmaj, bmin, _ = ctx.beam
+    beam_area = 1.1331 * bmaj * bmin  # arcsec^2
+    # CLEAN needs about flux / dirty peak components per e-folding: one for a point source,
+    # about one per dirty-beam volume for extended emission (per pixel: S / |S ⊛ PSF|).
+    with np.errstate(divide="ignore", invalid="ignore"):
+        mult = np.maximum(1.0, np.abs(comps.flux) / p_dirty)
+    mult = np.where(np.isfinite(mult), mult, 1.0)
+    peaks, counts = [p_dirty[inside]], [mult[inside]]
+    for b in bright:
+        sel = b.inside & (b.plane != 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            per_px = np.abs(b.plane[sel]) / b.dirty[sel]
+        v, c = _log_histogram(b.dirty[sel], np.where(np.isfinite(per_px), per_px, 0.0))
+        peaks.append(v)
+        counts.append(c)
+    n_beams = (2 * half * 3600) ** 2 / beam_area
+    depth = clean_depth(settings, np.concatenate(peaks), np.concatenate(counts), sigma_jy, n_beams)
+    t = depth.threshold_jy
+    if math.isfinite(t):
+        with np.errstate(divide="ignore", invalid="ignore"):
+            frac = np.where(p_dirty > t, t / p_dirty, 1.0)
+        frac = np.where(inside, frac, 1.0)
+    else:
+        frac = np.ones(comps.size)
+    total = float(np.abs(comps.flux[inside]).sum())
+    left = float((np.abs(comps.flux) * frac)[inside].sum())
+    cleaned, uncleaned = [], []
+    by_model = {model_key(b.model): b for b in bright}  # cached entries match by content
+    for m in images:
+        b = by_model.get(model_key(m))
+        if b is None or not math.isfinite(t):
+            uncleaned.append(m)
+            continue
+        c, u, inside_flux, uncleaned_flux = _image_split(b, t)
+        cleaned.append(c)
+        uncleaned.append(u)
+        total += inside_flux
+        left += uncleaned_flux
+    return Split(
+        catalogues, comps, frac, depth, ctx.beam, half, False, tuple(cleaned), tuple(uncleaned),
+        (*base_key, _q(t, 12), False), left / total if total > 0 else 0.0,
+    )  # fmt: skip
+
+
+def generated_singleton(run, stokes: str):
+    """The legacy generated `source_flux_jy` singleton as a one-component catalogue (or None)."""
+    cfg = run.config
+    if len(cfg.source_flux_jy or ()) != 1:
+        return None
+
+    def one(values):
+        return float(values[0]) if values and len(values) == 1 else 0.0
+
+    src = CatalogSource(
+        ra=float(run.center.ra.deg),
+        dec=float(run.center.dec.deg),
+        I=one(cfg.source_flux_jy),
+        Q=one(cfg.stokes_q_jy),
+        U=one(cfg.stokes_u_jy),
+        V=one(cfg.stokes_v_jy),
+        ref_freq=0.0,
+        spec_index=0.0,
+        rot_meas=0.0,
+        major_axis=0.0,
+        minor_axis=0.0,
+        pa=0.0,
+        true_redshift=0.0,
+        obs_redshift=0.0,
+    )
+    return SkyModelDescriptor(kind="component_sky_model", name="generated source", sources=(src,))
+
+
+def cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes) -> np.ndarray:
+    """Jy/pixel plane of what CLEAN removes (the restored view's component model)."""
+    models = split.component_models(1.0 - split.fraction) + split.cleaned_images
+    if not models:
+        return np.zeros((n, n))
+    return model_plane(run, models, freqs, shares, n, cs, cl, cm, True, stokes=stokes).copy()
+
+
+# --------------------------------------------------------------------------------------------
+# Dirty-beam rendering of the uncleaned sky
+# --------------------------------------------------------------------------------------------
+
+
+TIME_OVERSAMPLE = 2  # dumps per anti-grating step, for accurate far sidelobes (when affordable)
+
+_FFT_THREADS = max(1, min(8, os.cpu_count() or 1))
+_FFT_POOL: ThreadPoolExecutor | None = None
+_FFT_POOL_LOCK = threading.Lock()
+
+
+def _fft_slices(n: int):
+    edges = np.linspace(0, n, _FFT_THREADS + 1).astype(int)
+    return [slice(a, b) for a, b in zip(edges[:-1], edges[1:], strict=True) if b > a]
+
+
+def _fft_map(fn, n: int) -> None:
+    """Run `fn(slice)` over row or column blocks of an n-long axis (numpy's FFT drops the GIL)."""
+    global _FFT_POOL
+    with _FFT_POOL_LOCK:
+        if _FFT_POOL is None:
+            _FFT_POOL = ThreadPoolExecutor(_FFT_THREADS, thread_name_prefix="skasim-fft")
+    list(_FFT_POOL.map(fn, _fft_slices(n)))
+
+
+def _rfft2(a) -> np.ndarray:
+    """`np.fft.rfft2` of a float32 plane (complex64), split over threads on large grids."""
+    a = np.asarray(a, dtype=np.float32)
+    ny, nx = a.shape
+    if _FFT_THREADS == 1 or ny * nx < 1 << 20:
+        return np.fft.rfft2(a)
+    out = np.empty((ny, nx // 2 + 1), dtype=np.complex64)
+
+    def rows(sl):
+        out[sl] = np.fft.rfft(a[sl], axis=1)
+
+    def cols(sl):
+        out[:, sl] = np.fft.fft(out[:, sl], axis=0)
+
+    _fft_map(rows, ny)
+    _fft_map(cols, nx // 2 + 1)
+    return out
+
+
+def _irfft2_crop(spec, n: int, crop: slice) -> np.ndarray:
+    """`np.fft.irfft2(spec, s=(n, n))[crop, crop]`, transforming only the kept rows."""
+    spec = np.asarray(spec, dtype=np.complex64)
+    if _FFT_THREADS == 1 or n * n < 1 << 20:
+        return np.fft.irfft2(spec, s=(n, n))[crop, crop]
+    tmp = np.empty_like(spec)
+
+    def cols(sl):
+        tmp[:, sl] = np.fft.ifft(spec[:, sl], axis=0)
+
+    _fft_map(cols, spec.shape[1])
+    kept = tmp[crop]
+    out = np.empty((kept.shape[0], n), dtype=np.float32)
+
+    def rows(sl):
+        out[sl] = np.fft.irfft(kept[sl], n=n, axis=1)
+
+    _fft_map(rows, kept.shape[0])
+    return out[:, crop]
+
+
+def sidelobe_sampling(run, n, channel_freq_mhz=None):
+    """Dumps and frequencies whose uv sampling leaves no grating response inside the grid.
+
+    Consecutive samples along a track must be closer than one uv cell of the padded grid, at
+    the grid's uv limit: dH <= 4/n (hour angle) and df/f <= 4/n, with a 1.5 safety factor.
+    Within the sample budget, time is sampled TIME_OVERSAMPLE times finer than that: far
+    sidelobes average over the track, and too few dumps leave errors of several percent.
+    """
+    sweep_rad = abs(run.hour_angle_end_rad - run.hour_angle_start_rad)
+    nt_min = max(1, min(run.n_timesteps, int(np.ceil(1.5 * sweep_rad * n / 4))))
+    nt = max(1, min(run.n_timesteps, int(np.ceil(TIME_OVERSAMPLE * 1.5 * sweep_rad * n / 4))))
+    nb = len(run.array.e) * (len(run.array.e) - 1) // 2
+    if channel_freq_mhz is not None:
+        # The budget is a hard cap: on very large arrays it wins over the anti-grating minimum.
+        cap = max(1, MAX_SAMPLES // max(1, nb))
+        nt = min(max(nt_min, min(nt, cap)), cap)
+        return nt, (float(channel_freq_mhz),)
+    f0 = float(run.channel_frequencies_mhz.mean())
+    bw = float(run.grid.bandwidth_mhz)
+    nf = max(1, min(64, run.grid.n_channels, int(np.ceil(1.5 * bw / f0 * n / 4))))
+    if nt * nf * nb > MAX_SAMPLES:
+        nt = max(nt_min, MAX_SAMPLES // (nf * nb))
+    if nt * nf * nb > MAX_SAMPLES:
+        scale = math.sqrt(MAX_SAMPLES / (nt * nf * nb))
+        nt, nf = max(1, int(nt * scale)), max(1, int(nf * scale))
+    freqs = f0 + ((np.arange(nf) + 0.5) / nf - 0.5) * bw
+    return nt, tuple(round(float(f), 9) for f in freqs)
+
+
+# One channel's sidelobe grids use the channel frequency quantised to 0.1% logarithmic slabs,
+# so scrubbing through a cube reuses them (a dirty beam at most 0.05% too wide or narrow).
+SIDELOBE_FREQ_STEP = 0.001
+
+
+def _sidelobe_transfer(ctx: SplitContext, n, cs):
+    run = ctx.run
+    chan = ctx.channel_freq_mhz
+    if chan is not None:
+        chan = _dirty_channel_grid_freq(
+            chan, float(run.channel_frequencies_mhz.mean()), SIDELOBE_FREQ_STEP
+        )
+    nt, freqs = sidelobe_sampling(run, n, chan)
+    if ctx.exact:
+        # Exact mode grids every dump, within the same sample budget as the adaptive sampling.
+        nb = len(run.array.e) * (len(run.array.e) - 1) // 2
+        nt = min(run.n_timesteps, max(nt, MAX_SAMPLES // max(1, len(freqs) * nb)))
+
+    def build():
+        g, sw, _, _, _ = grid_visibilities(
+            run,
+            ctx.weights,
+            n,
+            np.deg2rad(cs),
+            ctx.gridding,
+            ctx.exact,
+            clip=True,
+            frequencies_mhz=freqs,
+            n_dumps=nt,
+            rescale_gain=True,
+        )
+        return g, np.array(sw)
+
+    key = ("sidelobes", n, round(float(cs), 12), nt, freqs)
+    g, sw = build() if ctx.grid_cache is None else ctx.grid_cache(key, build)
+    return _cached_dirty_transfer_r32(g, float(sw), ctx.gridding, cache=ctx.grid_cache is not None)
+
+
+@dataclass(frozen=True)
+class Box:
+    """A square region of the sky (SIN offsets, deg) by centre and half-width."""
+
+    cl: float
+    cm: float
+    half: float
+
+    def contains(self, east, north):
+        return np.maximum(np.abs(east - self.cl), np.abs(north - self.cm)) <= self.half
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        """(east min, east max, north min, north max), deg."""
+        return (self.cl - self.half, self.cl + self.half, self.cm - self.half, self.cm + self.half)
+
+
+@dataclass(frozen=True)
+class _Intersect:
+    a: Box
+    b: Box
+
+    def contains(self, east, north):
+        return self.a.contains(east, north) & self.b.contains(east, north)
+
+    @property
+    def bounds(self) -> tuple[float, float, float, float]:
+        a, b = self.a.bounds, self.b.bounds
+        return max(a[0], b[0]), min(a[1], b[1]), max(a[2], b[2]), min(a[3], b[3])
+
+
+def _compact_spectrum(n, x, y, flux, sigma_px):
+    """rfft2 of point/Gaussian sources at fractional pixel positions, evaluated exactly."""
+    ky = np.fft.fftfreq(n).astype(np.float32)
+    kx = np.fft.rfftfreq(n).astype(np.float32)
+    out = np.zeros((n, n // 2 + 1), dtype=np.complex64)
+    for s0 in range(0, len(flux), 512):
+        sl = slice(s0, s0 + 512)
+        c = (2 * np.pi**2 * sigma_px[sl] ** 2).astype(np.float32)
+        ay = np.exp(
+            (-2j * np.pi) * np.outer(ky, y[sl].astype(np.float32)) - np.outer(ky**2, c)
+        ).astype(np.complex64)
+        ax = np.exp(
+            (-2j * np.pi) * np.outer(kx, x[sl].astype(np.float32)) - np.outer(kx**2, c)
+        ).astype(np.complex64)
+        out += (ay * flux[sl].astype(np.float32)) @ ax.T
+    return out
+
+
+def _smearing_sigma_arcsec(run, r_arcsec, freq_mhz, psf_beam_arcsec):
+    """Gaussian blur with the Bridle & Schwab peak loss of time and bandwidth smearing."""
+    bw, tm = smearing(
+        r_arcsec, psf_beam_arcsec, run.grid.channel_width_mhz, freq_mhz, dump_s=run.dump_time_s
+    )
+    peak = np.clip(bw * tm, 1e-3, 1.0)
+    return psf_beam_arcsec * np.sqrt(1.0 / peak - 1.0) * FWHM_TO_SIGMA
+
+
+def _grid_lm(n, cs, cl, cm):
+    offs = (np.arange(n) - n // 2) * cs
+    east = cl - offs  # columns run west
+    north = cm - offs  # rows run south
+    return east[None, :], north[:, None]
+
+
+def _image_plane(run, models, freqs, shares, n, cs, cl, cm, zone) -> np.ndarray:
+    """Jy/pixel plane of the image models inside `zone` on an n-grid (Stokes I).
+
+    Each model is rendered only on the sub-grid covering its footprint within the zone (same
+    pixel lattice), not on the whole padded grid: the padded grids are 5 views wide, and image
+    models are usually much smaller, so pans and zooms stay cheap.
+    """
+    out = np.zeros((n, n))
+    ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
+    z0, z1, z2, z3 = zone.bounds
+    for m in models:
+        fp = np.asarray(_footprint(m, ra0, dec0), dtype=np.float64)
+        e0, e1, n0, n1 = z0, z1, z2, z3
+        if np.all(np.isfinite(fp)):
+            pad = 0.05 * max(fp[1] - fp[0], fp[3] - fp[2])
+            e0, e1 = max(e0, fp[0] - pad), min(e1, fp[1] + pad)
+            n0, n1 = max(n0, fp[2] - pad), min(n1, fp[3] + pad)
+        if e1 < e0 or n1 < n0:
+            continue
+        # Columns run west (east falls with the column index), rows run south.
+        c0 = max(0, math.floor(n // 2 - (e1 - cl) / cs) - 3)
+        c1 = min(n, math.ceil(n // 2 - (e0 - cl) / cs) + 4)
+        r0 = max(0, math.floor(n // 2 - (n1 - cm) / cs) - 3)
+        r1 = min(n, math.ceil(n // 2 - (n0 - cm) / cs) + 4)
+        if c1 <= c0 or r1 <= r0:
+            continue
+        ns = max(c1 - c0, r1 - r0)
+        ns += ns % 2
+        if ns >= n:
+            east, north = _grid_lm(n, cs, cl, cm)
+            out += model_plane(run, (m,), freqs, shares, n, cs, cl, cm, True) * zone.contains(
+                east, north
+            )
+            continue
+        # Sub-grid pixel (i, j) is main-grid pixel (r0 + i, c0 + j).
+        scl = cl - (c0 + ns // 2 - n // 2) * cs
+        scm = cm - (r0 + ns // 2 - n // 2) * cs
+        sub = model_plane(run, (m,), freqs, shares, ns, cs, scl, scm, True)
+        east, north = _grid_lm(ns, cs, scl, scm)
+        sub = sub * zone.contains(east, north)
+        h, w = min(ns, n - r0), min(ns, n - c0)
+        out[r0 : r0 + h, c0 : c0 + w] += sub[:h, :w]
+    return out
+
+
+def _level_spectrum(ctx: SplitContext, split: Split, n, cs, cl, cm, zone):
+    """Spectrum (rfft2) of the uncleaned sky in `zone` on one grid."""
+    run, freqs, shares, stokes = ctx.run, ctx.freqs, ctx.shares, ctx.stokes
+    comps = split.comps
+    keep = zone.contains(comps.east, comps.north) & (split.fraction != 0)
+    weight = split.fraction * keep
+    size_px = np.sqrt(comps.major * comps.minor) / (cs * 3600)
+    compact = keep & (comps.major < 3 * cs * 3600)
+    order = np.flatnonzero(compact)
+    order = order[np.argsort(-np.abs(comps.flux[order] * weight[order]))]
+    exact_idx = order[:EXACT_SOURCES]
+    exact_mask = np.zeros(comps.size, bool)
+    exact_mask[exact_idx] = True
+
+    # Extended components and compact ones beyond the exact budget: the preview's splat.
+    splat_models = split.component_models(weight, keep & ~exact_mask)
+    plane = (
+        model_plane(run, splat_models, freqs, shares, n, cs, cl, cm, True, stokes=stokes).copy()
+        if splat_models
+        else np.zeros((n, n))
+    )
+    if split.uncleaned_images and stokes == "I":
+        plane += _image_plane(run, split.uncleaned_images, freqs, shares, n, cs, cl, cm, zone)
+    spec = _rfft2(plane)
+    if len(exact_idx):
+        e, nn = comps.east[exact_idx], comps.north[exact_idx]
+        x = n // 2 - (e - cl) / cs
+        y = n // 2 - (nn - cm) / cs
+        r = np.hypot(e, nn) * 3600
+        f_mid = float(np.dot(freqs, shares))
+        psf_beam = math.sqrt(ctx.psf_beam[0] * ctx.psf_beam[1])
+        sig_smear = _smearing_sigma_arcsec(run, r, f_mid, psf_beam) / (cs * 3600)
+        sig = np.hypot(size_px[exact_idx] * FWHM_TO_SIGMA, sig_smear)
+        spec += _compact_spectrum(n, x, y, comps.flux[exact_idx] * weight[exact_idx], sig)
+    dropped = ~zone.contains(comps.east, comps.north) & (split.fraction != 0)
+    return spec, dropped
+
+
+@dataclass
+class ResidualLayer:
+    image: np.ndarray  # Jy/beam on the preview grid
+    depth: CleanDepth
+    outside_count: int  # components outside the imaged field with apparent flux
+    outside_flux_jy: float
+    brightest_outside_jy: float
+    dropped_count: int  # components too far out to render (beyond the computed zone)
+    dropped_flux_jy: float
+    levels: int
+    # WSClean -multiscale: extended emission is cleaned deeper than this Högbom-like model
+    # assumes, so the extended-emission part of the layer is a conservative upper bound.
+    multiscale: bool = False
+    uncleaned_fraction: float = 1.0  # share of the apparent flux inside the image left uncleaned
+
+
+_LEVEL0_CACHE = _BoundedCache(256 * 2**20)
+
+
+def _eval_rfft(spec, n, x, y, wx=1.0, wy=1.0):
+    """Band-limited (exact Fourier) evaluation of an rfft2 spectrum at grid coordinates.
+
+    `x` are fractional column and `y` fractional row positions (pixels of the n-grid) of an
+    axis-aligned output grid, so the sum separates into two matrix products. `wx` (rfft
+    columns) and `wy` (rows) are optional separable weights applied to the spectrum.
+    """
+    ky = np.fft.fftfreq(n)
+    kx = np.fft.rfftfreq(n)
+    twice = np.full(len(kx), 2.0)
+    twice[0] = 1.0
+    if n % 2 == 0:
+        twice[-1] = 1.0
+    ey = (np.exp(2j * np.pi * np.outer(y, ky)) * wy).astype(np.complex64)
+    ex = (np.exp(2j * np.pi * np.outer(kx, x)) * (twice * wx)[:, None]).astype(np.complex64)
+    return (ey @ spec.astype(np.complex64) @ ex).real / (n * n)
+
+
+def residual_layer(ctx: SplitContext, split: Split, *, size, cs, cl, cm) -> ResidualLayer:
+    """The uncleaned sky convolved with the dirty beam, cropped to the preview.
+
+    Level 1 renders sources within ZONE view widths of the view centre on a grid PAD views
+    wide, wrap-free. Level 0 renders everything within ZONE image widths of the phase centre at
+    the full-field cell size; its band-limited result (minus the level-1 sources) is
+    interpolated onto zoomed or panned views. Sources beyond both zones are counted as dropped.
+    """
+    run, tag = ctx.run, ctx.tag
+    ef = run.geometries[tag].effective_fov_deg
+    n1 = PAD * size
+    zone1 = Box(cl, cm, ZONE * size * cs)
+    crop = slice(n1 // 2 - size // 2, n1 // 2 - size // 2 + size)
+    t1 = _sidelobe_transfer(ctx, n1, cs)
+    spec1, dropped1 = _level_spectrum(ctx, split, n1, cs, cl, cm, zone1)
+    image = _irfft2_crop(spec1 * t1, n1, crop)
+    cs0 = ef / size
+    zone0 = Box(0.0, 0.0, ZONE * size * cs0)
+    same = abs(cs0 - cs) <= 1e-9 * cs0 and abs(cl) < 1e-12 and abs(cm) < 1e-12
+    levels = 1
+    dropped = dropped1
+    if not same:
+        levels = 2
+        n0 = PAD * size
+        t0 = _sidelobe_transfer(ctx, n0, cs0)
+        key = ("level0", ctx.key(), split.key, n0, round(cs0, 12))
+        hit = _LEVEL0_CACHE.get(key, ctx.weights)
+        if hit is None:
+            spec0, dropped0 = _level_spectrum(ctx, split, n0, cs0, 0.0, 0.0, zone0)
+            hit = ((spec0 * t0).astype(np.complex64), dropped0)
+            _LEVEL0_CACHE.put(key, ctx.weights, hit, hit[0].nbytes + hit[1].nbytes)
+        full0, dropped0 = hit
+        # Remove the level-0 rendering of the sources level 1 already drew at full resolution.
+        spec_in, _ = _level_spectrum(ctx, split, n0, cs0, 0.0, 0.0, _Intersect(zone0, zone1))
+        far = full0 - spec_in * t0
+        # The level-0 transfer averages over its own (larger) pixels: average over the view's
+        # (a separable weight, applied inside the evaluation).
+        ky = np.fft.fftfreq(n0)
+        kx = np.fft.rfftfreq(n0)
+        r = cs / cs0
+        wy, wx = (np.sinc(k * r) / np.sinc(k) for k in (ky, kx))
+        offs = (np.arange(size) - size // 2) * cs
+        x0 = n0 // 2 - (cl - offs) / cs0
+        y0 = n0 // 2 - (cm - offs) / cs0
+        image = image + _eval_rfft(far, n0, x0, y0, wx, wy)
+        dropped = dropped0 & dropped1
+    comps = split.comps
+    outside = ~split.inside(comps.east, comps.north) & (comps.flux != 0)
+    return ResidualLayer(
+        image=image,
+        depth=split.depth,
+        outside_count=int(outside.sum()),
+        outside_flux_jy=float(np.abs(comps.flux[outside]).sum()),
+        brightest_outside_jy=float(np.abs(comps.flux[outside]).max(initial=0.0)),
+        dropped_count=int((dropped & (comps.flux != 0)).sum()),
+        dropped_flux_jy=float(np.abs(comps.flux[dropped]).sum()),
+        levels=levels,
+        multiscale=split.depth.multiscale,
+        uncleaned_fraction=split.uncleaned_fraction,
+    )
+
+
+def outside_source_check(run, tag, rms_jy) -> list[DiagnosticCheck]:
+    """Note catalogue sources outside the imaged field: CLEAN cannot remove their sidelobes."""
+    f = float(run.channel_frequencies_mhz.mean())
+    stokes = pass_imaging_flags(run, tag).pol
+    comps = component_table(run, run.models, (f,), (1.0,), stokes)
+    half = run.geometries[tag].effective_fov_deg / 2
+    outside = (np.maximum(np.abs(comps.east), np.abs(comps.north)) > half) & (comps.flux != 0)
+    if not outside.any():
+        return []
+    flux = np.abs(comps.flux[outside])
+    k = int(np.argmax(flux))
+    r_arcmin = float(np.hypot(comps.east[outside][k], comps.north[outside][k]) * 60)
+    s_max = float(flux[k])
+    snr = s_max / rms_jy if rms_jy else None
+    strong = snr is not None and snr >= 1000
+    count = int(outside.sum())
+    return [
+        DiagnosticCheck(
+            severity="warning" if strong else "info",
+            code="outside_sources",
+            source="Planner",
+            message=f"{count} catalogue {'source lies' if count == 1 else 'sources lie'} outside "
+            f'the "{tag}" image; the brightest has {s_max * 1e3:.3g} mJy after the primary beam'
+            + (f" ({snr:,.0f}σ)" if snr else "")
+            + f", {r_arcmin:.1f}′ from the centre. CLEAN does not remove them, so their "
+            "sidelobes stay in the image. Turn on CLEAN residuals in the Sky display panel to "
+            "see them.",
+        )
+    ]

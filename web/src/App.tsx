@@ -135,7 +135,8 @@ const makePreviewBaseSig = (
   l: number,
   m: number,
   seed: number,
-) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}`;
+  residuals: boolean,
+) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}|${residuals ? "r" : ""}`;
 
 const makePreviewCacheKey = (baseSig: string, ch: number | null) =>
   `${baseSig}|${ch ?? "mfs"}`;
@@ -149,11 +150,12 @@ interface PreviewKey {
   l: number;
   m: number;
   seed: number;
+  residuals: boolean;
 }
 
 const sameExceptChannel = (a: PreviewKey, b: PreviewKey) =>
   a.core === b.core && a.view === b.view && a.size === b.size && a.zoom === b.zoom &&
-  a.l === b.l && a.m === b.m && a.seed === b.seed;
+  a.l === b.l && a.m === b.m && a.seed === b.seed && a.residuals === b.residuals;
 
 /** Move WSClean flags that map onto structured pass fields into those fields (imports and edits). */
 function withSyncedWscleanFlags(
@@ -259,6 +261,8 @@ export function App() {
   const [centerM, setCenterM] = useState(0.0);
   const [lineName, setLineName] = useState("HI 21 cm");
   const [noiseSeed, setNoiseSeed] = useState(1);
+  /** Sky preview: draw what CLEAN leaves behind (outside sources, flux below the CLEAN depth). */
+  const [residuals, setResiduals] = useState(false);
   const [skyDisplay, setSkyDisplay] = useState<SkyDisplay>(DEFAULT_SKY_DISPLAY);
   const [resetKey, setResetKey] = useState(0);
   // Bumped by "Reset all" so every view refetches even if the state identity is unchanged.
@@ -598,6 +602,8 @@ export function App() {
     }
 
     const cReq = coreRequest;
+    // The switch only changes the restored view: other views share one cache entry.
+    const residualsOn = residuals && view === "restored";
     const baseSig = makePreviewBaseSig(
       coreId,
       view,
@@ -606,6 +612,7 @@ export function App() {
       centerL,
       centerM,
       noiseSeed,
+      residualsOn,
     );
     if (inFlightPrevRef.current && inFlightPrevRef.current.baseSig !== baseSig) {
       inFlightPrevRef.current.ctrl.abort();
@@ -640,6 +647,7 @@ export function App() {
               center_l_deg: centerL,
               center_m_deg: centerM,
               seed: noiseSeed,
+              residuals: residualsOn,
             },
             pfCtrl.signal,
           )
@@ -665,6 +673,7 @@ export function App() {
       l: centerL,
       m: centerM,
       seed: noiseSeed,
+      residuals: residualsOn,
     };
 
     // 0 ms client LRU cache hit
@@ -726,6 +735,7 @@ export function App() {
             center_l_deg: centerL,
             center_m_deg: centerM,
             seed: noiseSeed,
+            residuals: residualsOn,
           },
           ctrl.signal,
         )
@@ -792,7 +802,7 @@ export function App() {
       DEBOUNCE.skyPreview,
     );
     return () => window.clearTimeout(timer);
-  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, blocked, showError, clearError]);
+  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, blocked, showError, clearError]);
 
   // /api/psf + /api/uv — only while Array & PSF is visible (independent of activeChannel).
   useEffect(() => {
@@ -1023,6 +1033,7 @@ export function App() {
         center_l_deg: centerL,
         center_m_deg: centerM,
         seed: noiseSeed,
+        residuals: residuals && view === "restored",
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1037,7 +1048,7 @@ export function App() {
     } finally {
       setFitsBusy(false);
     }
-  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, showError]);
+  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, showError]);
 
   const handleResetAll = useCallback(async () => {
     const pre = cbDepsRef.current.presets;
@@ -1062,6 +1073,7 @@ export function App() {
     setCenterL(0);
     setCenterM(0);
     setNoiseSeed(1);
+    setResiduals(false);
     setSkyDisplay(DEFAULT_SKY_DISPLAY);
     setTab("sky");
     setBuilderTarget(null);
@@ -1784,6 +1796,8 @@ export function App() {
                 centerM={centerM}
                 onZoomPan={handleZoomPan}
                 onNewNoise={() => setNoiseSeed((s) => s + 1)}
+                residuals={residuals}
+                onResidualsChange={setResiduals}
                 onDownloadFits={() => void handleDownloadPreviewFits()}
                 fitsBusy={fitsBusy}
                 isCubePass={

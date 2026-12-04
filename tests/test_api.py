@@ -244,6 +244,48 @@ def test_spa_static_serving_and_api_404():
         assert missing_api.status_code == 404
 
 
+def test_preview_meta_reports_zoom_independent_image_sigma():
+    """`image_sigma_jy` is the full-resolution noise: the same at every zoom, unlike `sigma_jy`."""
+    with TestClient(create_app()) as client:
+        req = {**_default_payload(client), "active_tag": "cont", "view": "restored", "size": 64}
+        est = client.post("/api/estimate", json=req).json()["kpis"]
+        cont_rms = est["continuum_rms_jy"]["value"]
+
+        def meta(**options):
+            r = client.post("/api/preview", json={**req, **options})
+            assert r.status_code == 200, r.text
+            return json.loads(r.headers["X-Preview-Meta"])
+
+        wide, close = meta(zoom=1.0), meta(zoom=64.0)
+        assert wide["pixel_averaged"] and not close["pixel_averaged"]
+        # The display cell averages the noise down when zoomed out; the image noise does not.
+        assert wide["sigma_jy"] < 0.5 * close["sigma_jy"]
+        assert wide["image_sigma_jy"] == pytest.approx(cont_rms, rel=1e-9)
+        assert close["image_sigma_jy"] == pytest.approx(cont_rms, rel=1e-9)
+        assert wide["noise_drawn"] and close["noise_drawn"]
+
+        # Noise switched off for the preview: nothing drawn, but the image noise is still known.
+        quiet = meta(zoom=1.0, noise=False)
+        assert quiet["sigma_jy"] == 0.0 and not quiet["noise_drawn"]
+        assert quiet["image_sigma_jy"] == pytest.approx(cont_rms, rel=1e-9)
+
+        # Jy/pixel model view carries no noise; a single channel uses the channel rms.
+        assert meta(view="model")["image_sigma_jy"] == 0.0
+        chan = meta(active_tag="hi", channel=10)
+        chan_rms = client.post("/api/estimate", json={**req, "active_tag": "hi"}).json()["kpis"][
+            "channel_rms_jy"
+        ]["value"]
+        assert chan["image_sigma_jy"] == pytest.approx(chan_rms, rel=0.02)
+
+        # A plan without simulated noise has no image noise to anchor to.
+        quiet_plan = {**req, "config": json.loads(json.dumps(req["config"]))}
+        quiet_plan["config"]["noise_injection"]["enabled"] = False
+        r = client.post("/api/preview", json=quiet_plan)
+        assert r.status_code == 200, r.text
+        noiseless = json.loads(r.headers["X-Preview-Meta"])
+        assert noiseless["image_sigma_jy"] == 0.0 and not noiseless["noise_drawn"]
+
+
 def test_channel_preview_grid_reuse(monkeypatch):
     from time import perf_counter
     from unittest.mock import Mock
@@ -499,3 +541,13 @@ def test_config_bundle_contains_every_referenced_file():
             assert json.loads(zf.read("skasim-plan/skasim-plan.json"))["seed"] == 7
         bad = client.post("/api/config/bundle", json={**req, "folder": "../x"})
         assert bad.status_code == 422
+
+
+def test_preview_grid_cache_counts_bare_arrays():
+    """The CLEAN split's PSF grids are cached as bare arrays; they count towards the budget."""
+    from skasim_planner.api.routes import _grid_tuple_bytes
+
+    a = np.zeros((64, 64), dtype=np.float32)
+    assert _grid_tuple_bytes(a) == 256 + a.nbytes
+    assert _grid_tuple_bytes((a, 1.0, a)) == 256 + 2 * a.nbytes
+    assert _grid_tuple_bytes(None) == 256

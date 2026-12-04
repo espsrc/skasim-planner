@@ -11,6 +11,7 @@ from ..registry import station_sefds
 from ..skasim_adapter import DUMP_TIME_S, ResolvedRun, SimConfig, resolve_run
 from .preview import SkyPreview, render_sky_preview
 from .psf import Gridding, PSFDetail, compute_psf
+from .residuals import outside_source_check
 from .sensitivity import brightness_temp_k, range_rms_jy, sigma_natural_jy, weighted_rms
 from .smearing import Detectability, fidelity_checks, model_detectability, ms_size_bytes, smearing
 from .track import ElevationTrack, compute_elevation_track
@@ -191,6 +192,8 @@ def estimate_observation(
     models = tuple(
         model_detectability(m, run, tag, psf, wt.las_arcsec, cont, chan) for m in run.models
     )
+    image_rms = chan if run.spectral_modes[tag] == "cube" else cont
+    checks.extend(outside_source_check(run, tag, image_rms))
     images = any(m.kind != "component_sky_model" for m in run.models) or any(
         m.type != "component_sky_model" for m in run.config.models
     )

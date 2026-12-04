@@ -35,7 +35,9 @@ class VisibilityGrid:
     def __init__(self, n, mode: Gridding):
         if mode not in ("nearest", "kaiser_bessel"):
             raise ValueError(f"Unknown gridding kernel {mode!r}")
-        self.scale = 1 if mode == "nearest" else min(_OVERSAMPLE, 4096 // n)
+        # Kaiser-Bessel gridding needs at least two phases per cell: the deapodization
+        # (gridding_response) assumes the convolution was applied, which finish() skips at s=1.
+        self.scale = 1 if mode == "nearest" else max(2, min(_OVERSAMPLE, 4096 // n))
         self.n = n
         self.data = np.zeros((n * self.scale, n * self.scale), dtype=np.float32)
 
@@ -61,16 +63,20 @@ class VisibilityGrid:
             n_out = self.n
             for _ in range(2):
                 rows = grid.shape[0]
-                prod = (grid.reshape(-1, s) @ tap_mat).reshape(rows, n_out, len(shifts))
+                phases = grid.reshape(rows, n_out, s)
                 out = np.zeros((rows, n_out), dtype=np.float32)
+                # One tap at a time: the transient stays one output grid, not len(shifts).
                 for col, shift in enumerate(shifts):
+                    part = phases @ tap_mat[:, col]
                     k = (-shift) % n_out
                     if k == 0:
-                        out += prod[:, :, col]
+                        out += part
                     else:
-                        out[:, k:] += prod[:, :-k, col]
-                        out[:, :k] += prod[:, -k:, col]
+                        out[:, k:] += part[:, :-k]
+                        out[:, :k] += part[:, -k:]
+                    del part
                 grid = np.ascontiguousarray(out.T)
+                del out
         out_herm = grid.copy()
         out_herm[0, 0] += grid[0, 0]
         out_herm[0, 1:] += grid[0, :0:-1]
@@ -104,15 +110,32 @@ def grid_visibilities(
     clip=False,
     imaging=True,
     frequencies_mhz=None,
+    n_dumps=None,
+    rescale_gain=False,
 ):
+    """Grid imaging weights (and noise power). `n_dumps` overrides the adaptive time sampling.
+
+    The robust gain is tabulated on the density grid of the weights' own sub-band frequencies.
+    With `rescale_gain`, a sample at another frequency takes the gain at its uv position scaled
+    to the nearest of those frequencies, so frequency sampling finer than the density grid's
+    does not fall into cells it never filled (which have zero gain).
+    """
     grid = VisibilityGrid(n, gridding) if imaging else None
     noise_grid = VisibilityGrid(n, "nearest") if noise else None
     sw = sn = 0.0
-    nt = dump_count(run, exact, 3_000_000)
-    for _, u, v in uv_chunks(
-        run, nt, uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
-    ):
-        gain = weights.sample_gain(u, v)
+    nt = dump_count(run, exact, 3_000_000) if n_dumps is None else int(n_dumps)
+    freqs = uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
+    ratio = np.ones(len(freqs))
+    if rescale_gain:
+        ref = np.asarray(uv_subband_freqs(run), dtype=np.float64)
+        f = np.asarray(freqs, dtype=np.float64)
+        ratio = ref[np.abs(f[:, None] - ref[None, :]).argmin(axis=1)] / f
+    for k, u, v in uv_chunks(run, nt, freqs):
+        gain = (
+            weights.sample_gain(u, v)
+            if ratio[k] == 1
+            else weights.sample_gain(u * ratio[k], v * ratio[k])
+        )
         wt = weights.density.natural * gain
         sw += 2 * wt.sum()
         x, y = u * (n * cell_rad), v * (n * cell_rad)

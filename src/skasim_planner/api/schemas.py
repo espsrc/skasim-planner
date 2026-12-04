@@ -40,6 +40,9 @@ class PreviewRequest(ObservationRequest):
     center_m_deg: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
     seed: int = 1
     noise: bool | None = None
+    # Restored view: draw what CLEAN leaves behind (flux outside the image and below the CLEAN
+    # depth). The dirty view always draws every source and ignores it.
+    residuals: bool = False
 
 
 class SolveTimeRequest(ObservationRequest):

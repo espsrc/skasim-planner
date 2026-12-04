@@ -364,8 +364,16 @@ export interface PreviewFootprint {
 
 export interface PreviewMeta {
   size: number;
+  /** Measured noise rms of the displayed (possibly pixel-averaged) preview, Jy/beam. */
   sigma_jy: number;
   expected_sigma_jy: number;
+  /**
+   * Thermal noise of the full-resolution image, Jy/beam: independent of zoom and drawn or not
+   * (0 for noiseless plans and the Jy/pixel model views). Absent from older servers.
+   */
+  image_sigma_jy?: number;
+  /** Whether thermal noise was drawn into this preview. */
+  noise_drawn?: boolean;
   pixel_averaged: boolean;
   cell_arcsec: number;
   center_l_deg: number;
@@ -390,6 +398,35 @@ export interface PreviewMeta {
   vmax: number;
   footprints: PreviewFootprint[];
   provenance: Provenance;
+  /** Restored view: present when CLEAN residuals are drawn. Dirty view: always present (the
+   * whole sky is drawn through the dirty beam, whatever the switch). */
+  residuals?: ResidualMeta | null;
+}
+
+/** What CLEAN leaves behind in the preview (Estimate). */
+export interface ResidualMeta {
+  /** Residual level CLEAN stops at, Jy/beam (null: nothing is deconvolved). */
+  threshold_jy: number | null;
+  limited_by: "imager" | "niter" | "threshold" | "auto-threshold" | "dirty view";
+  niter: number;
+  sigma_jy: number | null;
+  outside_count: number;
+  outside_flux_jy: number | null;
+  brightest_outside_jy: number | null;
+  /** Sources too far out to render (beyond 1.5 image widths of the phase centre). */
+  dropped_count: number;
+  dropped_flux_jy: number | null;
+  /** Rms and peak of the residual layer in this view (null in the dirty view, where the
+   * layer is the whole image rather than something added to it). */
+  layer_rms_jy: number | null;
+  layer_peak_jy: number | null;
+  levels: number;
+  /** WSClean runs multiscale CLEAN; the estimate assumes Högbom-like CLEAN, so the
+   * extended-emission residual is a conservative upper bound. */
+  multiscale: boolean;
+  /** Share of the apparent flux inside the image left uncleaned (1 when nothing is
+   * deconvolved, 0 with no flux inside). */
+  uncleaned_fraction: number | null;
 }
 
 export interface PreviewResult {

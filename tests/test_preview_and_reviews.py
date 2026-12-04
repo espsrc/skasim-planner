@@ -264,7 +264,7 @@ def test_rotated_gaussian_cube_pass(field):
 
 
 def test_channel_preview_uv_and_beam(monkeypatch):
-    from skasim_planner.estimate import preview
+    from skasim_planner.estimate import preview, residuals
 
     run = reference(low=True, duration=8)
     uv = compute_uv_samples(run)
@@ -278,6 +278,7 @@ def test_channel_preview_uv_and_beam(monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(preview, "grid_visibilities", grid)
+    monkeypatch.setattr(residuals, "grid_visibilities", grid)
     widths = []
     for ch in [0, -1 + run.grid.n_channels]:
         opts = dict(
@@ -287,7 +288,11 @@ def test_channel_preview_uv_and_beam(monkeypatch):
         p = preview.render_sky_preview(run, "cont", psf, weights, 1, view="restored", **opts)
         # Compare beam solid angles measured from the restored unit point.
         widths.append(np.sqrt(p.image.sum()) * p.cell_arcsec)
-    assert sampled == [(run.channel_frequencies_mhz[0],), (run.channel_frequencies_mhz[-1],)]
+    # The dirty view's sidelobe grids sample the shown channel (to 0.1% slabs), not the band.
+    assert {len(f) for f in sampled} == {1}
+    got = sorted({round(float(f[0]), 3) for f in sampled})
+    want = [run.channel_frequencies_mhz[0], run.channel_frequencies_mhz[-1]]
+    np.testing.assert_allclose(got, want, rtol=1e-3)
     assert widths[0] / widths[1] == pytest.approx(
         run.channel_frequencies_mhz[-1] / run.channel_frequencies_mhz[0], rel=0.02
     )
@@ -596,9 +601,12 @@ def test_dirty_channel_scrub_reuses_narrowband_grid(monkeypatch):
 
     from skasim_planner.api import create_app
     from skasim_planner.estimate import preview as preview_mod
+    from skasim_planner.estimate import residuals as residuals_mod
 
     spy = Mock(wraps=preview_mod.grid_visibilities)
     monkeypatch.setattr(preview_mod, "grid_visibilities", spy)
+    sidelobes = Mock(wraps=residuals_mod.grid_visibilities)
+    monkeypatch.setattr(residuals_mod, "grid_visibilities", sidelobes)
 
     with TestClient(create_app()) as client:
         default = client.get("/api/presets").json()["default_state"]
@@ -614,13 +622,15 @@ def test_dirty_channel_scrub_reuses_narrowband_grid(monkeypatch):
         }
         r1 = client.post("/api/preview", json={**base, "channel": 249})
         assert r1.status_code == 200
-        assert spy.call_count == 1
+        assert spy.call_count == 1  # the noise grid; the dirty image uses sidelobe grids
+        n_sidelobe = sidelobes.call_count
+        assert n_sidelobe >= 1
         t0 = time.perf_counter()
         r2 = client.post("/api/preview", json={**base, "channel": 250})
         elapsed = time.perf_counter() - t0
         assert r2.status_code == 200
-        # Narrowband (25 MHz / 1393 MHz < 5%) dirty channel scrub reuses the cached UV grid!
-        assert spy.call_count == 1
+        # Narrowband (25 MHz / 1393 MHz < 5%) dirty channel scrub reuses the cached UV grids!
+        assert spy.call_count == 1 and sidelobes.call_count == n_sidelobe
         assert elapsed < 0.25
 
 

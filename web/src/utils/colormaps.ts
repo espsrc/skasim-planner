@@ -189,6 +189,38 @@ export function buildColormapTextureRgba(): {
   };
 }
 
+/** Which noise level anchors the colour scale and the σ contours. */
+export type SigmaRefMode = "image" | "display";
+
+/** The preview-header numbers the reference σ is built from. */
+export interface SigmaRefInputs {
+  /** Measured rms of the displayed, possibly pixel-averaged preview. */
+  sigma_jy: number;
+  /** Full-resolution thermal noise of the image (zoom-independent); 0 or absent if unknown. */
+  image_sigma_jy?: number;
+  residuals?: { layer_rms_jy: number | null } | null;
+}
+
+/**
+ * Reference σ (Jy/beam) for the Auto stretch, β and σ contours.
+ *
+ * "image" (CARTA-like, default): the full-resolution image noise, so the scale does not change
+ * when zooming even though zoomed-out display pixels average the noise down. When the CLEAN
+ * residual layer is drawn, its rms in this view is added in quadrature: unremoved sidelobes act
+ * as extra noise. Falls back to the displayed σ when the server reports no image noise.
+ * "display": the measured rms of the displayed pixels (drops as √N when pixel-averaged).
+ */
+export function referenceSigma(meta: SigmaRefInputs | null | undefined, mode: SigmaRefMode): number {
+  if (!meta) return 0;
+  const shown = Number.isFinite(meta.sigma_jy) && meta.sigma_jy > 0 ? meta.sigma_jy : 0;
+  if (mode === "display") return shown;
+  const img = meta.image_sigma_jy;
+  const base = img != null && Number.isFinite(img) && img > 0 ? img : shown;
+  if (!(base > 0)) return 0;
+  const layer = meta.residuals?.layer_rms_jy;
+  return layer != null && Number.isFinite(layer) && layer > 0 ? Math.hypot(base, layer) : base;
+}
+
 /** Fraction of the display span below which a bright field starts to dominate β.
  * At ≳ 1000:1 dynamic range per 3σ, β grows with the span so extremely bright
  * fields keep some contrast in the cores; below that β = 3σ exactly. */
