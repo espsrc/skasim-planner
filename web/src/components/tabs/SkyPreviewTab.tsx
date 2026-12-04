@@ -1660,7 +1660,6 @@ export function SkyPreviewTab({
                     hoverRafRef.current = 0;
                   }
                   lastHoverKeyRef.current = "";
-                  setCursorInfo(null);
                 }}
                 onPointerDown={onCanvasPointerDown}
                 onPointerMove={onCanvasPointerMove}
@@ -1971,27 +1970,38 @@ export function SkyPreviewTab({
             </div>
           </div>
 
-          <div className="sky-side-section">
+          <div
+            className="sky-side-section"
+            title="Hover image for coordinates, flux & PB · drag to pan · wheel zoom · click to recentre"
+          >
             <div className="sky-side-head">Cursor</div>
-            {cursorInfo ? (
-              cursorInfo.outside ? (
-                <div className="sky-side-meta">Outside SIN projection</div>
+            <div className="sky-cursor-grid mono">
+              {cursorInfo ? (
+                cursorInfo.outside ? (
+                  <>
+                    <div className="sky-side-muted">Outside SIN projection</div>
+                    <div className="sky-side-muted">—</div>
+                    <div className="sky-side-muted">—</div>
+                  </>
+                ) : (
+                  <>
+                    <div>{cursorInfo.coords}</div>
+                    <div className="sky-side-muted">{cursorInfo.offset}</div>
+                    <div>
+                      <strong>{cursorInfo.flux}</strong>
+                      {cursorInfo.snr && <span className="sky-side-muted"> ({cursorInfo.snr})</span>}
+                      <span className="sky-side-muted"> · PB {cursorInfo.pbPct}</span>
+                    </div>
+                  </>
+                )
               ) : (
-                <div className="sky-cursor-grid mono">
-                  <div>{cursorInfo.coords}</div>
-                  <div className="sky-side-muted">{cursorInfo.offset}</div>
-                  <div>
-                    <strong>{cursorInfo.flux}</strong>
-                    {cursorInfo.snr && <span className="sky-side-muted"> ({cursorInfo.snr})</span>}
-                    <span className="sky-side-muted"> · PB {cursorInfo.pbPct}</span>
-                  </div>
-                </div>
-              )
-            ) : (
-              <div className="sky-side-meta">
-                Hover image for coordinates, flux &amp; PB · drag to pan · wheel zoom · click recentre
-              </div>
-            )}
+                <>
+                  <div className="sky-side-muted">—</div>
+                  <div className="sky-side-muted">Δl —, Δm —</div>
+                  <div className="sky-side-muted">— · PB —</div>
+                </>
+              )}
+            </div>
           </div>
 
           <div className="sky-side-section">

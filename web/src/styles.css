@@ -1673,9 +1673,16 @@ label.field strong {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  min-height: 46px;
   font-size: 10.5px;
   line-height: 1.35;
   color: var(--ink);
+}
+
+.sky-cursor-grid > div {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sky-contours-box {
