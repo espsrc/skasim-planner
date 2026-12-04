@@ -1,6 +1,7 @@
 """Sky-anchored noise and flux-conserving previews in the phase-centre SIN plane."""
 
 import io
+import threading
 from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
@@ -22,17 +23,27 @@ FWHM_TO_SIGMA = 1 / np.sqrt(8 * np.log(2))
 
 def _mix(h):
     h = np.asarray(h, dtype=np.uint32)
-    h = (h ^ (h >> 16)) * np.uint32(0x85EBCA6B)
-    h = (h ^ (h >> 13)) * np.uint32(0xC2B2AE35)
-    return h ^ (h >> 16)
+    h = (h ^ (h >> np.uint32(16))) * np.uint32(0x85EBCA6B)
+    h = (h ^ (h >> np.uint32(13))) * np.uint32(0xC2B2AE35)
+    return h ^ (h >> np.uint32(16))
+
+
+def _mix_inplace(h: np.ndarray) -> np.ndarray:
+    h ^= h >> np.uint32(16)
+    h *= np.uint32(0x85EBCA6B)
+    h ^= h >> np.uint32(13)
+    h *= np.uint32(0xC2B2AE35)
+    h ^= h >> np.uint32(16)
+    return h
 
 
 def _hash(level, x, y, seed):
-    h = _mix(np.uint32((seed ^ 0x9E3779B9) & 0xFFFFFFFF))
-    h = _mix(h ^ np.uint32(level))
-    h = _mix(h + x.astype(np.uint32) * np.uint32(0x27D4EB2F))
-    h = _mix(h ^ y.astype(np.uint32) * np.uint32(0x165667B1))
-    return (h.astype(float) + 0.5) / 2**32
+    h0 = _mix(np.uint32((seed ^ 0x9E3779B9) & 0xFFFFFFFF))
+    h1 = _mix(h0 ^ np.uint32(level))
+    hx = _mix_inplace(np.array(h1 + x.astype(np.uint32) * np.uint32(0x27D4EB2F), dtype=np.uint32))
+    hy = y.astype(np.uint32) * np.uint32(0x165667B1)
+    h2d = _mix_inplace(np.bitwise_xor(hx, hy))
+    return (h2d.astype(np.float64) + 0.5) * (1.0 / 4294967296.0)
 
 
 def _gaussian(level, x, y, seed):
@@ -192,6 +203,39 @@ def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
         np.broadcast_to(east, (n, n)),
         np.broadcast_to(north, (n, n)),
         *wcs_icrs_deg_to_pixel(wcs, ra, dec),
+    )
+
+
+@lru_cache(maxsize=16)
+def _cached_fits_bilerp(
+    wcs, ny_m: int, nx_m: int, n: int, cs: float, cl: float, cm: float, ra0: float, dec0: float
+):
+    """Cache flat bilinear indices & weights for projecting `(ny_m, nx_m)` onto `(n, n)`."""
+    east, north, x, y = _fits_preview_pixels(wcs, n, cs, cl, cm, ra0, dec0)
+    neighbors = list(_neighbors(x, y, nx_m, ny_m))
+    if not any(len(i) for i, _, _, _ in neighbors):
+        return None
+    imin = min(int(i.min()) for i, _, _, _ in neighbors if len(i))
+    imax = max(int(i.max()) for i, _, _, _ in neighbors if len(i)) + 1
+    jmin = min(int(j.min()) for _, j, _, _ in neighbors if len(j))
+    jmax = max(int(j.max()) for _, j, _, _ in neighbors if len(j)) + 1
+    sub_nx = imax - imin
+    dst_parts = []
+    src_parts = []
+    w_parts = []
+    for i, j, keep, coeff in neighbors:
+        if len(i):
+            dst_parts.append(np.flatnonzero(keep).astype(np.int32))
+            src_parts.append(((j - jmin) * sub_nx + (i - imin)).astype(np.int32))
+            w_parts.append(np.asarray(coeff, dtype=np.float64))
+    return (
+        east,
+        north,
+        slice(jmin, jmax),
+        slice(imin, imax),
+        np.concatenate(dst_parts),
+        np.concatenate(src_parts),
+        np.concatenate(w_parts),
     )
 
 
@@ -408,26 +452,20 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             and getattr(m, "tt1_data", None) is None
         )
         if np.sqrt(area) > 1.5 * cs:
-            east, north, x, y = _fits_preview_pixels(
-                m.wcs, n, float(cs), float(cl), float(cm), ra0, dec0
-            )
             ny_m, nx_m = m.spatial_shape
-            neighbors = list(_neighbors(x, y, nx_m, ny_m))
-            if not any(len(i) for i, _, _, _ in neighbors):
+            bilerp = _cached_fits_bilerp(
+                m.wcs, ny_m, nx_m, n, float(cs), float(cl), float(cm), ra0, dec0
+            )
+            if bilerp is None:
                 continue
-            imin = min(int(i.min()) for i, _, _, _ in neighbors if len(i))
-            imax = max(int(i.max()) for i, _, _, _ in neighbors if len(i)) + 1
-            jmin = min(int(j.min()) for _, j, _, _ in neighbors if len(j))
-            jmax = max(int(j.max()) for _, j, _, _ in neighbors if len(j)) + 1
-            ys, xs = slice(jmin, jmax), slice(imin, imax)
+            east, north, ys, xs, flat_dst, flat_src, flat_w = bilerp
             if is_flat:
-                plane = _spectral_plane_slice(
-                    m, sample_freqs_mhz[0] * 1e6, sample_widths_hz[0], ys, xs
+                plane = np.ascontiguousarray(
+                    _spectral_plane_slice(m, sample_freqs_mhz[0] * 1e6, sample_widths_hz[0], ys, xs)
                 )
-                values = np.zeros_like(out)
-                for i, j, keep, coeff in neighbors:
-                    if len(i):
-                        values[keep] += plane[j - jmin, i - imin] * coeff
+                values = np.bincount(
+                    flat_dst, weights=plane.ravel()[flat_src] * flat_w, minlength=n * n
+                ).reshape(n, n)
                 pb_eff = (
                     sum(
                         w * _fast_primary_beam(run, east, north, f * 1e6)
@@ -441,11 +479,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                 for f, w, w_hz in zip(
                     sample_freqs_mhz, sample_shares, sample_widths_hz, strict=True
                 ):
-                    plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
-                    values = np.zeros_like(out)
-                    for i, j, keep, coeff in neighbors:
-                        if len(i):
-                            values[keep] += plane[j - jmin, i - imin] * coeff
+                    plane = np.ascontiguousarray(_spectral_plane_slice(m, f * 1e6, w_hz, ys, xs))
+                    values = np.bincount(
+                        flat_dst, weights=plane.ravel()[flat_src] * flat_w, minlength=n * n
+                    ).reshape(n, n)
                     out += (
                         w
                         * values
@@ -595,6 +632,87 @@ def _restoring_kernel(n, a, b, pa):
     return np.fft.ifftshift(kernel)
 
 
+@lru_cache(maxsize=32)
+def _restoring_transfer_r32(n: int, a_q: float, b_q: float, pa_q: float) -> np.ndarray:
+    return np.fft.rfft2(_restoring_kernel(n, a_q, b_q, pa_q)).real.astype(np.float32)
+
+
+@lru_cache(maxsize=16)
+def _grid_box_and_response(
+    n: int, gridding: str
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    k = np.fft.fftfreq(n)
+    box = np.outer(np.sinc(k), np.sinc(k))
+    half = n // 2 + 1
+    box_r32 = np.ascontiguousarray(box[:, :half], dtype=np.float32)
+    box_sq32 = np.ascontiguousarray(box**2, dtype=np.float32)
+    if gridding == "nearest":
+        return box_r32, box_sq32, None
+    resp = gridding_response(k, gridding)
+    inv_resp32 = np.ascontiguousarray(1.0 / np.outer(resp, resp), dtype=np.float32)
+    return box_r32, box_sq32, inv_resp32
+
+
+_DIRTY_TRANSFER_LOCK = threading.Lock()
+_DIRTY_TRANSFER_CACHE: OrderedDict[tuple[int, int, float, str], np.ndarray] = OrderedDict()
+_WHITE_RFFT_LOCK = threading.Lock()
+_WHITE_RFFT_CACHE: OrderedDict[tuple[int, float, float, float, float, int], np.ndarray] = (
+    OrderedDict()
+)
+
+
+def _cached_dirty_transfer_r32(g: np.ndarray, sw: float, gridding: str) -> np.ndarray:
+    n = g.shape[0]
+    key = (id(g), n, float(sw), gridding)
+    with _DIRTY_TRANSFER_LOCK:
+        hit = _DIRTY_TRANSFER_CACHE.get(key)
+        if hit is not None:
+            _DIRTY_TRANSFER_CACHE.move_to_end(key)
+            return hit
+    box_r32, _, inv_resp32 = _grid_box_and_response(n, gridding)
+    scale = np.float32((n * n) / sw)
+    if inv_resp32 is None:
+        transfer_r32 = np.ascontiguousarray(g[:, : n // 2 + 1] * scale * box_r32, dtype=np.float32)
+    else:
+        # Deapodize the impulse response in float32 via rfft2/irfft2.
+        imp = np.fft.irfft2((g[:, : n // 2 + 1] * scale).astype(np.complex64), s=(n, n))
+        transfer_r32 = np.ascontiguousarray(
+            np.fft.rfft2(imp * inv_resp32) * box_r32, dtype=np.complex64
+        )
+    with _DIRTY_TRANSFER_LOCK:
+        _DIRTY_TRANSFER_CACHE[key] = transfer_r32
+        _DIRTY_TRANSFER_CACHE.move_to_end(key)
+        while len(_DIRTY_TRANSFER_CACHE) > 24:
+            _DIRTY_TRANSFER_CACHE.popitem(last=False)
+    return transfer_r32
+
+
+def _cached_white_rfft_c64(
+    size: int, cs: float, ef: float, cl: float, cm: float, seed: int
+) -> np.ndarray:
+    key = (
+        size,
+        round(float(cs), 11),
+        round(float(ef), 9),
+        round(float(cl), 11),
+        round(float(cm), 11),
+        int(seed),
+    )
+    with _WHITE_RFFT_LOCK:
+        hit = _WHITE_RFFT_CACHE.get(key)
+        if hit is not None:
+            _WHITE_RFFT_CACHE.move_to_end(key)
+            return hit
+    w_f32 = white_noise(size, cs, ef, cl, cm, seed).astype(np.float32, copy=False)
+    w_rfft = np.fft.rfft2(w_f32).astype(np.complex64, copy=False)
+    with _WHITE_RFFT_LOCK:
+        _WHITE_RFFT_CACHE[key] = w_rfft
+        _WHITE_RFFT_CACHE.move_to_end(key)
+        while len(_WHITE_RFFT_CACHE) > 8:
+            _WHITE_RFFT_CACHE.popitem(last=False)
+    return w_rfft
+
+
 @dataclass
 class SkyPreview:
     image: np.ndarray
@@ -690,15 +808,11 @@ def render_sky_preview(
             noise = cfg.noise_injection.enabled or cfg.noise_rms_start is not None
         if noise and continuum_rms_jy is None:
             raise ValueError("OSKAR telescope-model noise requires a simulation")
-        k = np.fft.fftfreq(n)
-        box = np.outer(np.sinc(k), np.sinc(k))
+        box_r32, box_sq32, _ = _grid_box_and_response(n, gridding)
         if view == "dirty" or noise:
             grid_freqs = None
             if channel is not None:
-                if (
-                    view == "restored"
-                    and run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz
-                ):
+                if run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz:
                     grid_freqs = (run.channel_frequencies_mhz.mean(),)
                 else:
                     grid_freqs = tuple(freqs)
@@ -722,31 +836,32 @@ def render_sky_preview(
             else:
                 g, sw, g2, sn = uv_grid_cache((view, n, cs, noise, grid_freqs), build_grid)
         if view == "dirty":
-            transfer = g * (n * n / sw)
-            if gridding != "nearest":
-                # Deapodize the impulse response before convolution so every source
-                # receives the same corrected beam, including off-centre sources.
-                response = gridding_response(k, gridding)
-                transfer = np.fft.fft2(np.fft.ifft2(transfer).real / np.outer(response, response))
-            transfer *= box
+            transfer_r = _cached_dirty_transfer_r32(g, sw, gridding)
         else:
             a, b = np.array([eff_maj, eff_min]) * FWHM_TO_SIGMA / (cs * 3600)
-            pa = np.deg2rad(eff_pa)
-            transfer = np.fft.fft2(_restoring_kernel(n, a, b, pa)).real
+            pa = float(np.deg2rad(eff_pa))
+            transfer_r = _restoring_transfer_r32(
+                n, float(f"{float(a):.10g}"), float(f"{float(b):.10g}"), round(pa, 9)
+            )
         crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
-        plane = np.fft.ifft2(np.fft.fft2(plane) * transfer).real[crop, crop]
+        plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
+        plane = np.fft.irfft2(plane_rfft * transfer_r, s=(n, n))[crop, crop]
         if noise:
             rms = continuum_rms_jy * (np.sqrt(run.grid.n_channels) if channel is not None else 1)
             if channel is not None and channel_rms_jy is not None:
                 rms = channel_rms_jy
             pol_seed = seed + _STOKES_SEED_OFFSET.get(stokes, 0)
-            white = white_noise(
-                size, cs, ef, cl, cm, pol_seed + (1000 + channel if channel is not None else 0)
+            actual_seed = pol_seed + (1000 + channel if channel is not None else 0)
+            white_rfft = _cached_white_rfft_c64(size, cs, ef, cl, cm, actual_seed)
+            half = n // 2 + 1
+            tn_r32 = (np.sqrt(g2[:, :half]) * box_r32 * (n / (cs / (ef / 256)))).astype(
+                np.float32, copy=False
             )
-            tn = np.sqrt(g2) * box * n / (cs / (ef / 256))
-            residual = np.fft.ifft2(np.fft.fft2(white) * tn).real[crop, crop] * (rms / np.sqrt(sn))
-            expected_sigma = rms * np.sqrt(np.sum(g2 * box**2) / sn)
-            sigma = float(residual.std())
+            residual = np.fft.irfft2(white_rfft * tn_r32, s=(n, n))[crop, crop] * np.float32(
+                rms / np.sqrt(sn)
+            )
+            expected_sigma = float(rms * np.sqrt(np.sum(g2 * box_sq32, dtype=np.float64) / sn))
+            sigma = float(residual.std(dtype=np.float64))
             plane = plane + residual
     return SkyPreview(
         plane.astype("f4"),
@@ -876,16 +991,8 @@ def render_sky_preview_fits(
         eff_min = float(pflags.beam_size) if fixed_beam else float(psf.min_arcsec)
         eff_pa = 0.0 if fixed_beam else float(psf.pa_deg)
 
-        k = np.fft.fftfreq(n)
-        box = np.outer(np.sinc(k), np.sinc(k))
+        box_r32, _, _ = _grid_box_and_response(n, gridding)
         half = n // 2 + 1
-        box_r = box[:, :half]
-        resp = (
-            gridding_response(k, gridding)
-            if (observed and view == "dirty" and gridding != "nearest")
-            else None
-        )
-        resp_outer = np.outer(resp, resp) if resp is not None else None
         pol_seed = seed + _STOKES_SEED_OFFSET.get(stokes, 0)
         base_chan_rms = (
             channel_rms_jy
@@ -951,12 +1058,16 @@ def render_sky_preview_fits(
             maj = eff_maj if fixed_beam else psf.maj_arcsec * q
             mn = eff_min if fixed_beam else psf.min_arcsec * q
             a, b = np.array([maj, mn]) * FWHM_TO_SIGMA / (cs * 3600)
-            kern = _restoring_kernel(n, a, b, np.deg2rad(eff_pa))
-            local_kernel[q] = np.fft.rfft2(kern).real
+            pa_q = round(float(np.deg2rad(eff_pa)), 9)
+            kern_r32 = _restoring_transfer_r32(
+                n, float(f"{float(a):.10g}"), float(f"{float(b):.10g}"), pa_q
+            )
+            local_kernel[q] = kern_r32
             while len(local_kernel) > 8:
                 local_kernel.popitem(last=False)
-            return local_kernel[q]
+            return kern_r32
 
+        local_tn: dict[float, np.ndarray] = {}
         subband_freqs = weights.frequencies_mhz
         cube = np.empty((n_chan, size, size), dtype=np.float32)
         gen_flux = {
@@ -996,21 +1107,25 @@ def render_sky_preview_fits(
                 if view == "dirty" or use_noise:
                     g, sw, g2, sn = _get_uv(f_grid)
                 if view == "dirty":
-                    transfer_full = g * (n * n / sw)
-                    if resp_outer is not None:
-                        transfer_full = np.fft.fft2(np.fft.ifft2(transfer_full).real / resp_outer)
-                    transfer_r = transfer_full[:, :half] * box_r
+                    transfer_r = _cached_dirty_transfer_r32(g, sw, gridding)
                 else:
                     scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
                     transfer_r = _get_restoring(scale_f)
-                plane = np.fft.irfft2(np.fft.rfft2(plane) * transfer_r, s=(n, n))[crop, crop]
+                spec_c64 = np.fft.rfft2(plane.astype(np.float32, copy=False)) * transfer_r
                 if use_noise:
-                    white = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch)
-                    tn_r = np.sqrt(g2[:, :half]) * box_r * noise_scale_geom
-                    residual = np.fft.irfft2(np.fft.rfft2(white) * tn_r, s=(n, n))[crop, crop] * (
-                        chan_rms_arr[ch] / np.sqrt(sn)
+                    tn_base = local_tn.get(f_grid)
+                    if tn_base is None:
+                        tn_base = (
+                            np.sqrt(g2[:, :half]) * box_r32 * (noise_scale_geom / np.sqrt(sn))
+                        ).astype(np.float32, copy=False)
+                        local_tn[f_grid] = tn_base
+                    white_f32 = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch).astype(
+                        np.float32, copy=False
                     )
-                    plane = plane + residual
+                    spec_c64 = spec_c64 + np.fft.rfft2(white_f32) * (
+                        tn_base * np.float32(chan_rms_arr[ch])
+                    )
+                plane = np.fft.irfft2(spec_c64, s=(n, n))[crop, crop]
             cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
 
         if observed and not fixed_beam:

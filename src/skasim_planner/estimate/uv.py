@@ -11,7 +11,7 @@ from ..skasim_adapter import ResolvedRun
 
 ARCSEC = 3600 * 180 / np.pi
 EXACT_LIMIT = 25_000_000
-MAX_EXACT_VISIBILITIES = 250_000_000
+MAX_EXACT_VISIBILITIES = 2_500_000_000
 
 
 def enu_to_xyz(e, n, u, lat_deg):
@@ -59,13 +59,15 @@ def uvw(baselines, ha_rad, dec_rad):
     return sh * x + ch * y, -sd * meridian + cd * z, cd * meridian + sd * z
 
 
-def uv_chunks(run, nt, frequencies):
+def uv_chunks(run, nt, frequencies, *, cancel_event=None):
     """Yield (frequency index, u, v) arrays shaped (time, baseline), in wavelengths."""
     x, y, z = baseline_vectors(run.array)
     step = max(1, 131072 // len(x))
     sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
     for start in range(0, nt, step):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Synthesis cancelled by newer request")
         h = (
             run.hour_angle_start_rad
             + (np.arange(start, min(start + step, nt))[:, None] + 0.5) * sweep / nt

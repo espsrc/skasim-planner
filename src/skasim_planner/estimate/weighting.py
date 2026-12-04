@@ -71,23 +71,32 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     )
     drop = 0.0
     fr = uv_subband_freqs(run)
-    # Count each sub-band separately on the same lattice. Retain its occupied cells
-    # to integrate the final Briggs gain without projecting the track a second time.
-    band = np.zeros_like(grid) if len(fr) > 1 else grid
-    for frequency in fr:
-        band.fill(0)
-        for _, u, v in uv_chunks(run, nt, (frequency,)):
+    # Stream Earth-rotation baseline projection once across all sub-bands simultaneously.
+    if len(fr) == 1:
+        for _, u, v in uv_chunks(run, nt, fr):
             idx, keep, inside = d.cells(u, v)
             w = np.broadcast_to(natural, u.shape)
             if keep.all():
-                np.add.at(band.ravel(), idx.ravel(), w.ravel())
+                np.add.at(grid.ravel(), idx.ravel(), w.ravel())
             else:
                 drop += w[~inside].sum()
-                np.add.at(band.ravel(), idx[keep], w[keep])
-        if len(fr) > 1:
-            occupied = np.flatnonzero(band)
-            d.subband_cells.append((occupied, band.ravel()[occupied]))
-            grid += band
+                np.add.at(grid.ravel(), idx[keep], w[keep])
+    else:
+        bands = np.zeros((len(fr), n, n), dtype=np.float64)
+        for k, u, v in uv_chunks(run, nt, fr):
+            idx, keep, inside = d.cells(u, v)
+            w = np.broadcast_to(natural, u.shape)
+            target = bands[k].ravel()
+            if keep.all():
+                np.add.at(target, idx.ravel(), w.ravel())
+            else:
+                drop += w[~inside].sum()
+                np.add.at(target, idx[keep], w[keep])
+        for k in range(len(fr)):
+            band_flat = bands[k].ravel()
+            occupied = np.flatnonzero(band_flat)
+            d.subband_cells.append((occupied, band_flat[occupied]))
+            grid += bands[k]
     grid[1:, 1:] += grid[:0:-1, :0:-1].copy()
     total_weight = natural.sum() * nt * len(fr)
     d.dropped_fraction = drop / total_weight

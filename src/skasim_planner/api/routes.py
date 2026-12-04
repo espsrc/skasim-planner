@@ -14,6 +14,7 @@ from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlparse
+from weakref import WeakKeyDictionary
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -32,7 +33,7 @@ from ..estimate.psf import PSFDetail, compute_psf
 from ..estimate.sensitivity import solve_time_for_rms
 from ..estimate.smearing import apparent_spectrum
 from ..estimate.uv import UVSamples, compute_uv_samples
-from ..estimate.weighting import Weights, compute_weights
+from ..estimate.weighting import Weights, _weighting_flags, compute_weights
 from ..export import (
     build_summary_dict,
     deserialize_planner_session,
@@ -140,42 +141,74 @@ _PSF_CACHE: OrderedDict[tuple[Any, ...], tuple[UVSamples, Weights, PSFDetail]] =
 _PSF_INFLIGHT: dict[tuple[Any, ...], threading.Lock] = {}
 _PSF_CACHE_MAX = 16
 
+_UV_CACHE_LOCK = threading.Lock()
+_UV_CACHE: OrderedDict[tuple[Any, ...], tuple[UVSamples, float, float]] = OrderedDict()
+_UV_CACHE_MAX = 16
 
-_PREVIEW_GRIDS: OrderedDict = OrderedDict()
+_PREVIEW_GRIDS: OrderedDict[Any, tuple[Any, int]] = OrderedDict()
+_PREVIEW_GRIDS_BYTES = 0
+_PREVIEW_GRIDS_MAX_BYTES = 64 * 1024 * 1024  # 64 MiB byte-bounded cache (~32-64 float32 grids)
 _PREVIEW_INFLIGHT: dict[tuple[Any, ...], threading.Lock] = {}
 _PREVIEW_GRID_LOCK = threading.Lock()
 
+_FOOTPRINT_CACHE_LOCK = threading.Lock()
+_FOOTPRINT_CACHE: WeakKeyDictionary[
+    SkyModelDescriptor, dict[tuple[float, float], dict[str, Any] | None]
+] = WeakKeyDictionary()
+_SPECTRUM_CACHE_LOCK = threading.Lock()
+_SPECTRUM_CACHE: WeakKeyDictionary[SkyModelDescriptor, dict[tuple[Any, ...], list[float]]] = (
+    WeakKeyDictionary()
+)
+
+
+def _grid_tuple_bytes(built: Any) -> int:
+    total = 256
+    if isinstance(built, tuple):
+        for item in built:
+            if isinstance(item, np.ndarray):
+                total += int(item.nbytes)
+    return total
+
 
 def _cached_preview_grid(geometry, sampling, build):
+    global _PREVIEW_GRIDS_BYTES
     key = (geometry, sampling)
     with _PREVIEW_GRID_LOCK:
-        if key in _PREVIEW_GRIDS:
+        hit = _PREVIEW_GRIDS.get(key)
+        if hit is not None:
             _PREVIEW_GRIDS.move_to_end(key)
-            return _PREVIEW_GRIDS[key]
+            return hit[0]
         key_lock = _PREVIEW_INFLIGHT.setdefault(key, threading.Lock())
     with key_lock:
         with _PREVIEW_GRID_LOCK:
-            if key in _PREVIEW_GRIDS:
+            hit = _PREVIEW_GRIDS.get(key)
+            if hit is not None:
                 _PREVIEW_GRIDS.move_to_end(key)
-                return _PREVIEW_GRIDS[key]
+                return hit[0]
         try:
             built = build()
-        finally:
+        except Exception:
             with _PREVIEW_GRID_LOCK:
                 _PREVIEW_INFLIGHT.pop(key, None)
+            raise
+        nbytes = _grid_tuple_bytes(built)
         with _PREVIEW_GRID_LOCK:
-            _PREVIEW_GRIDS[key] = built
-            _PREVIEW_GRIDS.move_to_end(key)
-            while len(_PREVIEW_GRIDS) > 8:
-                _PREVIEW_GRIDS.popitem(last=False)
+            _PREVIEW_INFLIGHT.pop(key, None)
+            old = _PREVIEW_GRIDS.pop(key, None)
+            if old is not None:
+                _PREVIEW_GRIDS_BYTES -= old[1]
+            _PREVIEW_GRIDS[key] = (built, nbytes)
+            _PREVIEW_GRIDS_BYTES += nbytes
+            while len(_PREVIEW_GRIDS) > 1 and (
+                _PREVIEW_GRIDS_BYTES > _PREVIEW_GRIDS_MAX_BYTES or len(_PREVIEW_GRIDS) > 48
+            ):
+                _, (_, ev_bytes) = _PREVIEW_GRIDS.popitem(last=False)
+                _PREVIEW_GRIDS_BYTES -= ev_bytes
             return built
 
 
-def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
-    geo = run.imaging_geometry(tag)
-    run.check_sensitivity()
+def _uv_key(run: ResolvedRun) -> tuple[Any, ...]:
     obs = run.config.observation
-    blk = next(b for b in run.config.imaging if b.tag == tag)
     return (
         run.array.name,
         run.array.telescope_version,
@@ -183,23 +216,55 @@ def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
         *(axis.tobytes() for axis in (run.array.e, run.array.n, run.array.u)),
         run.flagged_stations,
         run.band_excluded_stations,
-        run.extra_flags.get(tag),
         float(run.center.dec.deg),
         obs.frequency_mhz,
         run.grid.bandwidth_mhz,
         run.grid.n_channels,
         float(run.channel_frequencies_mhz[0]),
-        run.low_model,
         run.legacy_half_channel_offset,
         obs.observation_time_s,
         run.dump_time_s,
         run.hour_angle_start_rad,
         run.hour_angle_end_rad,
+    )
+
+
+def _cached_uv_samples(run: ResolvedRun) -> tuple[UVSamples, float, float]:
+    ukey = _uv_key(run)
+    with _UV_CACHE_LOCK:
+        hit = _UV_CACHE.get(ukey)
+        if hit is not None:
+            _UV_CACHE.move_to_end(ukey)
+            return hit
+    uv = compute_uv_samples(run)
+    q = np.hypot(uv.u, uv.v)
+    entry = (uv, float(q.min()), float(q.max()))
+    with _UV_CACHE_LOCK:
+        _UV_CACHE[ukey] = entry
+        _UV_CACHE.move_to_end(ukey)
+        while len(_UV_CACHE) > _UV_CACHE_MAX:
+            _UV_CACHE.popitem(last=False)
+    return entry
+
+
+def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
+    geo = run.imaging_geometry(tag)
+    run.check_sensitivity()
+    blk = next(b for b in run.config.imaging if b.tag == tag)
+    wflags = _weighting_flags(run, blk) if blk.imager == "wsclean" else None
+    wflag_tuple = (
+        (float(wflags.taper), float(wflags.minuv), float(wflags.maxuv))
+        if wflags is not None
+        else (0.0, 0.0, 0.0)
+    )
+    return (
+        *_uv_key(run),
+        run.low_model,
         run.config.noise_injection.enabled,
         None if run.sefd is None else run.sefd.value.tobytes(),
         blk.imager,
         blk.robust,
-        blk.wsclean_command,
+        wflag_tuple,
         geo.effective_fov_deg,
         geo.effective_pixels,
         gridding,
@@ -212,9 +277,12 @@ def _cached_uv_weights_psf(
     tag: str,
     gridding: str,
     exact: bool,
+    *,
+    key: tuple[Any, ...] | None = None,
 ) -> tuple[UVSamples, Weights, PSFDetail]:
     """LRU cache for pure geometry/weighting/PSF results (no user sky-model state)."""
-    key = _geometry_key(run, tag, gridding, exact)
+    if key is None:
+        key = _geometry_key(run, tag, gridding, exact)
     with _PSF_CACHE_LOCK:
         hit = _PSF_CACHE.get(key)
         if hit is not None:
@@ -228,13 +296,15 @@ def _cached_uv_weights_psf(
                 _PSF_CACHE.move_to_end(key)
                 return hit
         try:
-            uv = compute_uv_samples(run)
+            uv, _, _ = _cached_uv_samples(run)
             weights = compute_weights(run, uv, tag, exact=exact)
             psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
-        finally:
+        except Exception:
             with _PSF_CACHE_LOCK:
                 _PSF_INFLIGHT.pop(key, None)
+            raise
         with _PSF_CACHE_LOCK:
+            _PSF_INFLIGHT.pop(key, None)
             _PSF_CACHE[key] = (uv, weights, psf)
             _PSF_CACHE.move_to_end(key)
             while len(_PSF_CACHE) > _PSF_CACHE_MAX:
@@ -254,6 +324,25 @@ def _check_dict(check: Any) -> dict[str, Any]:
 
 
 def _model_footprint(
+    model: SkyModelDescriptor,
+    center_ra_deg: float,
+    center_dec_deg: float,
+) -> dict[str, Any] | None:
+    ckey = (round(float(center_ra_deg), 6), round(float(center_dec_deg), 6))
+    with _FOOTPRINT_CACHE_LOCK:
+        per_model = _FOOTPRINT_CACHE.get(model)
+        if per_model is not None and ckey in per_model:
+            return per_model[ckey]
+    res = _compute_model_footprint(model, center_ra_deg, center_dec_deg)
+    with _FOOTPRINT_CACHE_LOCK:
+        bucket = _FOOTPRINT_CACHE.setdefault(model, {})
+        if len(bucket) >= 16:
+            bucket.clear()
+        bucket[ckey] = res
+    return res
+
+
+def _compute_model_footprint(
     model: SkyModelDescriptor,
     center_ra_deg: float,
     center_dec_deg: float,
@@ -1054,32 +1143,60 @@ def build_router() -> APIRouter:
             max(run.band_edges_mhz[1] * 4, freq_mhz * 5),
         )
         spec_freqs = np.geomspace(cov_lo, cov_hi, 64)
+        spec_freqs_list = spec_freqs.tolist()
+        skey_base = (
+            round(float(run.center.ra.deg), 6),
+            round(float(run.center.dec.deg), 6),
+            round(float(run.beam.field_fwhm_deg), 6),
+            round(float(run.beam.ref_freq_hz), 2),
+        )
         model_spectra = []
         for entry in stored:
             d = entry.descriptor
             if d.kind == "spectral_cube" and d.frequencies_hz is not None:
-                cube_f = d.frequencies_hz / 1e6
-                vals = apparent_spectrum(d, run, cube_f)
+                skey = (*skey_base, "cube", round(float(run.grid.channel_width_mhz), 8))
+                with _SPECTRUM_CACHE_LOCK:
+                    cached_spec = (_SPECTRUM_CACHE.get(d) or {}).get(skey)
+                if cached_spec is None:
+                    cube_f = d.frequencies_hz / 1e6
+                    vals_list = apparent_spectrum(d, run, cube_f).tolist()
+                    freq_list = cube_f.tolist()
+                    with _SPECTRUM_CACHE_LOCK:
+                        mb = _SPECTRUM_CACHE.setdefault(d, {})
+                        if len(mb) >= 8:
+                            mb.clear()
+                        mb[skey] = (freq_list, vals_list)  # type: ignore[assignment]
+                else:
+                    freq_list, vals_list = cached_spec  # type: ignore[misc]
                 model_spectra.append(
                     {
                         "model_id": entry.model_id,
                         "name": d.name,
                         "kind": d.kind,
                         "color_index": entry.color_index,
-                        "freq_mhz": cube_f.tolist(),
-                        "flux_jy": vals.tolist(),
+                        "freq_mhz": freq_list,
+                        "flux_jy": vals_list,
                     }
                 )
             else:
-                vals = apparent_spectrum(d, run, spec_freqs)
+                skey = (*skey_base, "cont", round(float(cov_lo), 4), round(float(cov_hi), 4))
+                with _SPECTRUM_CACHE_LOCK:
+                    cached_vals = (_SPECTRUM_CACHE.get(d) or {}).get(skey)
+                if cached_vals is None:
+                    cached_vals = apparent_spectrum(d, run, spec_freqs).tolist()
+                    with _SPECTRUM_CACHE_LOCK:
+                        mb = _SPECTRUM_CACHE.setdefault(d, {})
+                        if len(mb) >= 8:
+                            mb.clear()
+                        mb[skey] = cached_vals
                 model_spectra.append(
                     {
                         "model_id": entry.model_id,
                         "name": d.name,
                         "kind": d.kind,
                         "color_index": entry.color_index,
-                        "freq_mhz": spec_freqs.tolist(),
-                        "flux_jy": vals.tolist(),
+                        "freq_mhz": spec_freqs_list,
+                        "flux_jy": cached_vals,
                     }
                 )
 
@@ -1360,13 +1477,13 @@ def build_router() -> APIRouter:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
-            uv, _, _ = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            run.imaging_geometry(tag)
+            run.check_sensitivity()
+            uv, qmin, qmax = _cached_uv_samples(run)
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         u_flat = np.asarray(uv.u, dtype=np.float32).ravel()
         v_flat = np.asarray(uv.v, dtype=np.float32).ravel()
-        q = np.hypot(uv.u, uv.v)
-        qmin = float(q.min())
         n_total = len(u_flat)
         max_points = 36_000
         if n_total > max_points:
@@ -1388,7 +1505,7 @@ def build_router() -> APIRouter:
             "umax_lambda": float(uv.umax),
             "umin_lambda": qmin,
             "qmin_lambda": qmin,
-            "qmax_lambda": float(q.max()),
+            "qmax_lambda": qmax,
             "provenance": Provenance.ESTIMATE.value,
         }
 
@@ -1406,7 +1523,8 @@ def build_router() -> APIRouter:
         explicit_flux = req.config.get("source_flux_jy") is not None
         session_managed = req.session_id is not None or req.model_ids is not None
         try:
-            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            gkey = _geometry_key(run, tag, req.gridding, req.exact)
+            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact, key=gkey)
             _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
             prev = render_sky_preview(
                 run,
@@ -1426,9 +1544,7 @@ def build_router() -> APIRouter:
                 noise=req.noise,
                 seed=req.seed,
                 models=run.models if (session_managed and not explicit_flux) else None,
-                uv_grid_cache=partial(
-                    _cached_preview_grid, _geometry_key(run, tag, req.gridding, req.exact)
-                ),
+                uv_grid_cache=partial(_cached_preview_grid, gkey),
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1524,7 +1640,8 @@ def build_router() -> APIRouter:
         explicit_flux = req.config.get("source_flux_jy") is not None
         session_managed = req.session_id is not None or req.model_ids is not None
         try:
-            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            gkey = _geometry_key(run, tag, req.gridding, req.exact)
+            _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact, key=gkey)
             _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
             fits_bytes, is_cube, n_chan = render_sky_preview_fits(
                 run,
@@ -1544,9 +1661,7 @@ def build_router() -> APIRouter:
                 noise=req.noise,
                 seed=req.seed,
                 models=run.models if (session_managed and not explicit_flux) else None,
-                uv_grid_cache=partial(
-                    _cached_preview_grid, _geometry_key(run, tag, req.gridding, req.exact)
-                ),
+                uv_grid_cache=partial(_cached_preview_grid, gkey),
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

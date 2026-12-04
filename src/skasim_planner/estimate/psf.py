@@ -1,6 +1,7 @@
 """Convolution gridding and first-half-power ellipse measurements."""
 
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Literal
 
 import numpy as np
@@ -16,45 +17,66 @@ _BETA = 8.6
 _WIDTH = 4
 
 
+@lru_cache(maxsize=8)
+def _kb_polyphase(s: int) -> tuple[tuple[int, ...], np.ndarray]:
+    offsets = np.arange(-_WIDTH * s // 2, _WIDTH * s // 2 + 1)
+    kernel = np.i0(_BETA * np.sqrt(1 - (2 * offsets / (_WIDTH * s)) ** 2))
+    # Unit integral for every fractional phase, including integer cells.
+    kernel /= np.bincount(offsets % s, kernel)[offsets % s]
+    shifts = tuple(int(v) for v in np.unique(offsets // s))
+    tap_mat = np.zeros((s, len(shifts)), dtype=np.float32)
+    for col, shift in enumerate(shifts):
+        group = offsets // s == shift
+        tap_mat[offsets[group] % s, col] = kernel[group].astype(np.float32)
+    return shifts, tap_mat
+
+
 class VisibilityGrid:
     def __init__(self, n, mode: Gridding):
         if mode not in ("nearest", "kaiser_bessel"):
             raise ValueError(f"Unknown gridding kernel {mode!r}")
         self.scale = 1 if mode == "nearest" else min(_OVERSAMPLE, 4096 // n)
         self.n = n
-        self.data = np.zeros((n * self.scale, n * self.scale))
+        self.data = np.zeros((n * self.scale, n * self.scale), dtype=np.float32)
 
     def add(self, x, y, weights):
         n = len(self.data)
-        a = np.floor(x * self.scale + 0.5).astype(int)
-        b = np.floor(y * self.scale + 0.5).astype(int)
+        a = np.floor(x * self.scale + 0.5).astype(np.int32)
+        b = np.floor(y * self.scale + 0.5).astype(np.int32)
         if n & (n - 1):
             a %= n
             b %= n
         else:
-            a &= n - 1
-            b &= n - 1
-        np.add.at(self.data.ravel(), (b * n + a).ravel(), weights.ravel())
+            mask = np.int32(n - 1)
+            a &= mask
+            b &= mask
+        w32 = np.asarray(weights, dtype=np.float32).ravel()
+        np.add.at(self.data.ravel(), (b * np.int32(n) + a).ravel(), w32)
 
     def finish(self):
         grid = self.data
         s = self.scale
         if s > 1:
-            offsets = np.arange(-_WIDTH * s // 2, _WIDTH * s // 2 + 1)
-            kernel = np.i0(_BETA * np.sqrt(1 - (2 * offsets / (_WIDTH * s)) ** 2))
-            # Unit integral for every fractional phase, including integer cells.
-            kernel /= np.bincount(offsets % s, kernel)[offsets % s]
+            shifts, tap_mat = _kb_polyphase(s)
+            n_out = self.n
             for _ in range(2):
-                phases = grid.reshape(grid.shape[0], self.n, s)
-                out = np.zeros(phases.shape[:2])
-                for shift in np.unique(offsets // s):
-                    group = offsets // s == shift
-                    taps = np.zeros(s)
-                    taps[offsets[group] % s] = kernel[group]
-                    column = np.einsum("ijk,k->ij", phases, taps)
-                    out += np.roll(column, -int(shift), axis=1)
+                rows = grid.shape[0]
+                prod = (grid.reshape(-1, s) @ tap_mat).reshape(rows, n_out, len(shifts))
+                out = np.zeros((rows, n_out), dtype=np.float32)
+                for col, shift in enumerate(shifts):
+                    k = (-shift) % n_out
+                    if k == 0:
+                        out += prod[:, :, col]
+                    else:
+                        out[:, k:] += prod[:, :-k, col]
+                        out[:, :k] += prod[:, -k:, col]
                 grid = np.ascontiguousarray(out.T)
-        return grid + np.roll(grid[::-1, ::-1], (1, 1), axis=(0, 1))
+        out_herm = grid.copy()
+        out_herm[0, 0] += grid[0, 0]
+        out_herm[0, 1:] += grid[0, :0:-1]
+        out_herm[1:, 0] += grid[:0:-1, 0]
+        out_herm[1:, 1:] += grid[:0:-1, :0:-1]
+        return out_herm
 
 
 def gridding_response(k, mode):
@@ -84,7 +106,7 @@ def grid_visibilities(
     frequencies_mhz=None,
 ):
     grid = VisibilityGrid(n, gridding) if imaging else None
-    noise_grid = VisibilityGrid(n, gridding) if noise else None
+    noise_grid = VisibilityGrid(n, "nearest") if noise else None
     sw = sn = 0.0
     nt = dump_count(run, exact, 3_000_000)
     for _, u, v in uv_chunks(
@@ -163,7 +185,7 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
     response = gridding_response(coords / n, gridding)
     img = np.fft.fftshift(np.fft.fft2(grid).real) / sw / np.outer(response, response)
     y, x = np.nonzero(grid)
-    mass = grid[y, x] / sw
+    mass = np.asarray(grid[y, x], dtype=np.float64) / sw
     u, v = (np.fft.fftfreq(n)[a] * 2 * np.pi for a in (x, y))
 
     def profile(phi, radii):
@@ -182,11 +204,14 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
         dx, dy = np.sin(phi), np.cos(phi)
         phase = dx * u + dy * v
 
-        def value(r):
-            correction = gridding_response(r * dx / n, gridding) * gridding_response(
-                r * dy / n, gridding
+        def value(r_val):
+            r_arr = np.asarray(r_val, dtype=np.float64)
+            correction = gridding_response(r_arr * dx / n, gridding) * gridding_response(
+                r_arr * dy / n, gridding
             )
-            return np.sum(mass * np.cos(phase * r)) / correction
+            if r_arr.ndim == 0:
+                return float(np.dot(np.cos(phase * float(r_arr)), mass) / correction)
+            return (np.cos(np.outer(r_arr, phase)) @ mass) / correction
 
         return value
 
@@ -246,11 +271,7 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
     r = np.linspace(0, min(2.5 * maj, h - 2), 61)
 
     def cut(phi):
-        if maj < 10:
-            ev = direct(phi)
-            values = [ev(x) for x in r]
-        else:
-            values = profile(phi, r)
+        values = direct(phi)(r) if maj < 10 else profile(phi, r)
         return np.column_stack((r * cell * ARCSEC, values))
 
     outside = (np.hypot(coords[:, None], coords) > 1.5 * maj) & (

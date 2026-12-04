@@ -587,3 +587,83 @@ def test_cube_fits_export_low_per_channel_rms_and_beams_table():
         std_low_freq = float(np.std(cube[0]))
         std_high_freq = float(np.std(cube[-1]))
         assert std_low_freq > 2.5 * std_high_freq
+
+
+def test_dirty_channel_scrub_reuses_narrowband_grid(monkeypatch):
+    from unittest.mock import Mock
+
+    from fastapi.testclient import TestClient
+
+    from skasim_planner.api import create_app
+    from skasim_planner.estimate import preview as preview_mod
+
+    spy = Mock(wraps=preview_mod.grid_visibilities)
+    monkeypatch.setattr(preview_mod, "grid_visibilities", spy)
+
+    with TestClient(create_app()) as client:
+        default = client.get("/api/presets").json()["default_state"]
+        cfg = default["config"]
+        cfg["observation"]["observation_time_s"] = 64
+        base = {
+            "config": cfg,
+            "active_tag": "hi",
+            "extra_flags": default["extra_flags"],
+            "view": "dirty",
+            "size": 128,
+            "zoom": 1.0,
+        }
+        r1 = client.post("/api/preview", json={**base, "channel": 249})
+        assert r1.status_code == 200
+        assert spy.call_count == 1
+        t0 = time.perf_counter()
+        r2 = client.post("/api/preview", json={**base, "channel": 250})
+        elapsed = time.perf_counter() - t0
+        assert r2.status_code == 200
+        # Narrowband (25 MHz / 1393 MHz < 5%) dirty channel scrub reuses the cached UV grid!
+        assert spy.call_count == 1
+        assert elapsed < 0.25
+
+
+def test_pol_and_beam_size_flags_reuse_psf_and_uv_caches(monkeypatch):
+    from unittest.mock import Mock
+
+    from fastapi.testclient import TestClient
+
+    from skasim_planner.api import create_app, routes
+    from skasim_planner.estimate import preview as preview_mod
+
+    routes._PSF_CACHE.clear()
+    routes._PREVIEW_GRIDS.clear()
+    psf_spy = Mock(wraps=routes.compute_psf)
+    grid_spy = Mock(wraps=preview_mod.grid_visibilities)
+    monkeypatch.setattr(routes, "compute_psf", psf_spy)
+    monkeypatch.setattr(preview_mod, "grid_visibilities", grid_spy)
+
+    with TestClient(create_app()) as client:
+        cfg = reference(duration=64).config.model_dump(mode="json")
+        r_i = client.post(
+            "/api/preview",
+            json={
+                "config": cfg,
+                "extra_flags": {"cont": "-pol I -beam-size 8 -niter 5000"},
+                "view": "restored",
+                "size": 128,
+            },
+        )
+        assert r_i.status_code == 200
+        assert psf_spy.call_count == 1
+        assert grid_spy.call_count == 1
+
+        # Changing -pol, -beam-size, -niter, or -mgain must NOT recompute PSF or UV noise grid
+        r_v = client.post(
+            "/api/preview",
+            json={
+                "config": cfg,
+                "extra_flags": {"cont": "-pol V -beam-size 15 -niter 20000 -mgain 0.7"},
+                "view": "restored",
+                "size": 128,
+            },
+        )
+        assert r_v.status_code == 200
+        assert psf_spy.call_count == 1
+        assert grid_spy.call_count == 1
