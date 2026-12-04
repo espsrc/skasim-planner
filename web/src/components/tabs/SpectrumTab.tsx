@@ -226,6 +226,25 @@ export function SpectrumTab({
   const [dragTip, setDragTip] = useState<{ x: number; text: string } | null>(null);
   const [showOH, setShowOH] = useState(false);
   const [hoverFreq, setHoverFreq] = useState<number | null>(null);
+  const [liveBand, setLiveBand] = useState<{ freq: number; bw: number } | null>(null);
+  const bandRafRef = useRef<number>(0);
+  const latestBandUiRef = useRef<{ freq: number; bw: number; x: number; tip: string } | null>(null);
+  const bandCommitRef = useRef<{
+    timer: number | undefined;
+    lastMs: number;
+    pending: { kind: "retune"; freq: number } | { kind: "band"; freq: number; bw: number } | null;
+  }>({ timer: undefined, lastMs: 0, pending: null });
+
+  useEffect(() => {
+    if (!dragRef.current) setLiveBand(null);
+  }, [frequencyMhz, bandwidthMhz]);
+
+  useEffect(() => {
+    return () => {
+      if (bandRafRef.current) cancelAnimationFrame(bandRafRef.current);
+      window.clearTimeout(bandCommitRef.current.timer);
+    };
+  }, []);
 
   const topW = useElementWidth(topWrap, 880);
   const zoomW = useElementWidth(zoomWrap, 880);
@@ -234,8 +253,9 @@ export function SpectrumTab({
   const th = plotTheme(theme);
 
   const bw = estimate?.grid.bandwidth_mhz ?? 0;
-  // The top strip follows the configured band immediately (the estimate lags while dragging).
-  const obsBw = bandwidthMhz > 0 ? bandwidthMhz : bw;
+  const dispFreq = liveBand?.freq ?? frequencyMhz;
+  // The top strip follows the live/configured band immediately (the estimate lags while dragging).
+  const obsBw = liveBand?.bw ?? (bandwidthMhz > 0 ? bandwidthMhz : bw);
   // Frequency axis: the telescope's receiver coverage when the planner enforces one (SKA),
   // otherwise derived from the model spectra or around the observed band. The derived axis
   // is sticky (kept while dragging and while the band stays inside it) so it never shifts
@@ -243,8 +263,8 @@ export function SpectrumTab({
   const autoRange = useRef<[number, number] | null>(null);
   const [fMin, fMax] = useMemo((): [number, number] => {
     if (freqRange) return freqRange;
-    const lo = Math.max(1e-3, frequencyMhz - obsBw / 2);
-    const hi = Math.max(lo * 1.001, frequencyMhz + obsBw / 2);
+    const lo = Math.max(1e-3, dispFreq - obsBw / 2);
+    const hi = Math.max(lo * 1.001, dispFreq + obsBw / 2);
     const prev = autoRange.current;
     if (prev && (dragRef.current || (lo >= prev[0] && hi <= prev[1]))) return prev;
     let sMin = Infinity;
@@ -258,15 +278,15 @@ export function SpectrumTab({
     }
     const base: [number, number] = sMax > 0 && sMax / sMin >= 4
       ? [sMin, sMax]
-      : [Math.max(10, frequencyMhz * 0.2), frequencyMhz * 5];
+      : [Math.max(10, dispFreq * 0.2), dispFreq * 5];
     const next: [number, number] = [Math.min(base[0], lo / 1.5), Math.max(base[1], hi * 1.5)];
     autoRange.current = next;
     return next;
-  }, [freqRange, frequencyMhz, obsBw, estimate]);
+  }, [freqRange, dispFreq, obsBw, estimate]);
   const logMin = Math.log10(fMin);
   const logMax = Math.log10(fMax);
   const restFreq = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
-  const redshift = Math.max(0, restFreq / frequencyMhz - 1);
+  const redshift = Math.max(0, restFreq / dispFreq - 1);
   const prepared = useMemo(() => (estimate?.model_spectra ?? []).map(prepare), [estimate]);
   const chanRms = estimate?.kpis.channel_rms_jy.value ?? 0;
   const threshold = 5 * (chanRms ?? 0);
@@ -333,7 +353,7 @@ export function SpectrumTab({
     ctx.strokeStyle = th.grid;
     ctx.strokeRect(crisp(padL), crisp(obsTop), Math.round(plotW), obsH);
     if (obsBw > 0) {
-      const { x1, x2 } = windowFor(frequencyMhz);
+      const { x1, x2 } = windowFor(dispFreq);
       const active = dragRef.current?.mode ?? hoverZone;
       ctx.fillStyle = th.amberFill;
       ctx.fillRect(x1, obsTop - 2, x2 - x1, obsH + 4);
@@ -354,7 +374,7 @@ export function SpectrumTab({
         ctx.lineWidth = 1;
         for (let k = -1; k <= 1; k++) line(ctx, hx - 2.5, crisp(obsTop + obsH / 2 + k * 4), hx + 2.5, crisp(obsTop + obsH / 2 + k * 4));
       }
-      const label = `${fmtFreq(frequencyMhz)} · ${Number(obsBw.toPrecision(4))} MHz`;
+      const label = `${fmtFreq(dispFreq)} · ${Number(obsBw.toPrecision(4))} MHz`;
       ctx.font = font(10.5, 700);
       const lw = ctx.measureText(label).width;
       const lx = x2 + 10 + lw < padL + plotW ? x2 + 10 : x1 - 10 - lw;
@@ -442,12 +462,12 @@ export function SpectrumTab({
       ctx.fillText(label, lx + 14, 11);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topW, topLayout, th, bands, prepared, threshold, frequencyMhz, obsBw, hoverZone, dragTip, presets, lineName, showOH, redshift, fMin, fMax]);
+  }, [topW, topLayout, th, bands, prepared, threshold, dispFreq, obsBw, hoverZone, dragTip, presets, lineName, showOH, redshift, fMin, fMax]);
 
   /** Which part of the observed band (if any) is under canvas x. */
   const zoneAt = (x: number): BandZone | null => {
     if (!(obsBw > 0)) return null;
-    const { x1, x2 } = windowFor(frequencyMhz);
+    const { x1, x2 } = windowFor(dispFreq);
     const inner = Math.min(EDGE_TOL_PX, (x2 - x1) / 3);
     if (x >= x1 - EDGE_TOL_PX && x <= x1 + inner) return "lo";
     if (x >= x2 - inner && x <= x2 + EDGE_TOL_PX) return "hi";
@@ -460,6 +480,36 @@ export function SpectrumTab({
 
   const cursorFor = (zone: BandZone | null, inPlot: boolean, dragging: boolean) =>
     zone === "lo" || zone === "hi" ? "ew-resize" : zone === "move" ? (dragging ? "grabbing" : "grab") : inPlot ? "pointer" : "default";
+
+  const flushBandCommit = () => {
+    const bc = bandCommitRef.current;
+    window.clearTimeout(bc.timer);
+    bc.timer = undefined;
+    const act = bc.pending;
+    if (!act) return;
+    bc.pending = null;
+    bc.lastMs = performance.now();
+    if (act.kind === "retune") onRetuneFreq(act.freq);
+    else onBandChange(act.freq, act.bw);
+  };
+
+  const scheduleBandCommit = (
+    act: { kind: "retune"; freq: number } | { kind: "band"; freq: number; bw: number },
+    immediate = false,
+  ) => {
+    const bc = bandCommitRef.current;
+    bc.pending = act;
+    if (immediate) {
+      flushBandCommit();
+      return;
+    }
+    const elapsed = performance.now() - bc.lastMs;
+    if (elapsed >= 120) {
+      flushBandCommit();
+    } else if (bc.timer === undefined) {
+      bc.timer = window.setTimeout(flushBandCommit, 120 - elapsed);
+    }
+  };
 
   const topPointer = (e: React.PointerEvent<HTMLCanvasElement>, phase: "down" | "move" | "up") => {
     const c = e.currentTarget;
@@ -476,20 +526,22 @@ export function SpectrumTab({
       if (e.button !== 0 || !inPlot) return;
       c.setPointerCapture(e.pointerId);
       const zone = zoneAt(x);
-      const lo = Math.max(fMin, frequencyMhz - bwNow / 2);
-      const hi = Math.min(fMax, frequencyMhz + bwNow / 2);
+      const lo = Math.max(fMin, dispFreq - bwNow / 2);
+      const hi = Math.min(fMax, dispFreq + bwNow / 2);
       if (zone) {
         dragRef.current = {
           mode: zone,
-          offsetLog: Math.log10(fAtX()) - Math.log10(frequencyMhz),
+          offsetLog: Math.log10(fAtX()) - Math.log10(dispFreq),
           anchorLo: lo,
           anchorHi: hi,
         };
+        setLiveBand({ freq: dispFreq, bw: bwNow });
       } else {
         // Outside the band: recentre on the clicked frequency, then keep sliding.
-        const centre = clampCentre(fAtX(), bwNow);
+        const centre = Number(clampCentre(fAtX(), bwNow).toFixed(4));
         dragRef.current = { mode: "move", offsetLog: 0, anchorLo: centre - bwNow / 2, anchorHi: centre + bwNow / 2 };
-        onRetuneFreq(Number(centre.toFixed(4)));
+        setLiveBand({ freq: centre, bw: bwNow });
+        scheduleBandCommit({ kind: "retune", freq: centre }, true);
       }
       setHoverZone(dragRef.current.mode);
       setDragTip({ x, text: bandTip(dragRef.current.anchorLo, dragRef.current.anchorHi) });
@@ -500,6 +552,11 @@ export function SpectrumTab({
     if (phase === "up") {
       dragRef.current = null;
       if (c.hasPointerCapture(e.pointerId)) c.releasePointerCapture(e.pointerId);
+      if (bandRafRef.current) {
+        cancelAnimationFrame(bandRafRef.current);
+        bandRafRef.current = 0;
+      }
+      flushBandCommit();
       setDragTip(null);
       const zone = zoneAt(x);
       setHoverZone(zone);
@@ -510,17 +567,30 @@ export function SpectrumTab({
     const drag = dragRef.current;
     if (drag && c.hasPointerCapture(e.pointerId)) {
       const f = fAtX();
+      const scheduleUi = (freq: number, width: number, loEdge: number, hiEdge: number) => {
+        latestBandUiRef.current = { freq, bw: width, x, tip: bandTip(loEdge, hiEdge) };
+        if (!bandRafRef.current) {
+          bandRafRef.current = requestAnimationFrame(() => {
+            bandRafRef.current = 0;
+            const ui = latestBandUiRef.current;
+            if (!ui) return;
+            setLiveBand({ freq: ui.freq, bw: ui.bw });
+            setDragTip({ x: ui.x, text: ui.tip });
+          });
+        }
+      };
       if (drag.mode === "move") {
-        const centre = clampCentre(10 ** (Math.log10(f) - drag.offsetLog), bwNow);
-        onRetuneFreq(Number(centre.toFixed(4)));
-        setDragTip({ x, text: bandTip(centre - bwNow / 2, centre + bwNow / 2) });
+        const bwMove = Math.min(drag.anchorHi - drag.anchorLo, span);
+        const centre = Number(clampCentre(10 ** (Math.log10(f) - drag.offsetLog), bwMove).toFixed(4));
+        scheduleUi(centre, bwMove, centre - bwMove / 2, centre + bwMove / 2);
+        scheduleBandCommit({ kind: "retune", freq: centre });
       } else {
         const lo = drag.mode === "lo" ? Math.max(fMin, Math.min(drag.anchorHi - MIN_BW_MHZ, f)) : drag.anchorLo;
         const hi = drag.mode === "hi" ? Math.min(fMax, Math.max(drag.anchorLo + MIN_BW_MHZ, f)) : drag.anchorHi;
         const centre = Number(((lo + hi) / 2).toFixed(4));
-        const width = Number((hi - lo).toFixed(4));
-        onBandChange(centre, Math.max(MIN_BW_MHZ, width));
-        setDragTip({ x, text: bandTip(lo, hi) });
+        const width = Math.max(MIN_BW_MHZ, Number((hi - lo).toFixed(4)));
+        scheduleUi(centre, width, lo, hi);
+        scheduleBandCommit({ kind: "band", freq: centre, bw: width });
       }
       return;
     }

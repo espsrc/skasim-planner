@@ -18,6 +18,7 @@ interface Props {
   /** Observing wavelength (m) for the physical-baseline readout. */
   lambdaM: number;
   disabledReason?: string | null;
+  onPreview?: (min: number | null, max: number | null) => void;
   onCommit: (min: number | null, max: number | null) => void;
 }
 
@@ -27,7 +28,7 @@ const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
  *
  * A thumb parked at its track end means "no cut" on that side. Dragging updates a
  * local draft (smooth, no requests) and commits after a short pause or on release. */
-export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null, onCommit }: Props) {
+export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null, onPreview, onCommit }: Props) {
   const valid = lo > 0 && hi > lo && Number.isFinite(lo) && Number.isFinite(hi);
   const llo = Math.log10(valid ? lo : 1);
   const lhi = Math.log10(valid ? hi : 10);
@@ -56,12 +57,15 @@ export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null
     const next = valuesOf(pa, pb);
     if (next.min === min && next.max === max) {
       setDraft(null);
+      onPreview?.(next.min, next.max);
       return;
     }
     onCommit(next.min, next.max);
   };
   const update = (pa: number, pb: number) => {
     setDraft({ a: pa, b: pb });
+    const next = valuesOf(pa, pb);
+    onPreview?.(next.min, next.max);
     window.clearTimeout(timer.current);
     timer.current = window.setTimeout(() => commit(pa, pb), COMMIT_DEBOUNCE_MS);
   };

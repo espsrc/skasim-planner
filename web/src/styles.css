@@ -1490,10 +1490,28 @@ label.field strong {
 
 .sky-canvas-wrap {
   position: relative;
-  background: #000;
+  background: #121418;
   border-radius: 4px;
   overflow: hidden;
   box-shadow: 0 0 0 1px var(--border), var(--shadow-sm);
+}
+
+.sky-raster-canvas,
+.sky-overlay-canvas {
+  position: absolute;
+  top: 0;
+  left: 0;
+  display: block;
+}
+
+.sky-raster-canvas {
+  z-index: 1;
+  pointer-events: none;
+}
+
+.sky-overlay-canvas {
+  z-index: 2;
+  touch-action: none;
 }
 
 .sky-side {
@@ -1783,6 +1801,8 @@ label.field strong {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 500;
+  z-index: 5;
+  pointer-events: none;
 }
 
 .sky-readouts {

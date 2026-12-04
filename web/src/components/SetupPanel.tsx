@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { api } from "../api/client";
 import type {
   EstimateResponse,
@@ -221,7 +221,7 @@ interface Props {
   bandExcludedCount?: number;
 }
 
-export function SetupPanel({
+export const SetupPanel = memo(function SetupPanel({
   state,
   telescopes,
   presets,
@@ -2216,7 +2216,7 @@ export function SetupPanel({
       </section>
     </aside>
   );
-}
+});
 
 interface SectionHeadProps {
   num: number;

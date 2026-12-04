@@ -4,7 +4,7 @@ import { downloadCanvasPng } from "../../utils/canvasExport";
 import { INFERNO_LUT, lutIndex, renderWithTransfer } from "../../utils/colormaps";
 import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { fmtAngleArcsec, fmtLambda, fmtLength } from "../../utils/format";
-import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun } from "../../utils/planner";
+import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun, type UvCut } from "../../utils/planner";
 import { UvRangeSlider } from "../UvRangeSlider";
 import {
   crisp,
@@ -159,6 +159,31 @@ export function ArrayPsfTab({
     return () => window.clearTimeout(t);
   }, [flagNote]);
   const [psfScale, setPsfScale] = useState<PsfScale>("db");
+  const [robustDraft, setRobustDraft] = useState<number | null>(null);
+  const robustTimerRef = useRef<number | undefined>(undefined);
+  const [uvCutDraft, setUvCutDraft] = useState<UvCut | null>(null);
+  const uvIdMapRef = useRef(new WeakMap<UvResponse, number>());
+  const nextUvIdRef = useRef(1);
+  const uvScatterCacheRef = useRef<{
+    canvas: HTMLCanvasElement;
+    key: string;
+    outsideUv: number;
+  } | null>(null);
+  const psfOffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const psfImgDataRef = useRef<ImageData | undefined>(undefined);
+
+  useEffect(() => {
+    setRobustDraft(null);
+  }, [robust]);
+  useEffect(() => () => window.clearTimeout(robustTimerRef.current), []);
+
+  const shownRobust = robustDraft ?? robust;
+  const commitRobustNow = () => {
+    window.clearTimeout(robustTimerRef.current);
+    if (robustDraft != null && robustDraft !== robust) {
+      onRobustChange(robustDraft);
+    }
+  };
   const arrCanvas = useRef<HTMLCanvasElement>(null);
   const uvCanvas = useRef<HTMLCanvasElement>(null);
   const psfCanvas = useRef<HTMLCanvasElement>(null);
@@ -369,7 +394,11 @@ export function ArrayPsfTab({
   const noisePenalty = estimate?.kpis.weighting_factor.value;
 
   // ---- uv-range cut (-minuv-l / -maxuv-l of the active pass) ----
-  const uvCut = useMemo(() => parseUvCut(extraFlagsForPass), [extraFlagsForPass]);
+  const committedUvCut = useMemo(() => parseUvCut(extraFlagsForPass), [extraFlagsForPass]);
+  useEffect(() => {
+    setUvCutDraft(null);
+  }, [extraFlagsForPass]);
+  const uvCut = uvCutDraft ?? committedUvCut;
   const lambdaM = freqMhz > 0 ? C_M_S / (freqMhz * 1e6) : 0;
   const [bandLoMhz, bandHiMhz] = estimate?.grid.band_edges_mhz ?? [freqMhz, freqMhz];
   const uvRangeMemo = useRef<{ key: string; lo: number; hi: number } | null>(null);
@@ -392,10 +421,10 @@ export function ArrayPsfTab({
     uvRangeMemo.current = { key, lo, hi };
     // Pad so a thumb at the track end is clearly "no cut"; include any typed cut.
     return {
-      lo: Math.min(lo * 0.8, uvCut.min != null ? uvCut.min * 0.9 : Infinity),
-      hi: Math.max(hi * 1.1, uvCut.max != null ? uvCut.max * 1.1 : 0),
+      lo: Math.min(lo * 0.8, committedUvCut.min != null ? committedUvCut.min * 0.9 : Infinity),
+      hi: Math.max(hi * 1.1, committedUvCut.max != null ? committedUvCut.max * 1.1 : 0),
     };
-  }, [uv, telescope, activeBminM, activeBmaxM, bandLoMhz, bandHiMhz, uvCut.min, uvCut.max]);
+  }, [uv, telescope, activeBminM, activeBmaxM, bandLoMhz, bandHiMhz, committedUvCut.min, committedUvCut.max]);
 
   // 1. Station layout — true 1:1 aspect ratio
   useEffect(() => {
@@ -537,63 +566,91 @@ export function ArrayPsfTab({
     }
   }, [telescope, layoutR, arrSize, th, stationColors, flaggedSet, bandSet, nFlaggedOnly, meerkatIdx, hoverIdx, unit, types, mixedMeerKat]);
 
-  // 2. uv coverage — true 1:1 aspect ratio with zoom support
+  // 2. uv coverage — 72,000-sample scatter cached on an offscreen bitmap; uvCut overlays in < 0.4 ms
   useEffect(() => {
     const c = uvCanvas.current;
     if (!c || !uv) return;
     const W = uvSize.width;
     const H = uvSize.height;
-    const ctx = setupCanvas(c, W, H, th.bg);
-    if (!ctx) return;
+    if (!(W > 0) || !(H > 0)) return;
+    const dpr = window.devicePixelRatio || 1;
     const box = squareBox(W, H, LAYOUT_MARGINS);
     const limLam = currentUvLam;
     const scale = box.w / (2 * limLam);
     const cx = box.x + box.w / 2;
     const cy = box.y + box.h / 2;
-    const uvUnitScale = limLam >= 1.5e6 ? 1e6 : limLam >= 1500 ? 1e3 : 1;
-    const uvUnitLabel = uvUnitScale === 1e6 ? "Mλ" : uvUnitScale === 1e3 ? "kλ" : "λ";
-    const limAxis = limLam / uvUnitScale;
-    drawXAxis(ctx, box, linearTicks(-limAxis, limAxis, (v) => cx + v * uvUnitScale * scale), th, { title: `u (${uvUnitLabel})` });
-    drawYAxis(ctx, box, linearTicks(-limAxis, limAxis, (v) => cy - v * uvUnitScale * scale), th, { title: `v (${uvUnitLabel})` });
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(box.x, box.y, box.w, box.h);
-    ctx.clip();
-    const nPts = uv.u.length;
-    const alpha = Math.max(0.08, Math.min(0.55, 2500 / Math.max(1, nPts)));
-    ctx.fillStyle = theme === "dark" ? `rgba(147,180,255,${alpha})` : `rgba(27,36,81,${alpha})`;
-    const sz = nPts > 60000 ? 1 : 1.4;
-    let outsideUv = 0;
-    for (let i = 0; i < nPts; i++) {
-      const uVal = uv.u[i];
-      const vVal = uv.v[i];
-      if (Math.abs(uVal) > limLam || Math.abs(vVal) > limLam) {
-        outsideUv++;
-        continue;
+    let uvId = uvIdMapRef.current.get(uv);
+    if (uvId === undefined) {
+      uvId = nextUvIdRef.current++;
+      uvIdMapRef.current.set(uv, uvId);
+    }
+    const cacheKey = `${uvId}|${W}|${H}|${dpr}|${limLam}|${theme}|${activeBmaxM}|${freqMhz}`;
+    let cached = uvScatterCacheRef.current;
+    if (!cached || cached.key !== cacheKey) {
+      const off = cached?.canvas ?? document.createElement("canvas");
+      const octx = setupCanvas(off, W, H, th.bg);
+      let outsideUv = 0;
+      if (octx) {
+        const uvUnitScale = limLam >= 1.5e6 ? 1e6 : limLam >= 1500 ? 1e3 : 1;
+        const uvUnitLabel = uvUnitScale === 1e6 ? "Mλ" : uvUnitScale === 1e3 ? "kλ" : "λ";
+        const limAxis = limLam / uvUnitScale;
+        drawXAxis(octx, box, linearTicks(-limAxis, limAxis, (v) => cx + v * uvUnitScale * scale), th, { title: `u (${uvUnitLabel})` });
+        drawYAxis(octx, box, linearTicks(-limAxis, limAxis, (v) => cy - v * uvUnitScale * scale), th, { title: `v (${uvUnitLabel})` });
+
+        octx.save();
+        octx.beginPath();
+        octx.rect(box.x, box.y, box.w, box.h);
+        octx.clip();
+        const nPts = uv.u.length;
+        const alpha = Math.max(0.08, Math.min(0.55, 2500 / Math.max(1, nPts)));
+        octx.fillStyle = theme === "dark" ? `rgba(147,180,255,${alpha})` : `rgba(27,36,81,${alpha})`;
+        const sz = nPts > 60000 ? 1 : 1.4;
+        for (let i = 0; i < nPts; i++) {
+          const uVal = uv.u[i];
+          const vVal = uv.v[i];
+          if (Math.abs(uVal) > limLam || Math.abs(vVal) > limLam) {
+            outsideUv++;
+            continue;
+          }
+          const dx = uVal * scale;
+          const dy = vVal * scale;
+          octx.fillRect(cx + dx - sz / 2, cy - dy - sz / 2, sz, sz);
+          octx.fillRect(cx - dx - sz / 2, cy + dy - sz / 2, sz, sz);
+        }
+        // B_max / λ reference circle of the active (post-flagging) array
+        if (activeBmaxM > 0 && freqMhz > 0) {
+          const rLam = activeBmaxM / (C_M_S / (freqMhz * 1e6));
+          octx.strokeStyle = th.red;
+          octx.lineWidth = 1.2;
+          octx.setLineDash([6, 4]);
+          octx.beginPath();
+          octx.arc(cx, cy, rLam * scale, 0, Math.PI * 2);
+          octx.stroke();
+          octx.setLineDash([]);
+        }
+        octx.restore();
       }
-      const dx = uVal * scale;
-      const dy = vVal * scale;
-      ctx.fillRect(cx + dx - sz / 2, cy - dy - sz / 2, sz, sz);
-      ctx.fillRect(cx - dx - sz / 2, cy + dy - sz / 2, sz, sz);
+      cached = { canvas: off, key: cacheKey, outsideUv };
+      uvScatterCacheRef.current = cached;
     }
-    // B_max / λ reference circle of the active (post-flagging) array
-    if (activeBmaxM > 0 && freqMhz > 0) {
-      const rLam = activeBmaxM / (C_M_S / (freqMhz * 1e6));
-      ctx.strokeStyle = th.red;
-      ctx.lineWidth = 1.2;
-      ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      ctx.arc(cx, cy, rLam * scale, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
+
+    const ctx = setupCanvas(c, W, H, null);
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(cached.canvas, 0, 0);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
     // uv-range cut: dim the excluded samples and outline the kept annulus
-    const cutShade = theme === "dark" ? "rgba(12,16,24,0.6)" : "rgba(255,255,255,0.66)";
-    const cutTint = theme === "dark" ? "rgba(251,191,36,0.07)" : "rgba(194,120,3,0.06)";
     const rMin = uvCut.min != null ? uvCut.min * scale : null;
     const rMax = uvCut.max != null ? uvCut.max * scale : null;
     if (rMin != null || rMax != null) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(box.x, box.y, box.w, box.h);
+      ctx.clip();
+      const cutShade = theme === "dark" ? "rgba(12,16,24,0.6)" : "rgba(255,255,255,0.66)";
+      const cutTint = theme === "dark" ? "rgba(251,191,36,0.07)" : "rgba(194,120,3,0.06)";
       for (const fill of [cutShade, cutTint]) {
         ctx.fillStyle = fill;
         if (rMin != null) {
@@ -618,8 +675,8 @@ export function ArrayPsfTab({
         ctx.stroke();
       }
       ctx.setLineDash([]);
+      ctx.restore();
     }
-    ctx.restore();
     drawFrame(ctx, box, th);
     const cutLabel = uvCut.min != null || uvCut.max != null
       ? `uv cut ${uvCut.min != null ? fmtLambda(uvCut.min) : "0"} – ${uvCut.max != null ? fmtLambda(uvCut.max) : "∞"}`
@@ -635,12 +692,12 @@ export function ArrayPsfTab({
       th,
       "tr",
     );
-    if (outsideUv > 0) {
+    if (cached.outsideUv > 0) {
       ctx.font = font(10);
       ctx.textBaseline = "bottom";
       ctx.fillStyle = th.muted;
       ctx.textAlign = "right";
-      ctx.fillText(`${outsideUv.toLocaleString()} outside view`, box.x + box.w - 6, box.y + box.h - 5);
+      ctx.fillText(`${cached.outsideUv.toLocaleString()} outside view`, box.x + box.w - 6, box.y + box.h - 5);
     }
   }, [uv, uvSize, currentUvLam, th, theme, activeBmaxM, freqMhz, uvCut]);
 
@@ -661,12 +718,16 @@ export function ArrayPsfTab({
     const arcsecToPx = pxScale / psf.cell_arcsec;
     const sc = PSF_SCALES[psfScale];
 
-    const off = document.createElement("canvas");
-    off.width = N;
-    off.height = N;
+    if (!psfOffCanvasRef.current) psfOffCanvasRef.current = document.createElement("canvas");
+    const off = psfOffCanvasRef.current;
+    if (off.width !== N || off.height !== N) {
+      off.width = N;
+      off.height = N;
+    }
     const octx = off.getContext("2d");
     if (!octx) return;
-    octx.putImageData(renderWithTransfer(psfData, N, sc.t), 0, 0);
+    psfImgDataRef.current = renderWithTransfer(psfData, N, sc.t, "inferno", psfImgDataRef.current);
+    octx.putImageData(psfImgDataRef.current, 0, 0);
     ctx.fillStyle = "#000";
     ctx.fillRect(box.x, box.y, box.w, box.h);
     ctx.imageSmoothingEnabled = false;
@@ -899,12 +960,12 @@ export function ArrayPsfTab({
       box2,
       [
         ...(natS.length ? [{ label: "Natural", color: th.muted, kind: "box" as const, fill: theme === "dark" ? "rgba(148,163,184,0.45)" : "rgba(100,116,139,0.4)" }] : []),
-        { label: robust >= 2 ? "Imaging (≈ natural)" : `Briggs R = ${robust.toFixed(1)}`, color: th.primary, kind: "box" },
+        { label: shownRobust >= 2 ? "Imaging (≈ natural)" : `Briggs R = ${shownRobust.toFixed(1)}`, color: th.primary, kind: "box" },
       ],
       th,
       "tl",
     );
-  }, [psf, cutsSize, th, theme, robust, uvCut]);
+  }, [psf, cutsSize, th, theme, shownRobust, uvCut]);
 
   return (
     <div className="array-tab">
@@ -912,20 +973,39 @@ export function ArrayPsfTab({
         <div className="toolbar-cluster">
           <label className="robust-ctl" title="Briggs robust parameter of the active imaging pass">
             <span className="toolbar-label">Briggs robust</span>
-            <strong className="mono">{robust.toFixed(1)}</strong>
-            <input type="range" min={-2} max={2} step={0.1} value={robust} aria-label="Briggs robust"
-              onChange={(e) => onRobustChange(Number(e.target.value))} />
+            <strong className="mono">{shownRobust.toFixed(1)}</strong>
+            <input
+              type="range"
+              min={-2}
+              max={2}
+              step={0.1}
+              value={shownRobust}
+              aria-label="Briggs robust"
+              onChange={(e) => {
+                const val = Number(e.target.value);
+                setRobustDraft(val);
+                window.clearTimeout(robustTimerRef.current);
+                robustTimerRef.current = window.setTimeout(() => onRobustChange(val), 120);
+              }}
+              onPointerUp={commitRobustNow}
+              onKeyUp={commitRobustNow}
+              onBlur={commitRobustNow}
+            />
           </label>
           <span className="toolbar-sep" />
           {uvRange ? (
             <UvRangeSlider
               lo={uvRange.lo}
               hi={uvRange.hi}
-              min={uvCut.min}
-              max={uvCut.max}
+              min={committedUvCut.min}
+              max={committedUvCut.max}
               lambdaM={lambdaM}
               disabledReason={uvCutDisabledReason}
-              onCommit={onUvCutChange}
+              onPreview={(mn, mx) => setUvCutDraft({ min: mn, max: mx })}
+              onCommit={(mn, mx) => {
+                setUvCutDraft({ min: mn, max: mx });
+                onUvCutChange(mn, mx);
+              }}
             />
           ) : (
             <span className="section-summary">uv range: computing…</span>

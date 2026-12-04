@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { EstimateResponse, Provenance } from "../api/client";
 import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtJy, fmtKelvin } from "../utils/format";
 import { ProvenanceBadge } from "./ProvenanceBadge";
@@ -33,7 +33,7 @@ interface KpiStripProps {
 }
 
 /** Compact telemetry strip of key observation metrics (rendered on the right side of the tab bar). */
-export function KpiStrip({ estimate, siteLabel, showProvText }: KpiStripProps) {
+export const KpiStrip = memo(function KpiStrip({ estimate, siteLabel, showProvText }: KpiStripProps) {
   const kpis = estimate?.kpis;
   const track = estimate?.track;
   const transitTone = !track ? null : track.transit_deg <= 0 ? "err" : track.fraction_below_limit > 0 ? "warn" : null;
@@ -109,7 +109,7 @@ export function KpiStrip({ estimate, siteLabel, showProvText }: KpiStripProps) {
       </div>
     </div>
   );
-}
+});
 
 interface Props {
   title: string;
@@ -131,7 +131,7 @@ interface Props {
   onResetAll: () => void;
 }
 
-export function Header({
+export const Header = memo(function Header({
   title,
   onTitleChange,
   estimate,
@@ -345,4 +345,4 @@ export function Header({
       </div>
     </header>
   );
-}
+});

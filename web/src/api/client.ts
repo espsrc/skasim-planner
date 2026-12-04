@@ -380,6 +380,8 @@ export interface PreviewMeta {
 export interface PreviewResult {
   data: Float32Array;
   meta: PreviewMeta;
+  /** Zoom factor requested when this preview buffer was rendered. */
+  renderedZoom?: number;
 }
 
 /** Turn any FastAPI error body into a readable message (never "[object Object]").
@@ -625,7 +627,8 @@ export const api = {
     if (buf.byteLength !== expectedBytes) {
       throw new Error(`Truncated preview payload (${buf.byteLength} / ${expectedBytes} B)`);
     }
-    return { data: new Float32Array(buf), meta };
+    const renderedZoom = typeof body.zoom === "number" && body.zoom > 0 ? body.zoom : 1;
+    return { data: new Float32Array(buf), meta, renderedZoom };
   },
 
   previewFits: async (body: Record<string, unknown>): Promise<{ blob: Blob; filename: string }> => {

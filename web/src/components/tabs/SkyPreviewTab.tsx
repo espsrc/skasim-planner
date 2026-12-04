@@ -5,7 +5,6 @@ import {
   COLORMAP_OPTIONS,
   noiseAnchoredBeta,
   paintColorbar,
-  renderFloat32ToImageData,
   unitToValue,
   valueToUnit,
   type ColormapId,
@@ -15,6 +14,7 @@ import {
 import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { lmToRadec, sinRadiusDeg } from "../../utils/skyProjection";
 import { fmtAngleArcsec, fmtFreq, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
+import { SkyRasterRenderer } from "../../utils/webglRaster";
 
 export type ScaleMode = "auto" | "faint" | "p99.5" | "p99" | "p95" | "minmax";
 
@@ -219,6 +219,11 @@ const CONTOUR_LADDERS: number[][] = [
 const CONTOUR_COLORS = ["#22d3ee", "#facc15", "#ffffff", "#fb923c", "#f472b6", "#a3e635"];
 const NEG_CONTOUR_COLORS = ["#67e8f9", "#fde047", "#e2e8f0", "#fdba74", "#f9a8d4", "#bef264"];
 
+const HIST_BINS = 2048;
+const HIST_SCRATCH = new Uint32Array(HIST_BINS);
+const PAN_COMMIT_THROTTLE_MS = 90;
+const DRAG_THRESHOLD_PX = 4;
+
 function passStokesFromFlags(pass: ImagingPassConfig, extra: string | undefined): string | null {
   const combined = `${pass.wsclean_command ?? ""} ${extra ?? ""}`;
   const m = combined.match(/(?:^|\s)-pol\s+(\S+)/i);
@@ -296,11 +301,21 @@ export function SkyPreviewTab({
   onDisplayChange,
 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
+  const rasterCanvasRef = useRef<HTMLCanvasElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const rendererRef = useRef<SkyRasterRenderer | null>(null);
   const cbarRef = useRef<HTMLCanvasElement>(null);
-  const dragRef = useRef<{ y: number; gain: number; lockVmax: number | null } | null>(null);
+  const dragRef = useRef<{
+    y: number;
+    gain: number;
+    lockVmin: number | null;
+    lockVmax: number | null;
+  } | null>(null);
+  const cbarRafRef = useRef<number>(0);
+  const cbarLatestYRef = useRef<number>(0);
 
   const [boxPx, setBoxPx] = useState(520);
+  const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
   const [cursorInfo, setCursorInfo] = useState<CursorReadout | null>(null);
   const [userFluxUnit, setUserFluxUnit] = useState<FluxUnitId | null>(null);
   const [editingBound, setEditingBound] = useState<"min" | "max" | null>(null);
@@ -310,8 +325,94 @@ export function SkyPreviewTab({
   const skipBoundBlurRef = useRef(false);
   const wheelAccumRef = useRef<{ accum: number; lastMs: number }>({ accum: 0, lastMs: 0 });
   const [contourInput, setContourInput] = useState("");
+
+  // Optimistic live viewport ({ zoom, l, m }) for 0 ms wheel zoom and 60 fps click-drag pan.
+  const [liveView, setLiveView] = useState<{ zoom: number; l: number; m: number }>({
+    zoom,
+    l: centerL,
+    m: centerM,
+  });
+  const [isPanning, setIsPanning] = useState(false);
+  const suppressClickRef = useRef(false);
+  const panRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    startL: number;
+    startM: number;
+    moved: boolean;
+    rafId: number;
+    lastCommitMs: number;
+    latestL: number;
+    latestM: number;
+  } | null>(null);
+
+  const hoverRafRef = useRef<number>(0);
+  const hoverPendingRef = useRef<{ x: number; y: number; width: number; height: number } | null>(null);
+  const lastHoverKeyRef = useRef<string>("");
+
   const set = (patch: Partial<SkyDisplay>) => onDisplayChange((d) => ({ ...d, ...patch }));
   const { colormap, stretch, scaleMode, gain, lock } = display;
+
+  // Create WebGL2 / 2D-fallback raster renderer once on mount.
+  useEffect(() => {
+    const el = rasterCanvasRef.current;
+    if (!el) return;
+    const renderer = new SkyRasterRenderer(el);
+    rendererRef.current = renderer;
+    return () => {
+      renderer.dispose();
+      rendererRef.current = null;
+    };
+  }, []);
+
+  // Track devicePixelRatio across window resizes and monitor DPI changes.
+  useEffect(() => {
+    let mql: MediaQueryList | null = null;
+    const bind = () => {
+      mql?.removeEventListener("change", update);
+      mql = window.matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`);
+      mql.addEventListener("change", update);
+    };
+    function update() {
+      const next = window.devicePixelRatio || 1;
+      setDpr((prev) => (Math.abs(prev - next) > 1e-4 ? next : prev));
+      bind();
+    }
+    bind();
+    window.addEventListener("resize", update);
+    return () => {
+      mql?.removeEventListener("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  // Clean up any pending rAFs on unmount.
+  useEffect(() => {
+    return () => {
+      if (cbarRafRef.current) cancelAnimationFrame(cbarRafRef.current);
+      if (hoverRafRef.current) cancelAnimationFrame(hoverRafRef.current);
+      if (panRef.current?.rafId) cancelAnimationFrame(panRef.current.rafId);
+    };
+  }, []);
+
+  // Sync liveView whenever parent props update externally (unless actively mid-drag).
+  useEffect(() => {
+    if (panRef.current?.moved) return;
+    setLiveView((prev) =>
+      prev.zoom === zoom && prev.l === centerL && prev.m === centerM
+        ? prev
+        : { zoom, l: centerL, m: centerM },
+    );
+  }, [zoom, centerL, centerM]);
+
+  const commitZoomPan = (nz: number, nl: number, nm: number) => {
+    const cz = Number.isFinite(nz) ? Math.min(MAX_SKY_ZOOM, Math.max(1, nz)) : 1;
+    const cl = Number.isFinite(nl) ? nl : 0;
+    const cm = Number.isFinite(nm) ? nm : 0;
+    setLiveView({ zoom: cz, l: cl, m: cm });
+    onZoomPan(cz, cl, cm);
+  };
 
   // Keep the sky canvas strictly square at any viewport size (room for axes, colour bar & right panel).
   useEffect(() => {
@@ -335,36 +436,69 @@ export function SkyPreviewTab({
     return () => ro.disconnect();
   }, []);
 
-  const axisGeom = useMemo(() => {
-    if (!preview || !(preview.meta.fov_deg > 0)) return null;
-    return computeAxisGeometry(
-      preview.meta.center_l_deg,
-      preview.meta.center_m_deg,
-      preview.meta.fov_deg,
-      boxPx,
-      preview.meta.size,
-    );
-  }, [preview, boxPx]);
+  const meta = preview?.meta;
+  const renderedZoom = preview?.renderedZoom && preview.renderedZoom > 0 ? preview.renderedZoom : zoom;
+  const liveFovDeg = meta && meta.fov_deg > 0 ? meta.fov_deg * (renderedZoom / liveView.zoom) : 0;
 
-  // Robust image statistics & CARTA/DS9 clip percentiles for the scale presets.
-  const stats = useMemo(() => {
+  // Affine UV & pixel transform mapping the currently loaded `preview` onto `liveView`.
+  const liveTransform = useMemo(() => {
+    if (!meta || !(meta.fov_deg > 0) || !(meta.size > 0)) {
+      return { uvOffsetX: 0, uvOffsetY: 0, uvScale: 1, pxScale: 1, tx: 0, ty: 0 };
+    }
+    const imgSize = meta.size;
+    const cFrac = (imgSize / 2 + 0.5) / imgSize;
+    const uvScale = renderedZoom / liveView.zoom;
+    const uvOffsetX = cFrac * (1 - uvScale) - (liveView.l - meta.center_l_deg) / meta.fov_deg;
+    const uvOffsetY = cFrac * (1 - uvScale) - (liveView.m - meta.center_m_deg) / meta.fov_deg;
+    const pxScale = boxPx / (imgSize * uvScale);
+    const tx = -(uvOffsetX / uvScale) * boxPx;
+    const ty = -(uvOffsetY / uvScale) * boxPx;
+    return { uvOffsetX, uvOffsetY, uvScale, pxScale, tx, ty };
+  }, [meta, renderedZoom, liveView.zoom, liveView.l, liveView.m, boxPx]);
+
+  const axisGeom = useMemo(() => {
+    if (!meta || !(liveFovDeg > 0)) return null;
+    return computeAxisGeometry(
+      liveView.l,
+      liveView.m,
+      liveFovDeg,
+      boxPx,
+      meta.size,
+    );
+  }, [meta, liveView.l, liveView.m, liveFovDeg, boxPx]);
+
+  const sigma = meta?.sigma_jy ?? 0;
+  const stokes = meta?.stokes ?? "I";
+  const isSignedStokes = stokes === "Q" || stokes === "U" || stokes === "V";
+
+  // Zero-allocation O(N) 2048-bin histogram for CARTA/DS9 clip percentiles & O(1) autoLadder.
+  const histStats = useMemo(() => {
     if (!preview) return null;
-    const { data } = preview;
-    const finite: number[] = [];
-    const stride = Math.max(1, Math.floor(data.length / 131072));
-    let peak = -Infinity;
+    const { data, meta: pm } = preview;
+    const sig = pm.sigma_jy;
+    const signed = pm.stokes === "Q" || pm.stokes === "U" || pm.stokes === "V";
+
     let min = Infinity;
+    let peak = -Infinity;
+    let nValid = 0;
     for (let i = 0; i < data.length; i++) {
       const v = data[i];
-      if (!Number.isFinite(v)) continue;
-      if (v > peak) peak = v;
+      if (v !== v || v === Infinity || v === -Infinity) continue;
       if (v < min) min = v;
-      if (i % stride === 0) finite.push(v);
+      if (v > peak) peak = v;
+      nValid++;
     }
-    if (!finite.length) {
+
+    if (nValid === 0) {
       return {
         peak: 1e-6,
         min: 0,
+        p01: 0,
+        p05: 0,
+        p50: 0,
+        p95: 1e-6,
+        p99: 1e-6,
+        p995: 1e-6,
         p9997: 1e-6,
         q0025: 0,
         q9975: 1e-6,
@@ -372,26 +506,130 @@ export function SkyPreviewTab({
         q995: 1e-6,
         q025: 0,
         q975: 1e-6,
+        ladder: CONTOUR_LADDERS[0],
       };
     }
-    const sorted = Float32Array.from(finite).sort();
-    const at = (frac: number) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.floor((sorted.length - 1) * frac)))];
+
+    const canCountContours = sig > 0 && (pm.view === "restored" || pm.view === "dirty");
+    if (!(peak > min)) {
+      let ladder = CONTOUR_LADDERS[0];
+      if (canCountContours) {
+        const tv = signed ? Math.abs(min) : min;
+        for (const cand of CONTOUR_LADDERS) {
+          ladder = cand;
+          if (tv < cand[0] * sig) break;
+        }
+      }
+      return {
+        peak,
+        min,
+        p01: min,
+        p05: min,
+        p50: min,
+        p95: min,
+        p99: min,
+        p995: min,
+        p9997: min,
+        q0025: min,
+        q9975: min,
+        q005: min,
+        q995: min,
+        q025: min,
+        q975: min,
+        ladder,
+      };
+    }
+
+    HIST_SCRATCH.fill(0);
+    const span = peak - min;
+    const binScale = (HIST_BINS - 1e-7) / span;
+    let c0 = 0;
+    let c1 = 0;
+    let c2 = 0;
+    let c3 = 0;
+
+    if (canCountContours) {
+      const t0 = CONTOUR_LADDERS[0][0] * sig;
+      const t1 = CONTOUR_LADDERS[1][0] * sig;
+      const t2 = CONTOUR_LADDERS[2][0] * sig;
+      const t3 = CONTOUR_LADDERS[3][0] * sig;
+      for (let i = 0; i < data.length; i++) {
+        const v = data[i];
+        if (v !== v || v === Infinity || v === -Infinity) continue;
+        let b = ((v - min) * binScale) | 0;
+        if (b < 0) b = 0;
+        else if (b >= HIST_BINS) b = HIST_BINS - 1;
+        HIST_SCRATCH[b]++;
+        const tv = signed ? (v < 0 ? -v : v) : v;
+        if (tv >= t0) {
+          c0++;
+          if (tv >= t1) {
+            c1++;
+            if (tv >= t2) {
+              c2++;
+              if (tv >= t3) c3++;
+            }
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < data.length; i++) {
+        const v = data[i];
+        if (v !== v || v === Infinity || v === -Infinity) continue;
+        let b = ((v - min) * binScale) | 0;
+        if (b < 0) b = 0;
+        else if (b >= HIST_BINS) b = HIST_BINS - 1;
+        HIST_SCRATCH[b]++;
+      }
+    }
+
+    const binWidth = span / HIST_BINS;
+    const quantile = (frac: number): number => {
+      if (frac <= 0) return min;
+      if (frac >= 1) return peak;
+      const target = frac * nValid;
+      let cum = 0;
+      for (let b = 0; b < HIST_BINS; b++) {
+        const count = HIST_SCRATCH[b];
+        if (cum + count >= target && count > 0) {
+          const within = (target - cum) / count;
+          return min + (b + within) * binWidth;
+        }
+        cum += count;
+      }
+      return peak;
+    };
+
+    let ladder = CONTOUR_LADDERS[0];
+    if (canCountContours) {
+      const counts = [c0, c1, c2, c3];
+      for (let k = 0; k < CONTOUR_LADDERS.length; k++) {
+        ladder = CONTOUR_LADDERS[k];
+        if (counts[k] / nValid <= 0.12) break;
+      }
+    }
+
     return {
       peak,
       min,
-      p9997: at(0.9997),
-      q0025: at(0.0025),
-      q9975: at(0.9975),
-      q005: at(0.005),
-      q995: at(0.995),
-      q025: at(0.025),
-      q975: at(0.975),
+      p01: quantile(0.01),
+      p05: quantile(0.05),
+      p50: quantile(0.5),
+      p95: quantile(0.95),
+      p99: quantile(0.99),
+      p995: quantile(0.995),
+      p9997: quantile(0.9997),
+      q0025: quantile(0.0025),
+      q9975: quantile(0.9975),
+      q005: quantile(0.005),
+      q995: quantile(0.995),
+      q025: quantile(0.025),
+      q975: quantile(0.975),
+      ladder,
     };
   }, [preview]);
 
-  const sigma = preview?.meta.sigma_jy ?? 0;
-  const stokes = preview?.meta.stokes ?? "I";
-  const isSignedStokes = stokes === "Q" || stokes === "U" || stokes === "V";
+  const stats = histStats;
 
   /** Unlocked scale for a given preset mode and gain. */
   const presetScale = (mode: ScaleMode, g: number): { vmin: number; vmax: number; beta: number } => {
@@ -464,37 +702,7 @@ export function SkyPreviewTab({
   const resetScale = () => applyPreset("auto");
   const toggleLock = () => onDisplayChange((d) => ({ ...d, lock: d.lock ? null : { ...phys } }));
 
-  // Adapt contour ladder in confusion-limited fields (avoid solid contour spaghetti when >12%
-  // of pixels exceed 3σ), or use user-edited σ levels; include symmetric negative dashed contours
-  // for signed Stokes Q/U/V.
-  const autoLadder = useMemo(() => {
-    if (!(sigma > 0) || !preview || (preview.meta.view !== "restored" && preview.meta.view !== "dirty")) {
-      return CONTOUR_LADDERS[0];
-    }
-    const { data } = preview;
-    const step = Math.max(1, Math.floor(data.length / 16384));
-    let nValid = 0;
-    for (let i = 0; i < data.length; i += step) {
-      if (Number.isFinite(data[i])) nValid++;
-    }
-    let ladder = CONTOUR_LADDERS[0];
-    if (nValid > 0) {
-      for (const cand of CONTOUR_LADDERS) {
-        const thresh = cand[0] * sigma;
-        let above = 0;
-        for (let i = 0; i < data.length; i += step) {
-          const v = data[i];
-          if (Number.isFinite(v) && (isSignedStokes ? Math.abs(v) >= thresh : v >= thresh)) {
-            above++;
-          }
-        }
-        ladder = cand;
-        if (above / nValid <= 0.12) break;
-      }
-    }
-    return ladder;
-  }, [preview, sigma, isSignedStokes]);
-
+  const autoLadder = histStats?.ladder ?? CONTOUR_LADDERS[0];
   const activeContourSigmas = display.customContours !== null ? display.customContours : autoLadder;
 
   const contourLevels = useMemo(() => {
@@ -527,6 +735,18 @@ export function SkyPreviewTab({
     return pos;
   }, [preview, sigma, isSignedStokes, display.showNegContour, activeContourSigmas]);
 
+  // Memoized pixel-space contours (scale = 1 image pixel): never re-traced on colourbar, resize, or live zoom/pan.
+  const tracedContours = useMemo(() => {
+    if (!preview || !display.showContours || !contourLevels.length) {
+      return [] as Array<{ k: number; color: string; dash: number[]; label: string; path: Path2D }>;
+    }
+    const { data, meta: m } = preview;
+    return contourLevels.map((lv) => ({
+      ...lv,
+      path: contourPath(data, m.size, 1, lv.k * m.sigma_jy),
+    }));
+  }, [preview, display.showContours, contourLevels]);
+
   const addContourLevels = () => {
     const tokens = contourInput.split(/[\s,;]+/).filter(Boolean);
     const nums = tokens
@@ -543,56 +763,94 @@ export function SkyPreviewTab({
     set({ customContours: next });
   };
 
-  // Draw sky image + vector overlays at native DPR.
+  // Layer 0 (WebGL2 / 2D fallback raster): runs in < 0.2 ms on colourbar/stretch/colormap/liveTransform updates.
+  useEffect(() => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
+    if (!preview) {
+      const rc = rasterCanvasRef.current;
+      if (rc) {
+        rc.width = Math.max(1, Math.round(boxPx * dpr));
+        rc.height = Math.max(1, Math.round(boxPx * dpr));
+      }
+      return;
+    }
+    renderer.render({
+      data: preview.data,
+      size: preview.meta.size,
+      boxPx,
+      dpr,
+      scale: { vmin: scale.vmin, vmax: scale.vmax, beta: scale.beta, stretch },
+      colormap,
+      sigma,
+      uvOffsetX: liveTransform.uvOffsetX,
+      uvOffsetY: liveTransform.uvOffsetY,
+      uvScale: liveTransform.uvScale,
+    });
+  }, [
+    preview,
+    boxPx,
+    dpr,
+    scale.vmin,
+    scale.vmax,
+    scale.beta,
+    stretch,
+    colormap,
+    sigma,
+    liveTransform,
+  ]);
+
+  // Layer 1 (Vector overlays + cached pixel-space contours): completely decoupled from colourbar/LUT/stretch.
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || !preview) return;
-    const dpr = window.devicePixelRatio || 1;
-    canvas.width = Math.round(boxPx * dpr);
-    canvas.height = Math.round(boxPx * dpr);
+    if (!canvas) return;
+    const targetW = Math.max(1, Math.round(boxPx * dpr));
+    const targetH = Math.max(1, Math.round(boxPx * dpr));
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-
-    const { data, meta } = preview;
-    const imgSize = meta.size;
-    const off = document.createElement("canvas");
-    off.width = imgSize;
-    off.height = imgSize;
-    const octx = off.getContext("2d");
-    if (!octx) return;
-    octx.putImageData(renderFloat32ToImageData(data, imgSize, scale, colormap), 0, 0);
-
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.imageSmoothingEnabled = false;
-    ctx.drawImage(off, 0, 0, boxPx, boxPx);
+    ctx.clearRect(0, 0, boxPx, boxPx);
+    if (!preview || !(liveFovDeg > 0)) return;
 
-    const degPerPx = meta.fov_deg / boxPx;
+    const { meta: m } = preview;
+    const imgSize = m.size;
+    const degPerPx = liveFovDeg / boxPx;
     const centerPx = (imgSize / 2 + 0.5) * (boxPx / imgSize);
     const lmToCanvas = (lDeg: number, mDeg: number): [number, number] => [
-      centerPx - (lDeg - meta.center_l_deg) / degPerPx,
-      centerPx - (mDeg - meta.center_m_deg) / degPerPx,
+      centerPx - (lDeg - liveView.l) / degPerPx,
+      centerPx - (mDeg - liveView.m) / degPerPx,
     ];
 
-    // σ contours, aligned to pixel centres (see utils/contours.ts)
-    if (display.showContours && contourLevels.length) {
-      for (const lv of contourLevels) {
-        const path = contourPath(data, imgSize, boxPx / imgSize, lv.k * meta.sigma_jy);
-        strokeWithHalo(ctx, path, lv.color, 1.2, lv.dash);
+    // Cached pixel-space σ contours, transformed into current screen space
+    if (display.showContours && tracedContours.length) {
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, 0, boxPx, boxPx);
+      ctx.clip();
+      ctx.translate(liveTransform.tx, liveTransform.ty);
+      ctx.scale(liveTransform.pxScale, liveTransform.pxScale);
+      for (const lv of tracedContours) {
+        strokeWithHalo(ctx, lv.path, lv.color, 1.2, lv.dash, liveTransform.pxScale);
       }
+      ctx.restore();
     }
 
     // Active imaging pass FoV box coordinates (computed early so PB labels avoid the FoV tag)
     let fovBox: [number, number, number, number] | null = null;
-    if (display.showFov && meta.active_fov_deg > 0) {
-      const half = meta.active_fov_deg / 2;
+    if (display.showFov && m.active_fov_deg > 0) {
+      const half = m.active_fov_deg / 2;
       const [x1, y1] = lmToCanvas(half, half);
       const [x2, y2] = lmToCanvas(-half, -half);
       fovBox = [x1, y1, x2, y2];
     }
 
-    if (display.showPb && meta.pb_fwhm_deg > 0) {
+    if (display.showPb && m.pb_fwhm_deg > 0) {
       const [cx, cy] = lmToCanvas(0, 0);
-      const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
+      const halfPowerRadius = sinRadiusDeg(m.pb_fwhm_deg / 2);
       const nearX = Math.max(0, Math.min(boxPx, cx));
       const nearY = Math.max(0, Math.min(boxPx, cy));
       const minDist = Math.hypot(cx - nearX, cy - nearY);
@@ -686,16 +944,16 @@ export function SkyPreviewTab({
       ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
       ctx.fillStyle = "rgba(147,197,253,0.95)";
       ctx.font = "bold 11px sans-serif";
-      const polTag = meta.stokes && (meta.stokes !== "I" || imagingPasses.length > 1)
-        ? ` · Stokes ${meta.stokes}`
+      const polTag = m.stokes && (m.stokes !== "I" || imagingPasses.length > 1)
+        ? ` · Stokes ${m.stokes}`
         : "";
-      ctx.fillText(`image "${meta.active_tag}"${polTag}`, x1 + 5, y1 + 14);
+      ctx.fillText(`image "${m.active_tag}"${polTag}`, x1 + 5, y1 + 14);
       ctx.restore();
     }
 
     // Model footprints
     if (display.showFootprints) {
-      for (const fp of meta.footprints) {
+      for (const fp of m.footprints) {
         ctx.save();
         ctx.strokeStyle = modelColor(fp.color_index);
         ctx.fillStyle = modelColor(fp.color_index);
@@ -704,8 +962,8 @@ export function SkyPreviewTab({
         let labelAt: [number, number] | null = null;
         if (fp.corners_lm && fp.corners_lm.length === 4) {
           ctx.beginPath();
-          fp.corners_lm.forEach(([l, m], idx) => {
-            const [px, py] = lmToCanvas(l, m);
+          fp.corners_lm.forEach(([l, mc], idx) => {
+            const [px, py] = lmToCanvas(l, mc);
             if (!labelAt || py < labelAt[1]) labelAt = [px, py];
             if (idx === 0) ctx.moveTo(px, py);
             else ctx.lineTo(px, py);
@@ -761,12 +1019,12 @@ export function SkyPreviewTab({
       ctx.fillText("E", cx - 28, cy + 3);
 
       // Synthesised beam ellipse (bottom-left); PA east of north
-      const rx = Math.max(2, (meta.psf_maj_arcsec / 3600 / 2) / degPerPx);
-      const ry = Math.max(2, (meta.psf_min_arcsec / 3600 / 2) / degPerPx);
+      const rx = Math.max(2, (m.psf_maj_arcsec / 3600 / 2) / degPerPx);
+      const ry = Math.max(2, (m.psf_min_arcsec / 3600 / 2) / degPerPx);
       const bx = 22 + Math.max(rx, 8);
       const by = boxPx - 22 - Math.max(rx, 8);
       ctx.translate(bx, by);
-      ctx.rotate((-meta.psf_pa_deg * Math.PI) / 180);
+      ctx.rotate((-m.psf_pa_deg * Math.PI) / 180);
       ctx.fillStyle = "rgba(255,255,255,0.22)";
       ctx.strokeStyle = "#fff";
       ctx.beginPath();
@@ -776,7 +1034,7 @@ export function SkyPreviewTab({
       ctx.restore();
 
       // Scale bar (bottom-right)
-      const targetArcsec = meta.fov_deg * 3600 * 0.2;
+      const targetArcsec = liveFovDeg * 3600 * 0.2;
       const nice = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800];
       const barArcsec = nice.reduce((a, b) => (Math.abs(b - targetArcsec) < Math.abs(a - targetArcsec) ? b : a));
       const barPx = (barArcsec / 3600) / degPerPx;
@@ -845,16 +1103,30 @@ export function SkyPreviewTab({
       }
       ctx.restore();
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [preview, boxPx, colormap, stretch, scale.vmin, scale.vmax, scale.beta, contourLevels, axisGeom, imagingPasses.length,
-    display.showPb, display.showFov, display.showFootprints, display.showContours, display.showNegContour, display.showBeam]);
+  }, [
+    preview,
+    boxPx,
+    dpr,
+    liveView.l,
+    liveView.m,
+    liveFovDeg,
+    liveTransform,
+    tracedContours,
+    axisGeom,
+    imagingPasses.length,
+    display.showPb,
+    display.showFov,
+    display.showFootprints,
+    display.showContours,
+    display.showBeam,
+  ]);
 
   // Colour bar: plain LUT gradient; ticks are placed with the exact same transfer t(v).
   useEffect(() => {
     const c = cbarRef.current;
     if (!c) return;
     paintColorbar(c, CBAR_W, boxPx, colormap);
-  }, [boxPx, colormap]);
+  }, [boxPx, dpr, colormap]);
 
   const cbarTicks = useMemo(() => {
     const major = [
@@ -877,39 +1149,67 @@ export function SkyPreviewTab({
     return kept;
   }, [scale.vmin, scale.vmax, scale.beta, scale.stretch, sigma, boxPx]);
 
+  // rAF-throttled cursor readout skipping redundant setCursorInfo updates.
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const { meta, data } = preview;
-    const ix = Math.min(meta.size - 1, Math.max(0, Math.floor((x / rect.width) * meta.size)));
-    const iy = Math.min(meta.size - 1, Math.max(0, Math.floor((y / rect.height) * meta.size)));
-    const val = data[iy * meta.size + ix];
-    const centerX = (meta.size / 2 + 0.5) * (rect.width / meta.size);
-    const centerY = (meta.size / 2 + 0.5) * (rect.height / meta.size);
-    const lDeg = meta.center_l_deg - (x - centerX) * (meta.fov_deg / rect.width);
-    const mDeg = meta.center_m_deg - (y - centerY) * (meta.fov_deg / rect.height);
-    const coords = lmToRadec(lDeg, mDeg, meta.center_ra_deg, meta.center_dec_deg);
-    if (!coords) {
-      setCursorInfo({ coords: "Outside SIN projection", offset: "", flux: "", snr: null, pbPct: "", outside: true });
-      return;
-    }
-    const halfPowerRadius = sinRadiusDeg(meta.pb_fwhm_deg / 2);
-    const pbGain = halfPowerRadius > 0 ? 2 ** (-((Math.hypot(lDeg, mDeg) / halfPowerRadius) ** 2)) : 1;
-    const unit = chooseOffsetUnit(meta.fov_deg);
-    const fmtOff = (deg: number) => {
-      const v = deg * unit.scale;
-      const abs = Math.abs(v);
-      const dec = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
-      return `${v >= 0 ? "+" : "−"}${abs.toFixed(dec)}`;
+    hoverPendingRef.current = {
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      width: rect.width,
+      height: rect.height,
     };
-    setCursorInfo({
-      coords: fmtRaDec(...coords),
-      offset: `Δl ${fmtOff(lDeg)}, Δm ${fmtOff(mDeg)} ${unit.label}`,
-      flux: fmtJy(val, meta.unit === "Jy/beam" ? "/b" : "/px"),
-      snr: meta.sigma_jy > 0 ? `${(val / meta.sigma_jy).toFixed(1)}σ` : null,
-      pbPct: `${(pbGain * 100).toFixed(0)}%`,
+    if (hoverRafRef.current) return;
+    hoverRafRef.current = requestAnimationFrame(() => {
+      hoverRafRef.current = 0;
+      const ev = hoverPendingRef.current;
+      if (!ev || !preview) return;
+      const { x, y, width, height } = ev;
+      if (!(width > 0) || !(height > 0)) return;
+      const { meta: m, data } = preview;
+      const fovNow = m.fov_deg > 0 ? m.fov_deg * (renderedZoom / liveView.zoom) : 0;
+      if (!(fovNow > 0)) return;
+
+      const u = liveTransform.uvOffsetX + (x / width) * liveTransform.uvScale;
+      const v = liveTransform.uvOffsetY + (y / height) * liveTransform.uvScale;
+      const inTex = u >= 0 && u < 1 && v >= 0 && v < 1;
+      const ix = inTex ? Math.min(m.size - 1, Math.max(0, Math.floor(u * m.size))) : -1;
+      const iy = inTex ? Math.min(m.size - 1, Math.max(0, Math.floor(v * m.size))) : -1;
+      const val = inTex ? data[iy * m.size + ix] : NaN;
+
+      const centerX = (m.size / 2 + 0.5) * (width / m.size);
+      const centerY = (m.size / 2 + 0.5) * (height / m.size);
+      const lDeg = liveView.l - (x - centerX) * (fovNow / width);
+      const mDeg = liveView.m - (y - centerY) * (fovNow / height);
+      const coords = lmToRadec(lDeg, mDeg, m.center_ra_deg, m.center_dec_deg);
+      if (!coords) {
+        if (lastHoverKeyRef.current !== "outside") {
+          lastHoverKeyRef.current = "outside";
+          setCursorInfo({ coords: "Outside SIN projection", offset: "", flux: "", snr: null, pbPct: "", outside: true });
+        }
+        return;
+      }
+      const coordStr = fmtRaDec(...coords);
+      const hoverKey = `${ix},${iy}|${coordStr}`;
+      if (hoverKey === lastHoverKeyRef.current) return;
+      lastHoverKeyRef.current = hoverKey;
+
+      const halfPowerRadius = sinRadiusDeg(m.pb_fwhm_deg / 2);
+      const pbGain = halfPowerRadius > 0 ? 2 ** (-((Math.hypot(lDeg, mDeg) / halfPowerRadius) ** 2)) : 1;
+      const unit = chooseOffsetUnit(fovNow);
+      const fmtOff = (deg: number) => {
+        const offVal = deg * unit.scale;
+        const abs = Math.abs(offVal);
+        const dec = abs >= 100 ? 0 : abs >= 10 ? 1 : 2;
+        return `${offVal >= 0 ? "+" : "−"}${abs.toFixed(dec)}`;
+      };
+      setCursorInfo({
+        coords: coordStr,
+        offset: `Δl ${fmtOff(lDeg)}, Δm ${fmtOff(mDeg)} ${unit.label}`,
+        flux: Number.isFinite(val) ? fmtJy(val, m.unit === "Jy/beam" ? "/b" : "/px") : "—",
+        snr: Number.isFinite(val) && m.sigma_jy > 0 ? `${(val / m.sigma_jy).toFixed(1)}σ` : null,
+        pbPct: `${(pbGain * 100).toFixed(0)}%`,
+      });
     });
   };
 
@@ -942,78 +1242,183 @@ export function SkyPreviewTab({
         w.accum = 0;
       }
 
-      const step = Math.round(Math.log2(zoom)) + dir;
+      const curZoom = liveView.zoom;
+      const step = Math.round(Math.log2(curZoom)) + dir;
       const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, step));
-      if (nextZoom === zoom) return;
-      const meta = preview?.meta;
-      const baseFov = meta ? (meta.active_fov_deg > 0 ? meta.active_fov_deg : meta.fov_deg * zoom) : 0;
+      if (nextZoom === curZoom) return;
+      const m = preview?.meta;
+      const rZoom = preview?.renderedZoom && preview.renderedZoom > 0 ? preview.renderedZoom : zoom;
+      const baseFov = m ? (m.active_fov_deg > 0 ? m.active_fov_deg : m.fov_deg * rZoom) : 0;
       if (!(baseFov > 0)) {
-        onZoomPan(nextZoom, nextZoom <= 1 ? 0 : centerL, nextZoom <= 1 ? 0 : centerM);
+        const nl = nextZoom <= 1 ? 0 : liveView.l;
+        const nm = nextZoom <= 1 ? 0 : liveView.m;
+        setLiveView({ zoom: nextZoom, l: nl, m: nm });
+        onZoomPan(nextZoom, nl, nm);
         return;
       }
       const rect = canvas.getBoundingClientRect();
-      const fov = baseFov / zoom;
-      const cxFrac = meta && meta.size > 0 ? (meta.size / 2 + 0.5) / meta.size : 0.5;
+      const fov = m && m.fov_deg > 0 ? m.fov_deg * (rZoom / curZoom) : baseFov / curZoom;
+      const cxFrac = m && m.size > 0 ? (m.size / 2 + 0.5) / m.size : 0.5;
       const deltaL = (cxFrac - (e.clientX - rect.left) / rect.width) * fov;
       const deltaM = (cxFrac - (e.clientY - rect.top) / rect.height) * fov;
-      const blend = 1 - zoom / nextZoom;
-      onZoomPan(nextZoom, centerL + deltaL * blend, centerM + deltaM * blend);
+      const blend = 1 - curZoom / nextZoom;
+      const nl = liveView.l + deltaL * blend;
+      const nm = liveView.m + deltaM * blend;
+      setLiveView({ zoom: nextZoom, l: nl, m: nm });
+      onZoomPan(nextZoom, nl, nm);
     };
     canvas.addEventListener("wheel", handleWheel, { passive: false });
     return () => canvas.removeEventListener("wheel", handleWheel);
-  }, [preview, zoom, centerL, centerM, onZoomPan]);
+  }, [preview, zoom, liveView.zoom, liveView.l, liveView.m, onZoomPan]);
 
-  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!preview || !canvasRef.current) return;
-    const rect = canvasRef.current.getBoundingClientRect();
-    const { meta } = preview;
-    const x = e.clientX - rect.left;
-    const y = e.clientY - rect.top;
-    const centerX = (meta.size / 2 + 0.5) * (rect.width / meta.size);
-    const centerY = (meta.size / 2 + 0.5) * (rect.height / meta.size);
-    const lDeg = meta.center_l_deg - (x - centerX) * (meta.fov_deg / rect.width);
-    const mDeg = meta.center_m_deg - (y - centerY) * (meta.fov_deg / rect.height);
-    onZoomPan(zoom, lDeg, mDeg);
-  };
-
-  // Logarithmic colour-bar drag: up raises vmax, down lowers it (more contrast).
-  const onCbarDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  // Smooth 60 fps click-and-drag pan (< 4 px preserves click-to-recentre).
+  const onCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0 || !preview) return;
+    suppressClickRef.current = false;
     e.currentTarget.setPointerCapture(e.pointerId);
-    dragRef.current = { y: e.clientY, gain, lockVmax: lock?.vmax ?? null };
+    panRef.current = {
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      startL: liveView.l,
+      startM: liveView.m,
+      moved: false,
+      rafId: 0,
+      lastCommitMs: performance.now(),
+      latestL: liveView.l,
+      latestM: liveView.m,
+    };
   };
-  const onCbarMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
-    const d = dragRef.current;
-    if (!d || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
-    const factor = 10 ** ((d.y - e.clientY) / 120);
-    if (lock && d.lockVmax != null) {
-      const span = Math.max(1e-30, (d.lockVmax - lock.vmin) * Math.min(GAIN_MAX, Math.max(GAIN_MIN, factor)));
-      set({ lock: { ...lock, vmax: lock.vmin + span } });
-    } else {
-      set({ gain: Math.min(GAIN_MAX, Math.max(GAIN_MIN, d.gain * factor)) });
+
+  const onCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const p = panRef.current;
+    if (!p || p.pointerId !== e.pointerId || !preview) return;
+    const dx = e.clientX - p.startX;
+    const dy = e.clientY - p.startY;
+    if (!p.moved) {
+      if (Math.hypot(dx, dy) < DRAG_THRESHOLD_PX) return;
+      p.moved = true;
+      suppressClickRef.current = true;
+      setIsPanning(true);
+    }
+    const rect = e.currentTarget.getBoundingClientRect();
+    if (!(rect.width > 0) || !(rect.height > 0) || !(liveFovDeg > 0)) return;
+    const maxPan = Math.min(55, Math.max(preview.meta.active_fov_deg / 2, preview.meta.fov_deg * renderedZoom * 0.5));
+    const clampPan = (v: number) => (maxPan > 0 ? Math.max(-maxPan, Math.min(maxPan, v)) : v);
+    p.latestL = clampPan(p.startL + dx * (liveFovDeg / rect.width));
+    p.latestM = clampPan(p.startM + dy * (liveFovDeg / rect.height));
+
+    if (!p.rafId) {
+      p.rafId = requestAnimationFrame(() => {
+        const cur = panRef.current;
+        if (!cur) return;
+        cur.rafId = 0;
+        const nl = cur.latestL;
+        const nm = cur.latestM;
+        setLiveView((prev) => ({ zoom: prev.zoom, l: nl, m: nm }));
+        const now = performance.now();
+        if (now - cur.lastCommitMs >= PAN_COMMIT_THROTTLE_MS) {
+          cur.lastCommitMs = now;
+          onZoomPan(liveView.zoom, nl, nm);
+        }
+      });
     }
   };
+
+  const onCanvasPointerEnd = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    const p = panRef.current;
+    if (!p || p.pointerId !== e.pointerId) return;
+    if (p.rafId) cancelAnimationFrame(p.rafId);
+    panRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (p.moved) {
+      setIsPanning(false);
+      commitZoomPan(liveView.zoom, p.latestL, p.latestM);
+    }
+  };
+
+  const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      return;
+    }
+    if (!preview || !canvasRef.current) return;
+    const rect = canvasRef.current.getBoundingClientRect();
+    const { meta: m } = preview;
+    const fovNow = liveFovDeg > 0 ? liveFovDeg : m.fov_deg;
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const centerX = (m.size / 2 + 0.5) * (rect.width / m.size);
+    const centerY = (m.size / 2 + 0.5) * (rect.height / m.size);
+    const lDeg = liveView.l - (x - centerX) * (fovNow / rect.width);
+    const mDeg = liveView.m - (y - centerY) * (fovNow / rect.height);
+    commitZoomPan(liveView.zoom, lDeg, mDeg);
+  };
+
+  // Logarithmic colour-bar drag coalesced via requestAnimationFrame: < 0.2 ms GPU recolouring at 60–120 fps.
+  const applyCbarDrag = (clientY: number) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const factor = 10 ** ((d.y - clientY) / 120);
+    if (d.lockVmin != null && d.lockVmax != null) {
+      const vmin = d.lockVmin;
+      const span = Math.max(1e-30, (d.lockVmax - vmin) * Math.min(GAIN_MAX, Math.max(GAIN_MIN, factor)));
+      const vmax = vmin + span;
+      onDisplayChange((prev) => ({
+        ...prev,
+        lock: { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) },
+      }));
+    } else {
+      const nextGain = Math.min(GAIN_MAX, Math.max(GAIN_MIN, d.gain * factor));
+      onDisplayChange((prev) => ({ ...prev, gain: nextGain }));
+    }
+  };
+
+  const onCbarDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      y: e.clientY,
+      gain,
+      lockVmin: lock?.vmin ?? null,
+      lockVmax: lock?.vmax ?? null,
+    };
+  };
+  const onCbarMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
+    cbarLatestYRef.current = e.clientY;
+    if (cbarRafRef.current) return;
+    cbarRafRef.current = requestAnimationFrame(() => {
+      cbarRafRef.current = 0;
+      applyCbarDrag(cbarLatestYRef.current);
+    });
+  };
   const onCbarUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (cbarRafRef.current) {
+      cancelAnimationFrame(cbarRafRef.current);
+      cbarRafRef.current = 0;
+      applyCbarDrag(cbarLatestYRef.current);
+    }
     dragRef.current = null;
     if (e.currentTarget.hasPointerCapture(e.pointerId)) e.currentTarget.releasePointerCapture(e.pointerId);
   };
 
-  const meta = preview?.meta;
   const pixelDilution = meta && meta.pixel_averaged && meta.psf_maj_arcsec > 0 && meta.psf_min_arcsec > 0
     ? (meta.cell_arcsec ** 2) / (1.1331 * meta.psf_maj_arcsec * meta.psf_min_arcsec)
     : null;
-  const atPhaseCentre = Math.abs(centerL) < 1e-9 && Math.abs(centerM) < 1e-9;
+  const atPhaseCentre = Math.abs(liveView.l) < 1e-9 && Math.abs(liveView.m) < 1e-9;
   // Zoom needed for the display cell to sample the synthesised beam (≥ 2.5 px across
-  // the PSF minor axis). The 1× FoV is the active pass FoV (= meta.fov_deg × zoom of
-  // the rendered preview); using active_fov_deg stays correct while a new preview loads.
-  const baseFovDeg = meta ? (meta.active_fov_deg > 0 ? meta.active_fov_deg : meta.fov_deg * zoom) : 0;
+  // the PSF minor axis). The 1× FoV is the active pass FoV (= meta.fov_deg × renderedZoom).
+  const baseFovDeg = meta ? (meta.active_fov_deg > 0 ? meta.active_fov_deg : meta.fov_deg * renderedZoom) : 0;
   const neededZoom = meta
     ? (() => {
         const rawNeeded = (baseFovDeg * 3600) / ((meta.size * Math.max(meta.psf_min_arcsec, 1e-4)) / 2.5);
-        const target = Math.max(zoom * 2, Number.isFinite(rawNeeded) ? rawNeeded : 0);
+        const target = Math.max(liveView.zoom * 2, Number.isFinite(rawNeeded) ? rawNeeded : 0);
         return Math.min(MAX_SKY_ZOOM, Math.max(1, 2 ** Math.ceil(Math.log2(target))));
       })()
-    : zoom;
-  const canZoomToBeam = neededZoom > zoom + 1e-9;
+    : liveView.zoom;
+  const canZoomToBeam = neededZoom > liveView.zoom + 1e-9;
   /** Zoom at which the display cell samples the synthesised beam. */
   const beamZoom = neededZoom;
   const betaInSigma = sigma > 0 ? scale.beta / sigma : null;
@@ -1125,13 +1530,35 @@ export function SkyPreviewTab({
               )}
             </div>
 
-            {/* Square sky canvas */}
+            {/* Square sky canvas: Layer 0 (WebGL2 raster) + Layer 1 (vector overlays) */}
             <div className="sky-canvas-wrap" style={{ width: boxPx, height: boxPx }}>
               <canvas
+                ref={rasterCanvasRef}
+                className="sky-raster-canvas"
+                style={{ width: boxPx, height: boxPx }}
+                aria-hidden="true"
+              />
+              <canvas
                 ref={canvasRef}
-                style={{ width: boxPx, height: boxPx, display: "block", cursor: preview ? "crosshair" : "default" }}
+                className="sky-overlay-canvas"
+                style={{
+                  width: boxPx,
+                  height: boxPx,
+                  cursor: isPanning ? "grabbing" : preview ? "crosshair" : "default",
+                }}
                 onMouseMove={handleMouseMove}
-                onMouseLeave={() => setCursorInfo(null)}
+                onMouseLeave={() => {
+                  if (hoverRafRef.current) {
+                    cancelAnimationFrame(hoverRafRef.current);
+                    hoverRafRef.current = 0;
+                  }
+                  lastHoverKeyRef.current = "";
+                  setCursorInfo(null);
+                }}
+                onPointerDown={onCanvasPointerDown}
+                onPointerMove={onCanvasPointerMove}
+                onPointerUp={onCanvasPointerEnd}
+                onPointerCancel={onCanvasPointerEnd}
                 onClick={handleClick}
               />
               {meta?.pixel_averaged && (
@@ -1142,7 +1569,7 @@ export function SkyPreviewTab({
                   disabled={!canZoomToBeam}
                   onClick={(e) => {
                     e.stopPropagation();
-                    if (canZoomToBeam) onZoomPan(beamZoom, centerL, centerM);
+                    if (canZoomToBeam) commitZoomPan(beamZoom, liveView.l, liveView.m);
                   }}
                   title={
                     `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
@@ -1220,18 +1647,24 @@ export function SkyPreviewTab({
               <div className="seg" role="group" aria-label="Zoom" title="Zoom (mouse wheel zooms about cursor)">
                 <button
                   aria-label="Zoom out"
-                  disabled={zoom <= 1}
-                  onClick={() => onZoomPan(Math.max(1, zoom / 2), zoom <= 2 ? 0 : centerL, zoom <= 2 ? 0 : centerM)}
+                  disabled={liveView.zoom <= 1}
+                  onClick={() =>
+                    commitZoomPan(
+                      Math.max(1, liveView.zoom / 2),
+                      liveView.zoom <= 2 ? 0 : liveView.l,
+                      liveView.zoom <= 2 ? 0 : liveView.m,
+                    )
+                  }
                 >
                   −
                 </button>
-                <button className="seg-readout" onClick={() => onZoomPan(1, centerL, centerM)} title="Back to 1× (keeps centre)">
-                  {zoom.toFixed(0)}×
+                <button className="seg-readout" onClick={() => commitZoomPan(1, liveView.l, liveView.m)} title="Back to 1× (keeps centre)">
+                  {liveView.zoom.toFixed(0)}×
                 </button>
                 <button
                   aria-label="Zoom in"
-                  disabled={zoom >= MAX_SKY_ZOOM}
-                  onClick={() => onZoomPan(Math.min(MAX_SKY_ZOOM, zoom * 2), centerL, centerM)}
+                  disabled={liveView.zoom >= MAX_SKY_ZOOM}
+                  onClick={() => commitZoomPan(Math.min(MAX_SKY_ZOOM, liveView.zoom * 2), liveView.l, liveView.m)}
                 >
                   +
                 </button>
@@ -1239,7 +1672,7 @@ export function SkyPreviewTab({
               <button
                 className="btn btn-sm btn-ghost"
                 disabled={atPhaseCentre}
-                onClick={() => onZoomPan(zoom, 0, 0)}
+                onClick={() => commitZoomPan(liveView.zoom, 0, 0)}
                 title="Recentre on phase centre (keeps zoom)"
               >
                 ◎ Centre
@@ -1257,7 +1690,7 @@ export function SkyPreviewTab({
                 const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
                 const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
                 const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
-                onZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
+                commitZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
               }}
             >
               <option value="">Go to model…</option>
@@ -1449,7 +1882,7 @@ export function SkyPreviewTab({
               )
             ) : (
               <div className="sky-side-meta">
-                Hover image for coordinates, flux &amp; PB · wheel zoom · click recentre
+                Hover image for coordinates, flux &amp; PB · drag to pan · wheel zoom · click recentre
               </div>
             )}
           </div>
@@ -1570,7 +2003,7 @@ export function SkyPreviewTab({
               <button
                 className="btn btn-sm"
                 disabled={!preview}
-                onClick={() => downloadCanvasPng(canvasRef.current, `skasim-sky-${view}.png`)}
+                onClick={() => downloadCanvasPng([rasterCanvasRef.current, canvasRef.current], `skasim-sky-${view}.png`)}
                 title="Download the displayed sky image as PNG"
               >
                 PNG

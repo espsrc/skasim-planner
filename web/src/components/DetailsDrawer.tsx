@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { EstimateResponse } from "../api/client";
 import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtJy } from "../utils/format";
 import { ProvenanceBadge } from "./ProvenanceBadge";
@@ -12,7 +12,7 @@ interface Props {
   onFocusField: (field: string | null) => void;
 }
 
-export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
+export const DetailsDrawer = memo(function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
   const [filter, setFilter] = useState<"all" | "error" | "warning" | "info">("all");
 
   if (!estimate) {
@@ -208,4 +208,4 @@ export function DetailsDrawer({ estimate, showProvText, onFocusField }: Props) {
       </div>
     </aside>
   );
-}
+});

@@ -30,6 +30,20 @@ export interface DisplayScale {
 
 type RgbStop = [number, number, number, number];
 
+const IS_LITTLE_ENDIAN = (() => {
+  const u16 = new Uint16Array([0x00ff]);
+  return new Uint8Array(u16.buffer)[0] === 0xff;
+})();
+
+function packRgba(r: number, g: number, b: number, a = 255): number {
+  return IS_LITTLE_ENDIAN
+    ? (((a & 0xff) << 24) | ((b & 0xff) << 16) | ((g & 0xff) << 8) | (r & 0xff)) >>> 0
+    : (((r & 0xff) << 24) | ((g & 0xff) << 16) | ((b & 0xff) << 8) | (a & 0xff)) >>> 0;
+}
+
+/** Dark matte RGBA word (R=0x12, G=0x14, B=0x18, A=0xff) used for NaN/±Inf pixels. */
+export const NON_FINITE_RGBA = packRgba(0x12, 0x14, 0x18, 0xff);
+
 function buildStopLut(stops: RgbStop[]): Uint8Array {
   const lut = new Uint8Array(256 * 3);
   for (let i = 0; i < 256; i++) {
@@ -66,6 +80,14 @@ function buildCubehelixLut(): Uint8Array {
     lut[i * 3 + 2] = Math.round(255 * Math.min(1, Math.max(0, b)));
   }
   return lut;
+}
+
+function buildLut32(rgb: Uint8Array): Uint32Array {
+  const out = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    out[i] = packRgba(rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2], 255);
+  }
+  return out;
 }
 
 export const INFERNO_LUT: Uint8Array = buildStopLut([
@@ -117,8 +139,54 @@ export const COLORMAP_LUTS: Record<ColormapId, Uint8Array> = {
   rdbu: RDBU_LUT,
 };
 
+export const COLORMAP_LUT32: Record<ColormapId, Uint32Array> = {
+  inferno: buildLut32(INFERNO_LUT),
+  viridis: buildLut32(VIRIDIS_LUT),
+  cubehelix: buildLut32(CUBEHELIX_LUT),
+  gray: buildLut32(GRAY_LUT),
+  rdbu: buildLut32(RDBU_LUT),
+};
+
+const CMAP_ORDER: ColormapId[] = COLORMAP_OPTIONS.map((o) => o.id);
+
 export function getColormapLut(cmap: ColormapId = "inferno"): Uint8Array {
   return COLORMAP_LUTS[cmap] ?? INFERNO_LUT;
+}
+
+export function getColormapLut32(cmap: ColormapId = "inferno"): Uint32Array {
+  return COLORMAP_LUT32[cmap] ?? COLORMAP_LUT32.inferno;
+}
+
+/** Build a 256 × N_CMAPS RGBA8 texture payload for WebGL2 LUT sampling. */
+export function buildColormapTextureRgba(): {
+  rgba: Uint8Array;
+  width: number;
+  height: number;
+  rowOf: (id: ColormapId) => number;
+} {
+  const width = 256;
+  const height = CMAP_ORDER.length;
+  const rgba = new Uint8Array(width * height * 4);
+  for (let row = 0; row < height; row++) {
+    const lut = getColormapLut(CMAP_ORDER[row]);
+    const rowOff = row * width * 4;
+    for (let x = 0; x < width; x++) {
+      const p = rowOff + x * 4;
+      rgba[p] = lut[x * 3];
+      rgba[p + 1] = lut[x * 3 + 1];
+      rgba[p + 2] = lut[x * 3 + 2];
+      rgba[p + 3] = 255;
+    }
+  }
+  return {
+    rgba,
+    width,
+    height,
+    rowOf: (id: ColormapId) => {
+      const idx = CMAP_ORDER.indexOf(id);
+      return idx >= 0 ? idx : 0;
+    },
+  };
 }
 
 /** Fraction of the display span below which a bright field starts to dominate β.
@@ -126,7 +194,7 @@ export function getColormapLut(cmap: ColormapId = "inferno"): Uint8Array {
  * fields keep some contrast in the cores; below that β = 3σ exactly. */
 const BETA_SPAN_FLOOR = 1 / 3000;
 /** Fallback softening (fraction of span) for noiseless images (σ = 0). */
-const BETA_NOISELESS = 1 / 300;
+export const BETA_NOISELESS = 1 / 300;
 
 /** Noise-anchored asinh softening β (physical units). */
 export function noiseAnchoredBeta(vmin: number, vmax: number, sigma: number): number {
@@ -162,25 +230,112 @@ export function lutIndex(t: number): number {
   return Math.min(255, Math.max(0, Math.round(t * 255)));
 }
 
+/** Reusable 65536-entry value-to-RGBA32 table (~256 KiB) for zero-GC CPU fallback rendering. */
+const VALUE_LUT_64K = new Uint32Array(65536);
+
 export function renderFloat32ToImageData(
   data: Float32Array,
   size: number,
   scale: DisplayScale,
   cmap: ColormapId = "inferno",
+  sigma = 0,
+  target?: ImageData,
 ): ImageData {
-  // Exact per-pixel transfer (a value-space LUT would quantise the linear
-  // noise-anchored region near vmin); cheap enough for ≤ 512² previews.
-  const lut = getColormapLut(cmap);
-  const out = new Uint8ClampedArray(size * size * 4);
-  for (let i = 0; i < size * size; i++) {
-    const idx = lutIndex(valueToUnit(data[i], scale)) * 3;
-    const p = i * 4;
-    out[p] = lut[idx];
-    out[p + 1] = lut[idx + 1];
-    out[p + 2] = lut[idx + 2];
-    out[p + 3] = 255;
+  const nPx = size * size;
+  const img =
+    target && target.width === size && target.height === size
+      ? target
+      : new ImageData(new Uint8ClampedArray(nPx * 4), size, size);
+  const words = new Uint32Array(img.data.buffer, img.data.byteOffset, nPx);
+  const lut32 = getColormapLut32(cmap);
+  const lut0 = lut32[0];
+  const lut255 = lut32[255];
+  const { vmin, vmax } = scale;
+
+  if (!(vmax > vmin)) {
+    for (let i = 0; i < nPx; i++) {
+      const v = data[i];
+      words[i] =
+        v !== v || v === Infinity || v === -Infinity
+          ? NON_FINITE_RGBA
+          : v <= vmin
+            ? lut0
+            : lut255;
+    }
+    return img;
   }
-  return new ImageData(out, size, size);
+
+  const span = vmax - vmin;
+  // Use a 65536-entry value LUT whenever 16-bit quantization resolves well below σ (≤ 0.06σ/step).
+  if (scale.stretch === "linear" || (sigma > 0 && span <= 4096 * sigma)) {
+    if (scale.stretch === "linear") {
+      for (let k = 0; k < 65536; k++) {
+        VALUE_LUT_64K[k] = lut32[((k * 255 + 32767) / 65535) | 0];
+      }
+    } else if (scale.stretch === "sqrt") {
+      for (let k = 0; k < 65536; k++) {
+        VALUE_LUT_64K[k] = lut32[(Math.sqrt(k / 65535) * 255 + 0.5) | 0];
+      }
+    } else {
+      const beta = scale.beta > 0 ? scale.beta : span * BETA_NOISELESS;
+      const stepOverBeta = span / (65535 * beta);
+      const invAsinhMax = 255 / Math.asinh(span / beta);
+      for (let k = 0; k < 65536; k++) {
+        const idx = (Math.asinh(k * stepOverBeta) * invAsinhMax + 0.5) | 0;
+        VALUE_LUT_64K[k] = lut32[idx > 255 ? 255 : idx];
+      }
+    }
+    const scale64k = 65535 / span;
+    for (let i = 0; i < nPx; i++) {
+      const v = data[i];
+      if (v !== v || v === Infinity || v === -Infinity) {
+        words[i] = NON_FINITE_RGBA;
+      } else if (v <= vmin) {
+        words[i] = lut0;
+      } else if (v >= vmax) {
+        words[i] = lut255;
+      } else {
+        words[i] = VALUE_LUT_64K[((v - vmin) * scale64k + 0.5) | 0];
+      }
+    }
+    return img;
+  }
+
+  // High-dynamic-range (> 4096σ) exact per-pixel transfer with hoisted constants and Uint32 writes.
+  if (scale.stretch === "sqrt") {
+    const invSpan = 1 / span;
+    for (let i = 0; i < nPx; i++) {
+      const v = data[i];
+      if (v !== v || v === Infinity || v === -Infinity) {
+        words[i] = NON_FINITE_RGBA;
+      } else if (v <= vmin) {
+        words[i] = lut0;
+      } else if (v >= vmax) {
+        words[i] = lut255;
+      } else {
+        words[i] = lut32[(Math.sqrt((v - vmin) * invSpan) * 255 + 0.5) | 0];
+      }
+    }
+    return img;
+  }
+
+  const beta = scale.beta > 0 ? scale.beta : span * BETA_NOISELESS;
+  const invBeta = 1 / beta;
+  const invAsinhMax = 255 / Math.asinh(span * invBeta);
+  for (let i = 0; i < nPx; i++) {
+    const v = data[i];
+    if (v !== v || v === Infinity || v === -Infinity) {
+      words[i] = NON_FINITE_RGBA;
+    } else if (v <= vmin) {
+      words[i] = lut0;
+    } else if (v >= vmax) {
+      words[i] = lut255;
+    } else {
+      const idx = (Math.asinh((v - vmin) * invBeta) * invAsinhMax + 0.5) | 0;
+      words[i] = lut32[idx > 255 ? 255 : idx];
+    }
+  }
+  return img;
 }
 
 /** Render an arbitrary square float image with a caller-provided transfer t(v). */
@@ -189,19 +344,24 @@ export function renderWithTransfer(
   size: number,
   transfer: (v: number) => number,
   cmap: ColormapId = "inferno",
+  target?: ImageData,
 ): ImageData {
-  const lut = getColormapLut(cmap);
-  const out = new Uint8ClampedArray(size * size * 4);
-  for (let i = 0; i < size * size; i++) {
+  const nPx = size * size;
+  const img =
+    target && target.width === size && target.height === size
+      ? target
+      : new ImageData(new Uint8ClampedArray(nPx * 4), size, size);
+  const words = new Uint32Array(img.data.buffer, img.data.byteOffset, nPx);
+  const lut32 = getColormapLut32(cmap);
+  for (let i = 0; i < nPx; i++) {
     const v = data[i];
-    const idx = lutIndex(Number.isFinite(v) ? transfer(v) : 0) * 3;
-    const p = i * 4;
-    out[p] = lut[idx];
-    out[p + 1] = lut[idx + 1];
-    out[p + 2] = lut[idx + 2];
-    out[p + 3] = 255;
+    if (v !== v || v === Infinity || v === -Infinity) {
+      words[i] = NON_FINITE_RGBA;
+    } else {
+      words[i] = lut32[lutIndex(transfer(v))];
+    }
   }
-  return new ImageData(out, size, size);
+  return img;
 }
 
 /** Paint a vertical LUT gradient (t = 1 at the top) into a canvas. */
@@ -211,7 +371,7 @@ export function paintColorbar(
   height: number,
   cmap: ColormapId = "inferno",
 ): void {
-  const lut = getColormapLut(cmap);
+  const lut32 = getColormapLut32(cmap);
   const dpr = window.devicePixelRatio || 1;
   const w = Math.max(1, Math.round(width * dpr));
   const h = Math.max(1, Math.round(height * dpr));
@@ -220,15 +380,11 @@ export function paintColorbar(
   const ctx = canvas.getContext("2d");
   if (!ctx) return;
   const img = ctx.createImageData(w, h);
+  const words = new Uint32Array(img.data.buffer, img.data.byteOffset, w * h);
+  const denom = Math.max(1, h - 1);
   for (let y = 0; y < h; y++) {
-    const idx = lutIndex(1 - y / Math.max(1, h - 1)) * 3;
-    for (let x = 0; x < w; x++) {
-      const p = (y * w + x) * 4;
-      img.data[p] = lut[idx];
-      img.data[p + 1] = lut[idx + 1];
-      img.data[p + 2] = lut[idx + 2];
-      img.data[p + 3] = 255;
-    }
+    const color = lut32[lutIndex(1 - y / denom)];
+    words.fill(color, y * w, (y + 1) * w);
   }
   ctx.putImageData(img, 0, 0);
 }

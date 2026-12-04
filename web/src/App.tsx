@@ -75,6 +75,67 @@ const DEBOUNCE = {
   otherEstimate: 70,
 } as const;
 
+const MAX_PREVIEW_LRU_ENTRIES = 32;
+const MAX_PREVIEW_LRU_BYTES = 32 * 1024 * 1024;
+const PREFETCH_IDLE_MS = 120;
+
+class PreviewLruCache {
+  private readonly map = new Map<string, PreviewResult>();
+  private totalBytes = 0;
+
+  has(key: string): boolean {
+    return this.map.has(key);
+  }
+
+  get(key: string): PreviewResult | undefined {
+    const val = this.map.get(key);
+    if (!val) return undefined;
+    this.map.delete(key);
+    this.map.set(key, val);
+    return val;
+  }
+
+  set(key: string, val: PreviewResult): void {
+    const prev = this.map.get(key);
+    if (prev) {
+      this.totalBytes -= prev.data.byteLength;
+      this.map.delete(key);
+    }
+    const bytes = val.data.byteLength;
+    if (bytes > MAX_PREVIEW_LRU_BYTES) return;
+    this.map.set(key, val);
+    this.totalBytes += bytes;
+    while (
+      this.map.size > MAX_PREVIEW_LRU_ENTRIES ||
+      this.totalBytes > MAX_PREVIEW_LRU_BYTES
+    ) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.map.get(oldestKey);
+      if (oldest) this.totalBytes -= oldest.data.byteLength;
+      this.map.delete(oldestKey);
+    }
+  }
+
+  clear(): void {
+    this.map.clear();
+    this.totalBytes = 0;
+  }
+}
+
+const makePreviewBaseSig = (
+  coreId: number,
+  view: PreviewView,
+  size: number,
+  zoom: number,
+  l: number,
+  m: number,
+  seed: number,
+) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}`;
+
+const makePreviewCacheKey = (baseSig: string, ch: number | null) =>
+  `${baseSig}|${ch ?? "mfs"}`;
+
 interface PreviewKey {
   core: object;
   channel: number | null;
@@ -216,6 +277,30 @@ export function App() {
   const estAbort = useRef<AbortController | null>(null);
   const prevAbort = useRef<AbortController | null>(null);
   const auxAbort = useRef<AbortController | null>(null);
+  const previewCacheRef = useRef<PreviewLruCache | null>(null);
+  if (!previewCacheRef.current) previewCacheRef.current = new PreviewLruCache();
+  const coreIdMapRef = useRef(new WeakMap<object, number>());
+  const nextCoreIdRef = useRef(1);
+  const inFlightPrevRef = useRef<{
+    ctrl: AbortController;
+    baseSig: string;
+    channel: number | null;
+  } | null>(null);
+  const queuedChannelRef = useRef<number | null | undefined>(undefined);
+  const prevActiveChannelRef = useRef<number | null>(null);
+  const prefetchTimerRef = useRef<number | undefined>(undefined);
+  const prefetchAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      estAbort.current?.abort();
+      prevAbort.current?.abort();
+      auxAbort.current?.abort();
+      prefetchAbortRef.current?.abort();
+      window.clearTimeout(prefetchTimerRef.current);
+      window.clearTimeout(focusTimer.current);
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -334,6 +419,17 @@ export function App() {
   ]);
   const coreRequestRef = useRef(coreRequest);
   coreRequestRef.current = coreRequest;
+  const coreId = useMemo(() => {
+    if (!coreRequest) return 0;
+    let id = coreIdMapRef.current.get(coreRequest);
+    if (id === undefined) {
+      id = nextCoreIdRef.current++;
+      coreIdMapRef.current.set(coreRequest, id);
+    }
+    return id;
+  }, [coreRequest]);
+  const nChannelsRef = useRef(nChannels);
+  nChannelsRef.current = nChannels;
   const baseRequest = useMemo(
     () => (coreRequest ? { ...coreRequest, channel: activeChannel } : null),
     [coreRequest, activeChannel],
@@ -351,6 +447,12 @@ export function App() {
     lastEst.current = null;
     lastPrev.current = null;
     lastAux.current = null;
+    inFlightPrevRef.current = null;
+    queuedChannelRef.current = undefined;
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+    window.clearTimeout(prefetchTimerRef.current);
+    previewCacheRef.current?.clear();
   };
 
   // Requests are skipped (with a calm note instead of a red 422 banner) while the plan
@@ -373,6 +475,11 @@ export function App() {
     estAbort.current?.abort();
     prevAbort.current?.abort();
     auxAbort.current?.abort();
+    inFlightPrevRef.current = null;
+    queuedChannelRef.current = undefined;
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+    window.clearTimeout(prefetchTimerRef.current);
     lastEst.current = null;
     lastPrev.current = null;
     lastAux.current = null;
@@ -432,28 +539,142 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [coreRequest, baseRequest, activeChannel, tab, blocked, showError, clearError]);
 
-  // /api/preview — only while Sky preview is visible; fastest when scrubbing channels.
-  // Zoom / pan always update their state (App-level, never gated on a preview); a failed
-  // preview forgets its key so the next zoom, pan or edit always refetches.
+  // /api/preview — 32-MiB LRU cache + non-starving channel scrubbing + 120 ms idle adjacent prefetch.
   useEffect(() => {
-    if (!coreRequest || !baseRequest || tab !== "sky" || blocked) return;
-    const key: PreviewKey = {
-      core: coreRequest, channel: activeChannel, view, size: previewSize,
-      zoom, l: centerL, m: centerM, seed: noiseSeed,
+    window.clearTimeout(prefetchTimerRef.current);
+    prefetchAbortRef.current?.abort();
+    prefetchAbortRef.current = null;
+
+    let stepDir = 1;
+    if (
+      activeChannel != null &&
+      prevActiveChannelRef.current != null &&
+      activeChannel !== prevActiveChannelRef.current
+    ) {
+      stepDir = activeChannel > prevActiveChannelRef.current ? 1 : -1;
+    }
+    prevActiveChannelRef.current = activeChannel;
+
+    if (!coreRequest || tab !== "sky" || blocked) return;
+
+    const cReq = coreRequest;
+    const baseSig = makePreviewBaseSig(
+      coreId,
+      view,
+      previewSize,
+      zoom,
+      centerL,
+      centerM,
+      noiseSeed,
+    );
+    const cache = previewCacheRef.current!;
+
+    const scheduleAdjacentPrefetch = (settledCh: number | null, dir: number) => {
+      const totalCh = nChannelsRef.current;
+      if (settledCh == null || totalCh <= 1) return;
+      const nextCh = Math.max(0, Math.min(totalCh - 1, settledCh + dir));
+      if (nextCh === settledCh) return;
+      const pfKey = makePreviewCacheKey(baseSig, nextCh);
+      if (cache.has(pfKey)) return;
+      window.clearTimeout(prefetchTimerRef.current);
+      prefetchTimerRef.current = window.setTimeout(() => {
+        if (inFlightPrevRef.current || cache.has(pfKey)) return;
+        if (coreRequestRef.current !== cReq) return;
+        prefetchAbortRef.current?.abort();
+        const pfCtrl = new AbortController();
+        prefetchAbortRef.current = pfCtrl;
+        api
+          .preview(
+            {
+              ...cReq,
+              channel: nextCh,
+              view,
+              size: previewSize,
+              zoom,
+              center_l_deg: centerL,
+              center_m_deg: centerM,
+              seed: noiseSeed,
+            },
+            pfCtrl.signal,
+          )
+          .then((pfRes) => {
+            if (pfCtrl.signal.aborted) return;
+            cache.set(pfKey, pfRes);
+          })
+          .catch(() => {
+            // Silent idle prefetch
+          })
+          .finally(() => {
+            if (prefetchAbortRef.current === pfCtrl) prefetchAbortRef.current = null;
+          });
+      }, PREFETCH_IDLE_MS);
     };
-    const last = lastPrev.current;
-    if (last && sameExceptChannel(last, key) && last.channel === key.channel) return;
-    const channelOnly = !!last && sameExceptChannel(last, key);
-    const timer = window.setTimeout(() => {
+
+    const key: PreviewKey = {
+      core: cReq,
+      channel: activeChannel,
+      view,
+      size: previewSize,
+      zoom,
+      l: centerL,
+      m: centerM,
+      seed: noiseSeed,
+    };
+
+    // 0 ms client LRU cache hit
+    const cacheKey = makePreviewCacheKey(baseSig, activeChannel);
+    const cached = cache.get(cacheKey);
+    if (cached) {
+      if (inFlightPrevRef.current) {
+        inFlightPrevRef.current.ctrl.abort();
+        inFlightPrevRef.current = null;
+      }
+      queuedChannelRef.current = undefined;
+      setBusyPreview(false);
       lastPrev.current = key;
+      setPreview(cached);
+      clearError("preview");
+      scheduleAdjacentPrefetch(activeChannel, stepDir);
+      return;
+    }
+
+    const last = lastPrev.current;
+    if (
+      last &&
+      sameExceptChannel(last, key) &&
+      last.channel === key.channel &&
+      !inFlightPrevRef.current
+    ) {
+      return;
+    }
+
+    // Non-starving channel scrubbing: if a channel preview for the exact same baseSig is already
+    // in flight, let it finish and render instead of aborting, queuing only the latest channel.
+    const inFlight = inFlightPrevRef.current;
+    if (inFlight && inFlight.baseSig === baseSig) {
+      if (inFlight.channel === activeChannel) {
+        queuedChannelRef.current = undefined;
+      } else {
+        queuedChannelRef.current = activeChannel;
+      }
+      return;
+    }
+
+    const startPreviewFetch = (targetCh: number | null, dir: number) => {
       prevAbort.current?.abort();
       const ctrl = new AbortController();
       prevAbort.current = ctrl;
+      inFlightPrevRef.current = { ctrl, baseSig, channel: targetCh };
+      queuedChannelRef.current = undefined;
+      const targetKey: PreviewKey = { ...key, channel: targetCh };
+      const targetCacheKey = makePreviewCacheKey(baseSig, targetCh);
+      lastPrev.current = targetKey;
       setBusyPreview(true);
       api
         .preview(
           {
-            ...baseRequest,
+            ...cReq,
+            channel: targetCh,
             view,
             size: previewSize,
             zoom,
@@ -464,24 +685,61 @@ export function App() {
           ctrl.signal,
         )
         .then((res) => {
-          if (ctrl.signal.aborted || prevAbort.current !== ctrl) return;
+          if (ctrl.signal.aborted || inFlightPrevRef.current?.ctrl !== ctrl) return;
+          cache.set(targetCacheKey, res);
           setPreview(res);
           clearError("preview");
+
+          const queuedCh = queuedChannelRef.current;
+          queuedChannelRef.current = undefined;
+          if (queuedCh !== undefined && queuedCh !== targetCh) {
+            const nextDir =
+              queuedCh != null && targetCh != null && queuedCh !== targetCh
+                ? queuedCh > targetCh
+                  ? 1
+                  : -1
+                : dir;
+            const qCacheKey = makePreviewCacheKey(baseSig, queuedCh);
+            const qCached = cache.get(qCacheKey);
+            if (qCached) {
+              inFlightPrevRef.current = null;
+              setBusyPreview(false);
+              lastPrev.current = { ...key, channel: queuedCh };
+              setPreview(qCached);
+              scheduleAdjacentPrefetch(queuedCh, nextDir);
+            } else {
+              startPreviewFetch(queuedCh, nextDir);
+            }
+          } else {
+            inFlightPrevRef.current = null;
+            setBusyPreview(false);
+            scheduleAdjacentPrefetch(targetCh, dir);
+          }
         })
         .catch((e) => {
           if (ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
-          // Never keep a stale key: the next zoom / pan / edit must refetch.
-          if (prevAbort.current === ctrl) {
+          if (inFlightPrevRef.current?.ctrl === ctrl) {
+            const queuedCh = queuedChannelRef.current;
+            queuedChannelRef.current = undefined;
+            if (queuedCh !== undefined && queuedCh !== targetCh) {
+              startPreviewFetch(queuedCh, dir);
+              return;
+            }
+            inFlightPrevRef.current = null;
             lastPrev.current = null;
+            setBusyPreview(false);
             showError("preview", e);
           }
-        })
-        .finally(() => {
-          if (prevAbort.current === ctrl) setBusyPreview(false);
         });
-    }, channelOnly ? DEBOUNCE.skyPreviewChannel : DEBOUNCE.skyPreview);
+    };
+
+    const channelOnly = !!last && sameExceptChannel(last, key);
+    const timer = window.setTimeout(
+      () => startPreviewFetch(activeChannel, stepDir),
+      channelOnly ? DEBOUNCE.skyPreviewChannel : DEBOUNCE.skyPreview,
+    );
     return () => window.clearTimeout(timer);
-  }, [coreRequest, baseRequest, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, blocked, showError, clearError]);
+  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, blocked, showError, clearError]);
 
   // /api/psf + /api/uv — only while Array & PSF is visible (independent of activeChannel).
   useEffect(() => {
@@ -544,7 +802,40 @@ export function App() {
     return currentTel.e.length - off.size;
   }, [currentTel, flaggedStations, bandExcludedStations]);
 
-  const handleResolveTarget = async (query: string) => {
+  // Ref snapshot so memoized Header / SetupPanel / DetailsDrawer callbacks keep stable identities
+  // across Sky Preview display, channel scrubbing, pan/zoom and tab switches.
+  const cbDepsRef = useRef({
+    state,
+    baseRequest,
+    coreRequest,
+    sessionId,
+    enabledModelIds,
+    flaggedStations,
+    presets,
+    estimate,
+    telescopes,
+    demoCenter,
+    noLayout,
+    currentTel,
+    geometryIssue,
+  });
+  cbDepsRef.current = {
+    state,
+    baseRequest,
+    coreRequest,
+    sessionId,
+    enabledModelIds,
+    flaggedStations,
+    presets,
+    estimate,
+    telescopes,
+    demoCenter,
+    noLayout,
+    currentTel,
+    geometryIssue,
+  };
+
+  const handleResolveTarget = useCallback(async (query: string) => {
     const trimmed = query.trim();
     if (!trimmed) {
       updateState((prev) => ({
@@ -561,19 +852,20 @@ export function App() {
       ...prev,
       config: { ...prev.config, center: res.formatted! },
     }));
-  };
+  }, [updateState]);
 
-  const handleSolveTime = async (targetRmsJy: number, mode: SolveMode): Promise<SolveOutcome> => {
-    if (!baseRequest || !coreRequest) return { ok: false, error: "The planner is still loading." };
-    if (noLayout) {
-      return { ok: false, error: `${currentTel?.label ?? "This telescope"} has no station layout yet, so the duration cannot be solved.` };
+  const handleSolveTime = useCallback(async (targetRmsJy: number, mode: SolveMode): Promise<SolveOutcome> => {
+    const { baseRequest: bReq, coreRequest: cReq, noLayout: nl, currentTel: cTel, geometryIssue: gIssue } = cbDepsRef.current;
+    if (!bReq || !cReq) return { ok: false, error: "The planner is still loading." };
+    if (nl) {
+      return { ok: false, error: `${cTel?.label ?? "This telescope"} has no station layout yet, so the duration cannot be solved.` };
     }
-    if (geometryIssue) {
-      return { ok: false, error: `Imaging pass “${geometryIssue.tag}” exceeds ${MAX_IMAGE_PX.toLocaleString()} px: fix its FoV or cell first.` };
+    if (gIssue) {
+      return { ok: false, error: `Imaging pass “${gIssue.tag}” exceeds ${MAX_IMAGE_PX.toLocaleString()} px: fix its FoV or cell first.` };
     }
-    const reqCore = coreRequest;
+    const reqCore = cReq;
     try {
-      const res = await api.solveTime({ ...baseRequest, target_rms_jy: targetRmsJy, mode });
+      const res = await api.solveTime({ ...bReq, target_rms_jy: targetRmsJy, mode });
       if (coreRequestRef.current !== reqCore) {
         return { ok: false, error: "Observation parameters changed while solving; try again." };
       }
@@ -599,7 +891,7 @@ export function App() {
           : `Solve failed: ${msg}`,
       };
     }
-  };
+  }, [updateState]);
 
   /** Zoom / pan of the sky preview: always applied (never gated on a successful preview);
    * non-finite values from a stale preview fall back to the phase centre. */
@@ -661,8 +953,9 @@ export function App() {
     }
   }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, showError]);
 
-  const handleResetAll = async () => {
-    if (!presets) return;
+  const handleResetAll = useCallback(async () => {
+    const pre = cbDepsRef.current.presets;
+    if (!pre) return;
     if (!window.confirm(
       "Reset the whole plan to the default worked example?\n\n" +
       "This restores telescope, spectral setup, target, imaging passes, noise, demo sky models " +
@@ -673,8 +966,8 @@ export function App() {
     auxAbort.current?.abort();
     forgetRequests();
     setRequestEpoch((n) => n + 1);
-    setState(presets.default_state);
-    setFlagState({ telescope: flagKeyFor(presets.default_state.config), stations: NO_FLAGS });
+    setState(pre.default_state);
+    setFlagState({ telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
     setLineName("HI 21 cm");
     setView("restored");
     setChannel(null);
@@ -696,9 +989,9 @@ export function App() {
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  };
+  }, [flagKeyFor, setErrorBanner]);
 
-  const applyModelResponse = (res: {
+  const applyModelResponse = useCallback((res: {
     session_id: string;
     model: StoredModelInfo;
     models?: StoredModelInfo[];
@@ -713,24 +1006,25 @@ export function App() {
       if (idx >= 0) return prev.map((m, i) => (i === idx ? res.model : m));
       return [...prev, res.model];
     });
-  };
+  }, []);
 
   const isCompanionName = (name: string) =>
     /(?:alpha|spidx|sp_idx|spectral[_-]?index|(?:[._-]tt1)$)/i.test(name.replace(/\/+$/, ""));
 
-  const handleUploadFiles = async (files: File[], attachToId?: string) => {
+  const handleUploadFiles = useCallback(async (files: File[], attachToId?: string) => {
     // Upload primary Stokes I / cube / catalogue files before companion alpha maps so they pair.
     const ordered = [...files].sort(
       (a, b) => Number(isCompanionName(a.name)) - Number(isCompanionName(b.name)),
     );
-    let sid = sessionId;
+    let sid = cbDepsRef.current.sessionId;
+    const est = cbDepsRef.current.estimate;
     for (const file of ordered) {
       try {
         const res = await api.uploadModel(file, {
           sessionId: sid,
           attachToModelId: attachToId,
-          centerRaDeg: estimate?.center_ra_deg,
-          centerDecDeg: estimate?.center_dec_deg,
+          centerRaDeg: est?.center_ra_deg,
+          centerDecDeg: est?.center_dec_deg,
         });
         sid = res.session_id;
         applyModelResponse(res);
@@ -738,9 +1032,9 @@ export function App() {
         setErrorBanner(e instanceof Error ? e.message : String(e));
       }
     }
-  };
+  }, [applyModelResponse, setErrorBanner]);
 
-  const handleUploadDirectories = async (
+  const handleUploadDirectories = useCallback(async (
     dirBatches: Array<Array<{ file: File; relpath: string }>>,
     attachToId?: string,
   ) => {
@@ -749,15 +1043,16 @@ export function App() {
     const ordered = [...dirBatches].sort(
       (a, b) => Number(isCompanionName(dirNameOf(a))) - Number(isCompanionName(dirNameOf(b))),
     );
-    let sid = sessionId;
+    let sid = cbDepsRef.current.sessionId;
+    const est = cbDepsRef.current.estimate;
     for (const entries of ordered) {
       if (!entries.length) continue;
       try {
         const res = await api.uploadModelDirectory(entries, {
           sessionId: sid,
           attachToModelId: attachToId,
-          centerRaDeg: estimate?.center_ra_deg,
-          centerDecDeg: estimate?.center_dec_deg,
+          centerRaDeg: est?.center_ra_deg,
+          centerDecDeg: est?.center_dec_deg,
         });
         sid = res.session_id;
         applyModelResponse(res);
@@ -765,9 +1060,9 @@ export function App() {
         setErrorBanner(e instanceof Error ? e.message : String(e));
       }
     }
-  };
+  }, [applyModelResponse, setErrorBanner]);
 
-  const handleAttachLocalPath = async (rawPath: string, attachToId?: string): Promise<boolean> => {
+  const handleAttachLocalPath = useCallback(async (rawPath: string, attachToId?: string): Promise<boolean> => {
     const parts = rawPath
       .split(/[\n,]+/)
       .map((s) => s.trim())
@@ -776,7 +1071,7 @@ export function App() {
     const ordered = [...parts].sort(
       (a, b) => Number(isCompanionName(a)) - Number(isCompanionName(b)),
     );
-    let sid = sessionId;
+    let sid = cbDepsRef.current.sessionId;
     let allOk = true;
     for (const path of ordered) {
       try {
@@ -793,7 +1088,7 @@ export function App() {
       }
     }
     return allOk;
-  };
+  }, [applyModelResponse, setErrorBanner]);
 
   const handleSaveBuilder = async (name: string, sources: InlineSourceInput[]) => {
     const editId = builderTarget && builderTarget !== "new" ? builderTarget.model_id : null;
@@ -813,20 +1108,22 @@ export function App() {
     });
   };
 
-  const handleExportConfig = async () => {
-    if (!state) return;
+  const handleExportConfig = useCallback(async () => {
+    const { state: st, sessionId: sid, enabledModelIds: mIds } = cbDepsRef.current;
+    if (!st) return;
     try {
-      const res = await api.exportConfig(state.config, state.extra_flags, sessionId, enabledModelIds);
+      const res = await api.exportConfig(st.config, st.extra_flags, sid, mIds);
       downloadTextFile(res.json, "skasim-plan.json", "application/json");
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  };
+  }, [setErrorBanner]);
 
-  const handleExportSummary = async (format: "markdown" | "json") => {
-    if (!baseRequest) return;
+  const handleExportSummary = useCallback(async (format: "markdown" | "json") => {
+    const { baseRequest: bReq, state: st } = cbDepsRef.current;
+    if (!bReq) return;
     try {
-      const txt = await api.exportSummary({ ...baseRequest, title: state?.title, format });
+      const txt = await api.exportSummary({ ...bReq, title: st?.title, format });
       downloadTextFile(
         txt,
         format === "markdown" ? "observation-summary.md" : "observation-summary.json",
@@ -835,27 +1132,29 @@ export function App() {
     } catch (e) {
       showError("other", e);
     }
-  };
+  }, [showError]);
 
-  const handleExportSession = async () => {
-    if (!state) return;
+  const handleExportSession = useCallback(async () => {
+    const { state: st, flaggedStations: fSt } = cbDepsRef.current;
+    if (!st) return;
     try {
-      const res = await api.exportSession({ ...state, flagged_stations: flaggedStations } as unknown as Record<string, unknown>);
+      const res = await api.exportSession({ ...st, flagged_stations: fSt } as unknown as Record<string, unknown>);
       downloadTextFile(res.json, "skasim-planner-session.json", "application/json");
     } catch (e) {
       showError("other", e);
     }
-  };
+  }, [showError]);
 
-  const applyImportedConfig = async (
+  const applyImportedConfig = useCallback(async (
     payload:
       | string
       | { raw_json?: string; filename?: string; config_path?: string; session_id?: string | null },
   ) => {
+    const sid = cbDepsRef.current.sessionId;
     const reqPayload =
       typeof payload === "string"
-        ? { raw_json: payload, session_id: sessionId }
-        : { session_id: sessionId, ...payload };
+        ? { raw_json: payload, session_id: sid }
+        : { session_id: sid, ...payload };
     const res = await api.importConfig(reqPayload);
     const rawTitle = (res.config as { title?: string }).title;
     const baseConfig = editableConfig(res.config);
@@ -890,18 +1189,18 @@ export function App() {
       extra_flags: cleanedFlags,
     }));
     return res.checks;
-  };
+  }, [flagKeyFor, resetSkyView, updateState]);
 
-  const handleImportConfigFile = async (file: File) => {
+  const handleImportConfigFile = useCallback(async (file: File) => {
     try {
       const txt = await file.text();
-      await applyImportedConfig({ raw_json: txt, filename: file.name, session_id: sessionId });
+      await applyImportedConfig({ raw_json: txt, filename: file.name, session_id: cbDepsRef.current.sessionId });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  };
+  }, [applyImportedConfig, setErrorBanner]);
 
-  const handleImportSessionFile = async (file: File) => {
+  const handleImportSessionFile = useCallback(async (file: File) => {
     try {
       const txt = await file.text();
       const res = await api.importSession(txt);
@@ -922,26 +1221,28 @@ export function App() {
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  };
+  }, [flagKeyFor, setErrorBanner]);
 
   /** Move the demo sky models to another field (user models are kept). */
-  const recentreDemos = async ([ra, dec]: [number, number]) => {
-    if (Math.abs(demoCenter[0] - ra) < 1e-6 && Math.abs(demoCenter[1] - dec) < 1e-6) return;
+  const recentreDemos = useCallback(async ([ra, dec]: [number, number]) => {
+    const dc = cbDepsRef.current.demoCenter;
+    if (Math.abs(dc[0] - ra) < 1e-6 && Math.abs(dc[1] - dec) < 1e-6) return;
     try {
-      const res = await api.loadDemos(sessionId, ra, dec);
+      const res = await api.loadDemos(cbDepsRef.current.sessionId, ra, dec);
       setSessionId(res.session_id);
       setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
       setDemoCenter([ra, dec]);
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  };
+  }, [setErrorBanner]);
 
-  const applyQuickPreset = (kind: QuickPresetKind) => {
-    if (!presets) return;
+  const applyQuickPreset = useCallback((kind: QuickPresetKind) => {
+    const { presets: pre, telescopes: tels } = cbDepsRef.current;
+    if (!pre) return;
     setFlaggedStations(NO_FLAGS);
     if (kind === "mid_hi") {
-      setState(presets.default_state);
+      setState(pre.default_state);
       setChannel(null);
       setZoom(1);
       setCenterL(0);
@@ -950,7 +1251,7 @@ export function App() {
       return;
     }
     if (kind === "meerkat_l") {
-      const tel = findTelescope(telescopes, "MeerKAT");
+      const tel = findTelescope(tels, "MeerKAT");
       updateState((prev) => ({
         ...prev,
         title: "MeerKAT — L-band continuum",
@@ -991,7 +1292,7 @@ export function App() {
       return;
     }
     if (kind === "vla_a") {
-      const tel = findTelescope(telescopes, "VLA", "a");
+      const tel = findTelescope(tels, "VLA", "a");
       updateState((prev) => ({
         ...prev,
         title: "VLA-A — L-band continuum (COSMOS)",
@@ -1115,7 +1416,65 @@ export function App() {
         ],
       },
     }));
-  };
+  }, [recentreDemos, setFlaggedStations, updateState]);
+
+  const handleTitleChange = useCallback((t: string) => updateState((p) => ({ ...p, title: t })), [updateState]);
+  const handleToggleDrawer = useCallback(() => setDrawerOpen((o) => !o), []);
+  const handleToggleTheme = useCallback(() => setTheme((t) => (t === "light" ? "dark" : "light")), []);
+  const handleToggleProvText = useCallback(() => setShowProvText((v) => !v), []);
+  const handleExportConfigClick = useCallback(() => void handleExportConfig(), [handleExportConfig]);
+  const handleImportConfigFileClick = useCallback((f: File) => void handleImportConfigFile(f), [handleImportConfigFile]);
+  const handleExportSummaryMd = useCallback(() => void handleExportSummary("markdown"), [handleExportSummary]);
+  const handleExportSummaryJson = useCallback(() => void handleExportSummary("json"), [handleExportSummary]);
+  const handleExportSessionClick = useCallback(() => void handleExportSession(), [handleExportSession]);
+  const handleImportSessionFileClick = useCallback((f: File) => void handleImportSessionFile(f), [handleImportSessionFile]);
+  const handleResetAllClick = useCallback(() => void handleResetAll(), [handleResetAll]);
+
+  const handleToggleModel = useCallback(async (mid: string, enabled: boolean) => {
+    const sid = cbDepsRef.current.sessionId;
+    if (!sid) return;
+    try {
+      const res = await api.toggleModel(mid, sid, enabled);
+      setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
+    } catch (e) {
+      showError("other", e);
+    }
+  }, [showError]);
+
+  const handleDeleteModel = useCallback(async (mid: string) => {
+    const sid = cbDepsRef.current.sessionId;
+    if (!sid) return;
+    try {
+      await api.deleteModel(mid, sid);
+      setModels((prev) => prev.filter((m) => m.model_id !== mid));
+    } catch (e) {
+      showError("other", e);
+    }
+  }, [showError]);
+
+  const handleOpenBuilder = useCallback((m?: StoredModelInfo) => setBuilderTarget(m ?? "new"), []);
+  const handleRecenterSky = useCallback(() => {
+    setZoom(1.0);
+    setCenterL(0.0);
+    setCenterM(0.0);
+  }, []);
+
+  const handleFocusField = useCallback((field: string | null) => {
+    if (!field) return;
+    const leaf = field.split(".").at(-1) ?? field;
+    const root = field.split(/[.\[]/, 1)[0];
+    const section = checkSections[leaf] ?? checkSections[root];
+    if (!section) return;
+    if (field === "start_time" || field === "observation.start_time") setTab("beam");
+    const passIndex = field.match(/^imaging\[(\d+)\]/)?.[1];
+    if (passIndex != null) {
+      const tag = cbDepsRef.current.state?.config.imaging[Number(passIndex)]?.tag;
+      if (tag) updateState((prev) => ({ ...prev, active_tag: tag }));
+    }
+    setFocusedSection({ section, field });
+    window.clearTimeout(focusTimer.current);
+    focusTimer.current = window.setTimeout(() => setFocusedSection(null), 1800);
+  }, [updateState]);
 
   if (!state) {
     return (
@@ -1134,22 +1493,22 @@ export function App() {
     <div className="app-shell">
       <Header
         title={state.title}
-        onTitleChange={(t) => updateState((p) => ({ ...p, title: t }))}
+        onTitleChange={handleTitleChange}
         estimate={estimate}
         busy={busyEstimate || busyPreview}
         drawerOpen={drawerOpen}
-        onToggleDrawer={() => setDrawerOpen((o) => !o)}
+        onToggleDrawer={handleToggleDrawer}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === "light" ? "dark" : "light"))}
+        onToggleTheme={handleToggleTheme}
         showProvText={showProvText}
-        onToggleProvText={() => setShowProvText((v) => !v)}
-        onExportConfig={() => void handleExportConfig()}
-        onImportConfigFile={(f) => void handleImportConfigFile(f)}
-        onExportSummaryMd={() => void handleExportSummary("markdown")}
-        onExportSummaryJson={() => void handleExportSummary("json")}
-        onExportSession={() => void handleExportSession()}
-        onImportSessionFile={(f) => void handleImportSessionFile(f)}
-        onResetAll={() => void handleResetAll()}
+        onToggleProvText={handleToggleProvText}
+        onExportConfig={handleExportConfigClick}
+        onImportConfigFile={handleImportConfigFileClick}
+        onExportSummaryMd={handleExportSummaryMd}
+        onExportSummaryJson={handleExportSummaryJson}
+        onExportSession={handleExportSessionClick}
+        onImportSessionFile={handleImportSessionFileClick}
+        onResetAll={handleResetAllClick}
       />
 
       <div
@@ -1176,27 +1535,11 @@ export function App() {
           onUploadFiles={handleUploadFiles}
           onUploadDirectories={handleUploadDirectories}
           onAttachLocalPath={handleAttachLocalPath}
-          onToggleModel={async (mid, enabled) => {
-            if (!sessionId) return;
-            try {
-              const res = await api.toggleModel(mid, sessionId, enabled);
-              setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
-            } catch (e) {
-              showError("other", e);
-            }
-          }}
-          onDeleteModel={async (mid) => {
-            if (!sessionId) return;
-            try {
-              await api.deleteModel(mid, sessionId);
-              setModels((prev) => prev.filter((m) => m.model_id !== mid));
-            } catch (e) {
-              showError("other", e);
-            }
-          }}
-          onOpenBuilder={(m) => setBuilderTarget(m ?? "new")}
+          onToggleModel={handleToggleModel}
+          onDeleteModel={handleDeleteModel}
+          onOpenBuilder={handleOpenBuilder}
           onApplyQuickPreset={applyQuickPreset}
-          onRecenterSky={() => { setZoom(1.0); setCenterL(0.0); setCenterM(0.0); }}
+          onRecenterSky={handleRecenterSky}
           activeStations={activeStations}
           bandExcludedCount={bandExcludedStations.length}
         />
@@ -1439,22 +1782,7 @@ export function App() {
           <DetailsDrawer
             estimate={estimate}
             showProvText={showProvText}
-            onFocusField={(field) => {
-              if (!field) return;
-              const leaf = field.split(".").at(-1) ?? field;
-              const root = field.split(/[.\[]/, 1)[0];
-              const section = checkSections[leaf] ?? checkSections[root];
-              if (!section) return;
-              if (field === "start_time" || field === "observation.start_time") setTab("beam");
-              const passIndex = field.match(/^imaging\[(\d+)\]/)?.[1];
-              if (passIndex != null) {
-                const tag = state.config.imaging[Number(passIndex)]?.tag;
-                if (tag) updateState((prev) => ({ ...prev, active_tag: tag }));
-              }
-              setFocusedSection({ section, field });
-              window.clearTimeout(focusTimer.current);
-              focusTimer.current = window.setTimeout(() => setFocusedSection(null), 1800);
-            }}
+            onFocusField={handleFocusField}
           />
         )}
       </div>
