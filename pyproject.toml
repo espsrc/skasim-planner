@@ -27,6 +27,11 @@ dev = [
 [project.scripts]
 skasim-planner = "skasim_planner.cli:main"
 
+[project.urls]
+Homepage = "https://github.com/espsrc/skasim-planner"
+Repository = "https://github.com/espsrc/skasim-planner"
+Issues = "https://github.com/espsrc/skasim-planner/issues"
+
 [tool.setuptools.packages.find]
 where = ["src"]
 
