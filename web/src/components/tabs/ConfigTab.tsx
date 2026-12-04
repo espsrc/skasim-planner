@@ -37,6 +37,9 @@ export function ConfigTab({
   onExportSession,
 }: Props) {
   const [exportedJson, setExportedJson] = useState("");
+  const [exportedCatalogues, setExportedCatalogues] = useState<Record<string, unknown[]>>({});
+  const [catalogueCount, setCatalogueCount] = useState(0);
+  const [mergeCatalogues, setMergeCatalogues] = useState(true);
   const [exportErr, setExportErr] = useState<string | null>(null);
   const [importText, setImportText] = useState("");
   const [importPath, setImportPath] = useState("");
@@ -47,12 +50,15 @@ export function ConfigTab({
   useEffect(() => {
     let active = true;
     setExportedJson("");
+    setExportedCatalogues({});
     setExportErr(null);
     api
-      .exportConfig(state.config, state.extra_flags, sessionId, modelIds)
+      .exportConfig(state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues)
       .then((res) => {
         if (!active) return;
         setExportedJson(res.json);
+        setExportedCatalogues(res.catalogues ?? {});
+        setCatalogueCount(res.component_catalogue_count ?? 0);
         setExportErr(null);
       })
       .catch((e) => {
@@ -62,7 +68,9 @@ export function ConfigTab({
     return () => {
       active = false;
     };
-  }, [state.config, state.extra_flags, sessionId, modelIds]);
+  }, [state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues]);
+
+  const catalogueEntries = Object.entries(exportedCatalogues);
 
   const handleImport = async (raw: string, filename?: string) => {
     setImportErr(null);
@@ -131,17 +139,68 @@ export function ConfigTab({
             </div>
           </div>
 
-          <label>
-            <input
-              type="checkbox"
-              checked={state.config.uv_coverage ?? true}
-              onChange={(e) => {
-                const uv_coverage = e.target.checked;
-                onChange((prev) => ({ ...prev, config: { ...prev.config, uv_coverage } }));
+          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 16px", alignItems: "center" }}>
+            <label>
+              <input
+                type="checkbox"
+                checked={state.config.uv_coverage ?? true}
+                onChange={(e) => {
+                  const uv_coverage = e.target.checked;
+                  onChange((prev) => ({ ...prev, config: { ...prev.config, uv_coverage } }));
+                }}
+              />
+              Save uv coverage plot
+            </label>
+            <label
+              title="SKASim accepts at most one component_sky_model per config; merge combines all enabled component catalogues into models/combined_catalogue.json"
+            >
+              <input
+                type="checkbox"
+                checked={mergeCatalogues}
+                onChange={(e) => setMergeCatalogues(e.target.checked)}
+              />
+              Merge component catalogues
+              {catalogueCount > 1 ? ` (${catalogueCount} active)` : ""}
+            </label>
+          </div>
+
+          {catalogueEntries.length > 0 && (
+            <div
+              style={{
+                display: "flex",
+                flexWrap: "wrap",
+                gap: 6,
+                alignItems: "center",
+                fontSize: 11.5,
+                color: "var(--ink-muted)",
               }}
-            />
-            Save uv coverage plot
-          </label>
+            >
+              {catalogueEntries.map(([catPath, rows]) => {
+                const fname = catPath.split("/").pop() || "combined_catalogue.json";
+                return (
+                  <button
+                    key={catPath}
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() =>
+                      downloadTextFile(
+                        JSON.stringify(rows, null, 2),
+                        fname,
+                        "application/json",
+                      )
+                    }
+                    title={`Download companion catalogue (${rows.length} sources) for ${catPath}`}
+                  >
+                    Download {fname} ({rows.length})
+                  </button>
+                );
+              })}
+              <span>
+                Place at <code className="mono">{catalogueEntries[0][0]}</code> relative to the
+                config.
+              </span>
+            </div>
+          )}
 
           {exportErr ? (
             <div className="badge-err">{exportErr}</div>

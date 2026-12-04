@@ -1753,7 +1753,8 @@ def build_router() -> APIRouter:
     @router.post("/config/export")
     def api_config_export(req: ConfigExportRequest, request: Request) -> dict[str, Any]:
         config = dict(req.config)
-        catalogues = {}
+        catalogues: dict[str, list[dict[str, Any]]] = {}
+        component_catalogue_count = 0
         if not config.get("models") and req.session_id:
             entries = _store(request).selected_entries(req.session_id, req.model_ids)
             models = []
@@ -1767,7 +1768,7 @@ def build_router() -> APIRouter:
                     )
                 path = entry.export_path(d.path)
                 if d.kind == "component_sky_model":
-                    components.append((path, d))
+                    components.append((path, d, entry))
                 elif d.kind == "spectral_cube":
                     models.append({"type": d.kind, "cube": path})
                 elif d.kind == "continuum_i_alpha":
@@ -1790,13 +1791,23 @@ def build_router() -> APIRouter:
                     models.append(casa_entry)
                 else:
                     models.append({"type": d.kind, "stokes_i": path})
+            component_catalogue_count = len(components)
             if components:
-                path = (
-                    components[0][0] if len(components) == 1 else "models/combined_catalogue.json"
-                )
-                models.insert(0, {"type": "component_sky_model", "path": path})
+                if len(components) > 1 and not req.merge_catalogues:
+                    raise HTTPException(
+                        422,
+                        f"SKASim allows at most one component_sky_model entry "
+                        f"({len(components)} enabled). Enable 'Merge component catalogues' "
+                        "or disable extra catalogues before export.",
+                    )
                 if len(components) > 1:
-                    catalogues[path] = [row for _, d in components for row in d.catalogue_json()]
+                    path = "models/combined_catalogue.json"
+                    catalogues[path] = [row for _, d, _ in components for row in d.catalogue_json()]
+                else:
+                    path, d_single, entry_single = components[0]
+                    if entry_single.file_path is None:
+                        catalogues[path] = d_single.catalogue_json()
+                models.insert(0, {"type": "component_sky_model", "path": path})
             if models:
                 for key in (
                     "source_flux_jy",
@@ -1813,7 +1824,12 @@ def build_router() -> APIRouter:
             text = export_skasim_config(config, extra_flags=req.extra_flags)
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"json": text, "parsed": json.loads(text), "catalogues": catalogues}
+        return {
+            "json": text,
+            "parsed": json.loads(text),
+            "catalogues": catalogues,
+            "component_catalogue_count": component_catalogue_count,
+        }
 
     @router.post("/config/import")
     def api_config_import(req: ConfigImportRequest, request: Request) -> dict[str, Any]:

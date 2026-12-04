@@ -1133,8 +1133,12 @@ export function App() {
     const { state: st, sessionId: sid, enabledModelIds: mIds } = cbDepsRef.current;
     if (!st) return;
     try {
-      const res = await api.exportConfig(st.config, st.extra_flags, sid, mIds);
+      const res = await api.exportConfig(st.config, st.extra_flags, sid, mIds, true);
       downloadTextFile(res.json, "skasim-plan.json", "application/json");
+      for (const [catPath, rows] of Object.entries(res.catalogues ?? {})) {
+        const fname = catPath.split("/").pop() || "combined_catalogue.json";
+        downloadTextFile(JSON.stringify(rows, null, 2), fname, "application/json");
+      }
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }

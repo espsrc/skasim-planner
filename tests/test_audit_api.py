@@ -245,7 +245,22 @@ def test_import_export_session_models(client, config):
         )
     result = client.post("/api/config/export", json=req).json()
     combined = result["parsed"]["models"][0]["path"]
+    assert result["component_catalogue_count"] == 3
     assert len(result["catalogues"][combined]) == demos["models"][0]["n_sources"] + 2
+    # Disabling merge_catalogues with >1 component catalogues returns clear 422
+    no_merge = client.post("/api/config/export", json={**req, "merge_catalogues": False})
+    assert no_merge.status_code == 422
+    assert "Merge component catalogues" in no_merge.json()["detail"]
+    # Single synthetic/inline component catalogue exports its downloadable JSON cleanly
+    single_inline = client.post(
+        "/api/config/export",
+        json={**req, "model_ids": [inline["model"]["model_id"]], "merge_catalogues": False},
+    )
+    assert single_inline.status_code == 200
+    s_json = single_inline.json()
+    s_path = s_json["parsed"]["models"][0]["path"]
+    assert s_json["component_catalogue_count"] == 1
+    assert len(s_json["catalogues"][s_path]) == 1
 
 
 def test_flags_track_and_sefd(client, config):

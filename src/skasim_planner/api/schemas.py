@@ -91,6 +91,7 @@ class ConfigExportRequest(BaseModel):
     model_ids: list[str] | None = None
     config: dict[str, Any]
     extra_flags: dict[str, str] | None = None
+    merge_catalogues: bool = True
 
 
 class ConfigImportRequest(BaseModel):

@@ -670,11 +670,17 @@ export const api = {
     extra_flags: Record<string, string>,
     session_id?: string | null,
     model_ids?: string[],
+    merge_catalogues = true,
   ) =>
-    jsonReq<{ json: string; parsed: Record<string, unknown> }>("/api/config/export", {
+    jsonReq<{
+      json: string;
+      parsed: Record<string, unknown>;
+      catalogues: Record<string, unknown[]>;
+      component_catalogue_count?: number;
+    }>("/api/config/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ config, extra_flags, session_id, model_ids }),
+      body: JSON.stringify({ config, extra_flags, session_id, model_ids, merge_catalogues }),
     }),
 
   importConfig: (
