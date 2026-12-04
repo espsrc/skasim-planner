@@ -100,6 +100,14 @@ def test_resolve_estimate_psf_uv_and_binary_preview():
         raw = base64.b64decode(pbody["image_b64"])
         img = np.frombuffer(raw, dtype=np.float32).reshape(pbody["size"], pbody["size"])
         assert np.isclose(img.max(), 1.0, atol=0.05)
+        if "display_size" in pbody:  # finer resampling of the same field
+            n_fine = pbody["display_size"]
+            fine = np.frombuffer(base64.b64decode(pbody["display_image_b64"]), dtype=np.float32)
+            assert fine.size == n_fine**2 and n_fine % pbody["size"] == 0
+            assert n_fine * pbody["display_cell_arcsec"] == pytest.approx(
+                pbody["size"] * pbody["cell_arcsec"]
+            )
+            assert np.isclose(fine.max(), 1.0, atol=0.05)
 
         uv = client.post("/api/uv", json=req)
         assert uv.status_code == 200
@@ -189,6 +197,19 @@ def test_config_and_summary_and_session_exports():
 
         bad = client.post("/api/config/import", json={"raw_json": '{"unknown_key": 1}'})
         assert bad.status_code == 422
+
+        # The config editor parses without creating or clearing a session.
+        sid = imp.json()["session_id"]
+        edited = json.loads(raw_json)
+        edited["observation"]["observation_time_s"] = 7200
+        parsed = client.post(
+            "/api/config/import",
+            json={"raw_json": json.dumps(edited), "session_id": sid, "parse_only": True},
+        )
+        assert parsed.status_code == 200
+        body = parsed.json()
+        assert body["config"]["observation"]["observation_time_s"] == 7200
+        assert "session_id" not in body and "models" not in body
 
         md = client.post(
             "/api/export/summary",
@@ -433,3 +454,48 @@ def test_preview_fits_export_2d_and_cube():
             assert float(np.std(cube[1] - cube[0]) / np.sqrt(2)) == pytest.approx(
                 ch0_sigma, rel=0.25
             )
+
+
+def test_config_bundle_contains_every_referenced_file():
+    import io
+    import zipfile
+
+    app = create_app(allow_local_paths=False)
+    with TestClient(app) as client:
+        default = _default_payload(client)
+        demos = client.post("/api/models/demos", json={}).json()
+        req = {
+            "config": default["config"],
+            "extra_flags": default["extra_flags"],
+            "session_id": demos["session_id"],
+            "model_ids": [m["model_id"] for m in demos["models"]],
+        }
+        exp = client.post("/api/config/export", json=req).json()
+        cfg = json.loads(exp["json"])
+        referenced = {
+            v
+            for m in cfg["models"]
+            for k, v in m.items()
+            if k != "type" and isinstance(v, str) and v.startswith("models/")
+        }
+        listed = {f["path"] for f in exp["files"]}
+        assert listed == referenced and exp["external_files"] == []
+        assert all(f["bytes"] for f in exp["files"])
+
+        res = client.post("/api/config/bundle", json={**req, "folder": "plan"})
+        assert res.status_code == 200
+        assert res.headers["content-type"] == "application/zip"
+        with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            sizes = {i.filename: i.file_size for i in zf.infolist()}
+        assert set(sizes) == {"plan/skasim-plan.json", *(f"plan/{p}" for p in referenced)}
+        # The manifest sizes shown in the Config tab are the sizes written to the bundle.
+        assert {f"plan/{f['path']}": f["bytes"] for f in exp["files"]} == {
+            k: v for k, v in sizes.items() if k != "plan/skasim-plan.json"
+        }
+
+        edited = json.dumps({**cfg, "seed": 7})
+        res = client.post("/api/config/bundle", json={**req, "config_text": edited})
+        with zipfile.ZipFile(io.BytesIO(res.content)) as zf:
+            assert json.loads(zf.read("skasim-plan/skasim-plan.json"))["seed"] == 7
+        bad = client.post("/api/config/bundle", json={**req, "folder": "../x"})
+        assert bad.status_code == 422

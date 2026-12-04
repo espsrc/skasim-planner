@@ -94,11 +94,20 @@ class ConfigExportRequest(BaseModel):
     merge_catalogues: bool = True
 
 
+class ConfigBundleRequest(ConfigExportRequest):
+    # Config file text to put in the bundle instead of the generated one (edited in the UI).
+    config_text: str | None = None
+    # Top-level folder inside the zip.
+    folder: str | None = None
+
+
 class ConfigImportRequest(BaseModel):
     raw_json: str | None = None
     filename: str | None = None
     config_path: str | None = None
     session_id: str | None = None
+    # Validate and convert only (config editor): no session is created or cleared.
+    parse_only: bool = False
 
 
 class SummaryExportRequest(ObservationRequest):

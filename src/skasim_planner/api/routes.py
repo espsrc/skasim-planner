@@ -7,8 +7,10 @@ import base64
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+import zipfile
 from collections import OrderedDict, deque
 from functools import partial
 from pathlib import Path
@@ -20,6 +22,7 @@ import numpy as np
 from astropy.coordinates import SkyCoord
 from fastapi import APIRouter, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from .. import __version__
@@ -29,7 +32,7 @@ from ..estimate import (
 )
 from ..estimate.preview import render_sky_preview, render_sky_preview_fits
 from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
-from ..estimate.psf import PSFDetail, compute_psf
+from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
 from ..estimate.sensitivity import solve_time_for_rms
 from ..estimate.smearing import apparent_spectrum
 from ..estimate.uv import UVSamples, compute_uv_samples
@@ -42,6 +45,7 @@ from ..export import (
 )
 from ..flags import extra_from_import, parse_extra
 from ..models import SkyModelDescriptor, footprint_radius_deg
+from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
 from ..registry import BANDS, C_M_S, get_array, list_telescopes, station_sefds
@@ -53,6 +57,7 @@ from ..skasim_adapter import (
     resolve_run,
 )
 from .schemas import (
+    ConfigBundleRequest,
     ConfigExportRequest,
     ConfigImportRequest,
     DemoLoadRequest,
@@ -130,6 +135,19 @@ def _verify_mutation_origin(request: Request, store: SessionStore) -> None:
                 raise HTTPException(
                     status_code=403, detail="Cross-origin request to localhost server blocked."
                 )
+
+
+def _bundle_bytes(path: Path | SkyModelDescriptor) -> int | None:
+    """Size of a model file or CASA image directory (None when gone); FITS size for a demo."""
+    if isinstance(path, SkyModelDescriptor):
+        nbytes = 0 if path.data is None else int(np.asarray(path.data).size) * 4
+        return (nbytes // 2880 + 2) * 2880  # header block + padded data
+    try:
+        if path.is_dir():
+            return sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+        return path.stat().st_size
+    except OSError:
+        return None
 
 
 def _store(request: Request) -> SessionStore:
@@ -1456,7 +1474,22 @@ def build_router() -> APIRouter:
         patch = np.ascontiguousarray(
             psf.image[s0 : s0 + crop_n, s0 : s0 + crop_n], dtype=np.float32
         )
+        # Finer, exactly resampled copy of the same field for display when the main lobe
+        # spans only a few measurement pixels.
+        fine, k = display_psf_patch(psf, crop_n, req.gridding)
+        display = (
+            {
+                "display_size": int(fine.shape[0]),
+                "display_cell_arcsec": float(psf.cell_arcsec) / k,
+                "display_image_b64": base64.b64encode(np.ascontiguousarray(fine).tobytes()).decode(
+                    "ascii"
+                ),
+            }
+            if fine is not None
+            else {}
+        )
         return {
+            **display,
             "size": crop_n,
             "minuv_lambda": float(weights.density.minuv),
             "maxuv_lambda": float(weights.density.maxuv),
@@ -1750,11 +1783,29 @@ def build_router() -> APIRouter:
             "provenance": table.provenance.value,
         }
 
-    @router.post("/config/export")
-    def api_config_export(req: ConfigExportRequest, request: Request) -> dict[str, Any]:
+    def _export_config(req: ConfigExportRequest, request: Request) -> dict[str, Any]:
+        """SKASim config for the plan, plus every file it references.
+
+        Catalogues the planner generates go to ``catalogues``. ``files`` maps every other
+        relative path in the config to its source: a file or CASA directory in the session
+        store, or an in-memory model (the demos) that is written as FITS on demand. Paths
+        outside the session (attached from the server's disk) stay absolute in the config and
+        are listed under ``external``.
+        """
         config = dict(req.config)
         catalogues: dict[str, list[dict[str, Any]]] = {}
+        files: dict[str, Path | SkyModelDescriptor] = {}
+        external: list[str] = []
         component_catalogue_count = 0
+
+        def ref(entry: StoredModel, value: str, model: SkyModelDescriptor) -> str:
+            path = entry.export_path(value)
+            if Path(path).is_absolute():
+                external.append(path)
+            else:
+                files[path] = model if entry.file_path is None else Path(value)
+            return path
+
         if not config.get("models") and req.session_id:
             entries = _store(request).selected_entries(req.session_id, req.model_ids)
             models = []
@@ -1767,6 +1818,8 @@ def build_router() -> APIRouter:
                         422, "Attach the spectral-index map to a Stokes I image before export."
                     )
                 path = entry.export_path(d.path)
+                if d.kind != "component_sky_model":
+                    ref(entry, d.path, d)
                 if d.kind == "component_sky_model":
                     components.append((path, d, entry))
                 elif d.kind == "spectral_cube":
@@ -1776,7 +1829,7 @@ def build_router() -> APIRouter:
                         {
                             "type": d.kind,
                             "stokes_i": path,
-                            "alpha": entry.export_path(d.alpha.path),
+                            "alpha": ref(entry, d.alpha.path, d.alpha),
                             "reference_frequency_hz": d.reference_frequency_hz,
                         }
                     )
@@ -1787,7 +1840,7 @@ def build_router() -> APIRouter:
                         "reference_frequency_hz": d.reference_frequency_hz or 1.4e9,
                     }
                     if d.alpha is not None and d.alpha.path:
-                        casa_entry["tt1"] = entry.export_path(d.alpha.path)
+                        casa_entry["tt1"] = ref(entry, d.alpha.path, d.alpha)
                     models.append(casa_entry)
                 else:
                     models.append({"type": d.kind, "stokes_i": path})
@@ -1807,6 +1860,8 @@ def build_router() -> APIRouter:
                     path, d_single, entry_single = components[0]
                     if entry_single.file_path is None:
                         catalogues[path] = d_single.catalogue_json()
+                    else:
+                        ref(entry_single, d_single.path, d_single)
                 models.insert(0, {"type": "component_sky_model", "path": path})
             if models:
                 for key in (
@@ -1826,10 +1881,93 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {
             "json": text,
-            "parsed": json.loads(text),
             "catalogues": catalogues,
             "component_catalogue_count": component_catalogue_count,
+            "files": files,
+            "external": external,
         }
+
+    @router.post("/config/export")
+    def api_config_export(req: ConfigExportRequest, request: Request) -> dict[str, Any]:
+        out = _export_config(req, request)
+        manifest = [
+            {
+                "path": p,
+                "source": "generated",
+                "sources": len(rows),
+                # The bundle writes the catalogue exactly like this.
+                "bytes": len(json.dumps(rows, indent=2).encode()),
+            }
+            for p, rows in out["catalogues"].items()
+        ] + [
+            {"path": p, "source": "session", "sources": None, "bytes": _bundle_bytes(src)}
+            for p, src in out["files"].items()
+        ]
+        return {
+            "json": out["json"],
+            "parsed": json.loads(out["json"]),
+            "catalogues": out["catalogues"],
+            "component_catalogue_count": out["component_catalogue_count"],
+            "files": manifest,
+            "external_files": out["external"],
+        }
+
+    @router.post("/config/bundle")
+    def api_config_bundle(req: ConfigBundleRequest, request: Request) -> Response:
+        """Zip of the config and every relative file it references, ready to run."""
+        out = _export_config(req, request)
+        text = out["json"]
+        if req.config_text is not None:
+            try:
+                json.loads(req.config_text)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(422, f"Invalid config JSON: {exc}") from exc
+            text = req.config_text
+        root = req.folder or "skasim-plan"
+        if not re.fullmatch(r"[A-Za-z0-9._-]{1,64}", root) or root in (".", ".."):
+            raise HTTPException(422, "Invalid bundle folder name.")
+        missing = [
+            p for p, src in out["files"].items() if isinstance(src, Path) and not src.exists()
+        ]
+        if missing:
+            raise HTTPException(
+                410, f"Sky-model files are no longer on the server: {', '.join(missing)}"
+            )
+        spool = tempfile.SpooledTemporaryFile(max_size=64 * 1024 * 1024)
+        with zipfile.ZipFile(spool, "w", zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr(f"{root}/skasim-plan.json", text)
+            for path, rows in out["catalogues"].items():
+                zf.writestr(f"{root}/{path}", json.dumps(rows, indent=2))
+            for path, src in out["files"].items():
+                if isinstance(src, SkyModelDescriptor):  # in-memory demo model
+                    try:
+                        zf.writestr(f"{root}/{path}", model_fits_bytes(src))
+                    except ValueError as exc:
+                        raise HTTPException(422, str(exc)) from exc
+                elif src.is_dir():  # CASA image directories
+                    for f in sorted(src.rglob("*")):
+                        if f.is_file():
+                            zf.write(f, f"{root}/{path}/{f.relative_to(src).as_posix()}")
+                else:
+                    zf.write(src, f"{root}/{path}")
+        size = spool.tell()
+        spool.seek(0)
+
+        def chunks():
+            try:
+                while block := spool.read(1024 * 1024):
+                    yield block
+            finally:
+                spool.close()
+
+        return StreamingResponse(
+            chunks(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{root}.zip"',
+                "Content-Length": str(size),
+            },
+        )
 
     @router.post("/config/import")
     def api_config_import(req: ConfigImportRequest, request: Request) -> dict[str, Any]:
@@ -1938,6 +2076,8 @@ def build_router() -> APIRouter:
         }
         if dump_time_s is not None:
             out["dump_time_s"] = dump_time_s
+        if req.parse_only:
+            return out
 
         # Reuse existing session cleanly if supplied (clearing previous models), or create fresh.
         fresh_bucket = (

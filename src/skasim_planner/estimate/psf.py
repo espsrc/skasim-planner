@@ -1,6 +1,6 @@
 """Convolution gridding and first-half-power ellipse measurements."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from typing import Literal
 
@@ -148,6 +148,39 @@ class PSFDetail:
     natural_weight_histogram: np.ndarray
     weight_histogram: np.ndarray
     provenance: Provenance = Provenance.ESTIMATE
+    # Display patch memo: (crop size, patch, resampling factor), filled by display_psf_patch.
+    display: tuple[int, np.ndarray | None, int] | None = field(
+        default=None, repr=False, compare=False
+    )
+
+
+def display_psf_patch(psf, crop_n, gridding, *, target_px=12.0, max_size=256):
+    """Central ``crop_n``² of the PSF resampled so the minor-axis FWHM spans ~``target_px`` pixels.
+
+    The measurement grid samples the PSF just above Nyquist for the longest baseline, which can
+    leave only 3-4 pixels across the main lobe. The PSF is the gridding-corrected Fourier transform
+    of the gridded uv weights, so it is band-limited: recover that spectrum from the image and
+    evaluate the transform at fractional pixel offsets. This gives the exact PSF between the
+    samples (not an interpolation) and reproduces every original sample. Returns ``(patch, k)``
+    with ``k`` the resampling factor, or ``(None, 1)`` when the crop is already fine enough.
+    """
+    if psf.display is not None and psf.display[0] == crop_n:
+        return psf.display[1], psf.display[2]
+    fwhm_px = psf.min_arcsec / psf.cell_arcsec
+    k = int(np.clip(np.ceil(target_px / max(fwhm_px, 1e-9)), 1, max(1, max_size // crop_n)))
+    patch = None
+    if k > 1:
+        n = psf.image.shape[0]
+        resp = gridding_response(np.arange(-(n // 2), n - n // 2) / n, gridding)
+        img = psf.image.astype(np.float64) * np.outer(resp, resp)
+        spec = np.fft.ifft2(np.fft.ifftshift(img)).real  # Hermitian part of the weight grid
+        freq = np.fft.fftfreq(n) * n  # signed uv cell index
+        p = -(crop_n // 2) + np.arange(crop_n * k) / k  # pixel offsets of the fine samples
+        a = np.exp(-2j * np.pi * np.outer(p, freq) / n)
+        r = gridding_response(p / n, gridding)
+        patch = ((a @ spec @ a.T).real / np.outer(r, r)).astype(np.float32)
+    psf.display = (crop_n, patch, k)
+    return patch, k
 
 
 def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact=False):

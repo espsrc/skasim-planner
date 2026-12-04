@@ -346,3 +346,30 @@ def test_band5_array_and_baselines(frequency):
     assert "band_excludes_meerkat" in {check.code for check in run.checks}
     flagged = resolve_run(cfg, flagged_stations=(excluded[0], raw.station_types.index("S")))
     assert flagged.array.n_stations == 79
+
+
+def test_psf_display_patch_is_exact_fourier_resampling():
+    from skasim_planner.estimate.psf import compute_psf, display_psf_patch
+    from skasim_planner.estimate.uv import compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+
+    run = reference(robust=-1)
+    uv = compute_uv_samples(run)
+    psf = compute_psf(run, uv, compute_weights(run, uv, "cont"))
+    crop = 64
+    s0 = (psf.image.shape[0] - crop) // 2
+    original = psf.image[s0 : s0 + crop, s0 : s0 + crop]
+    fine, k = display_psf_patch(
+        psf, crop, "kaiser_bessel", target_px=4 * psf.min_arcsec / psf.cell_arcsec
+    )
+    assert k == 4 and fine.shape == (crop * k, crop * k)
+    # Every k-th fine sample is an original measurement sample; the peak stays at the centre.
+    np.testing.assert_allclose(fine[::k, ::k], original, atol=1e-5)
+    assert np.unravel_index(fine.argmax(), fine.shape) == (crop * k // 2, crop * k // 2)
+    assert fine.max() == pytest.approx(1.0, abs=1e-4)
+    # Memoised per crop size; a beam already spanning enough pixels is not resampled.
+    assert (
+        display_psf_patch(psf, crop, "kaiser_bessel")[0]
+        is display_psf_patch(psf, crop, "kaiser_bessel")[0]
+    )
+    assert display_psf_patch(psf, 32, "kaiser_bessel", target_px=1) == (None, 1)
