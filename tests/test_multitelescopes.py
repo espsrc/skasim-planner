@@ -57,7 +57,14 @@ def write_layout(path, count):
 
 @pytest.mark.parametrize(
     "name,primary",
-    [("VLA", "a"), ("ATCA", "6a"), ("ALMA", "cycle11.1"), ("CARMA", "a"), ("SMA", "compact")],
+    [
+        ("LOFAR", "dutch"),
+        ("VLA", "a"),
+        ("ATCA", "6a"),
+        ("ALMA", "cycle11.1"),
+        ("CARMA", "a"),
+        ("SMA", "compact"),
+    ],
 )
 def test_version_resolution(name, primary):
     arr = get_array(name.lower())
@@ -69,7 +76,7 @@ def test_version_resolution(name, primary):
     assert (exported["telescope"], exported["telescope_version"]) == (name, primary)
 
 
-@pytest.mark.parametrize("name", ["MeerKAT", "LOFAR", "SKA1MID", "SKA1LOW", "e-MERLIN"])
+@pytest.mark.parametrize("name", ["MeerKAT", "SKA1MID", "SKA1LOW", "e-MERLIN"])
 def test_unversioned(name):
     with pytest.raises(ValueError, match="telescope_version is not supported"):
         get_array(name, "a")
@@ -265,6 +272,70 @@ def test_non_ska_spectrum_without_receiver_wall(client):
         np.testing.assert_allclose(spectrum["freq_mhz"], np.geomspace(280, 7000, 64))
 
 
+def test_lofar_dutch_and_ilt_configurations(client):
+    dutch = get_array("LOFAR")
+    ilt = get_array("LOFAR", "ilt")
+    assert dutch is get_array("LOFAR:dutch")
+    assert ilt is get_array("LOFAR:ilt")
+    assert dutch.label == "LOFAR Dutch" and ilt.label == "LOFAR ILT"
+    assert dutch.n_stations == 62 and ilt.n_stations == 76
+    assert dutch.dish_diameter_m == pytest.approx(30.75)
+    assert ilt.dish_diameter_m == pytest.approx(30.75)
+    assert dutch.bmin_m == pytest.approx(43.5, abs=0.5)
+    assert dutch.bmax_m == pytest.approx(120_156.0, rel=1e-3)
+    assert ilt.bmax_m == pytest.approx(1_980_459.0, rel=1e-3)
+    assert float(ilt.u.min()) < -80_000.0
+
+    # LoTSS standard Dutch HBA setup: 144 MHz, 48 MHz BW, Dec +53 deg, 8h, robust -0.5 -> ~6" beam
+    dutch_cfg = {
+        "telescope": "LOFAR",
+        "telescope_version": "dutch",
+        "center": "12h00m00s +53d00m00s",
+        "observation": {
+            "frequency_mhz": 144.0,
+            "bandwidth_mhz": 48.0,
+            "n_channels": 24,
+            "observation_time_s": 28800,
+        },
+        "noise_rms_start": 0.2,
+        "noise_rms_end": 0.2,
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "fov_deg": 2.0,
+                "pixels": 4096,
+                "robust": -0.5,
+            }
+        ],
+    }
+    resp_dutch = client.post("/api/psf", json={"config": dutch_cfg})
+    assert resp_dutch.status_code == 200, resp_dutch.text
+    psf_dutch = resp_dutch.json()
+    dutch_geom_mean = float(np.sqrt(psf_dutch["maj_arcsec"] * psf_dutch["min_arcsec"]))
+    assert 5.5 <= dutch_geom_mean <= 6.6
+
+    # International LOFAR Telescope (ILT) setup: sub-arcsec ~0.3" beam at 144 MHz, 48 MHz BW
+    ilt_cfg = {
+        **dutch_cfg,
+        "telescope_version": "ilt",
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "cell_size_arcsec": 0.06,
+                "pixels": 4096,
+                "robust": -1.5,
+            }
+        ],
+    }
+    resp_ilt = client.post("/api/psf", json={"config": ilt_cfg})
+    assert resp_ilt.status_code == 200, resp_ilt.text
+    psf_ilt = resp_ilt.json()
+    ilt_geom_mean = float(np.sqrt(psf_ilt["maj_arcsec"] * psf_ilt["min_arcsec"]))
+    assert 0.25 <= ilt_geom_mean <= 0.38
+
+
 @pytest.mark.parametrize("fov_deg", [0.04, 0.7, 4.0])
 @pytest.mark.parametrize("robust", [-2.0, 0.0, 0.5, 2.0])
 def test_lofar_multiscale_and_nonelliptical_psf(client, fov_deg, robust):
@@ -273,7 +344,7 @@ def test_lofar_multiscale_and_nonelliptical_psf(client, fov_deg, robust):
         "center": "10h00m00s -30d00m00s",
         "observation": {
             "frequency_mhz": 144.0,
-            "bandwidth_mhz": 24.0,
+            "bandwidth_mhz": 48.0,
             "n_channels": 64,
             "observation_time_s": 14400,
         },

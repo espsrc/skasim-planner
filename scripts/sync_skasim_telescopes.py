@@ -148,6 +148,14 @@ def build_registry_snapshot(
             allowed = set(_CURATED_VERSIONS[tel_name])
             ver_list = [v for v in ver_list if v in allowed]
 
+        if tel_name == "LOFAR" and ver_list == [None] and "LOFAR:dutch" in existing:
+            # Preserve curated ASTRON 3D HBA Dual Inner Dutch + ILT layouts over
+            # Karabo's unversioned LOFAR.tm (which mixes LBA + HBA + HBA0/HBA1 with u=0).
+            for lofar_key in ("LOFAR:dutch", "LOFAR:ilt"):
+                if lofar_key in existing:
+                    arrays[lofar_key] = existing[lofar_key]
+            continue
+
         multi_version = len(ver_list) > 1 or (
             len(ver_list) == 1
             and ver_list[0] is not None
@@ -198,7 +206,7 @@ def build_registry_snapshot(
                     "SKASim defines e-MERLIN's 25 m diameter and 7-station SEFD table "
                     "(data/sefd/emerlin-sefd.json), but Karabo 0.34.0 does not yet include an "
                     "e-MERLIN OSKAR .tm station layout (see SKASim commit 7770612). "
-                    "Supply a .tm directory via SKASIM_TM_DIR or --tm-dir to enable it automatically."
+                    "Supply a .tm directory via SKASIM_TM_DIR or --tm-dir to enable it."
                 ),
                 "lon": None,
                 "lat": None,

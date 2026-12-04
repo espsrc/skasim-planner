@@ -151,7 +151,14 @@ DEFAULT_SEFD_FILES = {
     "VLA": "data/sefd/vla-sefd-Lband.json",
     "e-MERLIN": "data/sefd/emerlin-sefd.json",
 }
-PRIMARY_VERSIONS = {"VLA": "a", "ATCA": "6a", "ALMA": "cycle11.1", "CARMA": "a", "SMA": "compact"}
+PRIMARY_VERSIONS = {
+    "LOFAR": "dutch",
+    "VLA": "a",
+    "ATCA": "6a",
+    "ALMA": "cycle11.1",
+    "CARMA": "a",
+    "SMA": "compact",
+}
 
 
 @cache
@@ -246,6 +253,8 @@ def _arrays() -> dict[str, TelescopeArray]:
                 if suffix
                 else f"{name} (legacy model)"
             )
+        elif name == "LOFAR" and version in ("dutch", "ilt"):
+            label = "LOFAR Dutch" if version == "dutch" else "LOFAR ILT"
         elif version:
             label = (
                 f"VLA-{version.upper().replace('N', 'n')}" if name == "VLA" else f"{name} {version}"

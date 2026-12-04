@@ -162,7 +162,7 @@ export function findTelescope(
 }
 
 /** Observatories shown as prominent pills (in this order) when present in /api/telescopes. */
-export const CORE_OBSERVATORIES = ["SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN"] as const;
+export const CORE_OBSERVATORIES = ["SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN", "LOFAR"] as const;
 
 /** Group configurations by observatory: core observatories first, then the rest alphabetically. */
 export function groupByObservatory(telescopes: TelescopeInfo[]): Array<{ observatory: string; arrays: TelescopeInfo[] }> {
@@ -221,6 +221,7 @@ const PREFERRED_CONFIG: Record<string, { name?: string; version?: string | null 
   "SKA-MID": { name: "SKA-MID-AAstar" },
   "SKA-LOW": { name: "SKA-LOW-AAstar" },
   VLA: { name: "VLA", version: "a" },
+  LOFAR: { name: "LOFAR", version: "dutch" },
 };
 
 interface ExampleTuning {
@@ -230,14 +231,14 @@ interface ExampleTuning {
   width?: number;
 }
 
-/** Observation tunings taken directly from SKASim's own example configs (`configs/`). */
+/** Observation tunings taken directly from SKASim's own example configs (`configs/`) and LoTSS HBA defaults. */
 const SKASIM_EXAMPLE_TUNING: Record<string, ExampleTuning> = {
   "SKA-MID": { freq: 1393.24, bw: 25, width: 0.05 },
   "SKA-LOW": { freq: 200, bw: 300 },
   MeerKAT: { freq: 1284, bw: 856 },
   VLA: { freq: 1500, bw: 1000 },
   "e-MERLIN": { freq: 1510, bw: 512 },
-  LOFAR: { freq: 144, bw: 24 },
+  LOFAR: { freq: 144, bw: 48 },
 };
 
 /** Default configuration of an observatory group. */
@@ -270,7 +271,10 @@ export function switchObservatory(prev: PlannerState, observatory: string, arr: 
   const crossRegime =
     rule != null &&
     ((rule.freq <= 350 && obs.frequency_mhz > 350) || (rule.freq > 350 && obs.frequency_mhz <= 350));
-  const retune = rule != null && (outOfRange || crossRegime);
+  const lofarOutOfBand =
+    observatory === "LOFAR" &&
+    (obs.frequency_mhz < 110 || obs.frequency_mhz > 190 || (obs.bandwidth_mhz != null && obs.bandwidth_mhz > 96));
+  const retune = rule != null && (outOfRange || crossRegime || lofarOutOfBand);
   const observation = retune
     ? {
         ...obs,
