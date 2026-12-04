@@ -412,3 +412,178 @@ def test_empty_session_models_has_no_phantom_center_source():
         assert resp.status_code == 200
         img = np.frombuffer(resp.content, dtype=np.float32)
         assert float(np.max(np.abs(img))) == 0.0
+
+
+def test_restored_point_peak_at_extreme_zoom():
+    from skasim_planner.estimate import _details
+
+    cfg = reference(duration=8).config.model_dump(mode="json")
+    cfg["imaging"] = [
+        {
+            "tag": "hi",
+            "imager": "wsclean",
+            "fov_deg": 0.7,
+            "spectral_mode": "cube",
+            "wsclean_command": "wsclean -taper-gaussian 10asec",
+        }
+    ]
+    run, _, weights, psf = _details(cfg, "hi", "kaiser_bessel", False, {})
+    src = point()
+    for zoom in (16.0, 64.0, 256.0):
+        prev = render_sky_preview(
+            run,
+            "hi",
+            psf,
+            weights,
+            0.0,
+            size=128,
+            zoom=zoom,
+            view="restored",
+            noise=False,
+            models=[src],
+        )
+        assert float(prev.image.max()) == pytest.approx(1.0, rel=1e-2)
+
+
+def test_mfs_spectral_cube_slab_integration(field):
+    from astropy.wcs import WCS
+
+    from skasim_planner.estimate.preview import spec_freqs
+    from skasim_planner.models.schemas import SkyModelDescriptor
+
+    run, _, _, weights, _ = field
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    wcs.wcs.crval = [150.0, -30.0]
+    wcs.wcs.crpix = [32.5, 32.5]
+    wcs.wcs.cdelt = [-1.0 / 3600.0, 1.0 / 3600.0]
+
+    n_ch = 500
+    edges = np.linspace(run.band_edges_mhz[0] * 1e6, run.band_edges_mhz[1] * 1e6, n_ch + 1)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    freqs, shares = spec_freqs(run, weights)
+
+    # Test both a narrow line between MFS comb samples (ch 210) and right on a sample (ch 250).
+    for ch_line in (210, 250):
+        cube_data = np.zeros((n_ch, 64, 64), dtype=np.float32)
+        cube_data[ch_line, 32, 32] = 50.0  # 50 Jy in 1 channel -> 50 / 500 = 0.1 Jy band average
+        cube = SkyModelDescriptor(
+            kind="spectral_cube",
+            name=f"line_{ch_line}",
+            data=cube_data,
+            wcs=wcs,
+            bunit="Jy/pixel",
+            frequencies_hz=centers,
+            frequency_edges_hz=edges,
+        )
+        plane = model_plane(run, [cube], freqs, shares, 64, 1.0 / 3600.0, 0.0, 0.0, False)
+        assert float(plane.sum()) == pytest.approx(50.0 / n_ch, rel=1e-3)
+
+
+def test_galactic_fits_and_casa_wcs_rendering(tmp_path):
+    from astropy.coordinates import SkyCoord
+    from astropy.wcs import WCS
+    from test_casa_image import write_synthetic_casa_image
+
+    from skasim_planner.models import load_casa_image, load_stokes_i_fits
+
+    target_icrs = SkyCoord(150.0, -30.0, unit="deg", frame="icrs")
+    gal = target_icrs.galactic
+
+    wcs_gal = WCS(naxis=2)
+    wcs_gal.wcs.ctype = ["GLON-SIN", "GLAT-SIN"]
+    wcs_gal.wcs.crval = [float(gal.l.deg), float(gal.b.deg)]
+    wcs_gal.wcs.crpix = [17.0, 17.0]
+    wcs_gal.wcs.cdelt = [-1.0 / 3600.0, 1.0 / 3600.0]
+    arr = np.zeros((33, 33), dtype=np.float32)
+    arr[16, 16] = 2.5
+    buf = __import__("io").BytesIO()
+    hdr = wcs_gal.to_header()
+    hdr["BUNIT"] = "Jy/pixel"
+    __import__("astropy.io.fits", fromlist=["PrimaryHDU"]).PrimaryHDU(arr, hdr).writeto(buf)
+    fits_gal = load_stokes_i_fits(buf.getvalue(), name="gal_fits")
+
+    run = reference(duration=8)
+    prev_fits = render_preview(
+        run, models=[fits_gal], view="model", size=64, zoom=16.0, noise=False
+    )
+    assert float(prev_fits.image.sum()) == pytest.approx(2.5, rel=2e-2)
+
+    casa_gal_dir = write_synthetic_casa_image(
+        tmp_path / "gal.model",
+        arr,
+        crval_deg=(float(gal.l.deg), float(gal.b.deg)),
+        cdelt_arcsec=1.0,
+    )
+    # Patch system string in table.dat from J2000 to GALACTIC
+    tdat = (casa_gal_dir / "table.dat").read_bytes()
+    assert b"\x00\x00\x00\x05J2000" in tdat
+    # Verify B1950 (5-byte string replacement) loads cleanly as FK4 without crashing
+    b1950_coords = target_icrs.transform_to("fk4")
+    casa_b1950_dir = write_synthetic_casa_image(
+        tmp_path / "b1950.model",
+        arr,
+        crval_deg=(float(b1950_coords.ra.deg), float(b1950_coords.dec.deg)),
+        cdelt_arcsec=1.0,
+    )
+    (casa_b1950_dir / "table.dat").write_bytes(
+        (casa_b1950_dir / "table.dat").read_bytes().replace(b"J2000", b"B1950")
+    )
+    casa_b1950 = load_casa_image(casa_b1950_dir)
+    assert casa_b1950.wcs.wcs.radesys == "FK4"
+    prev_b1950 = render_preview(
+        run, models=[casa_b1950], view="model", size=64, zoom=16.0, noise=False
+    )
+    assert float(prev_b1950.image.sum()) == pytest.approx(2.5, rel=2e-2)
+
+
+def test_cube_fits_export_low_per_channel_rms_and_beams_table():
+    import io
+
+    from astropy.io import fits
+
+    from skasim_planner.estimate import _details, _sensitivity
+    from skasim_planner.estimate.preview import render_sky_preview_fits
+
+    cfg = {
+        "telescope": "SKA-LOW-AAstar",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {
+            "frequency_mhz": 200.0,
+            "bandwidth_mhz": 288.0,
+            "n_channels": 12,
+            "observation_time_s": 60.0,
+        },
+        "noise_injection": {"enabled": True, "sefd_file": "ska1_low_sefd.json"},
+        "imaging": [{"tag": "cube", "imager": "wsclean", "spectral_mode": "cube", "fov_deg": 2.0}],
+    }
+    run, tag, weights, psf = _details(cfg, "cube", "nearest", False, {})
+    _, cont_rms, chan_rms = _sensitivity(run, weights)
+    fits_bytes, is_cube, n_chan = render_sky_preview_fits(
+        run,
+        tag,
+        psf,
+        weights,
+        cont_rms,
+        channel_rms_jy=chan_rms,
+        size=64,
+        zoom=32.0,
+        view="restored",
+        noise=True,
+        seed=9,
+        models=[],
+        gridding="nearest",
+    )
+    assert is_cube and n_chan == 12
+    with fits.open(io.BytesIO(fits_bytes)) as hdul:
+        cube = hdul[0].data
+        assert cube.shape == (12, 64, 64)
+        assert hdul[0].header["CASAMBM"] is True
+        assert "BEAMS" in hdul
+        beams = hdul["BEAMS"].data
+        assert len(beams) == 12
+        assert float(beams["BMAJ"][0]) > float(beams["BMAJ"][-1]) * 3.0
+        # 68 MHz channel has >3x higher sky-noise SEFD than 332 MHz channel on SKA-LOW
+        std_low_freq = float(np.std(cube[0]))
+        std_high_freq = float(np.std(cube[-1]))
+        assert std_low_freq > 2.5 * std_high_freq

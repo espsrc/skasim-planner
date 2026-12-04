@@ -26,7 +26,7 @@ from ..estimate import (
     estimate_observation,
 )
 from ..estimate.preview import render_sky_preview, render_sky_preview_fits
-from ..estimate.projection import lm_to_radec, off_deg
+from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf
 from ..estimate.sensitivity import solve_time_for_rms
 from ..estimate.smearing import apparent_spectrum
@@ -216,7 +216,7 @@ def _model_footprint(
         ny, nx = model.spatial_shape
         cx = np.array([0, nx - 1, nx - 1, 0], dtype=float)
         cy = np.array([0, 0, ny - 1, ny - 1], dtype=float)
-        ra, dec = model.wcs.pixel_to_world_values(cx, cy)
+        ra, dec = wcs_pixel_to_icrs_deg(model.wcs, cx, cy)
         l_deg, m_deg = off_deg(ra, dec, center_ra_deg, center_dec_deg)
         valid = np.isfinite(l_deg) & np.isfinite(m_deg)
         if not valid.any():
@@ -252,7 +252,7 @@ def _model_intrinsic_geometry(
             cy = np.array(
                 [-0.5, -0.5, -0.5, (ny - 1) / 2, ny - 0.5, ny - 0.5, ny - 0.5, (ny - 1) / 2]
             )
-            ra_e, dec_e = d.wcs.pixel_to_world_values(cx, cy)
+            ra_e, dec_e = wcs_pixel_to_icrs_deg(d.wcs, cx, cy)
             l_deg, m_deg = off_deg(ra_e, dec_e, ra_deg, dec_deg)
             valid = np.isfinite(l_deg) & np.isfinite(m_deg)
             if valid.any():
@@ -963,8 +963,8 @@ def build_router() -> APIRouter:
 
         freq_mhz = run.config.observation.frequency_mhz
         geo = run.geometries[est.tag]
-        # Primary beam curve out to 1.6 * simulation_fov_deg (or at least 1.5 * pb_fwhm).
-        max_theta = max(est.pb_fwhm_deg * 1.5, geo.effective_fov_deg * 0.75, 0.05)
+        # Primary beam curve out to 1.6 * simulation_fov_deg (or at least 1.5 * pb_fwhm), <= 90 deg.
+        max_theta = min(90.0, max(est.pb_fwhm_deg * 1.5, geo.effective_fov_deg * 0.75, 0.05))
         theta_grid = np.linspace(0.0, max_theta, 81)
         pb_power = run.beam.power_response(np.deg2rad(theta_grid), freq_mhz * 1e6)
 
@@ -1340,53 +1340,69 @@ def build_router() -> APIRouter:
             fp = _model_footprint(
                 entry.descriptor, float(run.center.ra.deg), float(run.center.dec.deg)
             )
-            if fp is not None:
+            if fp is not None and len(footprints) < 24:
+                compact_fp = dict(fp)
+                for k_fp in ("min_l_deg", "max_l_deg", "min_m_deg", "max_m_deg"):
+                    if k_fp in compact_fp and compact_fp[k_fp] is not None:
+                        compact_fp[k_fp] = round(float(compact_fp[k_fp]), 5)
+                if "corners_lm" in compact_fp and compact_fp["corners_lm"] is not None:
+                    compact_fp["corners_lm"] = [
+                        [round(float(lv), 5), round(float(mv), 5)]
+                        for lv, mv in compact_fp["corners_lm"]
+                    ]
                 footprints.append(
                     {
                         "model_id": entry.model_id,
                         "name": entry.descriptor.name,
                         "color_index": entry.color_index,
-                        **fp,
+                        **compact_fp,
                     }
                 )
+        if not np.isfinite(arr).all():
+            arr = np.nan_to_num(arr.copy(), copy=False, nan=0.0, posinf=0.0, neginf=0.0)
+
+        def _f(val: float) -> float:
+            v = float(val)
+            return v if np.isfinite(v) else 0.0
+
         meta = {
             "size": int(arr.shape[0]),
-            "sigma_jy": float(prev.sigma_jy),
-            "expected_sigma_jy": float(prev.expected_sigma_jy),
+            "sigma_jy": _f(prev.sigma_jy),
+            "expected_sigma_jy": _f(prev.expected_sigma_jy),
             "pixel_averaged": bool(prev.pixel_averaged),
-            "cell_arcsec": float(prev.cell_arcsec),
-            "center_l_deg": float(prev.center_l_deg),
-            "center_m_deg": float(prev.center_m_deg),
-            "fov_deg": float(prev.fov_deg),
-            "active_fov_deg": float(geo.effective_fov_deg),
+            "cell_arcsec": _f(prev.cell_arcsec),
+            "center_l_deg": _f(prev.center_l_deg),
+            "center_m_deg": _f(prev.center_m_deg),
+            "fov_deg": _f(prev.fov_deg),
+            "active_fov_deg": _f(geo.effective_fov_deg),
             "active_tag": tag,
             "stokes": prev.stokes,
-            "pb_fwhm_deg": float(run.beam.power_fwhm_deg(freq_hz)),
-            "simulation_fov_deg": float(run.simulation_fov_deg),
-            "center_ra_deg": float(run.center.ra.deg),
-            "center_dec_deg": float(run.center.dec.deg),
-            "psf_maj_arcsec": float(
+            "pb_fwhm_deg": _f(run.beam.power_fwhm_deg(freq_hz)),
+            "simulation_fov_deg": _f(run.simulation_fov_deg),
+            "center_ra_deg": _f(run.center.ra.deg),
+            "center_dec_deg": _f(run.center.dec.deg),
+            "psf_maj_arcsec": _f(
                 prev.beam_maj_arcsec if prev.beam_maj_arcsec is not None else psf.maj_arcsec * scale
             ),
-            "psf_min_arcsec": float(
+            "psf_min_arcsec": _f(
                 prev.beam_min_arcsec if prev.beam_min_arcsec is not None else psf.min_arcsec * scale
             ),
-            "psf_pa_deg": float(prev.beam_pa_deg if prev.beam_pa_deg is not None else psf.pa_deg),
+            "psf_pa_deg": _f(prev.beam_pa_deg if prev.beam_pa_deg is not None else psf.pa_deg),
             "unit": prev.unit,
             "view": prev.view,
             "gridding": prev.gridding,
             "channel": prev.channel,
-            "channel_freq_mhz": chan_freq,
-            "vmin": float(np.nanmin(arr)) if arr.size else 0.0,
-            "vmax": float(np.nanmax(arr)) if arr.size else 0.0,
+            "channel_freq_mhz": _f(chan_freq) if chan_freq is not None else None,
+            "vmin": float(np.min(arr)) if arr.size else 0.0,
+            "vmax": float(np.max(arr)) if arr.size else 0.0,
             "footprints": footprints,
             "provenance": Provenance.ESTIMATE.value,
         }
         return Response(
-            content=arr.tobytes(),
+            content=np.asarray(arr, dtype="<f4").tobytes(),
             media_type="application/octet-stream",
             headers={
-                "X-Preview-Meta": json.dumps(meta),
+                "X-Preview-Meta": json.dumps(meta, allow_nan=False, separators=(",", ":")),
                 "Access-Control-Expose-Headers": "X-Preview-Meta",
             },
         )
@@ -1442,7 +1458,9 @@ def build_router() -> APIRouter:
                 "Content-Disposition": f'attachment; filename="{filename}"',
                 "X-Fits-Cube": "1" if is_cube else "0",
                 "X-Fits-Channels": str(n_chan),
-                "Access-Control-Expose-Headers": "Content-Disposition, X-Fits-Cube, X-Fits-Channels",
+                "Access-Control-Expose-Headers": (
+                    "Content-Disposition, X-Fits-Cube, X-Fits-Channels"
+                ),
             },
         )
 

@@ -261,7 +261,9 @@ class GaussianStationBeam:
         return math.sin(field) / (2 * math.sqrt(2 * math.log(2)))
 
     def power_response(self, theta_rad: ArrayLike, freq_hz: float) -> NDArray[np.float64]:
-        return np.exp(-np.square(np.sin(theta_rad) / self.sigma_rad(freq_hz)))
+        theta = np.asarray(theta_rad, dtype=np.float64)
+        resp = np.exp(-np.square(np.sin(theta) / self.sigma_rad(freq_hz)))
+        return np.where(np.abs(theta) <= np.pi / 2, resp, 0.0)
 
     def power_fwhm_deg(self, freq_hz: float) -> float:
         return math.degrees(2 * math.asin(self.sigma_rad(freq_hz) * math.sqrt(math.log(2))))
@@ -816,8 +818,15 @@ def _cached_external_model(
 
 def _stat_signature(path: Path) -> tuple[str, int, int]:
     resolved = str(path.resolve())
-    target = path / "table.dat" if path.is_dir() and (path / "table.dat").is_file() else path
-    st = target.stat()
+    if path.is_dir() and (path / "table.dat").is_file():
+        candidates = [path / "table.dat", path / "table.f0", *sorted(path.glob("table.f0_TSM*"))]
+        stats = [f.stat() for f in candidates if f.is_file()]
+        return (
+            resolved,
+            max((s.st_mtime_ns for s in stats), default=0),
+            sum((s.st_size for s in stats), 0),
+        )
+    st = path.stat()
     return resolved, st.st_mtime_ns, st.st_size
 
 
@@ -890,12 +899,22 @@ def _phase_center(config: SimConfig, models: Sequence[SkyModelDescriptor]) -> Sk
         return _config_center(config.center)
     for model in models:
         cols = model.source_columns
-        if cols is not None:
-            return SkyCoord(
-                float(np.mean(cols.ra % 360)),
-                float(np.mean(cols.dec)),
-                unit="deg",
-            )
+        if cols is not None and len(cols.ra) > 0:
+            ra_rad = np.deg2rad(cols.ra % 360.0)
+            dec_rad = np.deg2rad(cols.dec)
+            cd = np.cos(dec_rad)
+            mx = float(np.mean(cd * np.cos(ra_rad)))
+            my = float(np.mean(cd * np.sin(ra_rad)))
+            mz = float(np.mean(np.sin(dec_rad)))
+            xy = math.hypot(mx, my)
+            norm = math.hypot(xy, mz)
+            if norm > 1e-12:
+                ra_deg = math.degrees(math.atan2(my, mx)) % 360.0
+                dec_deg = math.degrees(math.atan2(mz, xy))
+            else:
+                ra_deg = float(cols.ra[0] % 360.0)
+                dec_deg = float(cols.dec[0])
+            return SkyCoord(ra_deg, dec_deg, unit="deg")
     for model in models:
         if model.wcs is not None and model.spatial_shape is not None:
             ny, nx = model.spatial_shape

@@ -8,7 +8,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 
 from ..models import (
@@ -567,7 +567,11 @@ def _descriptor_bytes(desc):
     if desc.sources:
         return len(json.dumps(desc.catalogue_json()).encode())
     size = desc.data.nbytes if desc.data is not None else 0
-    return size + (desc.alpha.data.nbytes if desc.alpha is not None else 0)
+    if desc.alpha is not None and desc.alpha.data is not None:
+        size += desc.alpha.data.nbytes
+    if getattr(desc, "tt1_data", None) is not None:
+        size += desc.tt1_data.nbytes
+    return size
 
 
 def _is_safe_id(value: str) -> bool:
@@ -611,10 +615,13 @@ def _load_by_kind(
     # Auto-detect FITS dimensionality: >=3 non-degenerate axes with spectral axis -> cube.
     from astropy.io import fits
 
+    from ..models.loaders import _first_image_hdu
+
     with fits.open(path) as hdul:
-        hdu = next((h for h in hdul if h.data is not None), None)
-        if hdu is None:
-            raise ValueError(f"No image data found in FITS file {name}.")
+        try:
+            hdu = _first_image_hdu(hdul)
+        except ValueError as exc:
+            raise ValueError(f"No image data found in FITS file {name}.") from exc
         header = hdu.header
         naxis = int(header.get("NAXIS", 0))
         has_spectral_axis = any(
@@ -632,20 +639,5 @@ def _load_by_kind(
         return load_alpha_fits(path, name=name)
     desc = load_stokes_i_fits(path, name=name)
     if reference_frequency_hz is not None and desc.reference_frequency_hz is None:
-        return SkyModelDescriptor(
-            kind=desc.kind,
-            name=desc.name,
-            path=desc.path,
-            data=desc.data,
-            wcs=desc.wcs,
-            bunit=desc.bunit,
-            sources=desc.sources,
-            alpha=desc.alpha,
-            reference_frequency_hz=reference_frequency_hz,
-            frequencies_hz=desc.frequencies_hz,
-            frequency_edges_hz=desc.frequency_edges_hz,
-            specsys=desc.specsys,
-            checks=desc.checks,
-            demo=desc.demo,
-        )
+        return replace(desc, reference_frequency_hz=reference_frequency_hz)
     return desc

@@ -108,6 +108,7 @@ class SkyModelDescriptor:
     bunit: str = ""
     sources: tuple[CatalogSource, ...] = ()
     alpha: SkyModelDescriptor | None = None
+    tt1_data: NDArray[np.float32] | None = None
     reference_frequency_hz: float | None = None
     frequencies_hz: NDArray[np.float64] | None = None
     frequency_edges_hz: NDArray[np.float64] | None = None

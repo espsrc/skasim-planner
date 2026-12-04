@@ -351,3 +351,67 @@ def test_alpha_wcs_uses_celestial_transform():
     for shift, mismatch in [(1e-12, False), (0.001, True)]:
         model = load_continuum_i_alpha(image, alpha(shift), 1.4e9)
         assert any(c.code == "alpha_wcs" for c in model.checks) == mismatch
+
+
+def test_4d_degenerate_fits_comp_image_and_ra0_wrap():
+    from types import SimpleNamespace
+
+    from skasim_planner.estimate.smearing import model_detectability
+
+    # 1. Standard WSClean / CASA 4D (STOKES, FREQ, DEC, RA) = (1, 1, 64, 64) FITS image
+    wcs4 = WCS(naxis=4)
+    wcs4.wcs.ctype = ["RA---SIN", "DEC--SIN", "FREQ", "STOKES"]
+    wcs4.wcs.crval = [150.0, -30.0, 1.4e9, 1.0]
+    wcs4.wcs.crpix = [32.5, 32.5, 1.0, 1.0]
+    wcs4.wcs.cdelt = [-0.5 / 3600.0, 0.5 / 3600.0, 1.0e8, 1.0]
+    arr4 = np.zeros((1, 1, 64, 64), dtype=np.float32)
+    arr4[0, 0, 32, 32] = 1.25
+    hdr4 = wcs4.to_header()
+    hdr4["BUNIT"] = "Jy/pixel"
+    buf4 = BytesIO()
+    fits.PrimaryHDU(arr4, hdr4).writeto(buf4)
+
+    desc4 = load_stokes_i_fits(buf4.getvalue(), name="wsclean_4d.fits")
+    assert desc4.spatial_shape == (64, 64)
+    assert float(desc4.data.sum()) == pytest.approx(1.25)
+
+    # 2. CompImageHDU (.fits.fz) with empty PrimaryHDU
+    buf_fz = BytesIO()
+    hdul_fz = fits.HDUList(
+        [
+            fits.PrimaryHDU(),
+            fits.CompImageHDU(data=arr4[0, 0], header=desc4.wcs.to_header()),
+        ]
+    )
+    hdul_fz[1].header["BUNIT"] = "Jy/pixel"
+    hdul_fz.writeto(buf_fz)
+    desc_fz = load_stokes_i_fits(buf_fz.getvalue(), name="compressed.fits.fz")
+    assert desc_fz.spatial_shape == (64, 64)
+
+    # 3. Single-pixel 1.25 Jy point source detectability with 5" restoring beam on 0.5" pixels:
+    # must give ~1.25 Jy/beam (not ~142 Jy/beam) and larger_than_las=False.
+    run = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h00m00s -30d00m00s",
+            "observation": {"frequency_mhz": 1400.0, "bandwidth_mhz": 20.0, "n_channels": 4},
+            "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 0.1}],
+        }
+    )
+    psf5 = SimpleNamespace(maj_arcsec=5.0, min_arcsec=5.0, pa_deg=0.0)
+    det = model_detectability(desc4, run, "cont", psf5, 20.0, 1e-4, 2e-4)
+    assert det.peak_jy_per_beam == pytest.approx(1.25, rel=0.03)
+    assert det.larger_than_las is False
+
+    # 4. Catalogue straddling RA = 0h / 360 deg resolves phase centre near RA = 0 deg (not 180 deg)
+    cat_ra0 = load_csv_catalogue("ra,dec,I\n359.8,-30.0,1.0\n0.2,-30.0,1.0\n")
+    run_ra0 = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "observation": {"frequency_mhz": 1400.0, "bandwidth_mhz": 20.0, "n_channels": 4},
+            "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 1.0}],
+        },
+        models=[cat_ra0],
+    )
+    ra_resolved = float(run_ra0.center.ra.deg) % 360.0
+    assert min(ra_resolved, 360.0 - ra_resolved) < 0.05

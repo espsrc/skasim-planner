@@ -1,16 +1,20 @@
 """Sky-anchored noise and flux-conserving previews in the phase-centre SIN plane."""
 
+import io
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
-import io
+from math import erf
 
-from astropy.io import fits
 import numpy as np
+from astropy.io import fits
 
 from ..flags import pass_imaging_flags
 from ..provenance import Provenance
-from .projection import lm_to_radec, off_deg
+from ..registry import station_sefds
+from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities, gridding_response
+from .sensitivity import sigma_natural_jy
 from .smearing import _block_reduce, catalogue_flux, primary_beam, stokes_flux_columns
 from .uv import ARCSEC
 
@@ -175,7 +179,7 @@ def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
         eg = cl - off_t[None, :]
         ng = cm - off_t[:, None]
         ra_g, dec_g = lm_to_radec(eg, ng, ra_deg, dec_deg)
-        xg, yg = wcs.world_to_pixel_values(ra_g, dec_g)
+        xg, yg = wcs_icrs_deg_to_pixel(wcs, ra_g, dec_g)
         if np.all(np.isfinite(xg)) and np.all(np.isfinite(yg)):
             u = np.arange(n, dtype=np.float64) * (64.0 / (n - 1))
             return (
@@ -188,7 +192,7 @@ def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
     return (
         np.broadcast_to(east, (n, n)),
         np.broadcast_to(north, (n, n)),
-        *wcs.world_to_pixel_values(ra, dec),
+        *wcs_icrs_deg_to_pixel(wcs, ra, dec),
     )
 
 
@@ -207,11 +211,11 @@ def _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg):
     if len(cols) > 65 and len(rows) > 65:
         gx = np.linspace(cols[0] - 0.5, cols[-1] + 0.5, 65)
         gy = np.linspace(rows[0] - 0.5, rows[-1] + 0.5, 65)
-        ra_g, dec_g = wcs.pixel_to_world_values(gx[None, :], gy[:, None])
+        ra_g, dec_g = wcs_pixel_to_icrs_deg(wcs, gx[None, :], gy[:, None])
         eg, ng = off_deg(ra_g, dec_g, ra_deg, dec_deg)
         if np.all(np.isfinite(eg)) and np.all(np.isfinite(ng)):
             return ("grid", gx[0], gx[-1] - gx[0], gy[0], gy[-1] - gy[0], cols, rows, eg, ng)
-    ra, dec = wcs.pixel_to_world_values(cols[None, :], rows[:, None])
+    ra, dec = wcs_pixel_to_icrs_deg(wcs, cols[None, :], rows[:, None])
     e, n = off_deg(ra, dec, ra_deg, dec_deg)
     return ("exact", cols, rows, e, n)
 
@@ -226,7 +230,7 @@ def _subgrid_offsets(wcs, x0, x1, y0, y1, stride, dx, dy, ra_deg, dec_deg):
     if dx == 0.0 and dy == 0.0:
         return base[3], base[4]
     _, cols, rows, _, _ = base
-    ra, dec = wcs.pixel_to_world_values((cols + dx)[None, :], (rows + dy)[:, None])
+    ra, dec = wcs_pixel_to_icrs_deg(wcs, (cols + dx)[None, :], (rows + dy)[:, None])
     return off_deg(ra, dec, ra_deg, dec_deg)
 
 
@@ -243,12 +247,17 @@ def _spectral_plane_slice(model, f_hz, width_hz, ys, xs):
         for k in np.flatnonzero(overlap):
             plane += model.data[k, ys, xs] * (overlap[k] / width_hz)
         return plane
+    if model.kind == "casa_taylor_terms" and getattr(model, "tt1_data", None) is not None:
+        f0 = model.reference_frequency_hz
+        return model.data[ys, xs] + model.tt1_data[ys, xs] * ((f_hz - f0) / f0)
     if model.kind == "continuum_i_alpha" or (
         model.kind == "casa_taylor_terms" and model.alpha is not None
     ):
-        return (
-            model.data[ys, xs] * (f_hz / model.reference_frequency_hz) ** model.alpha.data[ys, xs]
-        )
+        with np.errstate(over="ignore", invalid="ignore"):
+            base = model.data[ys, xs]
+            alpha = np.where(base != 0, model.alpha.data[ys, xs], 0.0)
+            out = base * (f_hz / model.reference_frequency_hz) ** alpha
+        return np.nan_to_num(out, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
     if model.kind in ("static_stokes_maps", "casa_taylor_terms"):
         return model.data[ys, xs]
     raise ValueError(f"No preview for model kind {model.kind!r}")
@@ -262,7 +271,7 @@ def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
     e_grid = cl - (t - n // 2) * cs
     n_grid = cm - (t[:, None] - n // 2) * cs
     ra, dec = lm_to_radec(e_grid, n_grid, ra_deg, dec_deg)
-    fx, fy = model.wcs.world_to_pixel_values(ra, dec)
+    fx, fy = wcs_icrs_deg_to_pixel(model.wcs, ra, dec)
     if not (np.all(np.isfinite(fx)) and np.all(np.isfinite(fy))):
         return 0, nx, 0, ny
     pad = max(16, int(np.ceil(0.05 * max(ny, nx))))
@@ -376,6 +385,20 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
 
         area = abs(np.linalg.det(m.wcs.pixel_scale_matrix))
         width = run.grid.channel_width_mhz * 1e6
+        if m.kind == "spectral_cube" and len(freqs) > 1:
+            band_lo_hz = float(run.band_edges_mhz[0]) * 1e6
+            band_hi_hz = float(run.band_edges_mhz[1]) * 1e6
+            slab_edges = np.linspace(band_lo_hz, band_hi_hz, len(freqs) + 1)
+            sample_freqs_mhz = 0.5 * (slab_edges[:-1] + slab_edges[1:]) / 1e6
+            sample_widths_hz = np.diff(slab_edges)
+        else:
+            sample_freqs_mhz = np.asarray(freqs, dtype=np.float64)
+            sample_widths_hz = np.full(len(freqs), width, dtype=np.float64)
+        is_flat = m.kind == "static_stokes_maps" or (
+            m.kind == "casa_taylor_terms"
+            and m.alpha is None
+            and getattr(m, "tt1_data", None) is None
+        )
         if np.sqrt(area) > 1.5 * cs:
             east, north, x, y = _fits_preview_pixels(
                 m.wcs, n, float(cs), float(cl), float(cm), ra0, dec0
@@ -389,11 +412,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             jmin = min(int(j.min()) for _, j, _, _ in neighbors if len(j))
             jmax = max(int(j.max()) for _, j, _, _ in neighbors if len(j)) + 1
             ys, xs = slice(jmin, jmax), slice(imin, imax)
-            is_flat = m.kind == "static_stokes_maps" or (
-                m.kind == "casa_taylor_terms" and m.alpha is None
-            )
             if is_flat:
-                plane = _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs)
+                plane = _spectral_plane_slice(
+                    m, sample_freqs_mhz[0] * 1e6, sample_widths_hz[0], ys, xs
+                )
                 values = np.zeros_like(out)
                 for i, j, keep, coeff in neighbors:
                     if len(i):
@@ -401,15 +423,15 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                 pb_eff = (
                     sum(
                         w * _fast_primary_beam(run, east, north, f * 1e6)
-                        for f, w in zip(freqs, shares, strict=True)
+                        for f, w in zip(sample_freqs_mhz, shares, strict=True)
                     )
                     if pb
                     else 1.0
                 )
                 out += values * (cs**2 / area) * pb_eff
             else:
-                for f, w in zip(freqs, shares, strict=True):
-                    plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                for f, w, w_hz in zip(sample_freqs_mhz, shares, sample_widths_hz, strict=True):
+                    plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
                     values = np.zeros_like(out)
                     for i, j, keep, coeff in neighbors:
                         if len(i):
@@ -433,18 +455,19 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             )
             if stride > 1:
                 east, north = _subgrid_offsets(m.wcs, x0, x1, y0, y1, stride, 0.0, 0.0, ra0, dec0)
-                is_flat = m.kind == "static_stokes_maps" or (
-                    m.kind == "casa_taylor_terms" and m.alpha is None
-                )
                 if is_flat:
                     binned = _block_reduce(
-                        _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs), stride, np.add
+                        _spectral_plane_slice(
+                            m, sample_freqs_mhz[0] * 1e6, sample_widths_hz[0], ys, xs
+                        ),
+                        stride,
+                        np.add,
                     )
                     if binned.any():
                         pb_eff = (
                             sum(
                                 w * _fast_primary_beam(run, east, north, f * 1e6)
-                                for f, w in zip(freqs, shares, strict=True)
+                                for f, w in zip(sample_freqs_mhz, shares, strict=True)
                             )
                             if pb
                             else 1.0
@@ -452,8 +475,8 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                         _splat(out, *pixel(east, north), binned * pb_eff)
                 else:
                     acc = np.zeros(east.shape, dtype=np.float64)
-                    for f, w in zip(freqs, shares, strict=True):
-                        plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                    for f, w, w_hz in zip(sample_freqs_mhz, shares, sample_widths_hz, strict=True):
+                        plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
                         if not plane.any():
                             continue
                         binned = _block_reduce(plane, stride, np.add)
@@ -473,17 +496,16 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                 shifts = (np.arange(k) + 0.5) / k - 0.5
                 if max(y1 - y0, x1 - x0) > 65:
                     east0, north0 = _subgrid_offsets(m.wcs, x0, x1, y0, y1, 1, 0.0, 0.0, ra0, dec0)
-                    is_flat = m.kind == "static_stokes_maps" or (
-                        m.kind == "casa_taylor_terms" and m.alpha is None
-                    )
                     if is_flat:
-                        plane0 = _spectral_plane_slice(m, freqs[0] * 1e6, width, ys, xs)
+                        plane0 = _spectral_plane_slice(
+                            m, sample_freqs_mhz[0] * 1e6, sample_widths_hz[0], ys, xs
+                        )
                         if not plane0.any():
                             continue
                         pb_eff = (
                             sum(
                                 w * _fast_primary_beam(run, east0, north0, f * 1e6)
-                                for f, w in zip(freqs, shares, strict=True)
+                                for f, w in zip(sample_freqs_mhz, shares, strict=True)
                             )
                             if pb
                             else 1.0
@@ -491,8 +513,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                         acc_base = (plane0 * pb_eff) / k**2
                     else:
                         acc_base = np.zeros((y1 - y0, x1 - x0), dtype=np.float64)
-                        for f, w in zip(freqs, shares, strict=True):
-                            plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                        for f, w, w_hz in zip(
+                            sample_freqs_mhz, shares, sample_widths_hz, strict=True
+                        ):
+                            plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
                             if plane.any():
                                 acc_base += (
                                     (w / k**2)
@@ -509,8 +533,8 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                             _splat(out, *pixel(east, north), acc_base)
                 else:
                     planes = []
-                    for f, w in zip(freqs, shares, strict=True):
-                        plane = _spectral_plane_slice(m, f * 1e6, width, ys, xs)
+                    for f, w, w_hz in zip(sample_freqs_mhz, shares, sample_widths_hz, strict=True):
+                        plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
                         if plane.any():
                             planes.append((w / k**2, plane, f * 1e6))
                     if not planes:
@@ -533,9 +557,11 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
 
 def _restoring_kernel(n, a, b, pa):
     """Integrate the unit-peak restoring beam over each pixel, in FFT order."""
-    radius = min(n // 2 - 1, max(3, int(np.ceil(5.5 * max(a, b))) + 1))
+    unclipped = max(3, int(np.ceil(5.5 * max(a, b))) + 1)
+    radius = min(n // 2 - 1, unclipped)
     offsets = np.arange(-radius, radius + 1)
-    nodes, weights = np.polynomial.legendre.leggauss(9 if max(a, b) < 0.8 else 5)
+    sub = min(a, b)
+    nodes, weights = np.polynomial.legendre.leggauss(9 if sub < 0.8 else 5)
     patch = np.zeros((len(offsets), len(offsets)))
     sin_pa, cos_pa = np.sin(pa), np.cos(pa)
     for dy, wy in zip(nodes / 2, weights / 2, strict=True):
@@ -547,7 +573,15 @@ def _restoring_kernel(n, a, b, pa):
             patch += wx * wy * np.exp(-0.5 * (major**2 + minor**2))
     kernel = np.zeros((n, n))
     region = slice(n // 2 - radius, n // 2 + radius + 1)
-    kernel[region, region] = patch * (2 * np.pi * a * b / patch.sum())
+    if unclipped <= n // 2 - 1:
+        kernel[region, region] = patch * (2 * np.pi * a * b / patch.sum())
+    else:
+        if sub < 0.8:
+            quad_1d = float(np.sum((weights / 2) * np.exp(-0.5 * ((nodes / 2) / sub) ** 2)))
+            anal_1d = float(np.sqrt(2 * np.pi) * sub * erf(0.5 / (np.sqrt(2) * sub)))
+            if quad_1d > 0:
+                patch = patch * (anal_1d / quad_1d)
+        kernel[region, region] = patch
     return np.fft.ifftshift(kernel)
 
 
@@ -761,6 +795,7 @@ def render_sky_preview_fits(
     ra0 = float(run.center.ra.deg)
     dec0 = float(run.center.dec.deg)
 
+    beams_hdu = None
     if not is_cube:
         prev = render_sky_preview(
             run,
@@ -803,7 +838,8 @@ def render_sky_preview_fits(
                 f"FITS cube would be {mb:.0f} MB ({n_chan} × {size} × {size}); "
                 "switch preview resolution to 256 px or reduce the channel count."
             )
-        if not 2 <= size <= 512 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
+        valid_views = ("model", "apparent", "restored", "dirty")
+        if not 2 <= size <= 512 or zoom <= 0 or view not in valid_views:
             raise ValueError("Invalid preview size, zoom or view")
         ef = run.geometries[tag].effective_fov_deg
         cs = ef / (size * zoom)
@@ -825,26 +861,54 @@ def render_sky_preview_fits(
             raise ValueError("OSKAR telescope-model noise requires a simulation")
 
         unit = "Jy/beam" if observed else "Jy/pixel"
-        eff_maj = float(pflags.beam_size) if (view == "restored" and pflags.beam_size > 0) else float(psf.maj_arcsec)
-        eff_min = float(pflags.beam_size) if (view == "restored" and pflags.beam_size > 0) else float(psf.min_arcsec)
-        eff_pa = 0.0 if (view == "restored" and pflags.beam_size > 0) else float(psf.pa_deg)
+        fixed_beam = view == "restored" and pflags.beam_size > 0
+        eff_maj = float(pflags.beam_size) if fixed_beam else float(psf.maj_arcsec)
+        eff_min = float(pflags.beam_size) if fixed_beam else float(psf.min_arcsec)
+        eff_pa = 0.0 if fixed_beam else float(psf.pa_deg)
 
         k = np.fft.fftfreq(n)
         box = np.outer(np.sinc(k), np.sinc(k))
         half = n // 2 + 1
         box_r = box[:, :half]
-        resp = gridding_response(k, gridding) if (observed and view == "dirty" and gridding != "nearest") else None
+        resp = (
+            gridding_response(k, gridding)
+            if (observed and view == "dirty" and gridding != "nearest")
+            else None
+        )
         resp_outer = np.outer(resp, resp) if resp is not None else None
         pol_seed = seed + _STOKES_SEED_OFFSET.get(stokes, 0)
-        chan_rms = (
+        base_chan_rms = (
             channel_rms_jy
             if channel_rms_jy is not None
             else (continuum_rms_jy * np.sqrt(n_chan) if continuum_rms_jy is not None else 0.0)
         )
+        if (
+            use_noise
+            and run.array.instrument == "LOW"
+            and run.sefd is not None
+            and run.sefd.formula
+            and run.config.noise_rms_start is None
+        ):
+            obs_cfg = run.config.observation
+            df_mhz = run.grid.channel_width_mhz
+            chan_rms_arr = np.array(
+                [
+                    weights.penalty
+                    * sigma_natural_jy(
+                        station_sefds(run.array, float(fc), df_mhz, run.low_model),
+                        obs_cfg.observation_time_s,
+                        df_mhz * 1e6,
+                        run.config.noise_injection.eta_c,
+                    )
+                    for fc in all_freqs
+                ],
+                dtype=np.float64,
+            )
+        else:
+            chan_rms_arr = np.full(n_chan, float(base_chan_rms or 0.0), dtype=np.float64)
 
-        # Cache per-subband UV grids & restoring kernels so cubes export quickly.
         local_uv: dict[tuple, tuple] = {}
-        local_kernel: dict[float, np.ndarray] = {}
+        local_kernel: OrderedDict[float, np.ndarray] = OrderedDict()
 
         def _get_uv(f_key_mhz: float):
             key = (view, n, cs, use_noise, (f_key_mhz,))
@@ -870,13 +934,17 @@ def render_sky_preview_fits(
             return val
 
         def _get_restoring(scale_factor: float) -> np.ndarray:
-            q = round(scale_factor, 3)
-            if q not in local_kernel:
-                maj = eff_maj if pflags.beam_size > 0 else psf.maj_arcsec * q
-                mn = eff_min if pflags.beam_size > 0 else psf.min_arcsec * q
-                a, b = np.array([maj, mn]) * FWHM_TO_SIGMA / (cs * 3600)
-                kern = _restoring_kernel(n, a, b, np.deg2rad(eff_pa))
-                local_kernel[q] = np.fft.rfft2(kern).real
+            q = round(scale_factor, 5)
+            if q in local_kernel:
+                local_kernel.move_to_end(q)
+                return local_kernel[q]
+            maj = eff_maj if fixed_beam else psf.maj_arcsec * q
+            mn = eff_min if fixed_beam else psf.min_arcsec * q
+            a, b = np.array([maj, mn]) * FWHM_TO_SIGMA / (cs * 3600)
+            kern = _restoring_kernel(n, a, b, np.deg2rad(eff_pa))
+            local_kernel[q] = np.fft.rfft2(kern).real
+            while len(local_kernel) > 8:
+                local_kernel.popitem(last=False)
             return local_kernel[q]
 
         subband_freqs = weights.frequencies_mhz
@@ -887,7 +955,11 @@ def render_sky_preview_fits(
             "U": run.config.stokes_u_jy,
             "V": run.config.stokes_v_jy,
         }.get(stokes)
-        singleton_val = gen_flux[0] if (models is None and not run.models and gen_flux and len(gen_flux) == 1 and gen_flux[0]) else 0.0
+        has_singleton = (
+            models is None and not run.models and gen_flux and len(gen_flux) == 1 and gen_flux[0]
+        )
+        singleton_val = gen_flux[0] if has_singleton else 0.0
+        noise_scale_geom = n / (cs / (ef / 256))
 
         for ch in range(n_chan):
             f_ch = float(all_freqs[ch])
@@ -906,7 +978,11 @@ def render_sky_preview_fits(
             if singleton_val:
                 _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_val)
             if observed:
-                f_grid = mean_freq if narrow else float(subband_freqs[int(np.abs(subband_freqs - f_ch).argmin())])
+                f_grid = (
+                    mean_freq
+                    if narrow
+                    else float(subband_freqs[int(np.abs(subband_freqs - f_ch).argmin())])
+                )
                 if view == "dirty" or use_noise:
                     g, sw, g2, sn = _get_uv(f_grid)
                 if view == "dirty":
@@ -915,18 +991,55 @@ def render_sky_preview_fits(
                         transfer_full = np.fft.fft2(np.fft.ifft2(transfer_full).real / resp_outer)
                     transfer_r = transfer_full[:, :half] * box_r
                 else:
-                    scale_f = 1.0 if narrow else (mean_freq / f_ch)
+                    scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
                     transfer_r = _get_restoring(scale_f)
                 plane = np.fft.irfft2(np.fft.rfft2(plane) * transfer_r, s=(n, n))[crop, crop]
                 if use_noise:
-                    rng = np.random.default_rng(pol_seed + 1000 + ch)
-                    white = rng.standard_normal((n, n))
-                    tn_r = np.sqrt(g2[:, :half]) * box_r
+                    white = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch)
+                    tn_r = np.sqrt(g2[:, :half]) * box_r * noise_scale_geom
                     residual = np.fft.irfft2(np.fft.rfft2(white) * tn_r, s=(n, n))[crop, crop] * (
-                        n * chan_rms / np.sqrt(sn)
+                        chan_rms_arr[ch] / np.sqrt(sn)
                     )
                     plane = plane + residual
             cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
+
+        if observed and not fixed_beam:
+            scales = mean_freq / all_freqs
+            beams_hdu = fits.BinTableHDU.from_columns(
+                [
+                    fits.Column(
+                        name="BMAJ",
+                        format="E",
+                        unit="arcsec",
+                        array=(psf.maj_arcsec * scales).astype(np.float32),
+                    ),
+                    fits.Column(
+                        name="BMIN",
+                        format="E",
+                        unit="arcsec",
+                        array=(psf.min_arcsec * scales).astype(np.float32),
+                    ),
+                    fits.Column(
+                        name="BPA",
+                        format="E",
+                        unit="deg",
+                        array=np.full(n_chan, float(psf.pa_deg), dtype=np.float32),
+                    ),
+                    fits.Column(
+                        name="CHAN",
+                        format="J",
+                        array=np.arange(n_chan, dtype=np.int32),
+                    ),
+                    fits.Column(
+                        name="POL",
+                        format="J",
+                        array=np.zeros(n_chan, dtype=np.int32),
+                    ),
+                ],
+                name="BEAMS",
+            )
+            beams_hdu.header["NCHAN"] = n_chan
+            beams_hdu.header["NPOL"] = 1
 
         data = cube
         freq_hz = float(all_freqs[0]) * 1e6
@@ -956,18 +1069,20 @@ def render_sky_preview_fits(
         hdr["CRVAL3"] = (freq_hz, "[Hz] Frequency of channel 1")
         hdr["CDELT3"] = (df_hz, "[Hz] Channel width")
     else:
-        hdr["RESTFRQ"] = (freq_hz, "[Hz] Reference frequency")
+        hdr["FREQ"] = (freq_hz, "[Hz] Observing frequency")
     if view in ("restored", "dirty") and eff_maj is not None and eff_min is not None:
         hdr["BMAJ"] = (float(eff_maj) / 3600.0, "[deg] Beam major FWHM")
         hdr["BMIN"] = (float(eff_min) / 3600.0, "[deg] Beam minor FWHM")
         hdr["BPA"] = (float(eff_pa or 0.0), "[deg] Beam position angle")
+    if beams_hdu is not None:
+        hdr["CASAMBM"] = (True, "Per-channel beams in BEAMS extension")
     hdr["TELESCOP"] = run.array.name
-    hdr["STOKES"] = (stokes, "Stokes parameter")
     hdr["ORIGIN"] = "skasim-planner"
     hdr["COMMENT"] = (
         f"skasim-planner preview export: tag={tag}, view={view}, "
-        f"zoom={zoom:g}, gridding={gridding}"
+        f"stokes={stokes}, zoom={zoom:g}, gridding={gridding}"
     )
     buf = io.BytesIO()
-    hdu.writeto(buf)
+    hdul = fits.HDUList([hdu, beams_hdu]) if beams_hdu is not None else fits.HDUList([hdu])
+    hdul.writeto(buf)
     return buf.getvalue(), is_cube, n_out_chan

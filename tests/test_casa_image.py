@@ -637,3 +637,99 @@ def test_stokes_v_preview_and_exact_catalogue_fov(tmp_path: Path) -> None:
         assert meta_i["vmax"] > 0.2
         assert 0.0005 < meta_v["vmax"] < 0.01
         assert -0.01 < meta_v["vmin"] < -0.0003
+
+
+def test_casa_tt0_tt1_clean_residual_no_nan_and_linear_taylor(tmp_path: Path) -> None:
+    tt0 = np.zeros((16, 16), dtype=np.float32)
+    tt1 = np.zeros((16, 16), dtype=np.float32)
+    # Realistic CLEAN residual: tiny tt0 with finite tt1 (would give alpha = 10,000 -> Inf/NaN!)
+    tt0[4, 4] = 1.0e-8
+    tt1[4, 4] = 1.0e-4
+    # Main source with linear Taylor spectrum I(nu) = 2.0 + (-1.0) * (nu - nu0) / nu0
+    tt0[8, 8] = 2.0
+    tt1[8, 8] = -1.0
+    # Zero tt0 with non-zero tt1
+    tt0[2, 2] = 0.0
+    tt1[2, 2] = 0.5
+
+    d0 = write_synthetic_casa_image(tmp_path / "clean.tt0", tt0, ref_freq_hz=1.0e9)
+    d1 = write_synthetic_casa_image(tmp_path / "clean.tt1", tt1, ref_freq_hz=1.0e9)
+
+    with TestClient(create_app(allow_local_paths=True)) as client:
+        r0 = client.post("/api/models/local", json={"path": str(d0)})
+        sid = r0.json()["session_id"]
+        r1 = client.post("/api/models/local", json={"session_id": sid, "path": str(d1)})
+        assert r1.status_code == 200
+        mid = r1.json()["model"]["model_id"]
+
+        cfg = {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h00m00s -30d00m00s",
+            "observation": {
+                "frequency_mhz": 1500.0,
+                "bandwidth_mhz": 10.0,
+                "n_channels": 1,
+                "observation_time_s": 60,
+            },
+            "imaging": [{"tag": "cont", "imager": "wsclean", "pixels": 256, "fov_deg": 0.02}],
+        }
+        prev_model = client.post(
+            "/api/preview",
+            json={
+                "config": cfg,
+                "session_id": sid,
+                "model_ids": [mid],
+                "view": "model",
+                "size": 64,
+                "zoom": 1.0,
+                "noise": False,
+            },
+        )
+        assert prev_model.status_code == 200
+        meta_m = json.loads(prev_model.headers["x-preview-meta"])
+        arr_m = np.frombuffer(prev_model.content, dtype="<f4")
+        assert np.all(np.isfinite(arr_m))
+        # Expected linear Taylor sum at 1.5 GHz (nu0 = 1.0 GHz -> dnu/nu0 = +0.5):
+        # (1e-8 + 0.5e-4) + (2.0 - 0.5) + (0.0 + 0.25) = 1.75005001 Jy
+        assert float(arr_m.sum()) == pytest.approx(1.75005, rel=1e-2)
+        assert np.isfinite(meta_m["vmin"]) and np.isfinite(meta_m["vmax"])
+
+        prev_restored = client.post(
+            "/api/preview",
+            json={
+                "config": cfg,
+                "session_id": sid,
+                "model_ids": [mid],
+                "view": "restored",
+                "size": 64,
+                "zoom": 1.0,
+                "noise": False,
+            },
+        )
+        assert prev_restored.status_code == 200
+        meta_r = json.loads(prev_restored.headers["x-preview-meta"])
+        arr_r = np.frombuffer(prev_restored.content, dtype="<f4")
+        assert np.all(np.isfinite(arr_r))
+        assert np.isfinite(meta_r["vmin"]) and np.isfinite(meta_r["vmax"])
+
+
+def test_casa_corrupt_binary_raises_value_error(tmp_path: Path) -> None:
+    good = write_synthetic_casa_image(tmp_path / "good.model", np.ones((4, 4), dtype=np.float32))
+    bad_zero_len = tmp_path / "bad_len.model"
+    bad_zero_len.mkdir()
+    raw = bytearray((good / "table.dat").read_bytes())
+    hit = raw.find(b"\x00\x00\x00\x0bTableRecord")
+    assert hit >= 4
+    # Overwrite TableRecord object length with 0 (previously caused an infinite loop / 500)
+    raw[hit - 4 : hit] = b"\x00\x00\x00\x00"
+    (bad_zero_len / "table.dat").write_bytes(bytes(raw))
+    (bad_zero_len / "table.f0").write_bytes((good / "table.f0").read_bytes())
+    with pytest.raises(ValueError, match="length"):
+        load_casa_image(bad_zero_len)
+
+    trunc = tmp_path / "trunc.model"
+    trunc.mkdir()
+    (trunc / "table.dat").write_bytes(bytes(raw[: hit + 8]))
+    (trunc / "table.f0").write_bytes((good / "table.f0").read_bytes())
+    with pytest.raises(ValueError):
+        load_casa_image(trunc)

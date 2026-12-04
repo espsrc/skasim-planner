@@ -59,6 +59,23 @@ def _check(
     )
 
 
+def _first_image_hdu(hdus: fits.HDUList):
+    hdu = next(
+        (
+            h
+            for h in hdus
+            if isinstance(h, (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU))
+            and getattr(h, "data", None) is not None
+        ),
+        None,
+    )
+    if hdu is None:
+        hdu = next((h for h in hdus if getattr(h, "data", None) is not None), None)
+    if hdu is None:
+        raise ValueError("The FITS file has no image data.")
+    return hdu
+
+
 def _read_fits(source: FITSInput) -> tuple[NDArray[np.float32], fits.Header, str | None]:
     path = str(Path(source).expanduser()) if isinstance(source, (str, Path)) else None
     if isinstance(source, bytes):
@@ -68,10 +85,12 @@ def _read_fits(source: FITSInput) -> tuple[NDArray[np.float32], fits.Header, str
     else:
         stream = path
     with fits.open(stream, memmap=False) as hdus:
-        hdu = hdus[0]
-        if hdu.data is None:
-            raise ValueError("The FITS primary HDU has no image data.")
-        data = np.array(hdu.data, dtype=np.float32)
+        hdu = _first_image_hdu(hdus)
+        raw = hdu.data
+        blank = hdu.header.get("BLANK")
+        data = np.array(raw, dtype=np.float32)
+        if blank is not None and np.issubdtype(raw.dtype, np.integer):
+            data[raw == blank] = 0.0
         np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
         return data, hdu.header.copy(), path
 
@@ -131,16 +150,69 @@ def _image_checks(model: SkyModelDescriptor) -> tuple[DiagnosticCheck, ...]:
     return tuple(checks)
 
 
+def _squeeze_image_plane(
+    data: NDArray[np.float32], header: fits.Header, kind: ModelKind
+) -> tuple[NDArray[np.float32], WCS]:
+    if data.ndim < 2:
+        raise ValueError(f"{kind} requires a 2D FITS image. Found shape {data.shape}.")
+    if data.ndim == 2:
+        return data, _celestial_wcs(header)
+    full_wcs = WCS(header)
+    axis_types = full_wcs.get_axis_types()
+    spatial_axes = [
+        i for i, axis in enumerate(axis_types) if axis.get("coordinate_type") == "celestial"
+    ]
+    if len(spatial_axes) != 2:
+        raise ValueError("FITS image requires a two-dimensional celestial WCS.")
+    idx: list[int | slice] = [slice(None)] * data.ndim
+    for ax_fits in range(data.ndim):
+        if ax_fits in spatial_axes:
+            continue
+        np_ax = data.ndim - 1 - ax_fits
+        ctype_ax = str(header.get(f"CTYPE{ax_fits + 1}", "")).strip().upper()
+        length = data.shape[np_ax]
+        if ctype_ax.startswith("STOKES"):
+            stokes_vals = np.atleast_1d(
+                full_wcs.sub(["stokes"]).pixel_to_world_values(np.arange(length, dtype=float))
+            )
+            matches = np.flatnonzero(np.isclose(stokes_vals, 1.0))
+            if not len(matches):
+                raise ValueError("The FITS Stokes axis must contain Stokes I.")
+            idx[np_ax] = int(matches[0])
+        elif length == 1:
+            idx[np_ax] = 0
+        else:
+            raise ValueError(f"{kind} requires a 2D FITS image. Found shape {data.shape}.")
+    plane = data[tuple(idx)]
+    x_np = data.ndim - 1 - spatial_axes[0]
+    y_np = data.ndim - 1 - spatial_axes[1]
+    if y_np > x_np:
+        plane = np.ascontiguousarray(plane.T, dtype=np.float32)
+    else:
+        plane = np.ascontiguousarray(plane, dtype=np.float32)
+    return plane, _celestial_wcs(header)
+
+
+def _matching_celestial_wcs(wcs_a: WCS, wcs_b: WCS) -> bool:
+    a, b = wcs_a.celestial, wcs_b.celestial
+    return bool(
+        list(a.wcs.ctype) == list(b.wcs.ctype)
+        and np.allclose(a.wcs.crval, b.wcs.crval, rtol=0, atol=1e-9)
+        and np.allclose(a.wcs.crpix, b.wcs.crpix, rtol=0, atol=1e-7)
+        and np.allclose(a.pixel_scale_matrix, b.pixel_scale_matrix, rtol=1e-9, atol=1e-14)
+        and a.wcs.radesys == b.wcs.radesys
+    )
+
+
 def _load_image(source: FITSInput, kind: ModelKind, name: str | None) -> SkyModelDescriptor:
     data, header, path = _read_fits(source)
-    if data.ndim != 2:
-        raise ValueError(f"{kind} requires a 2D FITS image. Found shape {data.shape}.")
+    plane, celestial = _squeeze_image_plane(data, header, kind)
     model = SkyModelDescriptor(
         kind=kind,
         name=name or (Path(path).name if path else kind),
         path=path,
-        data=data,
-        wcs=_celestial_wcs(header),
+        data=plane,
+        wcs=celestial,
         bunit=str(header.get("BUNIT") or ""),
     )
     return replace(model, checks=_image_checks(model))
@@ -176,14 +248,7 @@ def load_continuum_i_alpha(
             )
         )
     assert model.wcs is not None and alpha_map.wcs is not None
-    a, b = model.wcs.celestial, alpha_map.wcs.celestial
-    if not (
-        list(a.wcs.ctype) == list(b.wcs.ctype)
-        and np.allclose(a.wcs.crval, b.wcs.crval, rtol=0, atol=1e-9)
-        and np.allclose(a.wcs.crpix, b.wcs.crpix, rtol=0, atol=1e-7)
-        and np.allclose(a.pixel_scale_matrix, b.pixel_scale_matrix, rtol=1e-9, atol=1e-14)
-        and a.wcs.radesys == b.wcs.radesys
-    ):
+    if not _matching_celestial_wcs(model.wcs, alpha_map.wcs):
         checks.append(
             _check(
                 model,

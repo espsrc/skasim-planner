@@ -1,6 +1,55 @@
 """SIN offsets in degrees and zero-based image pixels on FITS SIN/TAN grids."""
 
 import numpy as np
+from astropy.coordinates import SkyCoord
+
+
+def _is_standard_icrs_radec(wcs) -> bool:
+    ct = wcs.wcs.ctype
+    rs = str(getattr(wcs.wcs, "radesys", "") or "").strip().upper()
+    eq = getattr(wcs.wcs, "equinox", np.nan)
+    if rs == "" and np.isfinite(eq) and abs(float(eq) - 2000.0) > 1e-3:
+        return False
+    return (
+        len(ct) == 2
+        and str(ct[0]).upper().startswith("RA--")
+        and str(ct[1]).upper().startswith("DEC-")
+        and rs in ("ICRS", "")
+    )
+
+
+def wcs_pixel_to_icrs_deg(wcs, x, y):
+    """Convert 0-based pixel coordinates `(x, y)` to ICRS `(ra_deg, dec_deg)`."""
+    if _is_standard_icrs_radec(wcs):
+        ra, dec = wcs.pixel_to_world_values(x, y)
+        return np.asarray(ra, dtype=np.float64), np.asarray(dec, dtype=np.float64)
+    sc = wcs.pixel_to_world(x, y).icrs
+    return np.asarray(sc.ra.deg, dtype=np.float64), np.asarray(sc.dec.deg, dtype=np.float64)
+
+
+def wcs_icrs_deg_to_pixel(wcs, ra_deg, dec_deg):
+    """Convert ICRS `(ra_deg, dec_deg)` to 0-based pixel coordinates `(x, y)`."""
+    if _is_standard_icrs_radec(wcs):
+        x, y = wcs.world_to_pixel_values(ra_deg, dec_deg)
+        return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    ra_arr, dec_arr = np.broadcast_arrays(
+        np.asarray(ra_deg, dtype=np.float64),
+        np.asarray(dec_deg, dtype=np.float64),
+    )
+    valid = np.isfinite(ra_arr) & np.isfinite(dec_arr)
+    if not valid.any():
+        return np.full(ra_arr.shape, np.nan), np.full(ra_arr.shape, np.nan)
+    if valid.all():
+        sc = SkyCoord(ra_arr, dec_arr, unit="deg", frame="icrs")
+        x, y = wcs.world_to_pixel(sc)
+        return np.asarray(x, dtype=np.float64), np.asarray(y, dtype=np.float64)
+    fx = np.full(ra_arr.shape, np.nan, dtype=np.float64)
+    fy = np.full(ra_arr.shape, np.nan, dtype=np.float64)
+    sc = SkyCoord(ra_arr[valid], dec_arr[valid], unit="deg", frame="icrs")
+    xv, yv = wcs.world_to_pixel(sc)
+    fx[valid] = xv
+    fy[valid] = yv
+    return fx, fy
 
 
 def off_deg(ra, dec, ra0, dec0):
