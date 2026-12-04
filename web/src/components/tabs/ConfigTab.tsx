@@ -1,13 +1,28 @@
-import { useEffect, useState } from "react";
+/* Config tab. Left: open a file (SKASim config or planner session), export the run bundle for
+ * SKASim, other downloads, and how to run it. Right: the generated config in a small editor whose
+ * edits can be applied back to the plan. */
+
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
   api,
   type DiagnosticCheck,
   type EstimateResponse,
+  type ExportFile,
   type PlannerState,
 } from "../../api/client";
 import { downloadTextFile } from "../../utils/canvasExport";
+import { fmtBytes } from "../../utils/format";
 import { BufferedNumberInput, BufferedTextInput } from "../BufferedNumberInput";
+import { Icon, type IconName } from "../Icons";
 import { ProvenanceBadge } from "../ProvenanceBadge";
+import { Switch } from "../Switch";
+
+const CONFIG_FILENAME = "skasim-plan.json";
+/** The run bundle unzips into this folder (the server's default bundle folder). */
+const BUNDLE_FOLDER = "skasim-plan";
+const UNZIP_COMMAND = `unzip ${BUNDLE_FOLDER}.zip`;
+const CD_COMMAND = `cd ${BUNDLE_FOLDER}`;
+const RUN_COMMAND = `skasim --config ${CONFIG_FILENAME}`;
 
 interface Props {
   state: PlannerState;
@@ -21,7 +36,109 @@ interface Props {
   onExportSummaryMd: () => void;
   onExportSummaryJson: () => void;
   onExportSession: () => void;
+  /** Open a planner session or a SKASim config (told apart by content); throws on failure. */
+  onOpenFile: (file: File) => Promise<{ kind: "session" | "config"; checks: DiagnosticCheck[] }>;
+  /** Download the run bundle (.zip); throws on failure. */
+  onDownloadBundle: (opts: { mergeCatalogues?: boolean; configText?: string }) => Promise<void>;
+  /** Apply an edited config JSON to the plan (keeps sky models, flags and view); returns notes. */
+  onApplyEdits: (rawJson: string) => Promise<DiagnosticCheck[]>;
 }
+
+/* ------------------------------------------------------------------ */
+/* JSON viewer                                                          */
+/* ------------------------------------------------------------------ */
+
+const JSON_TOKEN = /("(?:\\.|[^"\\])*")(\s*:)?|\b(true|false|null)\b|(-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/g;
+
+/** Light JSON syntax colouring, one element per line (line numbers come from CSS counters). */
+function highlightJson(text: string, errorLine: number | null = null): ReactNode[] {
+  return text.split("\n").map((line, li) => {
+    const out: ReactNode[] = [];
+    let last = 0;
+    for (const m of line.matchAll(JSON_TOKEN)) {
+      const at = m.index ?? 0;
+      if (at > last) out.push(line.slice(last, at));
+      if (m[1] !== undefined) {
+        out.push(
+          <span key={at} className={m[2] ? "tk-key" : "tk-str"}>
+            {m[1]}
+          </span>,
+        );
+        if (m[2]) out.push(m[2]);
+      } else if (m[3] !== undefined) {
+        out.push(<span key={at} className="tk-lit">{m[3]}</span>);
+      } else {
+        out.push(<span key={at} className="tk-num">{m[4]}</span>);
+      }
+      last = at + m[0].length;
+    }
+    if (last < line.length) out.push(line.slice(last));
+    return (
+      <span key={li} className={`code-line${errorLine === li + 1 ? " is-error" : ""}`}>
+        {out.length ? out : " "}
+      </span>
+    );
+  });
+}
+
+/** JSON syntax error with its (1-based) line, or null when the text parses. */
+function jsonError(text: string): { message: string; line: number | null } | null {
+  try {
+    JSON.parse(text);
+    return null;
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    const lc = message.match(/line (\d+) column \d+/);
+    const pos = message.match(/position (\d+)/);
+    const line = lc ? Number(lc[1]) : pos ? text.slice(0, Number(pos[1])).split("\n").length : null;
+    // The line is shown separately: drop the engine's position suffix.
+    const clean = message
+      .replace(/^JSON\.parse: /, "")
+      .replace(/\s*(in JSON )?at (position \d+|line \d+ column \d+).*$/, "");
+    return { message: clean, line };
+  }
+}
+
+function useCopy(): [string | null, (key: string, text: string) => void] {
+  const [copied, setCopied] = useState<string | null>(null);
+  const copy = (key: string, text: string) => {
+    void navigator.clipboard.writeText(text).then(() => {
+      setCopied(key);
+      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1300);
+    });
+  };
+  return [copied, copy];
+}
+
+function CmdLine({ cmd, copied, onCopy }: { cmd: string; copied: boolean; onCopy: () => void }) {
+  return (
+    <div className="cmd-line">
+      <span className="cmd-prompt" aria-hidden>
+        $
+      </span>
+      <code className="mono">{cmd}</code>
+      <button className="btn btn-ghost btn-icon btn-sm" onClick={onCopy} title="Copy the command" aria-label="Copy the command">
+        <Icon name={copied ? "check" : "copy"} size={14} />
+      </button>
+    </div>
+  );
+}
+
+function CardHead({ icon, title, aside }: { icon: IconName; title: string; aside?: ReactNode }) {
+  return (
+    <header className="cfg-head">
+      <span className="section-icon" aria-hidden>
+        <Icon name={icon} size={15} />
+      </span>
+      <h3>{title}</h3>
+      {aside && <span className="cfg-head-aside">{aside}</span>}
+    </header>
+  );
+}
+
+/* ------------------------------------------------------------------ */
+/* Tab                                                                  */
+/* ------------------------------------------------------------------ */
 
 export function ConfigTab({
   state,
@@ -35,9 +152,13 @@ export function ConfigTab({
   onExportSummaryMd,
   onExportSummaryJson,
   onExportSession,
+  onOpenFile,
+  onDownloadBundle,
+  onApplyEdits,
 }: Props) {
   const [exportedJson, setExportedJson] = useState("");
-  const [exportedCatalogues, setExportedCatalogues] = useState<Record<string, unknown[]>>({});
+  const [files, setFiles] = useState<ExportFile[]>([]);
+  const [externalFiles, setExternalFiles] = useState<string[]>([]);
   const [catalogueCount, setCatalogueCount] = useState(0);
   const [mergeCatalogues, setMergeCatalogues] = useState(true);
   const [exportErr, setExportErr] = useState<string | null>(null);
@@ -45,19 +166,31 @@ export function ConfigTab({
   const [importPath, setImportPath] = useState("");
   const [importChecks, setImportChecks] = useState<DiagnosticCheck[]>([]);
   const [importErr, setImportErr] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [imported, setImported] = useState<{ name: string; kind: "session" | "config" } | null>(null);
+  const [bundling, setBundling] = useState(false);
+  const [bundleErr, setBundleErr] = useState<string | null>(null);
+  const [pasteOpen, setPasteOpen] = useState(false);
+  const [dragOver, setDragOver] = useState(false);
+  const [copied, copy] = useCopy();
+  // Editor: `draft` is the edited text (null: show the generated config).
+  const [draft, setDraft] = useState<string | null>(null);
+  const [applying, setApplying] = useState(false);
+  const [applyResult, setApplyResult] = useState<{ ok: boolean; message: string; checks: DiagnosticCheck[] } | null>(null);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
 
   useEffect(() => {
     let active = true;
     setExportedJson("");
-    setExportedCatalogues({});
+    setFiles([]);
+    setExternalFiles([]);
     setExportErr(null);
     api
       .exportConfig(state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues)
       .then((res) => {
         if (!active) return;
         setExportedJson(res.json);
-        setExportedCatalogues(res.catalogues ?? {});
+        setFiles(res.files ?? []);
+        setExternalFiles(res.external_files ?? []);
         setCatalogueCount(res.component_catalogue_count ?? 0);
         setExportErr(null);
       })
@@ -70,286 +203,528 @@ export function ConfigTab({
     };
   }, [state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues]);
 
-  const catalogueEntries = Object.entries(exportedCatalogues);
-
-  const handleImport = async (raw: string, filename?: string) => {
-    setImportErr(null);
+  const text = draft ?? exportedJson;
+  const dirty = draft !== null && draft !== exportedJson;
+  const parseError = useMemo(() => (dirty ? jsonError(draft) : null), [dirty, draft]);
+  const errorLine = parseError?.line ?? null;
+  const highlighted = useMemo(() => (text ? highlightJson(text, errorLine) : null), [text, errorLine]);
+  const lineCount = text ? text.split("\n").length : 0;
+  const configBytes = useMemo(() => (text ? new Blob([text]).size : 0), [text]);
+  const bundleCount = 1 + files.length;
+  const bundleBytes = configBytes + files.reduce((n, f) => n + (f.bytes ?? 0), 0);
+  const downloadConfig = () => downloadTextFile(text, CONFIG_FILENAME, "application/json");
+  const downloadBundle = async () => {
+    setBundling(true);
+    setBundleErr(null);
     try {
-      const checks = await onImportConfig(raw, filename);
-      setImportChecks(checks);
+      await onDownloadBundle({ mergeCatalogues, configText: dirty && !parseError ? (draft ?? undefined) : undefined });
     } catch (e) {
-      setImportErr(e instanceof Error ? e.message : String(e));
+      setBundleErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBundling(false);
     }
   };
 
+  const editText = (next: string) => {
+    setDraft(next);
+    setApplyResult(null);
+  };
+  const discardEdits = () => {
+    setDraft(null);
+    setApplyResult(null);
+  };
+  const applyEdits = async () => {
+    if (!dirty || parseError || applying || draft === null) return;
+    // Sky models live in the planner session (Target & sky models), not in this JSON.
+    const edited = JSON.parse(draft) as Record<string, unknown>;
+    let modelsEdited = false;
+    try {
+      const generated = JSON.parse(exportedJson) as Record<string, unknown>;
+      modelsEdited = JSON.stringify(generated.models ?? null) !== JSON.stringify(edited.models ?? null);
+    } catch {
+      /* generated config not available: nothing to compare */
+    }
+    delete edited.models;
+    setApplying(true);
+    try {
+      const checks = await onApplyEdits(JSON.stringify(edited));
+      setDraft(null);
+      setApplyResult({
+        ok: true,
+        message: modelsEdited
+          ? "Applied to the plan. Changes under \"models\" were not applied: edit sky models in Target & sky models."
+          : "Applied to the plan.",
+        checks,
+      });
+    } catch (e) {
+      setApplyResult({ ok: false, message: e instanceof Error ? e.message : String(e), checks: [] });
+    } finally {
+      setApplying(false);
+    }
+  };
+  const onEditorKey = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.ctrlKey || e.metaKey) && (e.key === "s" || e.key === "Enter")) {
+      e.preventDefault();
+      void applyEdits();
+    } else if (e.key === "Tab" && !e.shiftKey) {
+      // Indent with two spaces instead of leaving the editor.
+      e.preventDefault();
+      const el = e.currentTarget;
+      const { selectionStart: s, selectionEnd: t, value } = el;
+      editText(value.slice(0, s) + "  " + value.slice(t));
+      requestAnimationFrame(() => inputRef.current?.setSelectionRange(s + 2, s + 2));
+    } else if (e.key === "Escape" && dirty) {
+      discardEdits();
+    }
+  };
+
+  const runImport = async (
+    load: () => Promise<{ kind: "session" | "config"; checks: DiagnosticCheck[] }>,
+    name: string,
+  ) => {
+    setImportErr(null);
+    setImportChecks([]);
+    setImported(null);
+    try {
+      const res = await load();
+      setImportChecks(res.checks);
+      setImported({ name, kind: res.kind });
+      return true;
+    } catch (e) {
+      setImportErr(e instanceof Error ? e.message : String(e));
+      return false;
+    }
+  };
+  const asConfig = (load: () => Promise<DiagnosticCheck[]>) => async () => ({
+    kind: "config" as const,
+    checks: await load(),
+  });
+  const openFile = async (f: File) => {
+    await runImport(() => onOpenFile(f), f.name);
+  };
+  const importFromPath = async () => {
+    const p = importPath.trim();
+    if (!p) return;
+    if (await runImport(asConfig(() => onImportConfigPath(p)), p)) setImportPath("");
+  };
+  const importPasted = async () => {
+    if (await runImport(asConfig(() => onImportConfig(importText)), "pasted JSON")) setImportText("");
+  };
+
+  const fullSimItems = estimate?.full_sim_needed ?? [];
+
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-      <div className="plot-grid-2">
-        {/* Generated SKASim JSON */}
-        <div className="plot-card">
-          <div className="plot-card-head">
-            <span>Generated SKASim Configuration</span>
-            <div style={{ display: "flex", gap: 6 }}>
-              <button
-                className="btn btn-sm"
-                onClick={async () => {
-                  await navigator.clipboard.writeText(exportedJson);
-                  setCopied(true);
-                  setTimeout(() => setCopied(false), 1200);
-                }}
-                disabled={!exportedJson}
-              >
-                {copied ? "Copied!" : "Copy"}
-              </button>
-              <button
-                className="btn btn-sm btn-primary"
-                disabled={!exportedJson}
-                onClick={() => downloadTextFile(exportedJson, "skasim-plan.json", "application/json")}
-              >
-                Download .json
-              </button>
-            </div>
-          </div>
-
-          <div className="field-row">
-            <div className="field">
-              <label>Output directory</label>
-              <BufferedTextInput
-                value={state.config.output_dir ?? "skasim_output"}
-                onCommit={(output_dir) =>
-                  onChange((prev) => ({
-                    ...prev,
-                    config: { ...prev.config, output_dir },
-                  }))
-                }
-              />
-            </div>
-            <div className="field">
-              <label>Random seed</label>
-              <BufferedNumberInput
-                integer
-                min={0}
-                step={1}
-                value={state.config.seed ?? null}
-                placeholder="optional"
-                allowEmpty
-                onClear={() => onChange((prev) => ({ ...prev, config: { ...prev.config, seed: null } }))}
-                onCommit={(seed) => onChange((prev) => ({ ...prev, config: { ...prev.config, seed } }))}
-              />
-            </div>
-          </div>
-
-          <div style={{ display: "flex", flexWrap: "wrap", gap: "8px 16px", alignItems: "center" }}>
-            <label>
-              <input
-                type="checkbox"
-                checked={state.config.uv_coverage ?? true}
-                onChange={(e) => {
-                  const uv_coverage = e.target.checked;
-                  onChange((prev) => ({ ...prev, config: { ...prev.config, uv_coverage } }));
-                }}
-              />
-              Save uv coverage plot
-            </label>
+    <div className="config-tab">
+      <div className="config-side">
+        {/* 1. Open ------------------------------------------------------ */}
+        <section className="cfg-card">
+          <CardHead icon="upload" title="Open a file" />
+          <div className="cfg-body">
             <label
-              title="SKASim accepts at most one component_sky_model per config; merge combines all enabled component catalogues into models/combined_catalogue.json"
-            >
-              <input
-                type="checkbox"
-                checked={mergeCatalogues}
-                onChange={(e) => setMergeCatalogues(e.target.checked)}
-              />
-              Merge component catalogues
-              {catalogueCount > 1 ? ` (${catalogueCount} active)` : ""}
-            </label>
-          </div>
-
-          {catalogueEntries.length > 0 && (
-            <div
-              style={{
-                display: "flex",
-                flexWrap: "wrap",
-                gap: 6,
-                alignItems: "center",
-                fontSize: 11.5,
-                color: "var(--ink-muted)",
+              className={`dropzone ${dragOver ? "is-over" : ""}`}
+              onDragOver={(e) => {
+                e.preventDefault();
+                setDragOver(true);
+              }}
+              onDragLeave={() => setDragOver(false)}
+              onDrop={(e) => {
+                e.preventDefault();
+                setDragOver(false);
+                const f = e.dataTransfer.files?.[0];
+                if (f) void openFile(f);
               }}
             >
-              {catalogueEntries.map(([catPath, rows]) => {
-                const fname = catPath.split("/").pop() || "combined_catalogue.json";
-                return (
-                  <button
-                    key={catPath}
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() =>
-                      downloadTextFile(
-                        JSON.stringify(rows, null, 2),
-                        fname,
-                        "application/json",
-                      )
-                    }
-                    title={`Download companion catalogue (${rows.length} sources) for ${catPath}`}
-                  >
-                    Download {fname} ({rows.length})
-                  </button>
-                );
-              })}
+              <Icon name="upload" size={18} />
               <span>
-                Place at <code className="mono">{catalogueEntries[0][0]}</code> relative to the
-                config.
+                Drop a <b>.json</b> file here or <u>browse</u>
               </span>
-            </div>
-          )}
+              <input
+                type="file"
+                accept=".json,application/json"
+                hidden
+                onChange={(e) => {
+                  const f = e.target.files?.[0];
+                  if (f) void openFile(f);
+                  e.target.value = "";
+                }}
+              />
+            </label>
+            <dl className="cfg-kinds">
+              <dt>SKASim config</dt>
+              <dd>the simulator's input; sets up the plan</dd>
+              <dt>Planner session</dt>
+              <dd>saved from this planner; restores your work</dd>
+            </dl>
 
-          {exportErr ? (
-            <div className="badge-err">{exportErr}</div>
-          ) : (
-            <pre className="json-box mono">{exportedJson || "Generating…"}</pre>
-          )}
-        </div>
-
-        {/* Right column: Import + Standalone Reports + Full SKASim run */}
-        <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-          <div className="plot-card">
-            <div className="plot-card-head">
-              <span>Standalone Exports &amp; Sessions</span>
-            </div>
-            <div className="toolbar">
-              <button className="btn btn-sm" onClick={onExportSummaryMd}>
-                Markdown summary (.md)
-              </button>
-              <button className="btn btn-sm" onClick={onExportSummaryJson}>
-                JSON summary (.json)
-              </button>
-              <button className="btn btn-sm" onClick={onExportSession}>
-                Save session (.json)
-              </button>
-            </div>
-          </div>
-
-          <div className="plot-card">
-            <div className="plot-card-head">
-              <span>Load Existing SKASim Config</span>
-              <label className="btn btn-sm">
-                Upload .json
+            {allowLocalPaths && (
+              <div className="cfg-path">
                 <input
-                  type="file"
-                  accept=".json"
-                  style={{ display: "none" }}
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    const txt = await f.text();
-                    setImportText(txt);
-                    await handleImport(txt, f.name);
-                    e.target.value = "";
+                  id="server-config-path"
+                  className="mono"
+                  value={importPath}
+                  onChange={(e) => setImportPath(e.target.value)}
+                  placeholder="/path/on/server/skasim_config.json"
+                  aria-label="SKASim config path on the server"
+                  title="Load a SKASim config from the server's disk; relative sky-model paths are loaded in place"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void importFromPath();
+                    }
                   }}
+                />
+                <button type="button" className="btn btn-sm" disabled={!importPath.trim()} onClick={() => void importFromPath()}>
+                  Load path
+                </button>
+              </div>
+            )}
+
+            <details className="cfg-details" open={pasteOpen} onToggle={(e) => setPasteOpen((e.target as HTMLDetailsElement).open)}>
+              <summary>
+                <Icon name="chev" size={13} /> Paste a SKASim config instead
+              </summary>
+              <textarea
+                className="mono cfg-paste"
+                rows={6}
+                value={importText}
+                onChange={(e) => setImportText(e.target.value)}
+                placeholder='{ "telescope": "SKA-MID-AAstar", … }'
+                aria-label="SKASim config JSON"
+              />
+              <button className="btn btn-sm btn-primary" disabled={!importText.trim()} onClick={() => void importPasted()}>
+                Validate &amp; load
+              </button>
+            </details>
+
+            {importErr && (
+              <div className="cfg-result sev-error">
+                <Icon name="error" size={15} />
+                <span>{importErr}</span>
+              </div>
+            )}
+            {imported && !importErr && (
+              <div className="cfg-result sev-ok">
+                <Icon name="check" size={15} />
+                <span>
+                  Loaded {imported.kind === "session" ? "planner session" : "SKASim config"} <b className="mono">{imported.name}</b>
+                  {importChecks.length > 0 ? ` with ${importChecks.length} ${importChecks.length === 1 ? "note" : "notes"}` : ""}.
+                </span>
+              </div>
+            )}
+            {importChecks.length > 0 && (
+              <ul className="cfg-import-checks">
+                {importChecks.map((c, i) => (
+                  <li key={i} className={`sev-${c.severity}`}>
+                    <Icon name={c.severity === "error" ? "error" : c.severity === "warning" ? "alert" : "info"} size={14} />
+                    <span>{c.message}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </section>
+
+        {/* 2. Export for SKASim ----------------------------------------- */}
+        <section className="cfg-card">
+          <CardHead icon="download" title="Export for SKASim" />
+          <div className="cfg-body">
+            <div className="cfg-fields">
+              <label className="field-inline">
+                <span className="fi-label">Output dir</span>
+                <BufferedTextInput
+                  value={state.config.output_dir ?? "skasim_output"}
+                  onCommit={(output_dir) => onChange((prev) => ({ ...prev, config: { ...prev.config, output_dir } }))}
+                  aria-label="SKASim output directory"
+                />
+              </label>
+              <label className="field-inline">
+                <span className="fi-label">Random seed</span>
+                <BufferedNumberInput
+                  integer
+                  min={0}
+                  step={1}
+                  value={state.config.seed ?? null}
+                  placeholder="none (random)"
+                  allowEmpty
+                  onClear={() => onChange((prev) => ({ ...prev, config: { ...prev.config, seed: null } }))}
+                  onCommit={(seed) => onChange((prev) => ({ ...prev, config: { ...prev.config, seed } }))}
+                  aria-label="Random seed"
                 />
               </label>
             </div>
-            {allowLocalPaths && (
-              <div className="field">
-                <label htmlFor="server-config-path">
-                  Load SKASim config from server disk
-                  <span className="label-aside">also loads relative sky models in place</span>
-                </label>
-                <div className="inline-fields">
-                  <input
-                    id="server-config-path"
-                    value={importPath}
-                    onChange={(e) => setImportPath(e.target.value)}
-                    placeholder="/path/to/skasim_config.json"
-                    style={{ flex: 1 }}
-                    onKeyDown={async (e) => {
-                      if (e.key === "Enter" && importPath.trim()) {
-                        e.preventDefault();
-                        setImportErr(null);
-                        try {
-                          const checks = await onImportConfigPath(importPath.trim());
-                          setImportChecks(checks);
-                          setImportPath("");
-                        } catch (err) {
-                          setImportErr(err instanceof Error ? err.message : String(err));
-                        }
-                      }
-                    }}
-                  />
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-primary"
-                    disabled={!importPath.trim()}
-                    onClick={async () => {
-                      setImportErr(null);
-                      try {
-                        const checks = await onImportConfigPath(importPath.trim());
-                        setImportChecks(checks);
-                        setImportPath("");
-                      } catch (err) {
-                        setImportErr(err instanceof Error ? err.message : String(err));
-                      }
-                    }}
-                  >
-                    Load path
-                  </button>
-                </div>
+            <div className="cfg-switches">
+              <Switch
+                on={state.config.uv_coverage ?? true}
+                onChange={() =>
+                  onChange((prev) => ({ ...prev, config: { ...prev.config, uv_coverage: !(prev.config.uv_coverage ?? true) } }))
+                }
+                label="Save uv-coverage plot"
+              />
+              <Switch
+                on={mergeCatalogues}
+                onChange={() => setMergeCatalogues((m) => !m)}
+                label="Merge component catalogues"
+                hint={catalogueCount > 1 ? `${catalogueCount} active` : undefined}
+                title="SKASim accepts at most one component_sky_model per config; merging combines all enabled component catalogues into one file"
+              />
+            </div>
+
+            <div className="cfg-files">
+              <div className="cfg-subtitle">
+                Run bundle
+                <span>
+                  {exportedJson
+                    ? `${bundleCount} ${bundleCount === 1 ? "file" : "files"}${bundleBytes > 0 ? ` · ${fmtBytes(bundleBytes)}` : ""}`
+                    : "…"}
+                </span>
               </div>
-            )}
-            <textarea
-              className="mono"
-              rows={5}
-              value={importText}
-              onChange={(e) => setImportText(e.target.value)}
-              placeholder="Paste SKASim JSON here and click Validate &amp; Load…"
-              style={{
-                width: "100%",
-                border: "1px solid var(--border)",
-                borderRadius: 4,
-                padding: 6,
-                background: "var(--bg)",
-                color: "var(--ink)",
-                fontSize: 11.5,
-              }}
-            />
-            <div>
+              <ul className="file-list">
+                <li className="file-row is-main">
+                  <Icon name="folder" size={15} />
+                  <span className="file-name mono">{BUNDLE_FOLDER}/</span>
+                </li>
+                <li className="file-row is-nested">
+                  <Icon name="file" size={15} />
+                  <span className="file-name mono">{CONFIG_FILENAME}</span>
+                  <span className="file-meta">{dirty ? "edited · " : ""}{configBytes ? fmtBytes(configBytes) : "…"}</span>
+                </li>
+                {files.map((f) => (
+                  <li
+                    key={f.path}
+                    className="file-row is-nested"
+                    title={
+                      f.source === "generated"
+                        ? `${f.path}: component catalogue written by the planner (${(f.sources ?? 0).toLocaleString()} sources)`
+                        : `${f.path}: sky-model file from this session`
+                    }
+                  >
+                    <Icon name="file" size={15} />
+                    <span className="file-name mono">{f.path}</span>
+                    <span className="file-meta">{f.bytes !== null ? fmtBytes(f.bytes) : ""}</span>
+                  </li>
+                ))}
+                {externalFiles.map((f) => (
+                  <li key={f} className="file-row is-ext" title="An absolute path on the server: the config points to it, it is not copied into the bundle">
+                    <Icon name="alert" size={15} />
+                    <span className="file-name mono">{f}</span>
+                    <span className="file-meta">not bundled</span>
+                  </li>
+                ))}
+              </ul>
+              {externalFiles.length > 0 && (
+                <p className="cfg-note cfg-note-gap">
+                  Files loaded from a server path stay where they are: run SKASim on a machine that can read them.
+                </p>
+              )}
+            </div>
+
+            <div className="cfg-buttons">
               <button
-                className="btn btn-sm btn-primary"
-                disabled={!importText.trim()}
-                onClick={() => void handleImport(importText)}
+                className="btn btn-primary"
+                disabled={!exportedJson || !!parseError || bundling}
+                onClick={() => void downloadBundle()}
+                title="The config and every file it references, in one folder"
               >
-                Validate &amp; Load
+                <Icon name="download" size={14} /> {bundling ? "Preparing…" : "Download run bundle (.zip)"}
+              </button>
+              <button
+                className="btn"
+                disabled={!text || !!parseError}
+                onClick={downloadConfig}
+                title="Only the config file; place the sky-model files next to it yourself"
+              >
+                Config only
               </button>
             </div>
-            {importErr && <div className="badge-err">{importErr}</div>}
-            {importChecks.length > 0 && (
-              <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
-                {importChecks.map((c, i) => (
-                  <div key={i} style={{ fontSize: 11.5 }}>
-                    <strong>[{c.severity.toUpperCase()}]</strong> {c.message}
-                  </div>
-                ))}
+            {bundleErr && (
+              <div className="cfg-result sev-error">
+                <Icon name="error" size={15} />
+                <span>{bundleErr}</span>
               </div>
             )}
+            {dirty && (
+              <p className="cfg-note">
+                {parseError ? "Fix the JSON in the editor to download." : "Downloads use the config as edited in the editor."}
+              </p>
+            )}
           </div>
+        </section>
 
-          <div className="plot-card">
-            <div className="plot-card-head">
-              <span>Full SKASim Run</span>
-              <ProvenanceBadge provenance="full_sim_needed" showText />
+        {/* 3. Summary and session --------------------------------------- */}
+        <section className="cfg-card">
+          <CardHead icon="file" title="Summary & session" />
+          <div className="cfg-body cfg-actions">
+            <div className="cfg-action-pair">
+              <Icon name="download" size={15} />
+              <span>
+                <b>Observation summary</b>
+                <small>The plan and its estimates, as a report</small>
+              </span>
+              <button className="btn btn-sm" onClick={onExportSummaryMd} title="Readable report (Markdown)">
+                .md
+              </button>
+              <button className="btn btn-sm" onClick={onExportSummaryJson} title="The same report, machine-readable">
+                .json
+              </button>
             </div>
-            <p style={{ margin: 0, fontSize: 12, color: "var(--ink-muted)" }}>
-              Run the exported config on any machine with <code>skasim[sim]</code> (Karabo, OSKAR,
-              WSClean):{" "}
-              <code className="mono">skasim --config skasim-plan.json</code>
-            </p>
-            <ul style={{ margin: "4px 0 0 16px", padding: 0, fontSize: 11.5, color: "var(--ink-muted)" }}>
-              {(estimate?.full_sim_needed ?? []).map((item, i) => (
-                <li key={i}>{item}</li>
-              ))}
-            </ul>
+            <button className="cfg-action" onClick={onExportSession}>
+              <Icon name="download" size={15} />
+              <span>
+                <b>Save planner session</b> (.json)
+                <small>
+                  This planner's own save file, to reopen here with Open a file. Not a SKASim input, and it does not hold
+                  the sky-model files.
+                </small>
+              </span>
+            </button>
           </div>
-        </div>
+        </section>
+
+        {/* 4. Run ------------------------------------------------------- */}
+        <section className="cfg-card">
+          <CardHead icon="terminal" title="Run the full simulation" aside={<ProvenanceBadge provenance="full_sim_needed" showText />} />
+          <div className="cfg-body">
+            <ol className="cfg-steps">
+              <li>
+                <span>Unzip the run bundle</span>
+                <CmdLine cmd={UNZIP_COMMAND} copied={copied === "unzip"} onCopy={() => copy("unzip", UNZIP_COMMAND)} />
+              </li>
+              <li>
+                <span>Go into its folder</span>
+                <CmdLine cmd={CD_COMMAND} copied={copied === "cd"} onCopy={() => copy("cd", CD_COMMAND)} />
+              </li>
+              <li>
+                <span>Run SKASim</span>
+                <CmdLine cmd={RUN_COMMAND} copied={copied === "cmd"} onCopy={() => copy("cmd", RUN_COMMAND)} />
+              </li>
+            </ol>
+            <p className="cfg-note">
+              Needs <code>skasim[sim]</code> (Karabo, OSKAR, WSClean) on the machine that runs it. Results go to{" "}
+              <code>{state.config.output_dir ?? "skasim_output"}/</code>.
+            </p>
+            {fullSimItems.length > 0 && (
+              <details className="cfg-details">
+                <summary>
+                  <Icon name="chev" size={13} /> What only the full run gives ({fullSimItems.length})
+                </summary>
+                <ul>
+                  {fullSimItems.map((item, i) => (
+                    <li key={i}>{item}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        </section>
       </div>
+
+      {/* Config editor ---------------------------------------------------- */}
+      <section className="config-code" aria-label="SKASim configuration (editable)">
+        <div className="code-head">
+          <Icon name="code" size={15} />
+          <span className="code-file mono">{CONFIG_FILENAME}</span>
+          {dirty ? (
+            <span className={`code-state ${parseError ? "is-error" : "is-dirty"}`}>{parseError ? "invalid JSON" : "edited"}</span>
+          ) : (
+            <span className="code-meta">
+              {text ? `${lineCount} lines · ${fmtBytes(new Blob([text]).size)} · editable` : exportErr ? "" : "generating…"}
+            </span>
+          )}
+          <span className="code-head-actions">
+            <button className="btn btn-sm" disabled={!text} onClick={() => copy("json", text)}>
+              <Icon name={copied === "json" ? "check" : "copy"} size={13} /> {copied === "json" ? "Copied" : "Copy"}
+            </button>
+            <button
+              className="btn btn-sm"
+              disabled={!text || !!parseError}
+              onClick={downloadConfig}
+              title={dirty ? "Download the edited text as shown" : undefined}
+            >
+              <Icon name="download" size={13} /> Download
+            </button>
+          </span>
+        </div>
+
+        {dirty && (
+          <div className={`code-strip ${parseError ? "sev-error" : "sev-edit"}`} role="status">
+            <Icon name={parseError ? "error" : "info"} size={15} />
+            <span className="code-strip-msg">
+              {parseError
+                ? `${parseError.line != null ? `Line ${parseError.line}: ` : ""}${parseError.message}`
+                : "Edited, not yet applied. Apply updates the whole plan; sky models, station flags and the view are kept."}
+            </span>
+            <button className="btn btn-sm btn-ghost" onClick={discardEdits} title="Discard the edits (Esc)">
+              Discard
+            </button>
+            <button
+              className="btn btn-sm btn-primary"
+              disabled={!!parseError || applying}
+              onClick={() => void applyEdits()}
+              title="Apply the edited config to the plan (Ctrl+S)"
+            >
+              {applying ? "Applying…" : "Apply to plan"}
+            </button>
+          </div>
+        )}
+        {!dirty && applyResult && (
+          <div className={`code-strip ${applyResult.ok ? "sev-ok" : "sev-error"}`} role="status">
+            <Icon name={applyResult.ok ? "check" : "error"} size={15} />
+            <span className="code-strip-msg">
+              {applyResult.message}
+              {applyResult.checks.length > 0 && (
+                <details className="code-strip-notes">
+                  <summary>
+                    {applyResult.checks.length} {applyResult.checks.length === 1 ? "note" : "notes"}
+                  </summary>
+                  <ul className="cfg-import-checks">
+                    {applyResult.checks.map((c, i) => (
+                      <li key={i} className={`sev-${c.severity}`}>
+                        <Icon name={c.severity === "error" ? "error" : c.severity === "warning" ? "alert" : "info"} size={14} />
+                        <span>{c.message}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </span>
+            <button className="btn btn-sm btn-ghost btn-icon" onClick={() => setApplyResult(null)} aria-label="Dismiss">
+              <Icon name="x" size={14} />
+            </button>
+          </div>
+        )}
+
+        {exportErr && draft === null ? (
+          <div className="cfg-result sev-error code-error">
+            <Icon name="error" size={15} />
+            <span>{exportErr}</span>
+          </div>
+        ) : !text ? (
+          <pre className="code-view mono">
+            <span className="code-line code-pending">Generating…</span>
+          </pre>
+        ) : (
+          <div className="code-scroll">
+            <div className="code-edit">
+              <pre className="code-view mono" aria-hidden>
+                {highlighted}
+              </pre>
+              <textarea
+                ref={inputRef}
+                className="code-input mono"
+                value={text}
+                onChange={(e) => editText(e.target.value)}
+                onKeyDown={onEditorKey}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoComplete="off"
+                autoCorrect="off"
+                wrap="off"
+                aria-label="SKASim config JSON (editable; Ctrl+S applies, Esc discards)"
+              />
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 }

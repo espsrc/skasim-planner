@@ -194,6 +194,16 @@ export interface PlannerState {
   flagged_stations?: number[];
 }
 
+/** A file referenced by an exported SKASim config. */
+export interface ExportFile {
+  path: string;
+  /** "generated": a catalogue the planner writes; "session": a sky-model file (or demo). */
+  source: "generated" | "session";
+  /** Component count of a generated catalogue. */
+  sources: number | null;
+  bytes: number | null;
+}
+
 export interface PresetsResponse {
   /** Continuum band presets keyed by instrument (only "MID" and "LOW" are guaranteed). */
   continuum: Partial<Record<string, Record<string, { freq_mhz: number; bandwidth_mhz: number }>>>;
@@ -315,6 +325,11 @@ export interface PsfResponse {
   minuv_lambda?: number;
   maxuv_lambda?: number;
   image_b64: string;
+  /** Same field resampled on a finer grid (exact Fourier resampling) when the main lobe spans
+   * only a few measurement pixels; absent when `image_b64` is already fine enough. */
+  display_size?: number;
+  display_cell_arcsec?: number;
+  display_image_b64?: string;
   provenance: Provenance;
 }
 
@@ -677,16 +692,47 @@ export const api = {
       parsed: Record<string, unknown>;
       catalogues: Record<string, unknown[]>;
       component_catalogue_count?: number;
+      /** Every relative file the config references (all go into the run bundle). */
+      files?: ExportFile[];
+      /** Absolute paths on the server's disk: referenced but not bundled. */
+      external_files?: string[];
     }>("/api/config/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ config, extra_flags, session_id, model_ids, merge_catalogues }),
     }),
 
+  /** Run bundle: zip of the config and every sky-model file it references. */
+  exportBundle: async (body: {
+    config: SimConfigPayload;
+    extra_flags: Record<string, string>;
+    session_id?: string | null;
+    model_ids?: string[];
+    merge_catalogues?: boolean;
+    /** Use this config text (edited in the Config tab) instead of the generated one. */
+    config_text?: string;
+    folder?: string;
+  }): Promise<Blob> => {
+    const res = await fetch("/api/config/bundle", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) throw new Error(formatApiError(await res.text(), res.status));
+    return res.blob();
+  },
+
   importConfig: (
     payload:
       | string
-      | { raw_json?: string; filename?: string; config_path?: string; session_id?: string | null },
+      | {
+          raw_json?: string;
+          filename?: string;
+          config_path?: string;
+          session_id?: string | null;
+          /** Validate and convert only: no session is created or cleared (config editor). */
+          parse_only?: boolean;
+        },
   ) =>
     jsonReq<{
       config: ImportedSimConfig;

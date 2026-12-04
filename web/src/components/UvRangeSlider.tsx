@@ -20,6 +20,8 @@ interface Props {
   disabledReason?: string | null;
   onPreview?: (min: number | null, max: number | null) => void;
   onCommit: (min: number | null, max: number | null) => void;
+  /** Narrow layout (setup panel): no "uv range" label, physical lengths in the tooltip. */
+  compact?: boolean;
 }
 
 const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
@@ -28,7 +30,7 @@ const clamp = (v: number, a: number, b: number) => Math.min(b, Math.max(a, v));
  *
  * A thumb parked at its track end means "no cut" on that side. Dragging updates a
  * local draft (smooth, no requests) and commits after a short pause or on release. */
-export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null, onPreview, onCommit }: Props) {
+export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null, onPreview, onCommit, compact = false }: Props) {
   const valid = lo > 0 && hi > lo && Number.isFinite(lo) && Number.isFinite(hi);
   const llo = Math.log10(valid ? lo : 1);
   const lhi = Math.log10(valid ? hi : 10);
@@ -73,7 +75,8 @@ export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null
     if (draft) commit(draft.a, draft.b);
   };
 
-  const shown = valuesOf(a, b);
+  // While dragging show the thumb values; otherwise the committed flags exactly.
+  const shown = draft ? valuesOf(a, b) : { min, max };
   const cutActive = min != null || max != null;
   const disabled = !valid || !!disabledReason;
 
@@ -89,14 +92,24 @@ export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null
 
   const minLam = shown.min ?? lo;
   const maxLam = shown.max ?? hi;
+  const physText = !valid || !(lambdaM > 0)
+    ? null
+    : shown.min == null && shown.max == null
+      ? `${fmtLength(minLam * lambdaM)} – ${fmtLength(maxLam * lambdaM)}`
+      : shown.max == null
+        ? `≥ ${fmtLength(minLam * lambdaM)}`
+        : shown.min == null
+          ? `≤ ${fmtLength(maxLam * lambdaM)}`
+          : `${fmtLength(minLam * lambdaM)} – ${fmtLength(maxLam * lambdaM)}`;
   const title = disabledReason ??
+    (compact && physText ? `Baselines ${physText} at the band centre.\n` : "") +
     "Drag the left thumb to drop short baselines (-minuv-l) and the right thumb to drop long ones (-maxuv-l). " +
     "A thumb at its end means no cut. Updates the PSF, uv weights, thermal rms and LAS.";
 
   return (
-    <div className={`uv-range ${disabled ? "is-disabled" : ""} ${cutActive ? "is-cut" : ""}`} title={title}>
+    <div className={`uv-range ${compact ? "compact" : ""} ${disabled ? "is-disabled" : ""} ${cutActive ? "is-cut" : ""}`} title={title}>
       <div className="uv-range-head">
-        <span className="uv-range-label">uv range</span>
+        {!compact && <span className="uv-range-label">uv range</span>}
         <span className="uv-range-values">
           {shown.min == null && shown.max == null ? (
             <b className="uncut">all baselines</b>
@@ -111,15 +124,9 @@ export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null
               <b>{fmtLambda(shown.max)}</b>
             </>
           )}
-          {valid && lambdaM > 0 && (
+          {physText && !compact && (
             <span className="uv-range-phys" title="Equivalent physical baseline lengths at the band centre">
-              {shown.min == null && shown.max == null
-                ? `${fmtLength(minLam * lambdaM)} – ${fmtLength(maxLam * lambdaM)}`
-                : shown.max == null
-                  ? `≥ ${fmtLength(minLam * lambdaM)}`
-                  : shown.min == null
-                    ? `≤ ${fmtLength(maxLam * lambdaM)}`
-                    : `${fmtLength(minLam * lambdaM)} – ${fmtLength(maxLam * lambdaM)}`}
+              {physText}
             </span>
           )}
         </span>

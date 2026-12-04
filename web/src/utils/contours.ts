@@ -169,7 +169,16 @@ export function contourPath(
   return path;
 }
 
-/** Stroke a path with a dark halo underneath so it stays legible on any colormap.
+/** True for dark "#rrggbb" colours (they get a light halo instead of a dark one). */
+export function isDarkColor(color: string): boolean {
+  const m = /^#([0-9a-f]{6})$/i.exec(color);
+  if (!m) return false;
+  const n = parseInt(m[1], 16);
+  const lum = (0.2126 * ((n >> 16) & 255) + 0.7152 * ((n >> 8) & 255) + 0.0722 * (n & 255)) / 255;
+  return lum < 0.35;
+}
+
+/** Stroke a path with a contrasting halo underneath so it stays legible on any colormap.
  * Pass `pathScale` when `ctx` has an active uniform scale transform so stroke width
  * and dashes stay constant in screen CSS pixels. */
 export function strokeWithHalo(
@@ -185,7 +194,7 @@ export function strokeWithHalo(
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
   ctx.setLineDash(inv === 1 || dash.length === 0 ? dash : dash.map((d) => d * inv));
-  ctx.strokeStyle = "rgba(0,0,0,0.6)";
+  ctx.strokeStyle = isDarkColor(color) ? "rgba(255,255,255,0.55)" : "rgba(0,0,0,0.6)";
   ctx.lineWidth = (width + 1.6) * inv;
   ctx.stroke(path);
   ctx.strokeStyle = color;

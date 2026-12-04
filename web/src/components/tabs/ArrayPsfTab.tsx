@@ -6,6 +6,7 @@ import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { fmtAngleArcsec, fmtLambda, fmtLength } from "../../utils/format";
 import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun, type UvCut } from "../../utils/planner";
 import { UvRangeSlider } from "../UvRangeSlider";
+import type { UvRange } from "../../utils/uvRange";
 import {
   crisp,
   drawFrame,
@@ -52,6 +53,8 @@ interface Props {
   onUvCutChange: (minUvLambda: number | null, maxUvLambda: number | null) => void;
   /** When set, the uv-range slider is disabled with this explanation. */
   uvCutDisabledReason?: string | null;
+  /** uv-range slider track ends (shared with the Imaging passes slider); null while unknown. */
+  uvRange: UvRange | null;
 }
 
 const NO_STATIONS: number[] = [];
@@ -112,11 +115,18 @@ const PSF_SCALES: Record<PsfScale, { label: string; t: (v: number) => number; ti
   },
 };
 
-function decodePsf(psf: PsfResponse): Float32Array {
-  const bin = atob(psf.image_b64);
+/** PSF image to draw: the finer display resampling when the server sends one, else the
+ * measurement-grid crop (both cover the same field, peak at index floor(size / 2)). */
+function decodePsf(psf: PsfResponse): { data: Float32Array; size: number; cell: number } {
+  const fine = psf.display_image_b64 && psf.display_size && psf.display_cell_arcsec;
+  const bin = atob(fine ? psf.display_image_b64! : psf.image_b64);
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-  return new Float32Array(bytes.buffer);
+  return {
+    data: new Float32Array(bytes.buffer),
+    size: fine ? psf.display_size! : psf.size,
+    cell: fine ? psf.display_cell_arcsec! : psf.cell_arcsec,
+  };
 }
 
 /** Square data box centred horizontally in a canvas of width W. */
@@ -147,6 +157,7 @@ export function ArrayPsfTab({
   extraFlagsForPass,
   onUvCutChange,
   uvCutDisabledReason = null,
+  uvRange,
 }: Props) {
   const [layoutSpan, setLayoutSpan] = useState<LayoutSpan>("full");
   const [hoverStation, setHoverStation] = useState<{ idx: number; group: number[]; x: number; y: number } | null>(null);
@@ -202,7 +213,7 @@ export function ArrayPsfTab({
   const freqMhz = estimate?.grid.mean_freq_mhz ?? (uv?.subband_freqs_mhz.length
     ? uv.subband_freqs_mhz.reduce((a, b) => a + b, 0) / uv.subband_freqs_mhz.length
     : 0);
-  const psfData = useMemo(() => (psf ? decodePsf(psf) : null), [psf]);
+  const psfImg = useMemo(() => (psf ? decodePsf(psf) : null), [psf]);
   const nStations = telescope?.e.length ?? telescope?.n_stations ?? 0;
   const flaggedSet = useMemo(
     () => new Set(flaggedStations.filter((i) => Number.isInteger(i) && i >= 0 && i < nStations)),
@@ -400,31 +411,6 @@ export function ArrayPsfTab({
   }, [extraFlagsForPass]);
   const uvCut = uvCutDraft ?? committedUvCut;
   const lambdaM = freqMhz > 0 ? C_M_S / (freqMhz * 1e6) : 0;
-  const [bandLoMhz, bandHiMhz] = estimate?.grid.band_edges_mhz ?? [freqMhz, freqMhz];
-  const uvRangeMemo = useRef<{ key: string; lo: number; hi: number } | null>(null);
-  const uvRange = useMemo(() => {
-    const pos = (v: number | null | undefined) => (v != null && Number.isFinite(v) && v > 0 ? v : null);
-    const los = [pos(uv?.qmin_lambda), bandLoMhz > 0 ? pos((activeBminM * bandLoMhz * 1e6) / C_M_S) : null]
-      .filter((v): v is number => v != null);
-    const his = [
-      pos(uv?.qmax_lambda),
-      pos(uv?.umax_lambda),
-      bandHiMhz > 0 ? pos((activeBmaxM * bandHiMhz * 1e6) / C_M_S) : null,
-    ].filter((v): v is number => v != null);
-    if (!los.length || !his.length) return null;
-    // The natural range only ever widens for one active array & band, so thumbs never jump
-    // when the backend reports cut-dependent extrema — but resets when station flags change B_max.
-    const key = `${telescope?.key ?? telescope?.name}|${telescope?.telescope_version ?? ""}|${bandLoMhz.toFixed(3)}|${bandHiMhz.toFixed(3)}|${Math.round(activeBmaxM)}|${Math.round(activeBminM)}`;
-    const prev = uvRangeMemo.current?.key === key ? uvRangeMemo.current : null;
-    const lo = Math.min(...los, prev?.lo ?? Infinity);
-    const hi = Math.max(...his, prev?.hi ?? 0);
-    uvRangeMemo.current = { key, lo, hi };
-    // Pad so a thumb at the track end is clearly "no cut"; include any typed cut.
-    return {
-      lo: Math.min(lo * 0.8, committedUvCut.min != null ? committedUvCut.min * 0.9 : Infinity),
-      hi: Math.max(hi * 1.1, committedUvCut.max != null ? committedUvCut.max * 1.1 : 0),
-    };
-  }, [uv, telescope, activeBminM, activeBmaxM, bandLoMhz, bandHiMhz, committedUvCut.min, committedUvCut.max]);
 
   // 1. Station layout — true 1:1 aspect ratio
   useEffect(() => {
@@ -704,18 +690,19 @@ export function ArrayPsfTab({
   // 3. Synthesised PSF with colour bar, 50% contour and fitted FWHM ellipse
   useEffect(() => {
     const c = psfCanvas.current;
-    if (!c || !psf || !psfData) return;
+    if (!c || !psf || !psfImg) return;
+    const psfData = psfImg.data;
     const W = psfSize.width;
     const H = psfSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
     const box = squareBox(W, H, { l: 56, r: 80, t: 8, b: 42 });
-    const N = psf.size;
+    const N = psfImg.size;
     const pxScale = box.w / N;
     const c0 = Math.floor(N / 2); // peak sample (fftshift convention)
     const px0 = box.x + (c0 + 0.5) * pxScale;
     const py0 = box.y + (c0 + 0.5) * pxScale;
-    const arcsecToPx = pxScale / psf.cell_arcsec;
+    const arcsecToPx = pxScale / psfImg.cell;
     const sc = PSF_SCALES[psfScale];
 
     if (!psfOffCanvasRef.current) psfOffCanvasRef.current = document.createElement("canvas");
@@ -811,7 +798,7 @@ export function ArrayPsfTab({
     ctx.font = font(11, 600);
     ctx.fillText(psfScale === "db" ? "10·log₁₀|PSF| (dB)" : "PSF / peak", 0, 0);
     ctx.restore();
-  }, [psf, psfData, psfSize, psfScale, th]);
+  }, [psf, psfImg, psfSize, psfScale, th]);
 
   // 4. Principal-axis cuts + uv weight distribution
   useEffect(() => {

@@ -30,8 +30,8 @@ const LIGHT: PlotTheme = {
   muted: "#64748b",
   grid: "rgba(100,116,139,0.18)",
   gridMinor: "rgba(100,116,139,0.07)",
-  primary: "#1b2451",
-  primaryFill: "rgba(27,36,81,0.10)",
+  primary: "#1a2250",
+  primaryFill: "rgba(26,34,80,0.10)",
   secondary: "#e8692a",
   tertiary: "#7c3aed",
   amber: "#b45309",
@@ -43,14 +43,14 @@ const LIGHT: PlotTheme = {
 };
 
 const DARK: PlotTheme = {
-  bg: "#141a26",
+  bg: "#131822",
   frame: "#cbd5e1",
   ink: "#e2e8f0",
   muted: "#94a3b8",
   grid: "rgba(148,163,184,0.16)",
   gridMinor: "rgba(148,163,184,0.06)",
-  primary: "#93b4ff",
-  primaryFill: "rgba(147,180,255,0.14)",
+  primary: "#8db4ee",
+  primaryFill: "rgba(141,180,238,0.14)",
   secondary: "#fb923c",
   tertiary: "#c4b5fd",
   amber: "#fbbf24",
@@ -71,7 +71,7 @@ export function modelColorFor(index: number, th: PlotTheme): string {
 }
 
 export const FONT_FAMILY =
-  'Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+  '"Inter Variable", Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
 
 export function font(size: number, weight: number | string = 400): string {
   return `${weight} ${size}px ${FONT_FAMILY}`;

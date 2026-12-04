@@ -1,4 +1,4 @@
-import { memo, useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api/client";
 import type {
   EstimateResponse,
@@ -37,9 +37,13 @@ import {
   telescopeKey,
   type ModelSkyBounds,
   type SpectralPair,
+  type UvCut,
 } from "../utils/planner";
+import type { UvRange } from "../utils/uvRange";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
 import { BufferedNumberInput } from "./BufferedNumberInput";
+import { Icon, type IconName } from "./Icons";
+import { UvRangeSlider } from "./UvRangeSlider";
 
 export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
 export type QuickPresetKind = "mid_hi" | "mid_cont" | "low_full" | "meerkat_l" | "vla_a";
@@ -219,6 +223,13 @@ interface Props {
   activeStations?: number | null;
   /** Stations excluded because they lack the selected band's receiver. */
   bandExcludedCount?: number;
+  /** uv-range slider of the active pass (shared with the Array & PSF toolbar). */
+  uvRange: UvRange | null;
+  uvCut: UvCut;
+  /** Band-centre wavelength (m), for the physical-baseline readout. */
+  uvLambdaM: number;
+  onUvCutChange: (minUvLambda: number | null, maxUvLambda: number | null) => void;
+  uvCutDisabledReason?: string | null;
 }
 
 export const SetupPanel = memo(function SetupPanel({
@@ -247,6 +258,11 @@ export const SetupPanel = memo(function SetupPanel({
   onRecenterSky,
   activeStations = null,
   bandExcludedCount = 0,
+  uvRange,
+  uvCut,
+  uvLambdaM,
+  onUvCutChange,
+  uvCutDisabledReason = null,
 }: Props) {
   const [open, setOpen] = useState<Record<SetupSection, boolean>>(DEFAULT_OPEN);
   const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("continuum");
@@ -710,7 +726,7 @@ export const SetupPanel = memo(function SetupPanel({
         </select>
         <button
           type="button"
-          className="link-btn"
+          className="btn btn-ghost btn-sm"
           onClick={() => setAllOpen(!allOpen)}
           title={allOpen ? "Collapse every section" : "Expand every section"}
         >
@@ -721,8 +737,8 @@ export const SetupPanel = memo(function SetupPanel({
       {/* 1. Telescope */}
       <section data-section="telescope" className={`card-section ${open.telescope ? "is-open" : ""} ${focusedSection === "telescope" ? "focused" : ""}`}>
         <SectionHead
-          num={1}
           title="Telescope"
+          icon="dish"
           open={open.telescope}
           onToggle={() => toggle("telescope")}
           summary={`${telSummaryLabel} (${
@@ -776,8 +792,7 @@ export const SetupPanel = memo(function SetupPanel({
               <span className="tel-info-line">Loading telescopes…</span>
             )}
             {obsArrays.length > 1 || !currentTel ? (
-              <div className="field">
-                <label>{isSka ? "Array assembly" : "Configuration"}</label>
+              <Prop label={isSka ? "Assembly" : "Configuration"}>
                 <select
                   value={currentTel ? telescopeKey(currentTel) : ""}
                   data-field="telescope"
@@ -806,7 +821,7 @@ export const SetupPanel = memo(function SetupPanel({
                     </option>
                   ))}
                 </select>
-              </div>
+              </Prop>
             ) : (
               <span className="tel-info-line" data-field="telescope">
                 <strong>{currentTel.label}</strong>
@@ -857,15 +872,15 @@ export const SetupPanel = memo(function SetupPanel({
       {/* 2. Spectral setup */}
       <section data-section="observation" className={`card-section ${open.observation ? "is-open" : ""} ${focusedSection === "observation" ? "focused" : ""}`}>
         <SectionHead
-          num={2}
           title="Spectral setup"
+          icon="spectrum"
           open={open.observation}
           onToggle={() => toggle("observation")}
           summary={`${fmtFreq(obs.frequency_mhz)} · ${Number(grid.bandwidth.toPrecision(4))} MHz · ${grid.channels} ch`}
         />
         {open.observation && (
           <div className="section-body">
-            <div className="seg" style={{ alignSelf: "flex-start" }}>
+            <div className="seg seg-full">
               {(["continuum", "zoom", "line"] as const).map((m) => (
                 <button key={m} className={specTab === m ? "active" : ""} onClick={() => setSpecTab(m)}>
                   {m[0].toUpperCase() + m.slice(1)}
@@ -892,11 +907,12 @@ export const SetupPanel = memo(function SetupPanel({
                 );
               }
               return (
-                <div className="chip-row">
+                <Prop label="Band">
+                <div className="seg seg-full seg-tight">
                   {chips.map((c) => (
                     <button
                       key={c.id}
-                      className={`chip ${Math.abs(obs.frequency_mhz - c.freq) < 1e-6 ? "active" : ""}`}
+                      className={Math.abs(obs.frequency_mhz - c.freq) < 1e-6 ? "active" : ""}
                       title={c.title}
                       onClick={() =>
                         onReceiverChange((prev) => ({
@@ -914,19 +930,21 @@ export const SetupPanel = memo(function SetupPanel({
                         }))
                       }
                     >
-                      {c.label}
+                      {skaInstrument === "MID" ? c.id : c.label}
                     </button>
                   ))}
                 </div>
+                </Prop>
               );
             })()}
 
             {specTab === "zoom" && presets && (
-              <div className="chip-row">
+              <Prop label="Zoom (MHz)">
+              <div className="seg seg-full seg-tight">
                 {presets.zoom_widths_mhz.map((w) => (
                   <button
                     key={w}
-                    className={`chip ${Math.abs((obs.bandwidth_mhz ?? 0) - w) < 1e-4 ? "active" : ""}`}
+                    className={Math.abs((obs.bandwidth_mhz ?? 0) - w) < 1e-4 ? "active" : ""}
                     onClick={() =>
                       onReceiverChange((prev) => ({
                         ...prev,
@@ -942,17 +960,16 @@ export const SetupPanel = memo(function SetupPanel({
                       }))
                     }
                   >
-                    {w} MHz
+                    {w}
                   </button>
                 ))}
               </div>
+              </Prop>
             )}
 
             {specTab === "line" && presets && (
               <>
-              <div className="field-row">
-                <div className="field">
-                  <label>Spectral line</label>
+              <Prop label="Line">
                   <select
                     value={lineName}
                     onChange={(e) => {
@@ -977,9 +994,8 @@ export const SetupPanel = memo(function SetupPanel({
                       </option>
                     ))}
                   </select>
-                </div>
-                <div className="field">
-                  <label>Redshift z</label>
+              </Prop>
+              <Prop label="Redshift z">
                   <BufferedNumberInput
                     min={0}
                     step={0.005}
@@ -998,12 +1014,10 @@ export const SetupPanel = memo(function SetupPanel({
                       }));
                     }}
                   />
-                </div>
-              </div>
+              </Prop>
               {activeCube && activeCube.freq_range_mhz && (
                 <button
-                  className="btn btn-sm"
-                  style={{ alignSelf: "flex-start" }}
+                  className="btn btn-sm indent"
                   onClick={() => {
                     const [lo, hi] = activeCube.freq_range_mhz!;
                     const center = (lo + hi) / 2;
@@ -1029,67 +1043,70 @@ export const SetupPanel = memo(function SetupPanel({
               </>
             )}
 
-            <label className="field">
-              Centre frequency (MHz)
-              <BufferedNumberInput
-                min={1}
-                step={1}
-                value={obs.frequency_mhz}
-                data-field="frequency_mhz"
-                onCommit={(f) => setObservation({ frequency_mhz: f })}
-              />
-            </label>
-            <label className="field">
-              Spectral grid inputs
-              <select value={gridPair} onChange={(e) => setGridPair(e.target.value as SpectralPair)}>
-                <option value="bw-n">BW + N_ch</option>
-                <option value="bw-width">BW + Δν</option>
-                <option value="n-width">N_ch + Δν</option>
+            <Prop label="Centre freq.">
+              <Unit unit="MHz">
+                <BufferedNumberInput
+                  min={1}
+                  step={1}
+                  value={obs.frequency_mhz}
+                  data-field="frequency_mhz"
+                  aria-label="Centre frequency in MHz"
+                  onCommit={(f) => setObservation({ frequency_mhz: f })}
+                />
+              </Unit>
+            </Prop>
+            <Prop label="Grid inputs" title="Which two of bandwidth, channel count and channel width you set; the third is derived">
+              <select value={gridPair} onChange={(e) => setGridPair(e.target.value as SpectralPair)} aria-label="Spectral grid inputs">
+                <option value="bw-n">Bandwidth + channels</option>
+                <option value="bw-width">Bandwidth + channel width</option>
+                <option value="n-width">Channels + channel width</option>
               </select>
-            </label>
-            <div className="field-row">
+            </Prop>
+            <Prop label={gridPair === "bw-n" ? "BW · N ch" : gridPair === "bw-width" ? "BW · Δν" : "N ch · Δν"}>
+            <div className="pair">
               {gridPair !== "n-width" && (
-                <label className="field">
-                  Bandwidth (MHz)
+                <Unit unit="MHz">
                   <BufferedNumberInput min={0.001} step={1} value={obs.bandwidth_mhz ?? grid.bandwidth}
+                    aria-label="Bandwidth in MHz"
                     data-field="bandwidth_mhz"
                     onCommit={(bw) => setObservation({
                       bandwidth_mhz: bw,
                       n_channels: gridPair === "bw-n" ? grid.channels : null,
                       channel_width_mhz: gridPair === "bw-width" ? grid.channelWidth : null,
                     })} />
-                </label>
+                </Unit>
               )}
               {gridPair !== "bw-width" && (
-                <label className="field">
-                  Channels
+                <Unit unit="ch">
                   <BufferedNumberInput integer min={1} max={1_000_000} step={1} value={grid.channels}
+                    aria-label="Number of channels"
                     data-field="n_channels"
                     onCommit={(n) => setObservation({
                       n_channels: n,
                       bandwidth_mhz: gridPair === "bw-n" ? (obs.bandwidth_mhz ?? grid.bandwidth) : null,
                       channel_width_mhz: gridPair === "n-width" ? grid.channelWidth : null,
                     })} />
-                </label>
+                </Unit>
               )}
               {gridPair !== "bw-n" && (
-                <label className="field">
-                  Channel width (kHz)
+                <Unit unit="kHz">
                   <BufferedNumberInput min={0.01} step={1} value={Number((grid.channelWidth * 1000).toPrecision(10))}
+                    aria-label="Channel width in kHz"
                     data-field="channel_width_mhz"
                     onCommit={(khz) => setObservation({
                       channel_width_mhz: khz / 1000,
                       bandwidth_mhz: gridPair === "bw-width" ? (obs.bandwidth_mhz ?? grid.bandwidth) : null,
                       n_channels: gridPair === "n-width" ? grid.channels : null,
                     })} />
-                </label>
+                </Unit>
               )}
             </div>
             <output className="derived-value">
-              {gridPair === "bw-n" && `Derived channel width ${(grid.channelWidth * 1000).toPrecision(5)} kHz`}
-              {gridPair === "bw-width" && `Derived ${grid.channels} channels · effective BW ${Number(grid.bandwidth.toPrecision(6))} MHz`}
-              {gridPair === "n-width" && `Derived bandwidth ${Number(grid.bandwidth.toPrecision(6))} MHz`}
+              {gridPair === "bw-n" && <>Δν <strong>{(grid.channelWidth * 1000).toPrecision(5)} kHz</strong></>}
+              {gridPair === "bw-width" && <><strong>{grid.channels}</strong> channels · effective BW <strong>{Number(grid.bandwidth.toPrecision(6))} MHz</strong></>}
+              {gridPair === "n-width" && <>bandwidth <strong>{Number(grid.bandwidth.toPrecision(6))} MHz</strong></>}
             </output>
+            </Prop>
           </div>
         )}
       </section>
@@ -1097,19 +1114,15 @@ export const SetupPanel = memo(function SetupPanel({
       {/* 3. Observation time */}
       <section data-section="time" className={`card-section ${open.time ? "is-open" : ""} ${focusedSection === "time" ? "focused" : ""}`}>
         <SectionHead
-          num={3}
           title="Observation time"
+          icon="clock"
           open={open.time}
           onToggle={() => toggle("time")}
           summary={`${fmtDuration(obs.observation_time_s)} · τ ${Number((state.dump_time_s ?? DEFAULT_DUMP_S).toPrecision(4))} s`}
         />
         {open.time && (
           <div className="section-body">
-            <div className="field">
-              <label>
-                Total duration: <strong>{fmtDuration(obs.observation_time_s)}</strong>{" "}
-                <span className="mono">({obs.observation_time_s.toLocaleString()} s)</span>
-              </label>
+            <Prop label="Duration" title={`${fmtDuration(obs.observation_time_s)} (${obs.observation_time_s.toLocaleString()} s)`}>
               <div className="inline-fields">
                 <BufferedNumberInput
                   min={timeUnit === "s" ? 1 : 1 / TIME_UNIT_S[timeUnit]}
@@ -1123,13 +1136,13 @@ export const SetupPanel = memo(function SetupPanel({
                     setSolveStatus(null);
                     setObservationTime(v * TIME_UNIT_S[timeUnit]);
                   }}
-                  style={{ width: 92 }}
+                  style={{ flex: 1, minWidth: 0 }}
                 />
                 <select
                   aria-label="Observation duration unit"
                   value={timeUnit}
                   onChange={(e) => setTimeUnit(e.target.value as TimeUnit)}
-                  style={{ width: 62 }}
+                  style={{ width: 64, flex: "none" }}
                 >
                   <option value="s">s</option>
                   <option value="min">min</option>
@@ -1141,7 +1154,7 @@ export const SetupPanel = memo(function SetupPanel({
                 const hi = Math.log10(SLIDER_MAX_S);
                 const pct = (s: number) => ((Math.log10(s) - lo) / (hi - lo)) * 100;
                 return (
-                  <>
+                  <div className="slider-wrap">
                     <input
                       type="range"
                       min={lo}
@@ -1159,10 +1172,10 @@ export const SetupPanel = memo(function SetupPanel({
                         <span key={label} style={{ left: `calc(${pct(s)}% + ${(0.5 - pct(s) / 100) * 14}px)` }}>{label}</span>
                       ))}
                     </div>
-                  </>
+                  </div>
                 );
               })()}
-            </div>
+            </Prop>
 
             {(() => {
               const dumpS = state.dump_time_s ?? DEFAULT_DUMP_S;
@@ -1171,12 +1184,9 @@ export const SetupPanel = memo(function SetupPanel({
               const setDump = (v: number) =>
                 onChange((prev) => ({ ...prev, dump_time_s: Math.max(0.05, Math.min(3600, v)) }));
               return (
-                <div className="field">
-                  <label>
-                    Integration (dump) time τ{" "}
-                    <span className="label-aside">controls time smearing</span>
-                  </label>
+                <Prop label="Dump τ" title="Correlator integration (dump) time; controls time smearing">
                   <div className="inline-fields">
+                    <Unit unit="s" width={64}>
                     <BufferedNumberInput
                       min={0.05}
                       max={3600}
@@ -1186,19 +1196,18 @@ export const SetupPanel = memo(function SetupPanel({
                       data-field="dump_time_s"
                       aria-label="Correlator integration dump time in seconds"
                       onCommit={setDump}
-                      style={{ width: 72 }}
                     />
-                    <span className="unit-suffix">s</span>
-                    <div className="chip-row" style={{ flex: 1 }}>
+                    </Unit>
+                    <div className="seg seg-full seg-tight" style={{ flex: 1, minWidth: 0 }}>
                       {DUMP_PRESETS.map((d) => (
                         <button
                           key={d}
                           type="button"
-                          className={`chip chip-sm ${Math.abs(dumpS - d) < 1e-4 ? "active" : ""}`}
+                          className={Math.abs(dumpS - d) < 1e-4 ? "active" : ""}
                           title={d === DEFAULT_DUMP_S ? "SKASim 0.5 pipeline default (~8 s dumps)" : `Set dump time to ${d} s`}
                           onClick={() => setDump(d)}
                         >
-                          {`${d}s`}
+                          {d === 0.5 ? "½" : d}
                         </button>
                       ))}
                     </div>
@@ -1215,13 +1224,13 @@ export const SetupPanel = memo(function SetupPanel({
                     )}
                     {(dumpS < 7.5 || dumpS > 8.5) && " · SKASim 0.5 pipeline uses ~8 s dumps"}
                   </output>
-                </div>
+                </Prop>
               );
             })()}
 
-            <div className="field">
-              <label>Solve duration from target rms (µJy/beam)</label>
+            <Prop label="Time for rms" title="Solve the observation duration that reaches a target image rms (µJy/beam)">
               <div className="inline-fields">
+                <Unit unit="µJy" width={84}>
                 <BufferedNumberInput
                   min={1e-6}
                   step={0.5}
@@ -1241,19 +1250,19 @@ export const SetupPanel = memo(function SetupPanel({
                       void runSolve(NaN);
                     }
                   }}
-                  style={{ width: 72 }}
                   aria-label="Target rms in µJy per beam"
                 />
+                </Unit>
                 <select
                   value={rmsMode}
                   onChange={(e) => {
                     setRmsMode(e.target.value as SolveMode);
                     setSolveStatus(null);
                   }}
-                  style={{ flex: 1 }}
-                  title="Auto: per-channel rms for cube passes, continuum rms otherwise"
+                  style={{ flex: 1, minWidth: 0 }}
+                  title={`Auto: per-channel rms for cube passes, continuum rms otherwise (now: ${estimate?.spectral_mode === "cube" ? "per channel" : "continuum"})`}
                 >
-                  <option value="auto">Auto ({estimate?.spectral_mode === "cube" ? "per channel" : "continuum"})</option>
+                  <option value="auto">Auto</option>
                   <option value="continuum">Continuum</option>
                   <option value="channel">Per channel</option>
                 </select>
@@ -1270,7 +1279,7 @@ export const SetupPanel = memo(function SetupPanel({
                   {solveStatus.text}
                 </span>
               )}
-            </div>
+            </Prop>
           </div>
         )}
       </section>
@@ -1278,8 +1287,8 @@ export const SetupPanel = memo(function SetupPanel({
       {/* 4. Target & sky models */}
       <section data-section="models" className={`card-section ${open.models ? "is-open" : ""} ${focusedSection === "models" ? "focused" : ""}`}>
         <SectionHead
-          num={4}
           title="Target & sky models"
+          icon="target"
           open={open.models}
           onToggle={() => toggle("models")}
           summary={`${state.config.center?.trim() ||
@@ -1289,12 +1298,10 @@ export const SetupPanel = memo(function SetupPanel({
         />
         {open.models && (
           <div className="section-body">
-            <div className="field">
-              <label>
-                Phase centre (RA / Dec){" "}
-                <span className="label-aside">press Enter or click a model</span>
-              </label>
+            <Prop label="Phase centre" title="RA / Dec: press Enter, or use a model's centre button">
               <input
+                className="mono"
+                aria-label="Phase centre (RA / Dec)"
                 value={targetInput}
                 data-field="center"
                 onChange={(e) => setTargetInput(e.target.value)}
@@ -1305,12 +1312,11 @@ export const SetupPanel = memo(function SetupPanel({
                     void commitTargetInput(e.currentTarget.value);
                   }
                 }}
-                placeholder="e.g. 10h00m00s -30d00m00s or 150.0 -30.0 (blank = model centre)"
+                placeholder="10h00m00s -30d00m00s · blank = model centre"
               />
               {targetMsg && <span className="field-note warn">{targetMsg}</span>}
-            </div>
+            </Prop>
 
-            <div className="section-divider" />
             <div
               className={`dropzone ${dragOver ? "over" : ""}`}
               onDragOver={(e) => {
@@ -1329,7 +1335,7 @@ export const SetupPanel = memo(function SetupPanel({
               }}
             >
               <div className="dropzone-label">
-                <span className="dropzone-icon" aria-hidden>⤒</span>
+                <Icon name="upload" size={15} className="dropzone-icon" />
                 <span>
                   Drop models or{" "}
                   <label className="dropzone-link" title="Select one or more FITS images/cubes, α maps, or JSON/CSV catalogues">
@@ -1583,8 +1589,8 @@ export const SetupPanel = memo(function SetupPanel({
       {/* 5. Imaging passes */}
       <section data-section="imaging" className={`card-section ${open.imaging ? "is-open" : ""} ${focusedSection === "imaging" ? "focused" : ""}`}>
         <SectionHead
-          num={5}
           title="Imaging passes"
+          icon="image"
           open={open.imaging}
           onToggle={() => toggle("imaging")}
           summary={`${activePass?.tag ?? "—"} · ${Number(fov.toPrecision(3))}° · ${pixels} px`}
@@ -1615,78 +1621,87 @@ export const SetupPanel = memo(function SetupPanel({
               )}
             </div>
 
-            <div className="field-row">
-              <div className="field">
-                <label>Imager</label>
-                <select
-                  value={activePass.imager}
-                  data-field="imager"
-                  onChange={(e) => {
-                    const imager = e.target.value as ImagingPassConfig["imager"];
-                    updatePass({ imager, spectral_mode: imager === "oskar-dirty" && activePass.spectral_mode === "cube"
-                      ? "auto" : (activePass.spectral_mode ?? "auto") });
-                  }}
-                >
-                  <option value="wsclean">WSClean</option>
-                  <option value="oskar-dirty">OSKAR dirty</option>
-                </select>
+            <Prop label="Imager">
+              <div className="seg seg-full">
+                {(["wsclean", "oskar-dirty"] as const).map((imager) => (
+                  <button
+                    key={imager}
+                    type="button"
+                    data-field={activePass.imager === imager ? "imager" : undefined}
+                    className={activePass.imager === imager ? "active" : ""}
+                    onClick={() =>
+                      updatePass({ imager, spectral_mode: imager === "oskar-dirty" && activePass.spectral_mode === "cube"
+                        ? "auto" : (activePass.spectral_mode ?? "auto") })
+                    }
+                  >
+                    {imager === "wsclean" ? "WSClean" : "OSKAR dirty"}
+                  </button>
+                ))}
               </div>
-              <div className="field">
-                <label>Spectral mode</label>
-                <select
-                  value={activePass.spectral_mode ?? "auto"}
-                  onChange={(e) =>
-                    updatePass({ spectral_mode: e.target.value as ImagingPassConfig["spectral_mode"] })
-                  }
-                >
-                  <option value="continuum">Continuum (MFS)</option>
-                  <option value="cube" disabled={activePass.imager === "oskar-dirty"}>Spectral cube</option>
-                </select>
+            </Prop>
+            <Prop label="Mode">
+              <div className="seg seg-full">
+                {(["auto", "continuum", "cube"] as const).map((mode) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    disabled={mode === "cube" && activePass.imager === "oskar-dirty"}
+                    className={(activePass.spectral_mode ?? "auto") === mode ? "active" : ""}
+                    title={
+                      mode === "auto"
+                        ? "SKASim picks: a spectral cube when a cube model is enabled and the imager is WSClean, continuum otherwise"
+                        : mode === "cube" && activePass.imager === "oskar-dirty"
+                          ? "The OSKAR dirty imager makes continuum images only"
+                          : mode === "continuum" ? "Continuum (MFS) image" : "Spectral cube"
+                    }
+                    onClick={() => updatePass({ spectral_mode: mode })}
+                  >
+                    {mode === "auto" ? "Auto" : mode === "continuum" ? "Continuum" : "Cube"}
+                  </button>
+                ))}
               </div>
-            </div>
+            </Prop>
 
-            <label className="field">
-              Image geometry inputs
-              <select value={geometryPair}
+            <Prop label="Geometry" title="Which two of FoV, pixel count and cell size you set; the third is derived">
+              <select value={geometryPair} aria-label="Image geometry inputs"
                 onChange={(e) => setGeometry(e.target.value as GeometryPair, { fov, pixels, cell })}>
-                <option value="fov-pixels">FoV + Pixels</option>
-                <option value="fov-cell">FoV + Cell</option>
-                <option value="pixels-cell">Pixels + Cell</option>
+                <option value="fov-pixels">FoV + pixels</option>
+                <option value="fov-cell">FoV + cell</option>
+                <option value="pixels-cell">Pixels + cell</option>
               </select>
-            </label>
-            <div className="field-row">
+            </Prop>
+            <Prop label={geometryPair === "fov-pixels" ? "FoV · pixels" : geometryPair === "fov-cell" ? "FoV · cell" : "Pixels · cell"}>
+            <div className="pair">
               {geometryPair !== "pixels-cell" && (
-                <label className="field">
-                  FoV (°)
+                <Unit unit="°">
                   <BufferedNumberInput min={0.001} max={180} step={0.1} value={fov} format={fmtSig(8)}
-                    data-field="fov_deg"
+                    data-field="fov_deg" aria-label="Field of view in degrees"
                     onCommit={(v) => setGeometry(geometryPair, { fov: v, pixels, cell })} />
-                </label>
+                </Unit>
               )}
               {geometryPair !== "fov-cell" && (
-                <label className="field">
-                  Pixels
                   <select
                     value={pixels}
                     data-field="pixels"
+                    aria-label="Image size in pixels"
                     onChange={(e) => setGeometry(geometryPair, { fov, pixels: Number(e.target.value), cell })}
                   >
                     {!PIXEL_CHOICES.includes(pixels) && <option value={pixels}>{pixels} (custom)</option>}
                     {PIXEL_CHOICES.map((n) => (
-                      <option key={n} value={n}>{n.toLocaleString()}</option>
+                      <option key={n} value={n}>{n.toLocaleString()} px</option>
                     ))}
                   </select>
-                </label>
               )}
               {geometryPair !== "fov-pixels" && (
-                <label className="field">
-                  Cell (″)
+                <Unit unit="″">
                   <BufferedNumberInput min={0.0001} step={0.1} value={Number(cell.toPrecision(8))} format={fmtSig(8)}
-                    data-field="cell_size_arcsec"
+                    data-field="cell_size_arcsec" aria-label="Cell size in arcseconds"
                     onCommit={(v) => setGeometry(geometryPair, { fov, pixels, cell: v })} />
-                </label>
+                </Unit>
               )}
             </div>
+            </Prop>
+            <Prop label="Suggest" title="Auto-fill the image geometry from the primary beam and the PSF">
             <div className="geometry-actions" role="group" aria-label="Auto-fill image geometry">
               <button
                 type="button"
@@ -1724,7 +1739,8 @@ export const SetupPanel = memo(function SetupPanel({
                 FoV + Cell
               </button>
             </div>
-            <output className="derived-value">
+            </Prop>
+            <output className="derived-value indent">
               {geometryPair === "fov-pixels" && `Derived cell ${(fov * 3600 / pixels).toPrecision(4)}″`}
               {geometryPair === "fov-cell" && (roundedPixels != null && roundedPixels > 16384
                 ? "Derived image exceeds 16384 pixels"
@@ -1791,21 +1807,39 @@ export const SetupPanel = memo(function SetupPanel({
                 FoV is {fovMismatch < 1 ? `${(fovMismatch * 100).toPrecision(2)}%` : `${fovMismatch.toPrecision(2)}×`} of PB ({fmtDeg(pbFwhmDeg)})
               </div>
             )}
-            <div className="field">
-              <label>
-                Briggs robust: <strong>{(activePass.robust ?? 0).toFixed(2)}</strong>
-              </label>
-              <input
-                type="range"
-                min={-2}
-                max={2}
-                step={0.1}
-                disabled={activePass.imager === "oskar-dirty"}
-                value={activePass.robust ?? 0}
-                data-field="robust"
-                onChange={(e) => updatePass({ robust: Number(e.target.value) })}
-              />
-            </div>
+            <Prop label="Briggs robust" title={activePass.imager === "oskar-dirty" ? "The OSKAR dirty imager uses natural weighting" : "-2 ≈ uniform · 0 · +2 ≈ natural"}>
+              <div className="inline-fields">
+                <input
+                  type="range"
+                  min={-2}
+                  max={2}
+                  step={0.1}
+                  aria-label="Briggs robust"
+                  style={{ flex: 1, minWidth: 0 }}
+                  disabled={activePass.imager === "oskar-dirty"}
+                  value={activePass.robust ?? 0}
+                  data-field="robust"
+                  onChange={(e) => updatePass({ robust: Number(e.target.value) })}
+                />
+                <span className="range-readout">{(activePass.robust ?? 0).toFixed(1)}</span>
+              </div>
+            </Prop>
+            <Prop label="uv range" className="field-uvrange">
+              {uvRange ? (
+                <UvRangeSlider
+                  compact
+                  lo={uvRange.lo}
+                  hi={uvRange.hi}
+                  min={uvCut.min}
+                  max={uvCut.max}
+                  lambdaM={uvLambdaM}
+                  disabledReason={uvCutDisabledReason}
+                  onCommit={onUvCutChange}
+                />
+              ) : (
+                <span className="field-note">computing…</span>
+              )}
+            </Prop>
 
             {activePass.imager === "wsclean" && (() => {
               const advSummary = [
@@ -2004,18 +2038,18 @@ export const SetupPanel = memo(function SetupPanel({
       {/* 6. Noise & Engine */}
       <section data-section="noise" className={`card-section ${open.noise ? "is-open" : ""} ${focusedSection === "noise" ? "focused" : ""}`}>
         <SectionHead
-          num={6}
           title="Noise & engine"
+          icon="noise"
           open={open.noise}
           onToggle={() => toggle("noise")}
           summary={`${noiseSummary} · ${state.exact ? "Exact" : "Fast"}`}
         />
         {open.noise && (
           <div className="section-body">
-            <div className="field">
-              <label>Thermal noise mode</label>
+            <Prop label="Thermal noise">
               <select
                 value={noiseMode}
+                aria-label="Thermal noise mode"
                 disabled={sefdBusy}
                 onChange={(e) => {
                   const mode = e.target.value;
@@ -2031,12 +2065,11 @@ export const SetupPanel = memo(function SetupPanel({
                 <option value="oskar">OSKAR telescope-model noise</option>
                 <option value="none">Noiseless</option>
               </select>
-            </div>
+            </Prop>
 
             {instrument === "LOW" && (
-              <label className="field">
-                LOW SEFD model
-                <select value={state.low_model} onChange={(e) => {
+              <Prop label="SEFD model">
+                <select value={state.low_model} aria-label="LOW SEFD model" onChange={(e) => {
                   const low_model = e.target.value as PlannerState["low_model"];
                   onReceiverChange((prev) => ({ ...prev, low_model }));
                 }}>
@@ -2044,11 +2077,10 @@ export const SetupPanel = memo(function SetupPanel({
                   <option value="skasim_flat">SKASim flat 5283 Jy</option>
                   {state.low_model === "poc_v21" && <option value="poc_v21">PoC v2.1 (legacy)</option>}
                 </select>
-              </label>
+              </Prop>
             )}
-            <label className="field">
-              SEFD file
-              <input className="mono" data-field="sefd_file" value={state.config.noise_injection?.sefd_file ?? ""}
+            <Prop label="SEFD file">
+              <input className="mono" data-field="sefd_file" aria-label="SEFD file" value={state.config.noise_injection?.sefd_file ?? ""}
                 disabled={sefdBusy}
                 placeholder="Path to station SEFD JSON"
                 onChange={(e) => {
@@ -2064,7 +2096,7 @@ export const SetupPanel = memo(function SetupPanel({
                     };
                   });
                 }} />
-            </label>
+            </Prop>
             {!isSka ? (
               // Non-SKA telescopes: SKASim either bundles a station table (MeerKAT, VLA,
               // e-MERLIN) or none (visibility rms, or attach a custom SEFD JSON).
@@ -2116,16 +2148,17 @@ export const SetupPanel = memo(function SetupPanel({
                 </div>
               </div>
             ) : (
-              <button className="btn btn-sm" style={{ alignSelf: "flex-start" }} disabled={sefdBusy} onClick={() => void generateSefd()}>
-                {sefdBusy ? "Generating SEFD…" : "⤓ Generate & download SEFD JSON"}
+              <button className="btn btn-sm indent" disabled={sefdBusy} onClick={() => void generateSefd()}>
+                <Icon name="download" size={14} />
+                {sefdBusy ? "Generating SEFD…" : "Generate & download SEFD JSON"}
               </button>
             )}
             {sefdError && <div role="alert" className="badge-err">{sefdError}</div>}
 
             {noiseMode === "inject" && (
-              <div className="field">
-                <label>Correlator efficiency η_c</label>
+              <Prop label={<>η<sub>c</sub></>} title="Correlator efficiency η_c">
                 <BufferedNumberInput
+                  aria-label="Correlator efficiency"
                   step={0.02}
                   min={0.1}
                   max={1}
@@ -2145,14 +2178,15 @@ export const SetupPanel = memo(function SetupPanel({
                     }))
                   }
                 />
-              </div>
+              </Prop>
             )}
 
             {noiseMode === "range" && (
-              <div className="field-row">
-                <div className="field">
-                  <label>Start σ (Jy)</label>
+              <Prop label="σ start · end">
+              <div className="pair">
+                <Unit unit="Jy">
                   <BufferedNumberInput
+                    aria-label="Start visibility noise sigma in Jy"
                     step={0.05}
                     min={0}
                     value={state.config.noise_rms_start ?? 0.5}
@@ -2164,10 +2198,10 @@ export const SetupPanel = memo(function SetupPanel({
                       }))
                     }
                   />
-                </div>
-                <div className="field">
-                  <label>End σ (Jy)</label>
+                </Unit>
+                <Unit unit="Jy">
                   <BufferedNumberInput
+                    aria-label="End visibility noise sigma in Jy"
                     step={0.05}
                     min={0}
                     value={state.config.noise_rms_end ?? 0.5}
@@ -2179,15 +2213,15 @@ export const SetupPanel = memo(function SetupPanel({
                       }))
                     }
                   />
-                </div>
+                </Unit>
               </div>
+              </Prop>
             )}
 
-            <div className="field-row">
-              <div className="field">
-                <label>Gridding kernel</label>
+            <Prop label="Kernel" title="Gridding kernel of the planner's preview engine">
                 <select
                   value={state.gridding}
+                  aria-label="Gridding kernel"
                   onChange={(e) =>
                     onChange((prev) => ({
                       ...prev,
@@ -2198,10 +2232,9 @@ export const SetupPanel = memo(function SetupPanel({
                   <option value="kaiser_bessel">Kaiser-Bessel (AA)</option>
                   <option value="nearest">Nearest-cell (v2.1)</option>
                 </select>
-              </div>
-              <div className="field">
-                <label>Dump sampling</label>
-                <label style={{ display: "flex", alignItems: "center", gap: 5, marginTop: 4 }}>
+            </Prop>
+            <Prop label="Dump sampling">
+                <label className="check-label">
                   <input
                     type="checkbox"
                     checked={state.exact}
@@ -2209,8 +2242,7 @@ export const SetupPanel = memo(function SetupPanel({
                   />
                   Exact (all dumps)
                 </label>
-              </div>
-            </div>
+            </Prop>
           </div>
         )}
       </section>
@@ -2219,8 +2251,8 @@ export const SetupPanel = memo(function SetupPanel({
 });
 
 interface SectionHeadProps {
-  num: number;
   title: string;
+  icon: IconName;
   open: boolean;
   onToggle: () => void;
   summary: string;
@@ -2229,17 +2261,38 @@ interface SectionHeadProps {
   warn?: boolean;
 }
 
-/** Collapsible section header: numbered badge · title · summary pill · chevron. */
-function SectionHead({ num, title, open, onToggle, summary, summaryTitle, warn = false }: SectionHeadProps) {
+/** Collapsible section header: icon · title · one-line summary (amber when it carries a warning) · chevron. */
+function SectionHead({ title, icon, open, onToggle, summary, summaryTitle, warn = false }: SectionHeadProps) {
   return (
     <button type="button" className="section-head" onClick={onToggle} aria-expanded={open}>
-      <span className="section-num" aria-hidden>{num}</span>
+      <span className="section-icon" aria-hidden>
+        <Icon name={icon} size={15} />
+      </span>
       <span className="section-title">{title}</span>
       <span className={`section-pill ${warn ? "warn" : ""}`} title={summaryTitle ?? summary}>
         {warn && <i className="warn-dot" aria-label="Warning" />}
         <span className="section-pill-text">{summary}</span>
       </span>
-      <span className="section-chevron" aria-hidden>{open ? "▾" : "▸"}</span>
+      <Icon name="chev" size={14} className={`section-chevron ${open ? "" : "rot-90"}`} />
     </button>
+  );
+}
+
+/** Label-left property row: a fixed label column and the control(s) on the right. */
+function Prop({ label, title, children, className }: { label: ReactNode; title?: string; children: ReactNode; className?: string }) {
+  return (
+    <div className={`field-inline${className ? ` ${className}` : ""}`} title={title}>
+      <span className="fi-label">{label}</span>
+      {children}
+    </div>
+  );
+}
+
+/** Wrap an input so its unit sits inside the field, right-aligned. */
+function Unit({ unit, children, width }: { unit: string; children: ReactNode; width?: number }) {
+  return (
+    <span className="input-unit" data-unit={unit} style={width ? { width, flex: "none" } : undefined}>
+      {children}
+    </span>
   );
 }

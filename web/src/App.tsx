@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   api,
+  type DiagnosticCheck,
   type EstimateResponse,
   type ImagingPassConfig,
   type InlineSourceInput,
@@ -9,6 +10,7 @@ import {
   type PreviewResult,
   type PreviewView,
   type ReceiverBand,
+  type SimConfigPayload,
   type PsfResponse,
   type SolveMode,
   type SolveOutcome,
@@ -16,8 +18,8 @@ import {
   type TelescopeInfo,
   type UvResponse,
 } from "./api/client";
-import { DetailsDrawer } from "./components/DetailsDrawer";
-import { Header, KpiStrip } from "./components/Header";
+import { Header, type HeaderTab } from "./components/Header";
+import { ResultsBand, ResultsRail, type PlanInfo } from "./components/Results";
 import { SetupPanel, type QuickPresetKind, type SetupSection } from "./components/SetupPanel";
 import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
@@ -25,7 +27,8 @@ import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
 import { ConfigTab } from "./components/tabs/ConfigTab";
 import { DEFAULT_SKY_DISPLAY, MAX_SKY_ZOOM, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
-import { downloadTextFile } from "./utils/canvasExport";
+import { downloadBlob, downloadTextFile } from "./utils/canvasExport";
+import { useUvRange } from "./utils/uvRange";
 import {
   ALL_MANAGED_KEYS,
   editableConfig,
@@ -42,6 +45,8 @@ import {
   telescopeKey as keyOfTelescope,
   updateSefdForReceiver,
   withUvCut,
+  activeBaselineRange,
+  parseUvCut,
 } from "./utils/planner";
 
 type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
@@ -150,13 +155,37 @@ const sameExceptChannel = (a: PreviewKey, b: PreviewKey) =>
   a.core === b.core && a.view === b.view && a.size === b.size && a.zoom === b.zoom &&
   a.l === b.l && a.m === b.m && a.seed === b.seed;
 
-const TABS: Array<{ id: TabId; label: string }> = [
-  { id: "sky", label: "Sky preview" },
-  { id: "spectrum", label: "Spectrum" },
-  { id: "array", label: "Array & PSF" },
-  { id: "beam", label: "Beam & track" },
-  { id: "config", label: "SKASim config" },
+/** Move WSClean flags that map onto structured pass fields into those fields (imports and edits). */
+function withSyncedWscleanFlags(
+  base: SimConfigPayload,
+  flags: Record<string, string> | undefined,
+): { config: SimConfigPayload; extraFlags: Record<string, string> } {
+  const extraFlags: Record<string, string> = {};
+  const patchesByTag: Record<string, Partial<ImagingPassConfig>> = {};
+  for (const [k, v] of Object.entries(flags ?? {})) {
+    const { patch, cleanedExtra } = syncExtraWscleanFlags(v);
+    patchesByTag[k] = patch;
+    extraFlags[k] = stripManagedWscleanFlags(cleanedExtra, ALL_MANAGED_KEYS);
+  }
+  return {
+    config: {
+      ...base,
+      imaging: base.imaging.map((p) => (patchesByTag[p.tag] ? { ...p, ...patchesByTag[p.tag] } : p)),
+    },
+    extraFlags,
+  };
+}
+
+const TABS: Array<HeaderTab<TabId>> = [
+  { id: "sky", label: "Sky", icon: "sky" },
+  { id: "spectrum", label: "Spectrum", icon: "spectrum" },
+  { id: "array", label: "Array & PSF", icon: "array" },
+  { id: "beam", label: "Beam & track", icon: "track" },
+  { id: "config", label: "Config", icon: "code" },
 ];
+
+/** Below this window width the results column starts hidden (the results band takes its place). */
+const RAIL_MIN_WINDOW_W = 1440;
 
 const checkSections: Partial<Record<string, SetupSection>> = {
   noise_injection: "noise", rms: "noise", noise_rms_start: "noise", noise_rms_end: "noise",
@@ -169,7 +198,8 @@ const checkSections: Partial<Record<string, SetupSection>> = {
 
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">("light");
-  const [drawerOpen, setDrawerOpen] = useState(() => window.innerWidth >= 1680);
+  const [railOpen, setRailOpen] = useState(() => window.innerWidth >= RAIL_MIN_WINDOW_W);
+  const [checksPing, setChecksPing] = useState(0);
   const [showProvText, setShowProvText] = useState(false);
   const [tab, setTab] = useState<TabId>("sky");
   const [focusedSection, setFocusedSection] = useState<{ section: SetupSection; field: string } | null>(null);
@@ -352,6 +382,8 @@ export function App() {
         setCenterM(0);
       } else if (e.key.toLowerCase() === "d") {
         setView((v) => (v === "dirty" ? "restored" : "dirty"));
+      } else if (e.key.toLowerCase() === "r") {
+        setRailOpen((o) => !o);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -823,6 +855,39 @@ export function App() {
     return currentTel.e.length - off.size;
   }, [currentTel, flaggedStations, bandExcludedStations]);
 
+  // uv-range cut of the active pass, shared by the Array & PSF toolbar and the Imaging passes section.
+  const activePassFlags = state ? state.extra_flags[state.active_tag] ?? "" : "";
+  const uvCut = useMemo(() => parseUvCut(activePassFlags), [activePassFlags]);
+  const activeBaselines = useMemo(() => {
+    const off = new Set([...flaggedStations, ...bandExcludedStations]);
+    return activeBaselineRange(currentTel, (i) => off.has(i));
+  }, [currentTel, flaggedStations, bandExcludedStations]);
+  const obsBwMhz = state?.config.observation.bandwidth_mhz ?? 0;
+  const [uvBandLoMhz, uvBandHiMhz] =
+    estimate?.grid.band_edges_mhz ?? [obsFreqMhz - obsBwMhz / 2, obsFreqMhz + obsBwMhz / 2];
+  const uvRange = useUvRange({
+    telescope: currentTel,
+    bminM: activeBaselines?.bminM ?? uv?.bmin_m ?? currentTel?.bmin_m ?? 0,
+    bmaxM: activeBaselines?.bmaxM ?? uv?.bmax_m ?? currentTel?.bmax_m ?? 0,
+    bandLoMhz: uvBandLoMhz,
+    bandHiMhz: uvBandHiMhz,
+    uv,
+    cut: uvCut,
+  });
+  const uvFreqMhz = estimate?.grid.mean_freq_mhz ?? obsFreqMhz;
+  const uvLambdaM = uvFreqMhz > 0 ? 299792458 / (uvFreqMhz * 1e6) : 0;
+
+  // What the results are for (telescope + observation), shown in the results rail and band.
+  const planObservation = state?.config.observation;
+  const planDump = state?.dump_time_s;
+  const planInfo = useMemo<PlanInfo | null>(
+    () =>
+      planObservation
+        ? { telescope: currentTel, activeStations, observation: planObservation, dumpTimeS: planDump }
+        : null,
+    [currentTel, activeStations, planObservation, planDump],
+  );
+
   // Ref snapshot so memoized Header / SetupPanel / DetailsDrawer callbacks keep stable identities
   // across Sky Preview display, channel scrubbing, pan/zoom and tab switches.
   const cbDepsRef = useRef({
@@ -1129,20 +1194,39 @@ export function App() {
     });
   };
 
+  /** SKASim config only (.json). */
   const handleExportConfig = useCallback(async () => {
     const { state: st, sessionId: sid, enabledModelIds: mIds } = cbDepsRef.current;
     if (!st) return;
     try {
       const res = await api.exportConfig(st.config, st.extra_flags, sid, mIds, true);
       downloadTextFile(res.json, "skasim-plan.json", "application/json");
-      for (const [catPath, rows] of Object.entries(res.catalogues ?? {})) {
-        const fname = catPath.split("/").pop() || "combined_catalogue.json";
-        downloadTextFile(JSON.stringify(rows, null, 2), fname, "application/json");
-      }
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
   }, [setErrorBanner]);
+
+  /** Run bundle (.zip): the config plus every sky-model file it references. Throws on failure. */
+  const downloadBundle = useCallback(async (opts: { mergeCatalogues?: boolean; configText?: string } = {}) => {
+    const { state: st, sessionId: sid, enabledModelIds: mIds } = cbDepsRef.current;
+    if (!st) return;
+    const blob = await api.exportBundle({
+      config: st.config,
+      extra_flags: st.extra_flags,
+      session_id: sid,
+      model_ids: mIds,
+      merge_catalogues: opts.mergeCatalogues ?? true,
+      config_text: opts.configText,
+    });
+    downloadBlob(blob, "skasim-plan.zip");
+  }, []);
+  const handleExportBundle = useCallback(async () => {
+    try {
+      await downloadBundle();
+    } catch (e) {
+      setErrorBanner(e instanceof Error ? e.message : String(e));
+    }
+  }, [downloadBundle, setErrorBanner]);
 
   const handleExportSummary = useCallback(async (format: "markdown" | "json") => {
     const { baseRequest: bReq, state: st } = cbDepsRef.current;
@@ -1192,19 +1276,7 @@ export function App() {
     setFlagState({ telescope: flagKeyFor(baseConfig), stations: NO_FLAGS });
     setChannel(null);
     resetSkyView();
-    const cleanedFlags: Record<string, string> = {};
-    const patchesByTag: Record<string, Partial<ImagingPassConfig>> = {};
-    for (const [k, v] of Object.entries(res.extra_flags ?? {})) {
-      const { patch, cleanedExtra } = syncExtraWscleanFlags(v);
-      patchesByTag[k] = patch;
-      cleanedFlags[k] = stripManagedWscleanFlags(cleanedExtra, ALL_MANAGED_KEYS);
-    }
-    const config = {
-      ...baseConfig,
-      imaging: baseConfig.imaging.map((p) =>
-        patchesByTag[p.tag] ? { ...p, ...patchesByTag[p.tag] } : p,
-      ),
-    };
+    const { config, extraFlags: cleanedFlags } = withSyncedWscleanFlags(baseConfig, res.extra_flags);
     updateState((prev) => ({
       ...prev,
       title: rawTitle || prev.title,
@@ -1216,37 +1288,63 @@ export function App() {
     return res.checks;
   }, [flagKeyFor, resetSkyView, updateState]);
 
-  const handleImportConfigFile = useCallback(async (file: File) => {
-    try {
-      const txt = await file.text();
-      await applyImportedConfig({ raw_json: txt, filename: file.name, session_id: cbDepsRef.current.sessionId });
-    } catch (e) {
-      setErrorBanner(e instanceof Error ? e.message : String(e));
-    }
-  }, [applyImportedConfig, setErrorBanner]);
+  /** Config editor: apply an edited SKASim JSON to the current plan. Unlike a config import it
+   * keeps the session's sky models, station flags, active pass, channel and sky view. */
+  const applyConfigEdits = useCallback(async (raw: string) => {
+    const res = await api.importConfig({ raw_json: raw, parse_only: true });
+    const { config, extraFlags } = withSyncedWscleanFlags(editableConfig(res.config), res.extra_flags);
+    updateState((prev) => ({
+      ...prev,
+      dump_time_s: res.dump_time_s ?? prev.dump_time_s,
+      active_tag: config.imaging.some((p) => p.tag === prev.active_tag) ? prev.active_tag : config.imaging[0].tag,
+      config: { ...config, models: prev.config.models },
+      extra_flags: extraFlags,
+    }));
+    return res.checks;
+  }, [updateState]);
 
-  const handleImportSessionFile = useCallback(async (file: File) => {
+  /** Restore a saved planner session (throws on failure). */
+  const importSessionText = useCallback(async (txt: string) => {
+    const res = await api.importSession(txt);
+    const { flagged_stations: savedFlags, ...saved } = res.state;
+    const config = editableConfig(saved.config);
+    setState({
+      ...saved,
+      track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
+      dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
+      config,
+      active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
+        ? saved.active_tag : config.imaging[0].tag,
+    });
+    setFlagState({
+      telescope: flagKeyFor(config),
+      stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
+    });
+  }, [flagKeyFor]);
+
+  /** Open a planner session or a SKASim config, telling them apart by the session envelope. */
+  const openPlannerFile = useCallback(async (file: File): Promise<{ kind: "session" | "config"; checks: DiagnosticCheck[] }> => {
+    const txt = await file.text();
+    let isSession = false;
     try {
-      const txt = await file.text();
-      const res = await api.importSession(txt);
-      const { flagged_stations: savedFlags, ...saved } = res.state;
-      const config = editableConfig(saved.config);
-      setState({
-        ...saved,
-        track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
-        dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
-        config,
-        active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
-          ? saved.active_tag : config.imaging[0].tag,
-      });
-      setFlagState({
-        telescope: flagKeyFor(config),
-        stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
-      });
+      isSession = (JSON.parse(txt) as { format?: unknown })?.format === "skasim-planner-session";
+    } catch {
+      throw new Error(`${file.name} is not valid JSON.`);
+    }
+    if (isSession) {
+      await importSessionText(txt);
+      return { kind: "session", checks: [] };
+    }
+    const checks = await applyImportedConfig({ raw_json: txt, filename: file.name, session_id: cbDepsRef.current.sessionId });
+    return { kind: "config", checks };
+  }, [applyImportedConfig, importSessionText]);
+  const handleOpenFile = useCallback(async (file: File) => {
+    try {
+      await openPlannerFile(file);
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  }, [flagKeyFor, setErrorBanner]);
+  }, [openPlannerFile, setErrorBanner]);
 
   /** Move the demo sky models to another field (user models are kept). */
   const recentreDemos = useCallback(async ([ra, dec]: [number, number]) => {
@@ -1444,15 +1542,22 @@ export function App() {
   }, [recentreDemos, setFlaggedStations, updateState]);
 
   const handleTitleChange = useCallback((t: string) => updateState((p) => ({ ...p, title: t })), [updateState]);
-  const handleToggleDrawer = useCallback(() => setDrawerOpen((o) => !o), []);
+  const handleToggleRail = useCallback(() => setRailOpen((o) => !o), []);
+  const handleShowRail = useCallback(() => setRailOpen(true), []);
+  const handleShowChecksInRail = useCallback(() => setChecksPing((n) => n + 1), []);
+  const handleTabChange = useCallback((id: string) => setTab(id as TabId), []);
+  const handleSelectPass = useCallback((tag: string) => {
+    setSkyDisplay((d) => (d.lock ? { ...d, lock: null } : d));
+    updateState((prev) => (prev.active_tag === tag ? prev : { ...prev, active_tag: tag }));
+  }, [updateState]);
   const handleToggleTheme = useCallback(() => setTheme((t) => (t === "light" ? "dark" : "light")), []);
   const handleToggleProvText = useCallback(() => setShowProvText((v) => !v), []);
   const handleExportConfigClick = useCallback(() => void handleExportConfig(), [handleExportConfig]);
-  const handleImportConfigFileClick = useCallback((f: File) => void handleImportConfigFile(f), [handleImportConfigFile]);
+  const handleExportBundleClick = useCallback(() => void handleExportBundle(), [handleExportBundle]);
+  const handleOpenFileClick = useCallback((f: File) => void handleOpenFile(f), [handleOpenFile]);
   const handleExportSummaryMd = useCallback(() => void handleExportSummary("markdown"), [handleExportSummary]);
   const handleExportSummaryJson = useCallback(() => void handleExportSummary("json"), [handleExportSummary]);
   const handleExportSessionClick = useCallback(() => void handleExportSession(), [handleExportSession]);
-  const handleImportSessionFileClick = useCallback((f: File) => void handleImportSessionFile(f), [handleImportSessionFile]);
   const handleResetAllClick = useCallback(() => void handleResetAll(), [handleResetAll]);
 
   const handleToggleModel = useCallback(async (mid: string, enabled: boolean) => {
@@ -1513,6 +1618,13 @@ export function App() {
 
   const activePass =
     state.config.imaging.find((p) => p.tag === state.active_tag) ?? state.config.imaging[0];
+  const uvCutDisabledReason =
+    activePass?.imager === "oskar-dirty"
+      ? "uv-range cuts are WSClean flags: switch the active pass to WSClean to use them"
+      : null;
+  const siteLabel = currentTel
+    ? `${observatoryOf(currentTel)} (lat ${currentTel.lat_deg >= 0 ? "+" : "−"}${Math.abs(currentTel.lat_deg).toFixed(1)}°)`
+    : undefined;
 
   return (
     <div className="app-shell">
@@ -1520,24 +1632,29 @@ export function App() {
         title={state.title}
         onTitleChange={handleTitleChange}
         estimate={estimate}
+        tabs={TABS}
+        activeTab={tab}
+        onTabChange={handleTabChange}
         busy={busyEstimate || busyPreview}
-        drawerOpen={drawerOpen}
-        onToggleDrawer={handleToggleDrawer}
+        railOpen={railOpen}
+        onToggleRail={handleToggleRail}
+        onShowChecksInRail={handleShowChecksInRail}
+        onFocusField={handleFocusField}
         theme={theme}
         onToggleTheme={handleToggleTheme}
         showProvText={showProvText}
         onToggleProvText={handleToggleProvText}
+        onExportBundle={handleExportBundleClick}
         onExportConfig={handleExportConfigClick}
-        onImportConfigFile={handleImportConfigFileClick}
         onExportSummaryMd={handleExportSummaryMd}
         onExportSummaryJson={handleExportSummaryJson}
         onExportSession={handleExportSessionClick}
-        onImportSessionFile={handleImportSessionFileClick}
+        onOpenFile={handleOpenFileClick}
         onResetAll={handleResetAllClick}
       />
 
       <div
-        className={`app-body ${drawerOpen ? "" : "drawer-closed"} ${resizing ? "resizing" : ""}`}
+        className={`app-body ${railOpen ? "rail-open" : ""} ${resizing ? "resizing" : ""}`}
         style={{ "--setup-w": `${setupWidth}px` } as CSSProperties}
       >
         <SetupPanel
@@ -1567,6 +1684,11 @@ export function App() {
           onRecenterSky={handleRecenterSky}
           activeStations={activeStations}
           bandExcludedCount={bandExcludedStations.length}
+          uvRange={uvRange}
+          uvCut={uvCut}
+          uvLambdaM={uvLambdaM}
+          onUvCutChange={setUvCut}
+          uvCutDisabledReason={uvCutDisabledReason}
         />
 
         <div
@@ -1588,24 +1710,15 @@ export function App() {
         />
 
         <main className="workspace">
-          <div className="tab-bar">
-            <nav className="tab-list" aria-label="Workspace views">
-              {TABS.map((t) => (
-                <button
-                  key={t.id}
-                  className={`tab-btn ${tab === t.id ? "active" : ""}`}
-                  onClick={() => setTab(t.id)}
-                >
-                  {t.label}
-                </button>
-              ))}
-            </nav>
-            <KpiStrip
+          {!railOpen && (
+            <ResultsBand
               estimate={estimate}
-              siteLabel={currentTel ? `${observatoryOf(currentTel)} (lat ${currentTel.lat_deg >= 0 ? "+" : "−"}${Math.abs(currentTel.lat_deg).toFixed(1)}°)` : undefined}
+              siteLabel={siteLabel}
+              plan={planInfo!}
               showProvText={showProvText}
+              onShowAll={handleShowRail}
             />
-          </div>
+          )}
 
           {errorBanner && (
             <div className="error-banner" role="alert">
@@ -1650,7 +1763,7 @@ export function App() {
             </div>
           )}
 
-          <div className="tab-content">
+          <div className={`tab-content tab-${tab}`}>
             {tab === "sky" && (
               <SkyPreviewTab
                 preview={preview}
@@ -1658,10 +1771,7 @@ export function App() {
                 imagingPasses={state.config.imaging}
                 activeTag={state.active_tag}
                 extraFlags={state.extra_flags}
-                onSelectPass={(tag) => {
-                  setSkyDisplay((d) => (d.lock ? { ...d, lock: null } : d));
-                  updateState((prev) => (prev.active_tag === tag ? prev : { ...prev, active_tag: tag }));
-                }}
+                onSelectPass={handleSelectPass}
                 view={view}
                 onViewChange={setView}
                 channel={activeChannel}
@@ -1759,9 +1869,8 @@ export function App() {
                 bandExcludedStations={bandExcludedStations}
                 extraFlagsForPass={state.extra_flags[state.active_tag] ?? ""}
                 onUvCutChange={setUvCut}
-                uvCutDisabledReason={activePass?.imager === "oskar-dirty"
-                  ? "uv-range cuts are WSClean flags: switch the active pass to WSClean to use them"
-                  : null}
+                uvCutDisabledReason={uvCutDisabledReason}
+                uvRange={uvRange}
               />
             )}
 
@@ -1798,16 +1907,25 @@ export function App() {
                 onExportSummaryMd={() => void handleExportSummary("markdown")}
                 onExportSummaryJson={() => void handleExportSummary("json")}
                 onExportSession={() => void handleExportSession()}
+                onOpenFile={openPlannerFile}
+                onDownloadBundle={downloadBundle}
+                onApplyEdits={applyConfigEdits}
               />
             )}
           </div>
         </main>
 
-        {drawerOpen && (
-          <DetailsDrawer
+        {railOpen && (
+          <ResultsRail
             estimate={estimate}
+            passes={state.config.imaging}
+            activeTag={state.active_tag}
+            onSelectPass={handleSelectPass}
+            siteLabel={siteLabel}
+            plan={planInfo!}
             showProvText={showProvText}
             onFocusField={handleFocusField}
+            checksPing={checksPing}
           />
         )}
       </div>

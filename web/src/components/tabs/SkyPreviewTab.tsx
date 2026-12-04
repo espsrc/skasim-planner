@@ -11,10 +11,13 @@ import {
   type DisplayScale,
   type StretchMode,
 } from "../../utils/colormaps";
-import { contourPath, strokeWithHalo } from "../../utils/contours";
+import { contourPath, isDarkColor, strokeWithHalo } from "../../utils/contours";
 import { lmToRadec, sinRadiusDeg } from "../../utils/skyProjection";
 import { fmtAngleArcsec, fmtFreq, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
+import { FONT_FAMILY } from "../../utils/plot";
 import { SkyRasterRenderer } from "../../utils/webglRaster";
+import { Icon } from "../Icons";
+import { Switch } from "../Switch";
 
 export type ScaleMode = "auto" | "faint" | "p99.5" | "p99" | "p95" | "minmax";
 
@@ -89,6 +92,14 @@ export interface SkyDisplay {
   showNegContour: boolean;
   /** Custom positive σ contour levels, or null to use the automatic confusion-aware ladder. */
   customContours: number[] | null;
+  /** "levels": the automatic ladder or custom list; "sqrt": base·(√N)^n σ up to the colour-scale max. */
+  contourMode: "levels" | "sqrt";
+  /** Lowest level (σ) of the √N progression. */
+  contourBase: number;
+  /** N of the √N step between consecutive levels (2 → ×1.414). */
+  contourStepN: number;
+  /** One colour for every contour, or null for automatic per-level colours. */
+  contourColor: string | null;
   showBeam: boolean;
 }
 
@@ -104,6 +115,10 @@ export const DEFAULT_SKY_DISPLAY: SkyDisplay = {
   showContours: true,
   showNegContour: false,
   customContours: null,
+  contourMode: "levels",
+  contourBase: 3,
+  contourStepN: 2,
+  contourColor: null,
   showBeam: true,
 };
 
@@ -204,11 +219,19 @@ interface CursorReadout {
   outside?: boolean;
 }
 
-const AXIS_LEFT = 56;
-const AXIS_BOTTOM = 26;
+const AXIS_LEFT = 62;
+const AXIS_BOTTOM = 30;
 const CBAR_W = 14;
-const CBAR_BLOCK = 84;
-const SIDE_W = 238;
+const CBAR_BLOCK = 100;
+/** Gap between the sky axes grid and the colour bar. */
+const PLOT_GAP = 8;
+/** Docked inspector column width (incl. its border). */
+const INSPECTOR_W = 260;
+/** Cursor readout bar under the image (height + top margin). */
+const READOUT_H = 34;
+/** Padding of the image area (left + right, top + bottom). */
+const MAIN_PAD_X = 28;
+const MAIN_PAD_Y = 26;
 
 const CONTOUR_LADDERS: number[][] = [
   [3, 5, 10],
@@ -218,6 +241,33 @@ const CONTOUR_LADDERS: number[][] = [
 ];
 const CONTOUR_COLORS = ["#22d3ee", "#facc15", "#ffffff", "#fb923c", "#f472b6", "#a3e635"];
 const NEG_CONTOUR_COLORS = ["#67e8f9", "#fde047", "#e2e8f0", "#fdba74", "#f9a8d4", "#bef264"];
+/** √N contour progression: step choices (N), base choices (σ) and a cap on the number of levels. */
+const SQRT_STEPS = [2, 3, 4, 10] as const;
+const SQRT_BASES = [2, 3, 4, 5, 10, 20] as const;
+const MAX_SQRT_LEVELS = 40;
+/** Fixed contour colour swatches (plus a free colour picker). */
+const CONTOUR_SWATCHES = ["#ffffff", "#000000", "#22d3ee", "#facc15", "#a3e635", "#f472b6"];
+
+/** Cyan → yellow → white ramp for long √N ladders (t in [0, 1]). */
+function contourRamp(t: number): string {
+  const stops: Array<[number, number, number]> = [[34, 211, 238], [250, 204, 21], [255, 255, 255]];
+  const x = Math.max(0, Math.min(1, t)) * (stops.length - 1);
+  const i = Math.min(stops.length - 2, Math.floor(x));
+  const f = x - i;
+  const c = stops[i].map((a, j) => Math.round(a + (stops[i + 1][j] - a) * f));
+  return `#${c.map((v) => v.toString(16).padStart(2, "0")).join("")}`;
+}
+
+/** "√2", "√3", "2", "√10" */
+function sqrtLabel(n: number): string {
+  const r = Math.sqrt(n);
+  return Number.isInteger(r) ? String(r) : `√${n}`;
+}
+
+/** σ multiple for labels: 3, 4.24, 6, 8.49, … */
+function fmtSigmaK(k: number): string {
+  return String(Number(k.toPrecision(3)));
+}
 
 const HIST_BINS = 2048;
 const HIST_SCRATCH = new Uint32Array(HIST_BINS);
@@ -324,7 +374,11 @@ export function SkyPreviewTab({
   const cbarRafRef = useRef<number>(0);
   const cbarLatestYRef = useRef<number>(0);
 
-  const [boxPx, setBoxPx] = useState(520);
+  const [bodySize, setBodySize] = useState<{ w: number; h: number }>({ w: 900, h: 700 });
+  /** Docked inspector shown (when there is room for it beside the image). */
+  const [inspectorOpen, setInspectorOpen] = useState(true);
+  /** Floating inspector shown (when there is no room to dock it). */
+  const [floatOpen, setFloatOpen] = useState(false);
   const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
   const [cursorInfo, setCursorInfo] = useState<CursorReadout | null>(null);
   const [userFluxUnit, setUserFluxUnit] = useState<FluxUnitId | null>(null);
@@ -424,27 +478,28 @@ export function SkyPreviewTab({
     onZoomPan(cz, cl, cm);
   };
 
-  // Keep the sky canvas strictly square at any viewport size (room for axes, colour bar & right panel).
+  // Track the size of the image area (toolbar excluded) to keep the sky canvas square and as large as possible.
   useEffect(() => {
     const el = stageRef.current;
     if (!el) return;
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
-        const wide = width >= 660;
-        const availW = wide
-          ? width - AXIS_LEFT - CBAR_BLOCK - SIDE_W - 24
-          : width - AXIS_LEFT - CBAR_BLOCK - 14;
-        const availH = wide
-          ? height - AXIS_BOTTOM - 4
-          : Math.max(240, height - AXIS_BOTTOM - 210);
-        const side = Math.max(220, Math.floor(Math.min(availW, availH)));
-        setBoxPx(side);
+        setBodySize((prev) => (prev.w === width && prev.h === height ? prev : { w: width, h: height }));
       }
     });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // The image is limited by height or by width. The inspector docks beside it only when the image is
+  // height-limited even with the inspector docked (so docking costs no image size); otherwise it floats.
+  const fixedW = MAIN_PAD_X + AXIS_LEFT + PLOT_GAP + CBAR_BLOCK;
+  const boxFromH = bodySize.h - MAIN_PAD_Y - AXIS_BOTTOM - READOUT_H;
+  const boxFromW = bodySize.w - fixedW;
+  const canDock = bodySize.w >= 700 && boxFromW - INSPECTOR_W >= boxFromH * 0.97;
+  const docked = canDock && inspectorOpen;
+  const boxPx = Math.max(220, Math.floor(Math.min(boxFromH, docked ? boxFromW - INSPECTOR_W : boxFromW)));
 
   const meta = preview?.meta;
   const renderedZoom = preview?.renderedZoom && preview.renderedZoom > 0 ? preview.renderedZoom : zoom;
@@ -801,7 +856,23 @@ export function SkyPreviewTab({
   const toggleLock = () => onDisplayChange((d) => ({ ...d, lock: d.lock ? null : { ...phys } }));
 
   const autoLadder = histStats?.ladder ?? CONTOUR_LADDERS[0];
-  const activeContourSigmas = display.customContours !== null ? display.customContours : autoLadder;
+  const sqrtMode = display.contourMode === "sqrt";
+  const sqrtFactor = Math.sqrt(display.contourStepN);
+  // Number of √N levels from the base up to the colour-scale max ("the max selected"). Only this
+  // integer feeds the level list, so dragging the colour bar re-traces only when a level appears or goes.
+  const sqrtCount = (() => {
+    if (!sqrtMode || !(sigma > 0)) return 0;
+    const top = scale.vmax / sigma;
+    if (!(top >= display.contourBase)) return 1;
+    const n = Math.floor(Math.log(top / display.contourBase) / Math.log(sqrtFactor) + 1e-9) + 1;
+    return Math.max(1, Math.min(MAX_SQRT_LEVELS, n));
+  })();
+  const activeContourSigmas = useMemo(() => {
+    if (sqrtMode) {
+      return Array.from({ length: sqrtCount }, (_, i) => Number((display.contourBase * sqrtFactor ** i).toPrecision(6)));
+    }
+    return display.customContours !== null ? display.customContours : autoLadder;
+  }, [sqrtMode, sqrtCount, sqrtFactor, display.contourBase, display.customContours, autoLadder]);
 
   const contourLevels = useMemo(() => {
     if (!(sigma > 0) || !preview || (preview.meta.view !== "restored" && preview.meta.view !== "dirty")) {
@@ -809,29 +880,35 @@ export function SkyPreviewTab({
     }
     const ladder = activeContourSigmas;
     if (!ladder.length) return [] as Array<{ k: number; color: string; dash: number[]; label: string }>;
+    const fixed = display.contourColor;
+    const colorAt = (idx: number, neg: boolean) =>
+      fixed ??
+      (sqrtMode
+        ? contourRamp(ladder.length > 1 ? idx / (ladder.length - 1) : 0)
+        : (neg ? NEG_CONTOUR_COLORS : CONTOUR_COLORS)[idx % CONTOUR_COLORS.length]);
     const pos = ladder.map((k, idx) => ({
       k,
-      color: CONTOUR_COLORS[idx % CONTOUR_COLORS.length],
+      color: colorAt(idx, false),
       dash: [] as number[],
-      label: `${k}σ`,
+      label: `${fmtSigmaK(k)}σ`,
     }));
     if (isSignedStokes) {
       const neg = ladder.map((k, idx) => ({
         k: -k,
-        color: NEG_CONTOUR_COLORS[idx % NEG_CONTOUR_COLORS.length],
+        color: colorAt(idx, true),
         dash: [4, 3],
-        label: `−${k}σ`,
+        label: `−${fmtSigmaK(k)}σ`,
       }));
       return [...pos, ...neg];
     }
     if (display.showNegContour) {
       return [
         ...pos,
-        { k: -ladder[0], color: NEG_CONTOUR_COLORS[0], dash: [4, 3], label: `−${ladder[0]}σ` },
+        { k: -ladder[0], color: colorAt(0, true), dash: [4, 3], label: `−${fmtSigmaK(ladder[0])}σ` },
       ];
     }
     return pos;
-  }, [preview, sigma, isSignedStokes, display.showNegContour, activeContourSigmas]);
+  }, [preview, sigma, isSignedStokes, display.showNegContour, display.contourColor, sqrtMode, activeContourSigmas]);
 
   // Memoized pixel-space contours (scale = 1 image pixel): never re-traced on colourbar, resize, or live zoom/pan.
   const tracedContours = useMemo(() => {
@@ -852,7 +929,7 @@ export function SkyPreviewTab({
       .filter((n) => Number.isFinite(n) && n > 0);
     if (!nums.length) return;
     const merged = Array.from(new Set([...activeContourSigmas, ...nums])).sort((a, b) => a - b);
-    set({ customContours: merged, showContours: true });
+    set({ customContours: merged, showContours: true, contourMode: "levels" });
     setContourInput("");
   };
 
@@ -962,8 +1039,9 @@ export function SkyPreviewTab({
       if (display.showBeam) {
         avoid.push([boxPx - 64, 0, boxPx, 52]); // N/E compass
         avoid.push([0, boxPx - 64, 64, boxPx]); // beam ellipse
-        avoid.push([boxPx - 145, boxPx - 36, boxPx, boxPx]); // scale bar
+        avoid.push([0, boxPx - 40, Math.min(boxPx, 64 + boxPx * 0.45), boxPx]); // scale bar (beside the beam)
       }
+      avoid.push([boxPx - 196, boxPx - 50, boxPx, boxPx]); // zoom controls
       if (fovBox) {
         const fx = Math.max(0, fovBox[0]);
         const fy = Math.max(0, fovBox[1]);
@@ -1121,6 +1199,8 @@ export function SkyPreviewTab({
       const ry = Math.max(2, (m.psf_min_arcsec / 3600 / 2) / degPerPx);
       const bx = 22 + Math.max(rx, 8);
       const by = boxPx - 22 - Math.max(rx, 8);
+      // The scale bar starts just right of the beam (bottom-left), clear of the zoom controls (bottom-right).
+      const scaleX1 = Math.min(bx + Math.max(rx, 8) + 14, boxPx * 0.4);
       ctx.translate(bx, by);
       ctx.rotate((-m.psf_pa_deg * Math.PI) / 180);
       ctx.fillStyle = "rgba(255,255,255,0.22)";
@@ -1138,29 +1218,30 @@ export function SkyPreviewTab({
       const barPx = (barArcsec / 3600) / degPerPx;
       if (barPx > 15 && barPx < boxPx * 0.45) {
         ctx.save();
-        const x2 = boxPx - 14;
+        const x1 = scaleX1;
+        const x2 = x1 + barPx;
         const y = boxPx - 16;
         ctx.lineCap = "round";
         ctx.strokeStyle = "rgba(0,0,0,0.6)";
         ctx.lineWidth = 4;
         ctx.beginPath();
-        ctx.moveTo(x2 - barPx, y);
+        ctx.moveTo(x1, y);
         ctx.lineTo(x2, y);
         ctx.stroke();
         ctx.strokeStyle = "#fff";
         ctx.lineWidth = 2;
         ctx.beginPath();
-        ctx.moveTo(x2 - barPx, y);
+        ctx.moveTo(x1, y);
         ctx.lineTo(x2, y);
         ctx.stroke();
-        ctx.font = "11px sans-serif";
-        ctx.textAlign = "right";
+        ctx.font = `600 11px ${FONT_FAMILY}`;
+        ctx.textAlign = "center";
         ctx.lineJoin = "round";
         ctx.lineWidth = 3;
         ctx.strokeStyle = "rgba(0,0,0,0.65)";
-        ctx.strokeText(fmtAngleArcsec(barArcsec), x2, y - 5);
+        ctx.strokeText(fmtAngleArcsec(barArcsec), (x1 + x2) / 2, y - 6);
         ctx.fillStyle = "#fff";
-        ctx.fillText(fmtAngleArcsec(barArcsec), x2, y - 5);
+        ctx.fillText(fmtAngleArcsec(barArcsec), (x1 + x2) / 2, y - 6);
         ctx.restore();
       }
     }
@@ -1530,658 +1611,761 @@ export function SkyPreviewTab({
   const beamZoom = neededZoom;
   const betaInSigma = sigma > 0 ? scale.beta / sigma : null;
 
+  const inspectorVisible = canDock ? inspectorOpen : floatOpen;
+  const toggleInspector = () => (canDock ? setInspectorOpen((o) => !o) : setFloatOpen((o) => !o));
+  const plotW = AXIS_LEFT + boxPx + PLOT_GAP + CBAR_BLOCK;
+  const contourLevelsShown = isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels;
+  const sqrtTop = sigma > 0 ? scale.vmax / sigma : 0;
+  const customContourColor = display.contourColor !== null && !CONTOUR_SWATCHES.includes(display.contourColor);
+  const contoursApplicable = !!meta && meta.sigma_jy > 0 && (meta.view === "restored" || meta.view === "dirty");
+
   return (
     <div className="sky-tab">
-      {/* Single compact top bar: product, spectral selection, overlays & export */}
+      {/* Toolbar: imaging pass, image product, spectral selection · go to model, display panel */}
       <div className="sky-toolbar">
-        <div className="toolbar-row">
-          <div className="toolbar-cluster">
-            {imagingPasses.length > 1 && (
-              <div className="seg" role="group" aria-label="Imaging pass">
-                {imagingPasses.map((p) => {
-                  const pol = passStokesFromFlags(p, extraFlags[p.tag]);
-                  return (
-                    <button
-                      key={p.tag}
-                      className={activeTag === p.tag ? "active" : ""}
-                      onClick={() => onSelectPass(p.tag)}
-                      title={`Switch Sky preview to imaging pass "${p.tag}"${pol ? ` (Stokes ${pol})` : ""}`}
-                    >
-                      {p.tag}{pol ? ` (${pol})` : ""}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-            <div className="seg" role="group" aria-label="Image product">
-              {(
-                [
-                  ["restored", "Restored"],
-                  ["dirty", "Dirty"],
-                  ["apparent", "Model × PB"],
-                  ["model", "Model"],
-                ] as const
-              ).map(([v, label]) => (
-                <button key={v} className={view === v ? "active" : ""} onClick={() => onViewChange(v)}>
-                  {label}
+        {imagingPasses.length > 1 && (
+          <div className="seg" role="group" aria-label="Imaging pass">
+            {imagingPasses.map((p) => {
+              const pol = passStokesFromFlags(p, extraFlags[p.tag]);
+              return (
+                <button
+                  key={p.tag}
+                  className={activeTag === p.tag ? "active" : ""}
+                  onClick={() => onSelectPass(p.tag)}
+                  title={`Switch Sky preview to imaging pass "${p.tag}"${pol ? ` (Stokes ${pol})` : ""}`}
+                >
+                  {p.tag}{pol ? ` (${pol})` : ""}
                 </button>
-              ))}
-            </div>
-
-            <div className="seg" role="group" aria-label="Spectral selection">
-              <button className={channel === null ? "active" : ""} onClick={() => onChannelChange(null)}>
-                Continuum
-              </button>
-              <button className={channel !== null ? "active" : ""} onClick={() => onChannelChange(channel ?? Math.floor(nChannels / 2))}>
-                Channel
-              </button>
-            </div>
-
-            {channel !== null && (
-              <div className="channel-scrub">
-                <input
-                  type="range"
-                  min={0}
-                  max={Math.max(0, nChannels - 1)}
-                  value={channel}
-                  aria-label="Channel"
-                  onChange={(e) => onChannelChange(Number(e.target.value))}
-                />
-                <span className="mono">
-                  ch {channel + 1}/{nChannels}
-                  {preview?.meta.channel === channel && preview.meta.channel_freq_mhz != null && ` · ${fmtFreq(preview.meta.channel_freq_mhz)}`}
-                </span>
-              </div>
-            )}
+              );
+            })}
           </div>
-
-          <div className="toolbar-cluster">
-            <div className="pill-group" role="group" aria-label="Overlays">
-              <TogglePill on={display.showPb} onClick={() => set({ showPb: !display.showPb })} label="PB" title="Primary-beam 50% / 10% rings" />
-              <TogglePill on={display.showFov} onClick={() => set({ showFov: !display.showFov })} label="FoV" title="Active imaging-pass field of view" />
-              <TogglePill on={display.showFootprints} onClick={() => set({ showFootprints: !display.showFootprints })} label="Models" title="Sky-model footprints" />
-              <TogglePill on={display.showContours} onClick={() => set({ showContours: !display.showContours })} label="Contours" title="3σ / 5σ / 10σ contours" />
-              <TogglePill
-                on={(isSignedStokes || display.showNegContour) && display.showContours}
-                disabled={!display.showContours || isSignedStokes}
-                onClick={() => set({ showNegContour: !display.showNegContour })}
-                label={isSignedStokes ? "±σ" : "−σ"}
-                title={
-                  isSignedStokes
-                    ? "Symmetric negative dashed contours are enabled automatically for Stokes Q/U/V"
-                    : "Dashed negative contour (needs contours on)"
-                }
-              />
-              <TogglePill on={display.showBeam} onClick={() => set({ showBeam: !display.showBeam })} label="Beam" title="Synthesised beam, scale bar & N/E compass" />
-            </div>
-          </div>
+        )}
+        <div className="seg" role="group" aria-label="Image product">
+          {(
+            [
+              ["restored", "Restored"],
+              ["dirty", "Dirty"],
+              ["apparent", "Model × PB"],
+              ["model", "Model"],
+            ] as const
+          ).map(([v, label]) => (
+            <button key={v} className={view === v ? "active" : ""} onClick={() => onViewChange(v)}>
+              {label}
+            </button>
+          ))}
         </div>
+
+        <div className="seg" role="group" aria-label="Spectral selection">
+          <button className={channel === null ? "active" : ""} onClick={() => onChannelChange(null)}>
+            Continuum
+          </button>
+          <button className={channel !== null ? "active" : ""} onClick={() => onChannelChange(channel ?? Math.floor(nChannels / 2))}>
+            Channel
+          </button>
+        </div>
+
+        {channel !== null && (
+          <div className="channel-scrub">
+            <input
+              type="range"
+              min={0}
+              max={Math.max(0, nChannels - 1)}
+              value={channel}
+              aria-label="Channel"
+              onChange={(e) => onChannelChange(Number(e.target.value))}
+            />
+            <span className="mono">
+              ch {channel + 1}/{nChannels}
+              {preview?.meta.channel === channel && preview.meta.channel_freq_mhz != null && ` · ${fmtFreq(preview.meta.channel_freq_mhz)}`}
+            </span>
+          </div>
+        )}
+
+        <span className="toolbar-spacer" />
+
+        <select
+          className="select-sm"
+          aria-label="Centre on model"
+          value=""
+          disabled={!preview?.meta.footprints.length}
+          onChange={(e) => {
+            const m = preview?.meta;
+            const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
+            if (!m || !model) return;
+            const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
+            const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
+            const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
+            commitZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
+          }}
+        >
+          <option value="">Go to model…</option>
+          {preview?.meta.footprints.map((fp) => (
+            <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
+          ))}
+        </select>
+
+        <button
+          type="button"
+          className={`btn btn-sm ${inspectorVisible ? "is-on" : ""}`}
+          aria-pressed={inspectorVisible}
+          onClick={toggleInspector}
+          title={inspectorVisible ? "Hide the display panel" : "Show the display panel (colour scale, overlays, contours, export)"}
+        >
+          <Icon name="sliders" size={14} />
+          Display
+        </button>
       </div>
 
-      {/* Main viewport: sky plot with phase-centre axes + colour bar + right vertical control/readout panel */}
-      <div className="sky-stage" ref={stageRef}>
-        <div className="sky-plot-group">
-          <div className="sky-axes-grid">
-            {/* Left axis: ΔDec relative to phase centre (North up) */}
-            <div
-              className="sky-axis-y"
-              style={{ width: AXIS_LEFT, height: boxPx }}
-              title="Declination offset relative to phase centre (North up)"
-            >
-              {axisGeom?.yMajor.map((tk) =>
-                tk.posPx >= 8 && tk.posPx <= boxPx - 8 ? (
-                  <span key={`y-${tk.label}-${tk.posPx.toFixed(1)}`} className="sky-tick-y" style={{ top: tk.posPx }}>
-                    {tk.label}
-                  </span>
-                ) : null,
-              )}
-            </div>
-
-            {/* Square sky canvas: Layer 0 (WebGL2 raster) + Layer 1 (vector overlays) */}
-            <div className="sky-canvas-wrap" style={{ width: boxPx, height: boxPx }}>
-              <canvas
-                ref={rasterCanvasRef}
-                className="sky-raster-canvas"
-                style={{ width: boxPx, height: boxPx }}
-                aria-hidden="true"
-              />
-              <canvas
-                ref={canvasRef}
-                className="sky-overlay-canvas"
-                style={{
-                  width: boxPx,
-                  height: boxPx,
-                  cursor: isPanning ? "grabbing" : preview ? "crosshair" : "default",
-                }}
-                onMouseMove={handleMouseMove}
-                onMouseLeave={() => {
-                  if (hoverRafRef.current) {
-                    cancelAnimationFrame(hoverRafRef.current);
-                    hoverRafRef.current = 0;
-                  }
-                  lastHoverKeyRef.current = "";
-                }}
-                onPointerDown={onCanvasPointerDown}
-                onPointerMove={onCanvasPointerMove}
-                onPointerUp={onCanvasPointerEnd}
-                onPointerCancel={onCanvasPointerEnd}
-                onClick={handleClick}
-              />
-              {meta?.pixel_averaged && (
-                <button
-                  type="button"
-                  className="sky-badge"
-                  style={{ zIndex: 5 }}
-                  disabled={!canZoomToBeam}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (canZoomToBeam) commitZoomPan(beamZoom, liveView.l, liveView.m);
-                  }}
-                  title={
-                    `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
-                    `${pixelDilution ? `${pixelDilution.toFixed(0)}× ` : ""}larger than the ${fmtAngleArcsec(meta.psf_maj_arcsec)} × ` +
-                    `${fmtAngleArcsec(meta.psf_min_arcsec)} synthesised beam. Noise averages down by √N but compact sources are ` +
-                    `diluted by N, so their S/N drops by ≈ √N. Zoom in until the beam spans ≥ 2 pixels to see faint ` +
-                    `beam-scale sources and their σ contours at full sensitivity.`
-                  }
-                >
-                  Pixel-averaged{canZoomToBeam ? " · click to zoom" : ""}
-                </button>
-              )}
-              {busy && <span className="busy-pill">Rendering…</span>}
-            </div>
-
-            {/* Shared axis unit indicator in bottom-left dead corner */}
-            <div
-              className="sky-axis-corner"
-              style={{ width: AXIS_LEFT, height: AXIS_BOTTOM }}
-              title="Axis offsets relative to phase centre (ΔRA East-left, ΔDec North-up)"
-            >
-              {axisGeom ? `Δ ${axisGeom.unit.label}` : ""}
-            </div>
-
-            {/* Bottom axis: ΔRA relative to phase centre (East left) */}
-            <div
-              className="sky-axis-x"
-              style={{ width: boxPx, height: AXIS_BOTTOM }}
-              title="Right Ascension offset relative to phase centre (East left)"
-            >
-              {axisGeom?.xMajor.map((tk) =>
-                tk.posPx >= 16 && tk.posPx <= boxPx - 16 ? (
-                  <span key={`x-${tk.label}-${tk.posPx.toFixed(1)}`} className="sky-tick-x" style={{ left: tk.posPx }}>
-                    {tk.label}
-                  </span>
-                ) : null,
-              )}
-            </div>
-          </div>
-
-          {/* Draggable vertical colour bar with transfer-exact ticks */}
-          <div className="cbar-wrap" style={{ height: boxPx, width: CBAR_BLOCK, marginBottom: AXIS_BOTTOM }}>
-            <canvas
-              ref={cbarRef}
-              title="Drag up/down to raise/lower vmax (logarithmic) · double-click to reset"
-              style={{
-                width: CBAR_W,
-                height: boxPx,
-                borderRadius: 2,
-                outline: "1px solid var(--border)",
-                cursor: "ns-resize",
-                touchAction: "none",
-              }}
-              onPointerDown={onCbarDown}
-              onPointerMove={onCbarMove}
-              onPointerUp={onCbarUp}
-              onPointerCancel={onCbarUp}
-              onDoubleClick={resetScale}
-            />
-            <div className="cbar-ticks">
-              {cbarTicks.map((tk) => (
-                <span key={`${tk.cls}-${tk.label}-${tk.t.toFixed(4)}`} className={`cbar-tick ${tk.cls}`} style={{ top: `${(1 - tk.t) * 100}%` }}>
-                  {tk.label}
-                </span>
-              ))}
-            </div>
-          </div>
-        </div>
-
-        {/* Right vertical inspector panel: colour/stretch, view/zoom, cursor & contours */}
-        <aside className="sky-side" aria-label="Sky display controls and readouts">
-          <div className="sky-side-section">
-            <div className="sky-side-head">View &amp; zoom</div>
-            <div className="sky-side-row sky-side-nowrap">
-              <div className="seg" role="group" aria-label="Zoom" title="Zoom (mouse wheel zooms about cursor)">
-                <button
-                  aria-label="Zoom out"
-                  disabled={liveView.zoom <= 1}
-                  onClick={() =>
-                    commitZoomPan(
-                      Math.max(1, liveView.zoom / 2),
-                      liveView.zoom <= 2 ? 0 : liveView.l,
-                      liveView.zoom <= 2 ? 0 : liveView.m,
-                    )
-                  }
-                >
-                  −
-                </button>
-                <button className="seg-readout" onClick={() => commitZoomPan(1, liveView.l, liveView.m)} title="Back to 1× (keeps centre)">
-                  {liveView.zoom.toFixed(0)}×
-                </button>
-                <button
-                  aria-label="Zoom in"
-                  disabled={liveView.zoom >= MAX_SKY_ZOOM}
-                  onClick={() => commitZoomPan(Math.min(MAX_SKY_ZOOM, liveView.zoom * 2), liveView.l, liveView.m)}
-                >
-                  +
-                </button>
-              </div>
-              <button
-                className="btn btn-sm btn-ghost"
-                disabled={atPhaseCentre}
-                onClick={() => commitZoomPan(liveView.zoom, 0, 0)}
-                title="Recentre on phase centre (keeps zoom)"
+      <div className="sky-body" ref={stageRef}>
+        <div className="sky-main">
+          <div className="sky-plot-group">
+            <div className="sky-axes-grid">
+              {/* Left axis: ΔDec relative to phase centre (North up) */}
+              <div
+                className="sky-axis-y"
+                style={{ width: AXIS_LEFT, height: boxPx }}
+                title="Declination offset relative to phase centre (North up)"
               >
-                ◎ Centre
-              </button>
-            </div>
-            <select
-              className="select-sm sky-side-full"
-              aria-label="Centre on model"
-              value=""
-              disabled={!preview?.meta.footprints.length}
-              onChange={(e) => {
-                const m = preview?.meta;
-                const model = m?.footprints.find((fp) => fp.model_id === e.target.value);
-                if (!m || !model) return;
-                const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
-                const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
-                const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
-                commitZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
-              }}
-            >
-              <option value="">Go to model…</option>
-              {preview?.meta.footprints.map((fp) => (
-                <option key={fp.model_id} value={fp.model_id}>{fp.name}</option>
-              ))}
-            </select>
-          </div>
+                {axisGeom?.yMajor.map((tk) =>
+                  tk.posPx >= 8 && tk.posPx <= boxPx - 8 ? (
+                    <span key={`y-${tk.label}-${tk.posPx.toFixed(1)}`} className="sky-tick-y" style={{ top: tk.posPx }}>
+                      {tk.label}
+                    </span>
+                  ) : null,
+                )}
+              </div>
 
-          <div className="sky-side-section">
-            <div className="sky-side-head">Display &amp; colour</div>
-            <div className="sky-side-grid2">
-              <label className="sky-side-field">
-                <span>Colour</span>
-                <select
-                  value={colormap}
-                  onChange={(e) => set({ colormap: e.target.value as ColormapId })}
-                  className="select-sm"
-                  aria-label="Colour map"
-                >
-                  {COLORMAP_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>{opt.label}</option>
-                  ))}
-                </select>
-              </label>
-              <label className="sky-side-field">
-                <span>Stretch</span>
-                <select
-                  value={stretch}
-                  onChange={(e) => set({ stretch: e.target.value as StretchMode })}
-                  className="select-sm"
-                  aria-label="Display stretch"
-                  title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
-                >
-                  <option value="asinh">asinh (3σ)</option>
-                  <option value="sqrt">sqrt</option>
-                  <option value="linear">linear</option>
-                </select>
-              </label>
-            </div>
-            <div className="sky-clip-grid" role="group" aria-label="Scale clip preset">
-              {SCALE_PRESETS.map((p) => (
-                <button
-                  key={p.id}
-                  type="button"
-                  className={`sky-clip-btn ${!lock && scaleMode === p.id && gain === 1 ? "active" : ""}`}
-                  disabled={p.id === "faint" && !(sigma > 0)}
-                  onClick={() => applyPreset(p.id)}
-                  title={p.title}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-            <div className="sky-bounds-grid">
-              <label className="sky-side-field">
-                <span>Min</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  className="mono sky-bound-input"
-                  disabled={!meta}
-                  aria-label="Minimum display flux"
-                  value={editingBound === "min" ? minDraft : meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : ""}
-                  onFocus={() => {
-                    const init = meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : "";
-                    skipBoundBlurRef.current = false;
-                    initialBoundDraftRef.current = init;
-                    setMinDraft(init);
-                    setEditingBound("min");
-                  }}
-                  onChange={(e) => setMinDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      skipBoundBlurRef.current = true;
-                      commitManualBound("min", minDraft);
-                      setEditingBound(null);
-                      e.currentTarget.blur();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      skipBoundBlurRef.current = true;
-                      setEditingBound(null);
-                      e.currentTarget.blur();
-                    }
-                  }}
-                  onBlur={() => {
-                    if (skipBoundBlurRef.current) {
-                      skipBoundBlurRef.current = false;
-                      return;
-                    }
-                    if (editingBound === "min") {
-                      commitManualBound("min", minDraft);
-                      setEditingBound(null);
-                    }
-                  }}
+              {/* Square sky canvas: Layer 0 (WebGL2 raster) + Layer 1 (vector overlays) + zoom controls */}
+              <div className="sky-canvas-wrap" style={{ width: boxPx, height: boxPx }}>
+                <canvas
+                  ref={rasterCanvasRef}
+                  className="sky-raster-canvas"
+                  style={{ width: boxPx, height: boxPx }}
+                  aria-hidden="true"
                 />
-              </label>
-              <label className="sky-side-field">
-                <span>Max</span>
-                <input
-                  type="text"
-                  inputMode="decimal"
-                  className="mono sky-bound-input"
-                  disabled={!meta}
-                  aria-label="Maximum display flux"
-                  value={editingBound === "max" ? maxDraft : meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : ""}
-                  onFocus={() => {
-                    const init = meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : "";
-                    skipBoundBlurRef.current = false;
-                    initialBoundDraftRef.current = init;
-                    setMaxDraft(init);
-                    setEditingBound("max");
+                <canvas
+                  ref={canvasRef}
+                  className="sky-overlay-canvas"
+                  style={{
+                    width: boxPx,
+                    height: boxPx,
+                    cursor: isPanning ? "grabbing" : preview ? "crosshair" : "default",
                   }}
-                  onChange={(e) => setMaxDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter") {
-                      e.preventDefault();
-                      skipBoundBlurRef.current = true;
-                      commitManualBound("max", maxDraft);
-                      setEditingBound(null);
-                      e.currentTarget.blur();
-                    } else if (e.key === "Escape") {
-                      e.preventDefault();
-                      skipBoundBlurRef.current = true;
-                      setEditingBound(null);
-                      e.currentTarget.blur();
+                  onMouseMove={handleMouseMove}
+                  onMouseLeave={() => {
+                    if (hoverRafRef.current) {
+                      cancelAnimationFrame(hoverRafRef.current);
+                      hoverRafRef.current = 0;
                     }
+                    lastHoverKeyRef.current = "";
                   }}
-                  onBlur={() => {
-                    if (skipBoundBlurRef.current) {
-                      skipBoundBlurRef.current = false;
-                      return;
-                    }
-                    if (editingBound === "max") {
-                      commitManualBound("max", maxDraft);
-                      setEditingBound(null);
-                    }
-                  }}
+                  onPointerDown={onCanvasPointerDown}
+                  onPointerMove={onCanvasPointerMove}
+                  onPointerUp={onCanvasPointerEnd}
+                  onPointerCancel={onCanvasPointerEnd}
+                  onClick={handleClick}
                 />
-              </label>
-              <label className="sky-side-field">
-                <span>Unit</span>
-                <select
-                  className="select-sm sky-unit-select"
-                  aria-label="Display flux unit"
-                  title={`Flux unit (${meta?.unit === "Jy/pixel" ? "per pixel" : "per beam"})`}
-                  value={activeUnit.id}
-                  onChange={(e) => setUserFluxUnit(e.target.value as FluxUnitId)}
-                >
-                  {FLUX_UNITS.map((u) => (
-                    <option key={u.id} value={u.id}>{u.label}</option>
-                  ))}
-                </select>
-              </label>
+                {meta?.pixel_averaged && (
+                  <button
+                    type="button"
+                    className="sky-badge"
+                    style={{ zIndex: 5 }}
+                    disabled={!canZoomToBeam}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (canZoomToBeam) commitZoomPan(beamZoom, liveView.l, liveView.m);
+                    }}
+                    title={
+                      `Each ${fmtAngleArcsec(meta.cell_arcsec)} display pixel averages the image over an area ` +
+                      `${pixelDilution ? `${pixelDilution.toFixed(0)}× ` : ""}larger than the ${fmtAngleArcsec(meta.psf_maj_arcsec)} × ` +
+                      `${fmtAngleArcsec(meta.psf_min_arcsec)} synthesised beam. Noise averages down by √N but compact sources are ` +
+                      `diluted by N, so their S/N drops by ≈ √N. Zoom in until the beam spans ≥ 2 pixels to see faint ` +
+                      `beam-scale sources and their σ contours at full sensitivity.`
+                    }
+                  >
+                    Pixel-averaged{canZoomToBeam ? " · click to zoom" : ""}
+                  </button>
+                )}
+                {busy && <span className="busy-pill">Rendering…</span>}
+
+                <div className="sky-hud zoom-hud" role="group" aria-label="Zoom" title="Mouse wheel zooms about the cursor · drag to pan · click to recentre">
+                  <button
+                    type="button"
+                    aria-label="Zoom out"
+                    disabled={liveView.zoom <= 1}
+                    onClick={() =>
+                      commitZoomPan(
+                        Math.max(1, liveView.zoom / 2),
+                        liveView.zoom <= 2 ? 0 : liveView.l,
+                        liveView.zoom <= 2 ? 0 : liveView.m,
+                      )
+                    }
+                  >
+                    <Icon name="minus" size={15} />
+                  </button>
+                  <span className="zoom-readout">{liveView.zoom.toFixed(0)}×</span>
+                  <button
+                    type="button"
+                    aria-label="Zoom in"
+                    disabled={liveView.zoom >= MAX_SKY_ZOOM}
+                    onClick={() => commitZoomPan(Math.min(MAX_SKY_ZOOM, liveView.zoom * 2), liveView.l, liveView.m)}
+                  >
+                    <Icon name="plus" size={15} />
+                  </button>
+                  <span className="hud-sep" aria-hidden />
+                  <button
+                    type="button"
+                    aria-label="Fit whole field"
+                    title="Fit the whole field (1×, phase centre)"
+                    disabled={liveView.zoom <= 1 && atPhaseCentre}
+                    onClick={() => commitZoomPan(1, 0, 0)}
+                  >
+                    <Icon name="fit" size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Recentre on phase centre"
+                    title="Recentre on the phase centre (keeps zoom)"
+                    disabled={atPhaseCentre}
+                    onClick={() => commitZoomPan(liveView.zoom, 0, 0)}
+                  >
+                    <Icon name="target" size={15} />
+                  </button>
+                </div>
+              </div>
+
+              {/* Shared axis unit indicator in bottom-left dead corner */}
+              <div
+                className="sky-axis-corner"
+                style={{ width: AXIS_LEFT, height: AXIS_BOTTOM }}
+                title="Axis offsets relative to phase centre (ΔRA East-left, ΔDec North-up)"
+              >
+                {axisGeom ? `Δ ${axisGeom.unit.label}` : ""}
+              </div>
+
+              {/* Bottom axis: ΔRA relative to phase centre (East left) */}
+              <div
+                className="sky-axis-x"
+                style={{ width: boxPx, height: AXIS_BOTTOM }}
+                title="Right Ascension offset relative to phase centre (East left)"
+              >
+                {axisGeom?.xMajor.map((tk) =>
+                  tk.posPx >= 16 && tk.posPx <= boxPx - 16 ? (
+                    <span key={`x-${tk.label}-${tk.posPx.toFixed(1)}`} className="sky-tick-x" style={{ left: tk.posPx }}>
+                      {tk.label}
+                    </span>
+                  ) : null,
+                )}
+              </div>
             </div>
-            <div className="sky-side-row sky-side-nowrap">
-              <span className="sky-side-meta mono">
-                {meta && stretch === "asinh"
-                  ? `β ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`
-                  : meta ? `${meta.unit}` : ""}
-              </span>
-              <TogglePill
-                on={!!lock}
-                onClick={toggleLock}
-                label={lock ? "Locked" : "Lock"}
-                title={lock
-                  ? "Scale frozen in physical units across zooms, channels, views and edits. Click to unlock."
-                  : "Freeze the current [min, max, β] in physical units"}
+
+            {/* Draggable vertical colour bar with transfer-exact ticks */}
+            <div className="cbar-wrap" style={{ height: boxPx, width: CBAR_BLOCK, marginBottom: AXIS_BOTTOM }}>
+              <canvas
+                ref={cbarRef}
+                title="Drag up/down to raise/lower vmax (logarithmic) · double-click to reset"
+                style={{
+                  width: CBAR_W,
+                  height: boxPx,
+                  borderRadius: 2,
+                  outline: "1px solid var(--border)",
+                  cursor: "ns-resize",
+                  touchAction: "none",
+                }}
+                onPointerDown={onCbarDown}
+                onPointerMove={onCbarMove}
+                onPointerUp={onCbarUp}
+                onPointerCancel={onCbarUp}
+                onDoubleClick={resetScale}
               />
+              <div className="cbar-ticks">
+                {cbarTicks.map((tk) => (
+                  <span key={`${tk.cls}-${tk.label}-${tk.t.toFixed(4)}`} className={`cbar-tick ${tk.cls}`} style={{ top: `${(1 - tk.t) * 100}%` }}>
+                    {tk.label}
+                  </span>
+                ))}
+              </div>
             </div>
           </div>
 
+          {/* Fixed-height cursor readout under the image (keeps the last position on mouse leave) */}
           <div
-            className="sky-side-section"
-            title="Hover image for coordinates, flux & PB · drag to pan · wheel zoom · click to recentre"
+            className="sky-readout mono"
+            style={{ width: plotW, paddingLeft: AXIS_LEFT }}
+            title="Hover the image for coordinates, flux & primary-beam response · drag to pan · wheel to zoom · click to recentre"
           >
-            <div className="sky-side-head">Cursor</div>
-            <div className="sky-cursor-grid mono">
+            <span className="sky-readout-cursor">
               {cursorInfo ? (
                 cursorInfo.outside ? (
-                  <>
-                    <div className="sky-side-muted">Outside SIN projection</div>
-                    <div className="sky-side-muted">—</div>
-                    <div className="sky-side-muted">—</div>
-                  </>
+                  <span className="sky-side-muted">Outside the SIN projection</span>
                 ) : (
                   <>
-                    <div>{cursorInfo.coords}</div>
-                    <div className="sky-side-muted">{cursorInfo.offset}</div>
-                    <div>
+                    <span>{cursorInfo.coords}</span>
+                    <span className="sky-side-muted">{cursorInfo.offset}</span>
+                    <span>
                       <strong>{cursorInfo.flux}</strong>
                       {cursorInfo.snr && <span className="sky-side-muted"> ({cursorInfo.snr})</span>}
-                      <span className="sky-side-muted"> · PB {cursorInfo.pbPct}</span>
-                    </div>
+                    </span>
+                    <span className="sky-side-muted">PB {cursorInfo.pbPct}</span>
                   </>
                 )
               ) : (
-                <>
-                  <div className="sky-side-muted">—</div>
-                  <div className="sky-side-muted">Δl —, Δm —</div>
-                  <div className="sky-side-muted">— · PB —</div>
-                </>
+                <span className="sky-side-muted sky-readout-hint">Hover the image for coordinates and flux</span>
               )}
-            </div>
+            </span>
+            {meta && (
+              <span className="sky-readout-stats">
+                <span title="Display pixel size of the rendered preview">cell {fmtAngleArcsec(meta.cell_arcsec)}</span>
+                <span title="Measured thermal noise rms in the displayed preview">σ {meta.sigma_jy > 0 ? fmtJy(meta.sigma_jy, "/b") : "—"}</span>
+                <span title={`UV gridding kernel: ${meta.gridding}`}>{meta.gridding === "kaiser_bessel" ? "KB" : meta.gridding}</span>
+              </span>
+            )}
           </div>
+        </div>
 
-          <div className="sky-side-section">
-            <div className="sky-side-head">Contours</div>
-            {meta && meta.sigma_jy > 0 && (meta.view === "restored" || meta.view === "dirty") ? (
-              <div className="sky-contours-box">
-                {display.showContours && contourLevels.length > 0 ? (
-                  <>
-                    <div className="sky-side-meta">
-                      {isSignedStokes
-                        ? `±(${contourLevels.filter((l) => l.k > 0).map((l) => l.k).join(", ")})σ = ±`
-                        : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
-                      <b className="mono">
-                        {fmtJyList(
-                          (isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map(
-                            (l) => l.k * meta.sigma_jy,
-                          ),
-                        )}
-                      </b>
-                    </div>
-                    <div className="sky-contour-keys">
-                      {(isSignedStokes ? contourLevels.filter((l) => l.k > 0) : contourLevels).map((l) => (
-                        <span
-                          key={l.label}
-                          className="contour-key sky-contour-chip"
-                          style={{ color: l.color === "#ffffff" ? "var(--ink)" : l.color }}
-                        >
-                          <i className={l.dash.length ? "dashed" : ""} style={{ borderTopColor: l.color === "#ffffff" ? "var(--ink-muted)" : l.color }} />
-                          <span>{isSignedStokes ? `±${l.label}` : l.label}</span>
-                          {l.k > 0 && (
-                            <button
-                              type="button"
-                              className="sky-contour-rm"
-                              aria-label={`Remove ${l.label} contour`}
-                              title={`Remove ${l.label} contour`}
-                              onClick={() => removeContourLevel(l.k)}
-                            >
-                              ×
-                            </button>
-                          )}
-                        </span>
-                      ))}
-                    </div>
-                  </>
-                ) : (
-                  <div className="sky-side-meta">
-                    {display.showContours ? "No contour levels set." : "Contours off."}
-                  </div>
-                )}
-                <div className="sky-contour-add">
+        {/* Inspector: docked column when there is room, otherwise a panel floating over the image */}
+        {inspectorVisible && (
+          <aside className={`sky-inspector ${canDock ? "docked" : "floating"}`} aria-label="Sky display controls">
+            {!canDock && (
+              <button type="button" className="btn btn-ghost btn-icon sky-inspector-close" aria-label="Close the display panel" onClick={() => setFloatOpen(false)}>
+                <Icon name="x" size={14} />
+              </button>
+            )}
+            <section className="insp-section">
+              <h3>Colour scale</h3>
+              <div className="insp-grid2">
+                <label className="insp-field">
+                  <span>Colour map</span>
+                  <select
+                    value={colormap}
+                    onChange={(e) => set({ colormap: e.target.value as ColormapId })}
+                    className="select-sm"
+                    aria-label="Colour map"
+                  >
+                    {COLORMAP_OPTIONS.map((opt) => (
+                      <option key={opt.id} value={opt.id}>{opt.label}</option>
+                    ))}
+                  </select>
+                </label>
+                <label className="insp-field">
+                  <span>Stretch</span>
+                  <select
+                    value={stretch}
+                    onChange={(e) => set({ stretch: e.target.value as StretchMode })}
+                    className="select-sm"
+                    aria-label="Display stretch"
+                    title="Display stretch. asinh is noise-anchored: linear within ~3σ, logarithmic above."
+                  >
+                    <option value="asinh">asinh (3σ)</option>
+                    <option value="sqrt">sqrt</option>
+                    <option value="linear">linear</option>
+                  </select>
+                </label>
+              </div>
+              <div className="seg seg-full sky-clip-seg" role="group" aria-label="Scale clip preset">
+                {SCALE_PRESETS.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    className={!lock && scaleMode === p.id && gain === 1 ? "active" : ""}
+                    disabled={p.id === "faint" && !(sigma > 0)}
+                    onClick={() => applyPreset(p.id)}
+                    title={p.title}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+              <div className="sky-bounds-grid">
+                <label className="insp-field">
+                  <span>Min</span>
                   <input
                     type="text"
                     inputMode="decimal"
                     className="mono sky-bound-input"
-                    placeholder="Add σ (e.g. 20)"
-                    aria-label="Add contour sigma level"
-                    value={contourInput}
-                    onChange={(e) => setContourInput(e.target.value)}
+                    disabled={!meta}
+                    aria-label="Minimum display flux"
+                    value={editingBound === "min" ? minDraft : meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : ""}
+                    onFocus={() => {
+                      const init = meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : "";
+                      skipBoundBlurRef.current = false;
+                      initialBoundDraftRef.current = init;
+                      setMinDraft(init);
+                      setEditingBound("min");
+                    }}
+                    onChange={(e) => setMinDraft(e.target.value)}
                     onKeyDown={(e) => {
                       if (e.key === "Enter") {
                         e.preventDefault();
-                        addContourLevels();
+                        skipBoundBlurRef.current = true;
+                        commitManualBound("min", minDraft);
+                        setEditingBound(null);
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        skipBoundBlurRef.current = true;
+                        setEditingBound(null);
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onBlur={() => {
+                      if (skipBoundBlurRef.current) {
+                        skipBoundBlurRef.current = false;
+                        return;
+                      }
+                      if (editingBound === "min") {
+                        commitManualBound("min", minDraft);
+                        setEditingBound(null);
                       }
                     }}
                   />
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={!contourInput.trim()}
-                    onClick={addContourLevels}
-                    title="Add one or more σ levels (e.g. 20 or 5, 15, 50)"
+                </label>
+                <label className="insp-field">
+                  <span>Max</span>
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    className="mono sky-bound-input"
+                    disabled={!meta}
+                    aria-label="Maximum display flux"
+                    value={editingBound === "max" ? maxDraft : meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : ""}
+                    onFocus={() => {
+                      const init = meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : "";
+                      skipBoundBlurRef.current = false;
+                      initialBoundDraftRef.current = init;
+                      setMaxDraft(init);
+                      setEditingBound("max");
+                    }}
+                    onChange={(e) => setMaxDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        skipBoundBlurRef.current = true;
+                        commitManualBound("max", maxDraft);
+                        setEditingBound(null);
+                        e.currentTarget.blur();
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        skipBoundBlurRef.current = true;
+                        setEditingBound(null);
+                        e.currentTarget.blur();
+                      }
+                    }}
+                    onBlur={() => {
+                      if (skipBoundBlurRef.current) {
+                        skipBoundBlurRef.current = false;
+                        return;
+                      }
+                      if (editingBound === "max") {
+                        commitManualBound("max", maxDraft);
+                        setEditingBound(null);
+                      }
+                    }}
+                  />
+                </label>
+                <label className="insp-field">
+                  <span>Unit</span>
+                  <select
+                    className="select-sm sky-unit-select"
+                    aria-label="Display flux unit"
+                    title={`Flux unit (${meta?.unit === "Jy/pixel" ? "per pixel" : "per beam"})`}
+                    value={activeUnit.id}
+                    onChange={(e) => setUserFluxUnit(e.target.value as FluxUnitId)}
                   >
-                    Add
-                  </button>
-                  {display.customContours !== null && (
+                    {FLUX_UNITS.map((u) => (
+                      <option key={u.id} value={u.id}>{u.label}</option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="insp-row">
+                <span className="sky-side-meta mono">
+                  {meta && stretch === "asinh"
+                    ? `β ${fmtJy(scale.beta)}${betaInSigma != null ? ` (${betaInSigma.toFixed(1)}σ)` : ""}`
+                    : meta ? `${meta.unit}` : ""}
+                </span>
+                <Switch
+                  on={!!lock}
+                  onChange={toggleLock}
+                  label="Lock scale"
+                  title={lock
+                    ? "Scale frozen in physical units across zooms, channels, views and edits. Click to unlock."
+                    : "Freeze the current [min, max, β] in physical units"}
+                />
+              </div>
+            </section>
+
+            <section className="insp-section">
+              <h3>Overlays</h3>
+              <Switch on={display.showPb} onChange={() => set({ showPb: !display.showPb })} label="Primary beam" hint="50% / 10%" title="Primary-beam 50% / 10% rings" />
+              <Switch on={display.showFov} onChange={() => set({ showFov: !display.showFov })} label="Imaging FoV" title="Active imaging-pass field of view" />
+              <Switch on={display.showFootprints} onChange={() => set({ showFootprints: !display.showFootprints })} label="Model footprints" title="Sky-model footprints" />
+              <Switch on={display.showBeam} onChange={() => set({ showBeam: !display.showBeam })} label="Beam, scale, compass" title="Synthesised beam, scale bar & N/E compass" />
+              <Switch on={display.showContours} onChange={() => set({ showContours: !display.showContours })} label="σ contours" title="Contours in multiples of the thermal noise σ" />
+              {display.showContours && (
+                <div className="insp-sub">
+                  <div className="seg seg-full" role="group" aria-label="Contour levels">
                     <button
                       type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => set({ customContours: null })}
-                      title="Restore automatic σ contour levels"
+                      className={!sqrtMode ? "active" : ""}
+                      onClick={() => set({ contourMode: "levels" })}
+                      title="Automatic confusion-aware ladder, or your own list of σ levels"
+                    >
+                      Levels
+                    </button>
+                    <button
+                      type="button"
+                      className={sqrtMode ? "active" : ""}
+                      onClick={() => set({ contourMode: "sqrt" })}
+                      title="Geometric steps of √N from a base σ level up to the colour-scale maximum"
+                    >
+                      √N steps
+                    </button>
+                  </div>
+                  {sqrtMode && (
+                    <div className="insp-grid2">
+                      <label className="insp-field">
+                        <span>From</span>
+                        <select
+                          value={display.contourBase}
+                          onChange={(e) => set({ contourBase: Number(e.target.value) })}
+                          className="select-sm"
+                          aria-label="Lowest contour level (σ)"
+                        >
+                          {SQRT_BASES.map((b) => (
+                            <option key={b} value={b}>{b}σ</option>
+                          ))}
+                        </select>
+                      </label>
+                      <div className="insp-field">
+                        <span>Step ×</span>
+                        <div className="seg seg-full seg-tight" role="group" aria-label="Contour step factor">
+                          {SQRT_STEPS.map((n) => (
+                            <button
+                              key={n}
+                              type="button"
+                              className={display.contourStepN === n ? "active" : ""}
+                              onClick={() => set({ contourStepN: n })}
+                              title={`Each level is ${sqrtLabel(n)} = ${Math.sqrt(n).toFixed(3)} × the previous one`}
+                            >
+                              {sqrtLabel(n)}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  <Switch
+                    on={(isSignedStokes || display.showNegContour) && display.showContours}
+                    disabled={isSignedStokes}
+                    onChange={() => set({ showNegContour: !display.showNegContour })}
+                    label={isSignedStokes ? "Symmetric ±σ" : "Negative −σ (dashed)"}
+                    title={
+                      isSignedStokes
+                        ? "Symmetric negative dashed contours are enabled automatically for Stokes Q/U/V"
+                        : "Dashed negative contour"
+                    }
+                  />
+                  {contoursApplicable ? (
+                    <>
+                      {contourLevelsShown.length > 0 ? (
+                        <>
+                          <div className="sky-side-meta">
+                            {sqrtMode ? (
+                              <>
+                                {fmtSigmaK(display.contourBase)}σ × ({sqrtLabel(display.contourStepN)})<sup>n</sup> ·{" "}
+                                {activeContourSigmas.length} {activeContourSigmas.length === 1 ? "level" : "levels"} up to the
+                                colour max ({fmtSigmaK(sqrtTop)}σ){isSignedStokes || display.showNegContour ? ", ± dashed" : ""} ={" "}
+                                <b className="mono">
+                                  {activeContourSigmas.length > 1
+                                    ? `${fmtJy(activeContourSigmas[0] * meta.sigma_jy)} … ${fmtJy(activeContourSigmas[activeContourSigmas.length - 1] * meta.sigma_jy, "/b")}`
+                                    : fmtJy(activeContourSigmas[0] * meta.sigma_jy, "/b")}
+                                </b>
+                                {activeContourSigmas.length >= MAX_SQRT_LEVELS && " (capped)"}
+                              </>
+                            ) : (
+                              <>
+                                {isSignedStokes
+                                  ? `±(${contourLevelsShown.map((l) => fmtSigmaK(l.k)).join(", ")})σ = ±`
+                                  : `${contourLevels.map((l) => l.label.replace("σ", "")).join(", ")}σ = `}
+                                <b className="mono">{fmtJyList(contourLevelsShown.map((l) => l.k * meta.sigma_jy))}</b>
+                              </>
+                            )}
+                          </div>
+                          {sqrtMode && contourLevelsShown.length > 8 ? (
+                            <div className="contour-strip" aria-label="Contour levels">
+                              {contourLevelsShown.map((l) => (
+                                <i
+                                  key={l.label}
+                                  className={l.dash.length ? "dashed" : ""}
+                                  style={{ background: l.dash.length ? undefined : l.color, borderColor: l.color }}
+                                  title={l.label}
+                                />
+                              ))}
+                            </div>
+                          ) : (
+                            <div className="sky-contour-keys">
+                              {contourLevelsShown.map((l) => (
+                                <span key={l.label} className="contour-key sky-contour-chip">
+                                  <i
+                                    className={`${l.dash.length ? "dashed" : ""}${isDarkColor(l.color) || l.color === "#ffffff" ? " outlined" : ""}`}
+                                    style={{ borderTopColor: l.color }}
+                                  />
+                                  <span>{isSignedStokes ? `±${l.label}` : l.label}</span>
+                                  {l.k > 0 && !sqrtMode && (
+                                    <button
+                                      type="button"
+                                      className="sky-contour-rm"
+                                      aria-label={`Remove ${l.label} contour`}
+                                      title={`Remove ${l.label} contour`}
+                                      onClick={() => removeContourLevel(l.k)}
+                                    >
+                                      ×
+                                    </button>
+                                  )}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <div className="sky-side-meta">No contour levels set.</div>
+                      )}
+                      {!sqrtMode && (
+                        <div className="sky-contour-add">
+                          <input
+                            type="text"
+                            inputMode="decimal"
+                            className="mono sky-bound-input"
+                            placeholder="Add σ (e.g. 20)"
+                            aria-label="Add contour sigma level"
+                            value={contourInput}
+                            onChange={(e) => setContourInput(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter") {
+                                e.preventDefault();
+                                addContourLevels();
+                              }
+                            }}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={!contourInput.trim()}
+                            onClick={addContourLevels}
+                            title="Add one or more σ levels (e.g. 20 or 5, 15, 50)"
+                          >
+                            Add
+                          </button>
+                          {display.customContours !== null && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() => set({ customContours: null })}
+                              title="Restore automatic σ contour levels"
+                            >
+                              Auto
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </>
+                  ) : (
+                    <div className="sky-side-meta">
+                      {meta && meta.sigma_jy <= 0
+                        ? "Contours need thermal noise."
+                        : "Contours are drawn on Restored and Dirty."}
+                    </div>
+                  )}
+                  <div className="contour-colors" role="group" aria-label="Contour colour">
+                    <span className="contour-colors-label">Colour</span>
+                    <button
+                      type="button"
+                      className={`contour-auto ${display.contourColor === null ? "active" : ""}`}
+                      onClick={() => set({ contourColor: null })}
+                      title={sqrtMode ? "Automatic: cyan → yellow → white ramp by level" : "Automatic: a distinct colour per level"}
+                      aria-pressed={display.contourColor === null}
                     >
                       Auto
                     </button>
-                  )}
+                    {CONTOUR_SWATCHES.map((c) => (
+                      <button
+                        key={c}
+                        type="button"
+                        className={`contour-swatch ${display.contourColor === c ? "active" : ""}`}
+                        style={{ background: c }}
+                        onClick={() => set({ contourColor: c })}
+                        aria-label={`All contours in ${c}`}
+                        aria-pressed={display.contourColor === c}
+                        title={`All contours in ${c}`}
+                      />
+                    ))}
+                    <label
+                      className={`contour-swatch contour-picker ${customContourColor ? "active" : ""}`}
+                      style={customContourColor ? { background: display.contourColor ?? undefined } : undefined}
+                      title="Pick any colour"
+                    >
+                      <input
+                        type="color"
+                        value={display.contourColor ?? "#22d3ee"}
+                        onChange={(e) => set({ contourColor: e.target.value })}
+                        aria-label="Custom contour colour"
+                      />
+                    </label>
+                  </div>
                 </div>
-              </div>
-            ) : (
-              <div className="sky-side-meta">
-                {meta && meta.sigma_jy <= 0
-                  ? "Contours need thermal noise."
-                  : meta && (meta.view === "model" || meta.view === "apparent")
-                    ? "Contours shown on Restored / Dirty."
-                    : "Contours off."}
-              </div>
-            )}
-          </div>
+              )}
+            </section>
 
-          <div className="sky-side-section">
-            <div className="sky-side-head">Preview &amp; export</div>
-            <div className="sky-side-row sky-side-nowrap">
-              <select
-                value={size}
-                onChange={(e) => onSizeChange(Number(e.target.value))}
-                className="select-sm"
-                aria-label="Preview resolution"
-                title="Preview grid size (pixels)"
-              >
-                <option value={256}>256 px</option>
-                <option value={512}>512 px</option>
-              </select>
-              <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
-                New noise
-              </button>
-            </div>
-            <div className="sky-side-grid2">
-              <button
-                className="btn btn-sm"
-                disabled={!preview}
-                onClick={() => downloadCanvasPng([rasterCanvasRef.current, canvasRef.current], `skasim-sky-${view}.png`)}
-                title="Download the displayed sky image as PNG"
-              >
-                PNG
-              </button>
-              <button
-                className="btn btn-sm"
-                disabled={!preview || fitsBusy}
-                onClick={onDownloadFits}
-                title={
-                  isCubePass && nChannels > 1
-                    ? `Download displayed screen region as a 3D FITS spectral cube (${nChannels} ch, ${size}×${size})`
-                    : `Download displayed screen region as a 2D FITS image (${size}×${size})`
-                }
-              >
-                {fitsBusy ? "FITS…" : isCubePass && nChannels > 1 ? "FITS cube" : "FITS"}
-              </button>
-            </div>
-            {meta && (
-              <div className="sky-preview-stats">
-                <div className="sky-stat-cell" title="Display pixel size of the rendered preview">
-                  <span>Cell</span>
-                  <strong className="mono">{fmtAngleArcsec(meta.cell_arcsec)}</strong>
-                </div>
-                <div className="sky-stat-cell" title="Measured thermal noise rms in the displayed preview">
-                  <span>Image σ</span>
-                  <strong className="mono">{meta.sigma_jy > 0 ? fmtJy(meta.sigma_jy, "/b") : "—"}</strong>
-                </div>
-                <div className="sky-stat-cell" title={`UV gridding kernel: ${meta.gridding}`}>
-                  <span>Kernel</span>
-                  <strong className="mono">{meta.gridding === "kaiser_bessel" ? "KB" : meta.gridding}</strong>
-                </div>
+            <section className="insp-section">
+              <h3>Preview &amp; export</h3>
+              <div className="insp-row">
+                <label className="insp-inline">
+                  <span>Grid</span>
+                  <select
+                    value={size}
+                    onChange={(e) => onSizeChange(Number(e.target.value))}
+                    className="select-sm"
+                    aria-label="Preview resolution"
+                    title="Preview grid size (pixels)"
+                  >
+                    <option value={256}>256 px</option>
+                    <option value={512}>512 px</option>
+                  </select>
+                </label>
+                <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">
+                  <Icon name="refresh" size={14} />
+                  New noise
+                </button>
               </div>
-            )}
-          </div>
-        </aside>
+              <div className="insp-grid2">
+                <button
+                  className="btn btn-sm"
+                  disabled={!preview}
+                  onClick={() => downloadCanvasPng([rasterCanvasRef.current, canvasRef.current], `skasim-sky-${view}.png`)}
+                  title="Download the displayed sky image as PNG"
+                >
+                  <Icon name="download" size={14} />
+                  PNG
+                </button>
+                <button
+                  className="btn btn-sm"
+                  disabled={!preview || fitsBusy}
+                  onClick={onDownloadFits}
+                  title={
+                    isCubePass && nChannels > 1
+                      ? `Download displayed screen region as a 3D FITS spectral cube (${nChannels} ch, ${size}×${size})`
+                      : `Download displayed screen region as a 2D FITS image (${size}×${size})`
+                  }
+                >
+                  <Icon name="download" size={14} />
+                  {fitsBusy ? "FITS…" : isCubePass && nChannels > 1 ? "FITS cube" : "FITS"}
+                </button>
+              </div>
+            </section>
+          </aside>
+        )}
       </div>
     </div>
-  );
-}
-
-interface TogglePillProps {
-  on: boolean;
-  onClick: () => void;
-  label: string;
-  title?: string;
-  disabled?: boolean;
-}
-
-/** Compact on/off pill for secondary display toggles. */
-function TogglePill({ on, onClick, label, title, disabled = false }: TogglePillProps) {
-  return (
-    <button
-      type="button"
-      className={`toggle-pill ${on ? "on" : ""}`}
-      aria-pressed={on}
-      disabled={disabled}
-      onClick={onClick}
-      title={title}
-    >
-      <i className="tp-dot" aria-hidden />
-      {label}
-    </button>
   );
 }
