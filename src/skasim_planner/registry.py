@@ -39,7 +39,7 @@ class ReceiverBand:
         return (self.lo_mhz + self.hi_mhz) / 2
 
 
-BANDS: dict[Instrument, tuple[ReceiverBand, ...]] = {
+BANDS: dict[str, tuple[ReceiverBand, ...]] = {
     "MID": (
         ReceiverBand("1", 350, 1050),
         ReceiverBand("2", 950, 1760),
@@ -49,6 +49,34 @@ BANDS: dict[Instrument, tuple[ReceiverBand, ...]] = {
         ReceiverBand("5b", 8300, 15400),
     ),
     "LOW": (ReceiverBand("LOW", 50, 350),),
+    "VLA": (
+        ReceiverBand("4", 54, 86),
+        ReceiverBand("P", 224, 480),
+        ReceiverBand("L", 1000, 2000),
+        ReceiverBand("S", 2000, 4000),
+        ReceiverBand("C", 4000, 8000),
+        ReceiverBand("X", 8000, 12000),
+        ReceiverBand("Ku", 12000, 18000),
+        ReceiverBand("K", 18000, 26500),
+        ReceiverBand("Ka", 26500, 40000),
+        ReceiverBand("Q", 40000, 50000),
+    ),
+    "e-MERLIN": (
+        ReceiverBand("L", 1250, 1770),
+        ReceiverBand("C", 4300, 7500),
+        ReceiverBand("K", 19000, 25000),
+    ),
+    "MeerKAT": (
+        ReceiverBand("UHF", 544, 1088),
+        ReceiverBand("L", 856, 1712),
+        ReceiverBand("S", 1750, 3500),
+    ),
+    "LOFAR": (
+        ReceiverBand("LBA", 10, 90),
+        ReceiverBand("HBA Low", 110, 190),
+        ReceiverBand("HBA Mid", 170, 230),
+        ReceiverBand("HBA High", 210, 250),
+    ),
 }
 
 
@@ -315,15 +343,15 @@ def get_array(name: str, version: str | None = None) -> TelescopeArray:
     )
 
 
-def pick_band(instrument: Instrument, freq_mhz: float) -> ReceiverBand | None:
-    candidates = [b for b in BANDS[instrument] if b.lo_mhz <= freq_mhz <= b.hi_mhz]
+def pick_band(instrument: str, freq_mhz: float) -> ReceiverBand | None:
+    candidates = [b for b in BANDS.get(instrument, ()) if b.lo_mhz <= freq_mhz <= b.hi_mhz]
     if instrument == "MID":
         return min(
             candidates,
             key=lambda band: (MID_SEFD[band.id].file is None, abs(freq_mhz - band.center_mhz)),
             default=None,
         )
-    return next(iter(candidates), None)
+    return min(candidates, key=lambda band: abs(freq_mhz - band.center_mhz), default=None)
 
 
 @cache
@@ -395,16 +423,25 @@ def station_sefds(
         names = table["antenna_names"] or [f"station{i:03d}" for i in range(1, count + 1)]
         provenance = Provenance.SKASIM_RULE
         note = f"Station SEFDs from {file}."
-        band = ReceiverBand("table", freq_mhz, freq_mhz)
+        band = pick_band(array.instrument, freq_mhz) or ReceiverBand("table", freq_mhz, freq_mhz)
         if array.name in ("MeerKAT", "VLA"):
-            band = ReceiverBand("L", 900 if array.name == "MeerKAT" else 1000, 2000)
-            if not band.lo_mhz <= freq_mhz <= band.hi_mhz:
+            lband = ReceiverBand("L", 900 if array.name == "MeerKAT" else 1000, 2000)
+            if lband.lo_mhz <= freq_mhz <= lband.hi_mhz:
+                band = lband
+            else:
                 provenance = Provenance.PLACEHOLDER
                 note = (
                     f"SKASim bundles an L-band {array.name} SEFD table ({values[0]:g} Jy); "
                     "treat sensitivity outside L-band as approximate unless a "
                     "band-specific SEFD file is supplied."
                 )
+        elif array.name == "e-MERLIN" and not 1200 <= freq_mhz <= 1800:
+            provenance = Provenance.PLACEHOLDER
+            note = (
+                "SKASim bundles an L-band 7-station e-MERLIN SEFD table "
+                "(including Lovell 40 Jy); treat C/K-band sensitivity as approximate "
+                "unless a band-specific SEFD file is supplied."
+            )
         return StationSEFDs(
             value=values,
             antenna_names=tuple(names),

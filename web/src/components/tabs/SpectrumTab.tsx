@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { EstimateResponse, PresetsResponse, ReceiverBand } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { fmtFreq, fmtJy } from "../../utils/format";
+import { formatReceiverBandName, receiverBand } from "../../utils/planner";
 import {
   assignLabelRows,
   crisp,
@@ -257,16 +258,36 @@ export function SpectrumTab({
   // The top strip follows the live/configured band immediately (the estimate lags while dragging).
   const obsBw = liveBand?.bw ?? (bandwidthMhz > 0 ? bandwidthMhz : bw);
   // Frequency axis: the telescope's receiver coverage when the planner enforces one (SKA),
-  // otherwise derived from the model spectra or around the observed band. The derived axis
-  // is sticky (kept while dragging and while the band stays inside it) so it never shifts
-  // under the pointer.
-  const autoRange = useRef<[number, number] | null>(null);
+  // otherwise spanning all defined receiver bands of the observatory (VLA, e-MERLIN, MeerKAT,
+  // LOFAR) plus any loaded model spectra or observed window.
+  const bandSpanKey = bands.map((b) => `${b.id}:${b.lo_mhz}-${b.hi_mhz}`).join(",");
+  const autoRange = useRef<{ key: string; range: [number, number] } | null>(null);
   const [fMin, fMax] = useMemo((): [number, number] => {
     if (freqRange) return freqRange;
     const lo = Math.max(1e-3, dispFreq - obsBw / 2);
     const hi = Math.max(lo * 1.001, dispFreq + obsBw / 2);
     const prev = autoRange.current;
-    if (prev && (dragRef.current || (lo >= prev[0] && hi <= prev[1]))) return prev;
+    if (prev && prev.key === bandSpanKey && (dragRef.current || (lo >= prev.range[0] && hi <= prev.range[1]))) {
+      return prev.range;
+    }
+    if (bands.length > 0) {
+      const bLo = Math.min(...bands.map((b) => b.lo_mhz));
+      const bHi = Math.max(...bands.map((b) => b.hi_mhz));
+      let cMin = bLo * 0.88;
+      let cMax = bHi * 1.12;
+      for (const spec of estimate?.model_spectra ?? []) {
+        if (spec.kind !== "spectral_cube") continue;
+        for (const f of spec.freq_mhz) {
+          if (f > 0 && Number.isFinite(f)) {
+            cMin = Math.min(cMin, f * 0.9);
+            cMax = Math.max(cMax, f * 1.1);
+          }
+        }
+      }
+      const next: [number, number] = [Math.min(cMin, lo / 1.15), Math.max(cMax, hi * 1.15)];
+      autoRange.current = { key: bandSpanKey, range: next };
+      return next;
+    }
     let sMin = Infinity;
     let sMax = 0;
     for (const spec of estimate?.model_spectra ?? []) {
@@ -280,9 +301,9 @@ export function SpectrumTab({
       ? [sMin, sMax]
       : [Math.max(10, dispFreq * 0.2), dispFreq * 5];
     const next: [number, number] = [Math.min(base[0], lo / 1.5), Math.max(base[1], hi * 1.5)];
-    autoRange.current = next;
+    autoRange.current = { key: bandSpanKey, range: next };
     return next;
-  }, [freqRange, dispFreq, obsBw, estimate]);
+  }, [freqRange, bandSpanKey, bands, dispFreq, obsBw, estimate]);
   const logMin = Math.log10(fMin);
   const logMax = Math.log10(fMax);
   const restFreq = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
@@ -331,20 +352,38 @@ export function SpectrumTab({
     ctx.fillText("Observed", 8, obsTop + obsH / 2);
 
     // Receiver bands
+    const activeReceiverId = receiverBand(bands, dispFreq);
+    const isSkaMidStrip = bands.some((rb) => rb.id === "5a");
     bands.forEach((b, i) => {
       const y = bandsTop + (bandRows === 2 ? (i % 2) * 20 : 0);
       const x1 = xOf(b.lo_mhz);
       const x2 = xOf(b.hi_mhz);
+      const bwPx = Math.max(2, x2 - x1);
+      const isCurrent = b.id === activeReceiverId;
       ctx.fillStyle = th.primaryFill;
-      ctx.fillRect(x1, y, Math.max(2, x2 - x1), 16);
-      ctx.strokeStyle = th.grid;
-      ctx.lineWidth = 1;
-      ctx.strokeRect(crisp(x1), crisp(y), Math.round(Math.max(2, x2 - x1)), 16);
-      if (x2 - x1 > 36) {
-        ctx.fillStyle = th.ink;
-        ctx.font = font(10.5);
-        ctx.fillText(b.id === "LOW" ? `${b.lo_mhz}–${b.hi_mhz} MHz` : `Band ${b.id}`, x1 + 5, y + 8.5);
+      ctx.globalAlpha = isCurrent ? 1 : 0.72;
+      ctx.fillRect(x1, y, bwPx, 16);
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = isCurrent ? th.primary : th.grid;
+      ctx.lineWidth = isCurrent ? 1.6 : 1;
+      ctx.strokeRect(crisp(x1), crisp(y), Math.round(bwPx), 16);
+      const fullText =
+        b.id === "LOW"
+          ? `${b.lo_mhz}–${b.hi_mhz} MHz`
+          : formatReceiverBandName(isSkaMidStrip ? "MID" : null, b.id, b.hi_mhz);
+      const shortText = isSkaMidStrip ? `B${b.id}` : b.id;
+      ctx.fillStyle = th.ink;
+      ctx.font = font(10, isCurrent ? 700 : 500);
+      const fullW = ctx.measureText(fullText).width;
+      const shortW = ctx.measureText(shortText).width;
+      if (bwPx >= fullW + 10) {
+        ctx.textAlign = "left";
+        ctx.fillText(fullText, x1 + 5, y + 8.5);
+      } else if (bwPx >= shortW + 6) {
+        ctx.textAlign = "center";
+        ctx.fillText(shortText, (x1 + x2) / 2, y + 8.5);
       }
+      ctx.textAlign = "left";
     });
 
     // Observed-band track + draggable amber window with || handles
@@ -420,6 +459,10 @@ export function SpectrumTab({
       const n = Math.max(2, Math.floor(plotW / 2));
       for (let i = 0; i <= n; i++) {
         const f = 10 ** (logMin + (i / n) * (logMax - logMin));
+        if (!p.cube && p.f.length > 1 && (f < p.f[0] * 0.999 || f > p.f[p.f.length - 1] * 1.001)) {
+          pen = false;
+          continue;
+        }
         const v = fluxAt(p, f);
         if (!Number.isFinite(v) || v < floor) {
           pen = false;
@@ -511,10 +554,47 @@ export function SpectrumTab({
     }
   };
 
+  const receiverPresetFor = (b: ReceiverBand): { freq: number; bw: number } => {
+    const c = presets?.continuum;
+    if (c) {
+      const inst = bands.some((rb) => rb.id === "5a")
+        ? "MID"
+        : bands.some((rb) => rb.id === "LOW")
+          ? "LOW"
+          : bands.some((rb) => rb.id === "Ku")
+            ? "VLA"
+            : bands.some((rb) => rb.id === "UHF")
+              ? "MeerKAT"
+              : bands.some((rb) => rb.id === "LBA")
+                ? "LOFAR"
+                : bands.length === 3 && bands[0]?.id === "L" && bands[1]?.id === "C"
+                  ? "e-MERLIN"
+                  : null;
+      const table = inst ? c[inst] : undefined;
+      const entry = table?.[b.id] ?? (b.id === "LOW" ? table?.full : b.id === "S" && inst === "MeerKAT" ? table?.S2 : undefined);
+      if (entry) return { freq: entry.freq_mhz, bw: entry.bandwidth_mhz };
+    }
+    return { freq: b.center_mhz, bw: Math.max(MIN_BW_MHZ, b.hi_mhz - b.lo_mhz) };
+  };
+
+  const receiverHitAt = (x: number, y: number): ReceiverBand | null => {
+    const { bandsTop, bandRows, xOf } = topLayout;
+    for (let i = 0; i < bands.length; i++) {
+      const b = bands[i];
+      const by = bandsTop + (bandRows === 2 ? (i % 2) * 20 : 0);
+      if (y < by - 2 || y > by + 18) continue;
+      const x1 = xOf(b.lo_mhz);
+      const x2 = Math.max(x1 + 4, xOf(b.hi_mhz));
+      if (x >= x1 && x <= x2) return b;
+    }
+    return null;
+  };
+
   const topPointer = (e: React.PointerEvent<HTMLCanvasElement>, phase: "down" | "move" | "up") => {
     const c = e.currentTarget;
     const rect = c.getBoundingClientRect();
     const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
     const { padL, plotW, fOf } = topLayout;
     const inPlot = x >= padL - EDGE_TOL_PX && x <= padL + plotW + EDGE_TOL_PX;
     const span = fMax - fMin;
@@ -524,6 +604,13 @@ export function SpectrumTab({
 
     if (phase === "down") {
       if (e.button !== 0 || !inPlot) return;
+      const hitBand = receiverHitAt(x, y);
+      if (hitBand) {
+        const preset = receiverPresetFor(hitBand);
+        setLiveBand(preset);
+        scheduleBandCommit({ kind: "band", freq: preset.freq, bw: preset.bw }, true);
+        return;
+      }
       c.setPointerCapture(e.pointerId);
       const zone = zoneAt(x);
       const lo = Math.max(fMin, dispFreq - bwNow / 2);
@@ -594,6 +681,20 @@ export function SpectrumTab({
       }
       return;
     }
+    const hitBand = inPlot ? receiverHitAt(x, y) : null;
+    if (hitBand) {
+      const preset = receiverPresetFor(hitBand);
+      const isSkaMidStrip = bands.some((rb) => rb.id === "5a");
+      const name = formatReceiverBandName(isSkaMidStrip ? "MID" : null, hitBand.id, hitBand.hi_mhz);
+      setDragTip({
+        x,
+        text: `${name} (${fmtFreq(hitBand.lo_mhz)}–${fmtFreq(hitBand.hi_mhz)}) · click for ${fmtFreq(preset.freq)} · ${preset.bw} MHz`,
+      });
+      if (hoverZone !== null) setHoverZone(null);
+      c.style.cursor = "pointer";
+      return;
+    }
+    if (dragTip && !dragRef.current) setDragTip(null);
     const zone = inPlot ? zoneAt(x) : null;
     if (zone !== hoverZone) setHoverZone(zone);
     c.style.cursor = cursorFor(zone, inPlot, false);
@@ -857,7 +958,10 @@ export function SpectrumTab({
             onPointerUp={(e) => topPointer(e, "up")}
             onPointerCancel={(e) => topPointer(e, "up")}
             onPointerLeave={() => {
-              if (!dragRef.current) setHoverZone(null);
+              if (!dragRef.current) {
+                setHoverZone(null);
+                setDragTip(null);
+              }
             }}
           />
           {dragTip && (

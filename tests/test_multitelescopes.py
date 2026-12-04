@@ -336,6 +336,60 @@ def test_lofar_dutch_and_ilt_configurations(client):
     assert 0.25 <= ilt_geom_mean <= 0.38
 
 
+def test_standard_receiver_bands_and_continuum_presets(client):
+    from skasim_planner.registry import pick_band
+
+    tels_body = client.get("/api/telescopes").json()
+    bands = tels_body["bands"]
+    presets = client.get("/api/presets").json()["continuum"]
+
+    assert [b["id"] for b in bands["e-MERLIN"]] == ["L", "C", "K"]
+    assert [b["id"] for b in bands["VLA"]] == [
+        "4",
+        "P",
+        "L",
+        "S",
+        "C",
+        "X",
+        "Ku",
+        "K",
+        "Ka",
+        "Q",
+    ]
+    assert [b["id"] for b in bands["MeerKAT"]] == ["UHF", "L", "S"]
+    assert [b["id"] for b in bands["LOFAR"]] == ["LBA", "HBA Low", "HBA Mid", "HBA High"]
+
+    # Every standard continuum preset lies inside an official receiver band of its observatory.
+    for inst in ("e-MERLIN", "VLA", "MeerKAT", "LOFAR"):
+        inst_bands = bands[inst]
+        for preset_id, setup in presets[inst].items():
+            f0 = setup["freq_mhz"]
+            bw = setup["bandwidth_mhz"]
+            lo, hi = f0 - bw / 2, f0 + bw / 2
+            assert any(b["lo_mhz"] <= lo and hi <= b["hi_mhz"] for b in inst_bands), (
+                f"{inst} preset {preset_id} [{lo}, {hi}] MHz outside receiver bands"
+            )
+            assert pick_band(inst, f0) is not None
+
+    # e-MERLIN K-band reports the 5-antenna (no Defford/Lovell) guidance + placeholder SEFD check.
+    emerlin_k = config(
+        "e-MERLIN",
+        noise_injection={"enabled": True, "sefd_file": get_array("e-MERLIN").default_sefd_file},
+    )
+    emerlin_k["observation"]["frequency_mhz"] = 22000.0
+    emerlin_k["observation"]["bandwidth_mhz"] = 512.0
+    codes_k = {c.code for c in resolve_run(emerlin_k).checks}
+    assert "emerlin_kband_antennas" in codes_k
+    assert "placeholder_sefd" in codes_k
+
+    # LOFAR LBA reports the inner-aperture primary-beam note.
+    lofar_lba = config("LOFAR")
+    lofar_lba["observation"]["frequency_mhz"] = 54.0
+    lofar_lba["observation"]["bandwidth_mhz"] = 24.0
+    codes_lba = {c.code for c in resolve_run(lofar_lba).checks}
+    assert "lofar_lba_aperture" in codes_lba
+
+
 @pytest.mark.parametrize("fov_deg", [0.04, 0.7, 4.0])
 @pytest.mark.parametrize("robust", [-2.0, 0.0, 0.5, 2.0])
 def test_lofar_multiscale_and_nonelliptical_psf(client, fov_deg, robust):

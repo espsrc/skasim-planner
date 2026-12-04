@@ -60,6 +60,18 @@ export function receiverBand(bands: ReceiverBand[], frequency: number) {
   )[0]?.id;
 }
 
+/** Human-readable receiver band label across SKA, VLA, e-MERLIN, MeerKAT, and LOFAR. */
+export function formatReceiverBandName(instrument: string | null | undefined, bandId: string, hiMhz?: number): string {
+  if (bandId === "LOW") return "LOW";
+  if (instrument === "MID" || (hiMhz != null && hiMhz > 200 && /^[1-5][ab]?$/.test(bandId))) {
+    return `Band ${bandId}`;
+  }
+  if (bandId === "UHF" || bandId === "LBA" || bandId.startsWith("HBA") || /^S[0-4]$/.test(bandId)) {
+    return bandId;
+  }
+  return `${bandId}-band`;
+}
+
 export function bundledSefd(telescope: string, band: string | undefined) {
   if (telescope === "SKA-MID-AAstar" && band && MID_TABLE_BANDS.has(band)) {
     return `data/sefd/ska-mid-aastar-band${band}-sefd.json`;
@@ -271,9 +283,9 @@ export function switchObservatory(prev: PlannerState, observatory: string, arr: 
   const crossRegime =
     rule != null &&
     ((rule.freq <= 350 && obs.frequency_mhz > 350) || (rule.freq > 350 && obs.frequency_mhz <= 350));
-  const lofarOutOfBand =
-    observatory === "LOFAR" &&
-    (obs.frequency_mhz < 110 || obs.frequency_mhz > 190 || (obs.bandwidth_mhz != null && obs.bandwidth_mhz > 96));
+  const lofarInLba = obs.frequency_mhz >= 10 && obs.frequency_mhz <= 90 && (obs.bandwidth_mhz == null || obs.bandwidth_mhz <= 80);
+  const lofarInHba = obs.frequency_mhz >= 110 && obs.frequency_mhz <= 250 && (obs.bandwidth_mhz == null || obs.bandwidth_mhz <= 96);
+  const lofarOutOfBand = observatory === "LOFAR" && !(lofarInLba || lofarInHba);
   const retune = rule != null && (outOfRange || crossRegime || lofarOutOfBand);
   const observation = retune
     ? {

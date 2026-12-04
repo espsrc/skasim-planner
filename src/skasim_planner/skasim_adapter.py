@@ -1216,6 +1216,26 @@ def resolve_run(
             "telescope",
             "The legacy SKA1LOW layout is at longitude 0°, latitude −50°.",
         )
+    if array.name == "e-MERLIN" and freq >= 18000:
+        add(
+            Severity.INFO,
+            "Planner",
+            "emerlin_kband_antennas",
+            "observation.frequency_mhz",
+            "e-MERLIN K-band (19–25 GHz) operates with 5 antennas: Defford (#1) and "
+            "Lovell (#6) have no K-band receiver (exclude them in the Array tab to "
+            "match K-band uv coverage).",
+        )
+    if array.name == "LOFAR" and freq < 100:
+        add(
+            Severity.INFO,
+            "Planner",
+            "lofar_lba_aperture",
+            "observation.frequency_mhz",
+            "LOFAR LBA (<90 MHz): layout uses the 30.75 m inner-station aperture "
+            "(~LBA_INNER); LBA_SPARSE (~65 m) and LBA_OUTER (~87 m) have narrower "
+            "primary beams (~4.9° and ~3.7° at 54 MHz).",
+        )
 
     geometries = {}
     spectral_modes: dict[str, SpectralMode] = {}

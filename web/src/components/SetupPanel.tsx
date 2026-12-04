@@ -20,6 +20,7 @@ import {
   defaultConfigFor,
   defaultSefdFor,
   findTelescope,
+  formatReceiverBandName,
   formatWscleanFlagsLines,
   groupByObservatory,
   isBundledSefd,
@@ -871,13 +872,25 @@ export const SetupPanel = memo(function SetupPanel({
 
       {/* 2. Spectral setup */}
       <section data-section="observation" className={`card-section ${open.observation ? "is-open" : ""} ${focusedSection === "observation" ? "focused" : ""}`}>
-        <SectionHead
-          title="Spectral setup"
-          icon="spectrum"
-          open={open.observation}
-          onToggle={() => toggle("observation")}
-          summary={`${fmtFreq(obs.frequency_mhz)} · ${Number(grid.bandwidth.toPrecision(4))} MHz · ${grid.channels} ch`}
-        />
+        {(() => {
+          const instBands = bands[skaInstrument ?? instrument] ?? [];
+          const matchedBandId = receiverBand(instBands, obs.frequency_mhz);
+          const matchedBand = matchedBandId ? instBands.find((b) => b.id === matchedBandId) : undefined;
+          const bandBadge = matchedBand
+            ? skaInstrument === "MID"
+              ? `B${matchedBand.id}`
+              : formatReceiverBandName(skaInstrument ?? instrument, matchedBand.id, matchedBand.hi_mhz)
+            : null;
+          return (
+            <SectionHead
+              title="Spectral setup"
+              icon="spectrum"
+              open={open.observation}
+              onToggle={() => toggle("observation")}
+              summary={`${bandBadge ? `${bandBadge} · ` : ""}${fmtFreq(obs.frequency_mhz)} · ${Number(grid.bandwidth.toPrecision(4))} MHz · ${grid.channels} ch`}
+            />
+          );
+        })()}
         {open.observation && (
           <div className="section-body">
             <div className="seg seg-full">
@@ -889,15 +902,34 @@ export const SetupPanel = memo(function SetupPanel({
             </div>
 
             {specTab === "continuum" && presets && (() => {
-              const skaPresets = skaInstrument ? presets.continuum[skaInstrument] : undefined;
-              const chips = skaPresets
-                ? Object.entries(skaPresets).map(([id, b]) => ({
-                    id,
-                    label: skaInstrument === "MID" ? `B${id}` : id,
-                    freq: b.freq_mhz,
-                    bw: b.bandwidth_mhz,
-                    title: `${fmtFreq(b.freq_mhz)} · ${b.bandwidth_mhz} MHz`,
-                  }))
+              const presetKey = skaInstrument ?? instrument;
+              const contPresets = presets.continuum[presetKey] ?? presets.continuum[observatory];
+              const instBands = bands[presetKey] ?? [];
+              const activeBandId = receiverBand(instBands, obs.frequency_mhz);
+              const activeBand = activeBandId ? instBands.find((b) => b.id === activeBandId) : undefined;
+              const chips = contPresets
+                ? Object.entries(contPresets).map(([id, b]) => {
+                    const bandDef = instBands.find((rb) => rb.id === id)
+                      ?? (/^S[0-4]$/.test(id) ? instBands.find((rb) => rb.id === "S") : undefined);
+                    const rangeText = bandDef
+                      ? `${fmtFreq(bandDef.lo_mhz)}–${fmtFreq(bandDef.hi_mhz)}`
+                      : `${fmtFreq(b.freq_mhz - b.bandwidth_mhz / 2)}–${fmtFreq(b.freq_mhz + b.bandwidth_mhz / 2)}`;
+                    const extraNote =
+                      presetKey === "e-MERLIN" && id === "K"
+                        ? " · 5 antennas (no Defford/Lovell)"
+                        : presetKey === "LOFAR" && id === "LBA"
+                          ? " · LoLSS standard"
+                          : presetKey === "LOFAR" && id === "HBA Low"
+                            ? " · LoTSS standard"
+                            : "";
+                    return {
+                      id,
+                      label: skaInstrument === "MID" ? id : id,
+                      freq: b.freq_mhz,
+                      bw: b.bandwidth_mhz,
+                      title: `${formatReceiverBandName(presetKey, id, bandDef?.hi_mhz)} (${rangeText}) · Default: ${fmtFreq(b.freq_mhz)}, ${b.bandwidth_mhz} MHz BW${extraNote}`,
+                    };
+                  })
                 : [];
               if (!chips.length) {
                 return (
@@ -906,35 +938,57 @@ export const SetupPanel = memo(function SetupPanel({
                   </span>
                 );
               }
+              const cols = chips.length >= 9 ? 5 : chips.length >= 7 ? 4 : chips.some((c) => c.label.length > 4) ? 2 : 0;
+              const exactMatch = chips.find(
+                (c) => Math.abs(obs.frequency_mhz - c.freq) < 1e-3 && Math.abs((obs.bandwidth_mhz ?? grid.bandwidth) - c.bw) < 1e-3,
+              );
               return (
-                <Prop label="Band">
-                <div className="seg seg-full seg-tight">
-                  {chips.map((c) => (
-                    <button
-                      key={c.id}
-                      className={Math.abs(obs.frequency_mhz - c.freq) < 1e-6 ? "active" : ""}
-                      title={c.title}
-                      onClick={() =>
-                        onReceiverChange((prev) => ({
-                          ...prev,
-                          config: {
-                            ...prev.config,
-                            observation: {
-                              ...prev.config.observation,
-                              frequency_mhz: c.freq,
-                              bandwidth_mhz: c.bw,
-                              n_channels: 64,
-                              channel_width_mhz: null,
-                            },
-                          },
-                        }))
-                      }
+                <>
+                  <Prop label="Band">
+                    <div
+                      className="seg seg-full seg-tight"
+                      style={cols ? { display: "grid", gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))` } : undefined}
                     >
-                      {skaInstrument === "MID" ? c.id : c.label}
-                    </button>
-                  ))}
-                </div>
-                </Prop>
+                      {chips.map((c) => {
+                        const isActive = exactMatch
+                          ? exactMatch.id === c.id
+                          : Math.abs(obs.frequency_mhz - c.freq) < 1e-3 ||
+                            (skaInstrument !== "LOW" && chips.length === instBands.length && activeBandId === c.id);
+                        return (
+                          <button
+                            key={c.id}
+                            className={isActive ? "active" : ""}
+                            title={c.title}
+                            onClick={() =>
+                              onReceiverChange((prev) => ({
+                                ...prev,
+                                config: {
+                                  ...prev.config,
+                                  observation: {
+                                    ...prev.config.observation,
+                                    frequency_mhz: c.freq,
+                                    bandwidth_mhz: c.bw,
+                                    n_channels: 64,
+                                    channel_width_mhz: null,
+                                  },
+                                },
+                              }))
+                            }
+                          >
+                            {c.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </Prop>
+                  {activeBand && (
+                    <span className="field-note">
+                      {formatReceiverBandName(presetKey, activeBand.id, activeBand.hi_mhz)} receiver:{" "}
+                      <strong>{fmtFreq(activeBand.lo_mhz)} – {fmtFreq(activeBand.hi_mhz)}</strong>
+                      {presetKey === "e-MERLIN" && activeBand.id === "K" ? " · 5 antennas (no Defford/Lovell)" : ""}
+                    </span>
+                  )}
+                </>
               );
             })()}
 
