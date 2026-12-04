@@ -187,7 +187,7 @@ def _cached_preview_grid(geometry, sampling, build):
                 return hit[0]
         try:
             built = build()
-        except Exception:
+        except BaseException:
             with _PREVIEW_GRID_LOCK:
                 _PREVIEW_INFLIGHT.pop(key, None)
             raise
@@ -251,11 +251,11 @@ def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
     geo = run.imaging_geometry(tag)
     run.check_sensitivity()
     blk = next(b for b in run.config.imaging if b.tag == tag)
-    wflags = _weighting_flags(run, blk) if blk.imager == "wsclean" else None
+    wflags = _weighting_flags(run, blk)
     wflag_tuple = (
-        (float(wflags.taper), float(wflags.minuv), float(wflags.maxuv))
-        if wflags is not None
-        else (0.0, 0.0, 0.0)
+        float(wflags.taper) if blk.imager == "wsclean" else 0.0,
+        float(wflags.minuv),
+        float(wflags.maxuv),
     )
     return (
         *_uv_key(run),
@@ -299,7 +299,7 @@ def _cached_uv_weights_psf(
             uv, _, _ = _cached_uv_samples(run)
             weights = compute_weights(run, uv, tag, exact=exact)
             psf = compute_psf(run, uv, weights, gridding=gridding, exact=exact)  # type: ignore[arg-type]
-        except Exception:
+        except BaseException:
             with _PSF_CACHE_LOCK:
                 _PSF_INFLIGHT.pop(key, None)
             raise

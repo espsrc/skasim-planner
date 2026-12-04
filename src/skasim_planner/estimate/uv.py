@@ -21,9 +21,37 @@ def enu_to_xyz(e, n, u, lat_deg):
 
 
 @lru_cache(maxsize=24)
+def _baseline_vectors_cached(
+    key: str,
+    lat_deg: float,
+    n_stations: int,
+    e_bytes: bytes,
+    n_bytes: bytes,
+    u_bytes: bytes,
+):
+    e = np.frombuffer(e_bytes, dtype=np.float64)
+    n = np.frombuffer(n_bytes, dtype=np.float64)
+    u = np.frombuffer(u_bytes, dtype=np.float64)
+    i, j = np.triu_indices(n_stations, 1)
+    return tuple(axis[j] - axis[i] for axis in enu_to_xyz(e, n, u, lat_deg))
+
+
 def baseline_vectors(array):
-    i, j = np.triu_indices(array.n_stations, 1)
-    return tuple(axis[j] - axis[i] for axis in enu_to_xyz(array.e, array.n, array.u, array.lat_deg))
+    e = np.ascontiguousarray(array.e, dtype=np.float64)
+    n = np.ascontiguousarray(array.n, dtype=np.float64)
+    u = np.ascontiguousarray(array.u, dtype=np.float64)
+    return _baseline_vectors_cached(
+        getattr(array, "key", ""),
+        float(array.lat_deg),
+        int(array.n_stations),
+        e.tobytes(),
+        n.tobytes(),
+        u.tobytes(),
+    )
+
+
+baseline_vectors.cache_info = _baseline_vectors_cached.cache_info  # type: ignore[attr-defined]
+baseline_vectors.cache_clear = _baseline_vectors_cached.cache_clear  # type: ignore[attr-defined]
 
 
 def uv_subband_freqs(resolved_grid: ResolvedRun, legacy_half_channel_offset=False):

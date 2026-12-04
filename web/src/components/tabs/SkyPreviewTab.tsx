@@ -221,6 +221,16 @@ const NEG_CONTOUR_COLORS = ["#67e8f9", "#fde047", "#e2e8f0", "#fdba74", "#f9a8d4
 
 const HIST_BINS = 2048;
 const HIST_SCRATCH = new Uint32Array(HIST_BINS);
+const HIST_BIN_MIN = new Float32Array(HIST_BINS);
+const HIST_BIN_MAX = new Float32Array(HIST_BINS);
+const HIST_SLOT_OF_BIN = new Int8Array(HIST_BINS);
+const MAX_ZOOM_SLOTS = 7;
+const HIST_SLOT_MIN = new Float64Array(MAX_ZOOM_SLOTS);
+const HIST_SLOT_SCALE = new Float64Array(MAX_ZOOM_SLOTS);
+const HIST_FINE = new Uint32Array(MAX_ZOOM_SLOTS * HIST_BINS);
+const HIST_FINE_MIN = new Float32Array(MAX_ZOOM_SLOTS * HIST_BINS);
+const HIST_FINE_MAX = new Float32Array(MAX_ZOOM_SLOTS * HIST_BINS);
+const QUANTILE_FRACS = [0.0025, 0.005, 0.025, 0.975, 0.995, 0.9975, 0.9997] as const;
 const PAN_COMMIT_THROTTLE_MS = 90;
 const DRAG_THRESHOLD_PX = 4;
 
@@ -541,6 +551,8 @@ export function SkyPreviewTab({
     }
 
     HIST_SCRATCH.fill(0);
+    HIST_BIN_MIN.fill(Infinity);
+    HIST_BIN_MAX.fill(-Infinity);
     const span = peak - min;
     const binScale = (HIST_BINS - 1e-7) / span;
     let c0 = 0;
@@ -560,6 +572,8 @@ export function SkyPreviewTab({
         if (b < 0) b = 0;
         else if (b >= HIST_BINS) b = HIST_BINS - 1;
         HIST_SCRATCH[b]++;
+        if (v < HIST_BIN_MIN[b]) HIST_BIN_MIN[b] = v;
+        if (v > HIST_BIN_MAX[b]) HIST_BIN_MAX[b] = v;
         const tv = signed ? (v < 0 ? -v : v) : v;
         if (tv >= t0) {
           c0++;
@@ -580,24 +594,100 @@ export function SkyPreviewTab({
         if (b < 0) b = 0;
         else if (b >= HIST_BINS) b = HIST_BINS - 1;
         HIST_SCRATCH[b]++;
+        if (v < HIST_BIN_MIN[b]) HIST_BIN_MIN[b] = v;
+        if (v > HIST_BIN_MAX[b]) HIST_BIN_MAX[b] = v;
       }
     }
 
-    const binWidth = span / HIST_BINS;
-    const quantile = (frac: number): number => {
-      if (frac <= 0) return min;
-      if (frac >= 1) return peak;
-      const target = frac * nValid;
+    // Two-pass O(N) adaptive zoom histogram: refine only the <= 7 coarse bins hit by our
+    // display quantiles into 2048 sub-bins each (4.19M effective bins + exact [min, max] per bin),
+    // preventing quantile smearing on 100,000:1 HDR maps and zero-inflated noiseless models.
+    HIST_SLOT_OF_BIN.fill(-1);
+    const qBins = [0, 0, 0, 0, 0, 0, 0];
+    const qCumBefore = [0, 0, 0, 0, 0, 0, 0];
+    let nSlots = 0;
+
+    for (let qi = 0; qi < QUANTILE_FRACS.length; qi++) {
+      const pos = QUANTILE_FRACS[qi] * Math.max(0, nValid - 1);
+      const targetK = Math.floor(pos);
       let cum = 0;
+      let hitBin = HIST_BINS - 1;
       for (let b = 0; b < HIST_BINS; b++) {
         const count = HIST_SCRATCH[b];
-        if (cum + count >= target && count > 0) {
-          const within = (target - cum) / count;
-          return min + (b + within) * binWidth;
+        if (count > 0 && cum + count > targetK) {
+          hitBin = b;
+          break;
         }
         cum += count;
       }
-      return peak;
+      qBins[qi] = hitBin;
+      qCumBefore[qi] = cum;
+      if (
+        HIST_SCRATCH[hitBin] > 1 &&
+        HIST_BIN_MAX[hitBin] > HIST_BIN_MIN[hitBin] &&
+        HIST_SLOT_OF_BIN[hitBin] < 0 &&
+        nSlots < MAX_ZOOM_SLOTS
+      ) {
+        const slot = nSlots++;
+        HIST_SLOT_OF_BIN[hitBin] = slot;
+        const bMin = HIST_BIN_MIN[hitBin];
+        const bMax = HIST_BIN_MAX[hitBin];
+        HIST_SLOT_MIN[slot] = bMin;
+        HIST_SLOT_SCALE[slot] = (HIST_BINS - 1e-7) / (bMax - bMin);
+      }
+    }
+
+    if (nSlots > 0) {
+      const fineLen = nSlots * HIST_BINS;
+      HIST_FINE.fill(0, 0, fineLen);
+      HIST_FINE_MIN.fill(Infinity, 0, fineLen);
+      HIST_FINE_MAX.fill(-Infinity, 0, fineLen);
+      for (let i = 0; i < data.length; i++) {
+        const v = data[i];
+        if (v !== v || v === Infinity || v === -Infinity) continue;
+        let b = ((v - min) * binScale) | 0;
+        if (b < 0) b = 0;
+        else if (b >= HIST_BINS) b = HIST_BINS - 1;
+        const slot = HIST_SLOT_OF_BIN[b];
+        if (slot < 0) continue;
+        let fb = ((v - HIST_SLOT_MIN[slot]) * HIST_SLOT_SCALE[slot]) | 0;
+        if (fb < 0) fb = 0;
+        else if (fb >= HIST_BINS) fb = HIST_BINS - 1;
+        const idx = slot * HIST_BINS + fb;
+        HIST_FINE[idx]++;
+        if (v < HIST_FINE_MIN[idx]) HIST_FINE_MIN[idx] = v;
+        if (v > HIST_FINE_MAX[idx]) HIST_FINE_MAX[idx] = v;
+      }
+    }
+
+    const resolveQuantile = (qi: number): number => {
+      const b = qBins[qi];
+      const bCount = HIST_SCRATCH[b];
+      const bMin = HIST_BIN_MIN[b];
+      const bMax = HIST_BIN_MAX[b];
+      if (bCount <= 1 || !(bMax > bMin)) return Number.isFinite(bMin) ? bMin : min;
+      const pos = QUANTILE_FRACS[qi] * Math.max(0, nValid - 1);
+      const localPos = Math.max(0, Math.min(bCount - 1, pos - qCumBefore[qi]));
+      const slot = HIST_SLOT_OF_BIN[b];
+      if (slot < 0) {
+        return bMin + (localPos / Math.max(1, bCount - 1)) * (bMax - bMin);
+      }
+      const targetLocalK = Math.floor(localPos);
+      const baseOff = slot * HIST_BINS;
+      let fCum = 0;
+      for (let fb = 0; fb < HIST_BINS; fb++) {
+        const idx = baseOff + fb;
+        const fCount = HIST_FINE[idx];
+        if (fCount > 0 && fCum + fCount > targetLocalK) {
+          const fMin = HIST_FINE_MIN[idx];
+          const fMax = HIST_FINE_MAX[idx];
+          if (fCount <= 1 || !(fMax > fMin)) return fMin;
+          const within = Math.max(0, Math.min(1, (localPos - fCum) / fCount));
+          return fMin + within * (fMax - fMin);
+        }
+        fCum += fCount;
+      }
+      return bMax;
     };
 
     let ladder = CONTOUR_LADDERS[0];
@@ -609,22 +699,30 @@ export function SkyPreviewTab({
       }
     }
 
+    const q0025 = resolveQuantile(0);
+    const q005 = resolveQuantile(1);
+    const q025 = resolveQuantile(2);
+    const q975 = resolveQuantile(3);
+    const q995 = resolveQuantile(4);
+    const q9975 = resolveQuantile(5);
+    const p9997 = resolveQuantile(6);
+
     return {
       peak,
       min,
-      p01: quantile(0.01),
-      p05: quantile(0.05),
-      p50: quantile(0.5),
-      p95: quantile(0.95),
-      p99: quantile(0.99),
-      p995: quantile(0.995),
-      p9997: quantile(0.9997),
-      q0025: quantile(0.0025),
-      q9975: quantile(0.9975),
-      q005: quantile(0.005),
-      q995: quantile(0.995),
-      q025: quantile(0.025),
-      q975: quantile(0.975),
+      p01: q005,
+      p05: q025,
+      p50: 0.5 * (q025 + q975),
+      p95: q975,
+      p99: q995,
+      p995: q995,
+      p9997,
+      q0025,
+      q9975,
+      q005,
+      q995,
+      q025,
+      q975,
       ladder,
     };
   }, [preview]);
@@ -1303,7 +1401,16 @@ export function SkyPreviewTab({
     }
     const rect = e.currentTarget.getBoundingClientRect();
     if (!(rect.width > 0) || !(rect.height > 0) || !(liveFovDeg > 0)) return;
-    const maxPan = Math.min(55, Math.max(preview.meta.active_fov_deg / 2, preview.meta.fov_deg * renderedZoom * 0.5));
+    const maxPan = Math.min(
+      55,
+      Math.max(
+        preview.meta.active_fov_deg,
+        preview.meta.pb_fwhm_deg,
+        preview.meta.fov_deg * renderedZoom,
+        Math.abs(p.startL) + liveFovDeg,
+        Math.abs(p.startM) + liveFovDeg,
+      ),
+    );
     const clampPan = (v: number) => (maxPan > 0 ? Math.max(-maxPan, Math.min(maxPan, v)) : v);
     p.latestL = clampPan(p.startL + dx * (liveFovDeg / rect.width));
     p.latestM = clampPan(p.startM + dy * (liveFovDeg / rect.height));

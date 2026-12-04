@@ -667,3 +667,87 @@ def test_pol_and_beam_size_flags_reuse_psf_and_uv_caches(monkeypatch):
         assert r_v.status_code == 200
         assert psf_spy.call_count == 1
         assert grid_spy.call_count == 1
+
+
+def test_dirty_transfer_no_gc_id_collision_and_oskar_dirty_flags():
+    import gc
+
+    from skasim_planner.api import routes
+    from skasim_planner.estimate import preview as preview_mod
+    from skasim_planner.estimate.uv import baseline_vectors, compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+    from skasim_planner.skasim_adapter import resolve_run
+
+    # 1. Dirty transfer cache must never collide across evicted/freed UV grids sharing sw
+    routes._PREVIEW_GRIDS.clear()
+    routes._PREVIEW_GRIDS_BYTES = 0
+    preview_mod._DIRTY_TRANSFER_CACHE.clear()
+    run = reference(duration=64)
+    uv = compute_uv_samples(run)
+    w = compute_weights(run, uv, "cont")
+    psf = compute_psf(run, uv, w)
+    src = point()
+
+    gkey = routes._geometry_key(run, "cont", "kaiser_bessel", False)
+    render_sky_preview(
+        run,
+        "cont",
+        psf,
+        w,
+        1e-4,
+        size=128,
+        zoom=1.0,
+        view="dirty",
+        noise=False,
+        models=[src],
+        uv_grid_cache=lambda sk, fn: routes._cached_preview_grid(gkey, sk, fn),
+    )
+    # Evict zoom=1.0 dirty grid from _PREVIEW_GRIDS and force GC
+    routes._PREVIEW_GRIDS.clear()
+    routes._PREVIEW_GRIDS_BYTES = 0
+    gc.collect()
+
+    got_z4 = render_sky_preview(
+        run,
+        "cont",
+        psf,
+        w,
+        1e-4,
+        size=128,
+        zoom=4.0,
+        view="dirty",
+        noise=False,
+        models=[src],
+        uv_grid_cache=lambda sk, fn: routes._cached_preview_grid(gkey, sk, fn),
+    )
+    preview_mod._DIRTY_TRANSFER_CACHE.clear()
+    ref_z4 = render_sky_preview(
+        run, "cont", psf, w, 1e-4, size=128, zoom=4.0, view="dirty", noise=False, models=[src]
+    )
+    np.testing.assert_allclose(got_z4.image, ref_z4.image, rtol=1e-6, atol=1e-7)
+
+    # 2. oskar-dirty passes must include -minuv-l / -maxuv-l in _geometry_key (no cache collision),
+    # while ignoring WSClean-only -taper-gaussian
+    cfg_oskar = reference(duration=64).config.model_dump(mode="json")
+    cfg_oskar["imaging"] = [
+        {"tag": "dirty0", "imager": "oskar-dirty", "spectral_mode": "continuum", "fov_deg": 0.7}
+    ]
+    run_clean = resolve_run(cfg_oskar, extra_flags={})
+    run_taper = resolve_run(cfg_oskar, extra_flags={"dirty0": "-taper-gaussian 15asec"})
+    run_uvcut = resolve_run(cfg_oskar, extra_flags={"dirty0": "-minuv-l 3000 -maxuv-l 8000"})
+    assert routes._geometry_key(run_clean, "dirty0", "nearest", False) == routes._geometry_key(
+        run_taper, "dirty0", "nearest", False
+    )
+    assert routes._geometry_key(run_clean, "dirty0", "nearest", False) != routes._geometry_key(
+        run_uvcut, "dirty0", "nearest", False
+    )
+
+    # 3. baseline_vectors cache hits on band-excluded / flagged arrays
+    baseline_vectors.cache_clear()
+    cfg_b5 = reference(duration=64).config.model_dump(mode="json")
+    cfg_b5["observation"]["frequency_mhz"] = 6500.0
+    for _ in range(3):
+        r_b5 = resolve_run(cfg_b5, flagged_stations=[0, 1])
+        baseline_vectors(r_b5.array)
+    info = baseline_vectors.cache_info()
+    assert info.hits >= 2 and info.misses == 1

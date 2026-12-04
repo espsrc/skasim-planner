@@ -263,18 +263,34 @@ def _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg):
     return ("exact", cols, rows, e, n)
 
 
-def _subgrid_offsets(wcs, x0, x1, y0, y1, stride, dx, dy, ra_deg, dec_deg):
+@lru_cache(maxsize=32)
+def _subgrid_offsets_cached(wcs, x0, x1, y0, y1, stride, dx_q, dy_q, ra_deg, dec_deg):
     base = _cached_subgrid_base(wcs, x0, x1, y0, y1, stride, ra_deg, dec_deg)
     if base[0] == "grid":
         _, x_min, x_span, y_min, y_span, cols, rows, eg, ng = base
-        ux = (cols + dx - x_min) * (64.0 / max(x_span, 1e-12))
-        uy = (rows + dy - y_min) * (64.0 / max(y_span, 1e-12))
+        ux = (cols + dx_q - x_min) * (64.0 / max(x_span, 1e-12))
+        uy = (rows + dy_q - y_min) * (64.0 / max(y_span, 1e-12))
         return _bilerp_grid(eg, ux, uy), _bilerp_grid(ng, ux, uy)
-    if dx == 0.0 and dy == 0.0:
+    if dx_q == 0.0 and dy_q == 0.0:
         return base[3], base[4]
     _, cols, rows, _, _ = base
-    ra, dec = wcs_pixel_to_icrs_deg(wcs, (cols + dx)[None, :], (rows + dy)[:, None])
+    ra, dec = wcs_pixel_to_icrs_deg(wcs, (cols + dx_q)[None, :], (rows + dy_q)[:, None])
     return off_deg(ra, dec, ra_deg, dec_deg)
+
+
+def _subgrid_offsets(wcs, x0, x1, y0, y1, stride, dx, dy, ra_deg, dec_deg):
+    return _subgrid_offsets_cached(
+        wcs,
+        x0,
+        x1,
+        y0,
+        y1,
+        stride,
+        round(float(dx), 9),
+        round(float(dy), 9),
+        float(ra_deg),
+        float(dec_deg),
+    )
 
 
 def _spectral_plane_slice(model, f_hz, width_hz, ys, xs):
@@ -306,15 +322,15 @@ def _spectral_plane_slice(model, f_hz, width_hz, ys, xs):
     raise ValueError(f"No preview for model kind {model.kind!r}")
 
 
-def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
-    ny, nx = model.spatial_shape
+@lru_cache(maxsize=16)
+def _cached_visible_fits_window(wcs, ny, nx, n, cs, cl, cm, ra_deg, dec_deg):
     if max(ny, nx) <= 512:
         return 0, nx, 0, ny
     t = np.linspace(-32.0, n + 32.0, 9)
     e_grid = cl - (t - n // 2) * cs
     n_grid = cm - (t[:, None] - n // 2) * cs
     ra, dec = lm_to_radec(e_grid, n_grid, ra_deg, dec_deg)
-    fx, fy = wcs_icrs_deg_to_pixel(model.wcs, ra, dec)
+    fx, fy = wcs_icrs_deg_to_pixel(wcs, ra, dec)
     if not (np.all(np.isfinite(fx)) and np.all(np.isfinite(fy))):
         return 0, nx, 0, ny
     pad = max(16, int(np.ceil(0.05 * max(ny, nx))))
@@ -325,6 +341,15 @@ def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
     if x1 <= x0 or y1 <= y0:
         return 0, 0, 0, 0
     return x0, x1, y0, y1
+
+
+def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
+    ny, nx = model.spatial_shape
+    if max(ny, nx) <= 512:
+        return 0, nx, 0, ny
+    return _cached_visible_fits_window(
+        model.wcs, ny, nx, int(n), float(cs), float(cl), float(cm), float(ra_deg), float(dec_deg)
+    )
 
 
 def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"):
@@ -654,21 +679,34 @@ def _grid_box_and_response(
 
 
 _DIRTY_TRANSFER_LOCK = threading.Lock()
-_DIRTY_TRANSFER_CACHE: OrderedDict[tuple[int, int, float, str], np.ndarray] = OrderedDict()
+_DIRTY_TRANSFER_CACHE: OrderedDict[tuple[int, int, float, str], tuple[np.ndarray, np.ndarray]] = (
+    OrderedDict()
+)
 _WHITE_RFFT_LOCK = threading.Lock()
 _WHITE_RFFT_CACHE: OrderedDict[tuple[int, float, float, float, float, int], np.ndarray] = (
     OrderedDict()
 )
 
 
-def _cached_dirty_transfer_r32(g: np.ndarray, sw: float, gridding: str) -> np.ndarray:
+def _dirty_channel_grid_freq(f_ch: float, mean_freq: float) -> float:
+    """Quantize dirty-beam UV frequency into 0.5% (+/-0.25%) logarithmic slabs."""
+    bucket = round(float(np.log(f_ch / mean_freq)) / 0.005)
+    if bucket == 0:
+        return float(mean_freq)
+    return round(float(mean_freq * np.exp(bucket * 0.005)), 6)
+
+
+def _cached_dirty_transfer_r32(
+    g: np.ndarray, sw: float, gridding: str, *, cache: bool = True
+) -> np.ndarray:
     n = g.shape[0]
     key = (id(g), n, float(sw), gridding)
-    with _DIRTY_TRANSFER_LOCK:
-        hit = _DIRTY_TRANSFER_CACHE.get(key)
-        if hit is not None:
-            _DIRTY_TRANSFER_CACHE.move_to_end(key)
-            return hit
+    if cache:
+        with _DIRTY_TRANSFER_LOCK:
+            hit = _DIRTY_TRANSFER_CACHE.get(key)
+            if hit is not None and hit[0] is g:
+                _DIRTY_TRANSFER_CACHE.move_to_end(key)
+                return hit[1]
     box_r32, _, inv_resp32 = _grid_box_and_response(n, gridding)
     scale = np.float32((n * n) / sw)
     if inv_resp32 is None:
@@ -679,11 +717,14 @@ def _cached_dirty_transfer_r32(g: np.ndarray, sw: float, gridding: str) -> np.nd
         transfer_r32 = np.ascontiguousarray(
             np.fft.rfft2(imp * inv_resp32) * box_r32, dtype=np.complex64
         )
-    with _DIRTY_TRANSFER_LOCK:
-        _DIRTY_TRANSFER_CACHE[key] = transfer_r32
-        _DIRTY_TRANSFER_CACHE.move_to_end(key)
-        while len(_DIRTY_TRANSFER_CACHE) > 24:
-            _DIRTY_TRANSFER_CACHE.popitem(last=False)
+    if cache:
+        # Store `g` alongside `transfer_r32` so CPython/NumPy can never recycle `id(g)`
+        # while this cache entry is live.
+        with _DIRTY_TRANSFER_LOCK:
+            _DIRTY_TRANSFER_CACHE[key] = (g, transfer_r32)
+            _DIRTY_TRANSFER_CACHE.move_to_end(key)
+            while len(_DIRTY_TRANSFER_CACHE) > 8:
+                _DIRTY_TRANSFER_CACHE.popitem(last=False)
     return transfer_r32
 
 
@@ -812,8 +853,12 @@ def render_sky_preview(
         if view == "dirty" or noise:
             grid_freqs = None
             if channel is not None:
+                mean_f = float(run.channel_frequencies_mhz.mean())
                 if run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz:
-                    grid_freqs = (run.channel_frequencies_mhz.mean(),)
+                    if view == "restored":
+                        grid_freqs = (mean_f,)
+                    else:
+                        grid_freqs = (_dirty_channel_grid_freq(float(freqs[0]), mean_f),)
                 else:
                     grid_freqs = tuple(freqs)
 
@@ -836,7 +881,9 @@ def render_sky_preview(
             else:
                 g, sw, g2, sn = uv_grid_cache((view, n, cs, noise, grid_freqs), build_grid)
         if view == "dirty":
-            transfer_r = _cached_dirty_transfer_r32(g, sw, gridding)
+            transfer_r = _cached_dirty_transfer_r32(
+                g, sw, gridding, cache=uv_grid_cache is not None
+            )
         else:
             a, b = np.array([eff_maj, eff_min]) * FWHM_TO_SIGMA / (cs * 3600)
             pa = float(np.deg2rad(eff_pa))
@@ -1024,12 +1071,13 @@ def render_sky_preview_fits(
         else:
             chan_rms_arr = np.full(n_chan, float(base_chan_rms or 0.0), dtype=np.float64)
 
-        local_uv: dict[tuple, tuple] = {}
+        local_uv: OrderedDict[tuple, tuple] = OrderedDict()
         local_kernel: OrderedDict[float, np.ndarray] = OrderedDict()
 
         def _get_uv(f_key_mhz: float):
             key = (view, n, cs, use_noise, (f_key_mhz,))
             if key in local_uv:
+                local_uv.move_to_end(key)
                 return local_uv[key]
 
             def build_grid():
@@ -1048,6 +1096,8 @@ def render_sky_preview_fits(
 
             val = build_grid() if uv_grid_cache is None else uv_grid_cache(key, build_grid)
             local_uv[key] = val
+            while len(local_uv) > 6:
+                local_uv.popitem(last=False)
             return val
 
         def _get_restoring(scale_factor: float) -> np.ndarray:
@@ -1067,7 +1117,7 @@ def render_sky_preview_fits(
                 local_kernel.popitem(last=False)
             return kern_r32
 
-        local_tn: dict[float, np.ndarray] = {}
+        local_tn: OrderedDict[float, np.ndarray] = OrderedDict()
         subband_freqs = weights.frequencies_mhz
         cube = np.empty((n_chan, size, size), dtype=np.float32)
         gen_flux = {
@@ -1099,15 +1149,18 @@ def render_sky_preview_fits(
             if singleton_val:
                 _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_val)
             if observed:
-                f_grid = (
-                    mean_freq
-                    if narrow
-                    else float(subband_freqs[int(np.abs(subband_freqs - f_ch).argmin())])
-                )
+                if view == "dirty":
+                    f_grid = _dirty_channel_grid_freq(f_ch, mean_freq)
+                else:
+                    f_grid = (
+                        mean_freq
+                        if narrow
+                        else float(subband_freqs[int(np.abs(subband_freqs - f_ch).argmin())])
+                    )
                 if view == "dirty" or use_noise:
                     g, sw, g2, sn = _get_uv(f_grid)
                 if view == "dirty":
-                    transfer_r = _cached_dirty_transfer_r32(g, sw, gridding)
+                    transfer_r = _cached_dirty_transfer_r32(g, sw, gridding, cache=True)
                 else:
                     scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
                     transfer_r = _get_restoring(scale_f)
@@ -1119,6 +1172,10 @@ def render_sky_preview_fits(
                             np.sqrt(g2[:, :half]) * box_r32 * (noise_scale_geom / np.sqrt(sn))
                         ).astype(np.float32, copy=False)
                         local_tn[f_grid] = tn_base
+                        while len(local_tn) > 6:
+                            local_tn.popitem(last=False)
+                    else:
+                        local_tn.move_to_end(f_grid)
                     white_f32 = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch).astype(
                         np.float32, copy=False
                     )

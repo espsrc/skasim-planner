@@ -67,7 +67,6 @@ type ErrorSource = "estimate" | "preview" | "aux" | "other";
  * everything a hidden tab needs is computed lazily when that tab is opened. */
 const DEBOUNCE = {
   skyPreview: 70,
-  skyPreviewChannel: 40,
   skyEstimate: 180,
   skyEstimateChannel: 450,
   arrayAux: 70,
@@ -555,7 +554,15 @@ export function App() {
     }
     prevActiveChannelRef.current = activeChannel;
 
-    if (!coreRequest || tab !== "sky" || blocked) return;
+    if (!coreRequest || tab !== "sky" || blocked) {
+      if (inFlightPrevRef.current) {
+        inFlightPrevRef.current.ctrl.abort();
+        inFlightPrevRef.current = null;
+      }
+      queuedChannelRef.current = undefined;
+      setBusyPreview(false);
+      return;
+    }
 
     const cReq = coreRequest;
     const baseSig = makePreviewBaseSig(
@@ -567,6 +574,11 @@ export function App() {
       centerM,
       noiseSeed,
     );
+    if (inFlightPrevRef.current && inFlightPrevRef.current.baseSig !== baseSig) {
+      inFlightPrevRef.current.ctrl.abort();
+      inFlightPrevRef.current = null;
+      queuedChannelRef.current = undefined;
+    }
     const cache = previewCacheRef.current!;
 
     const scheduleAdjacentPrefetch = (settledCh: number | null, dir: number) => {
@@ -734,9 +746,16 @@ export function App() {
     };
 
     const channelOnly = !!last && sameExceptChannel(last, key);
+    if (channelOnly) {
+      // Launch the first scrub request immediately (0 ms) so continuous 60 Hz slider
+      // drags never starve behind a resetting debounce timer; subsequent events while
+      // in flight coalesce into `queuedChannelRef`.
+      startPreviewFetch(activeChannel, stepDir);
+      return;
+    }
     const timer = window.setTimeout(
       () => startPreviewFetch(activeChannel, stepDir),
-      channelOnly ? DEBOUNCE.skyPreviewChannel : DEBOUNCE.skyPreview,
+      DEBOUNCE.skyPreview,
     );
     return () => window.clearTimeout(timer);
   }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, blocked, showError, clearError]);
