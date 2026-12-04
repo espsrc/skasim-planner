@@ -13,6 +13,7 @@ from collections import OrderedDict, deque
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
+from urllib.parse import urlparse
 
 import numpy as np
 from astropy.coordinates import SkyCoord
@@ -66,6 +67,68 @@ from .schemas import (
     SummaryExportRequest,
 )
 from .session import SessionLimitError, SessionStore, StoredModel
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "[::1]", "localhost", "testserver", "testclient"})
+
+
+def _host_without_port(raw_host: str) -> str:
+    host = raw_host.strip().lower()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[: end + 1] if end > 0 else host
+    if host.count(":") == 1:
+        return host.split(":", 1)[0]
+    return host
+
+
+def _is_trusted_loopback_request(request: Request) -> bool:
+    client_host = (request.client.host if request.client else "").strip().lower()
+    if client_host and client_host not in _LOOPBACK_HOSTS:
+        return False
+    if request.headers.get("x-forwarded-for") or request.headers.get("forwarded"):
+        return False
+    host_hdr = _host_without_port(request.headers.get("host", ""))
+    if host_hdr and host_hdr not in _LOOPBACK_HOSTS:
+        return False
+    if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+        return False
+    origin = request.headers.get("origin")
+    if origin is not None:
+        parsed_host = (urlparse(origin).hostname or "").strip().lower()
+        if parsed_host not in _LOOPBACK_HOSTS:
+            return False
+    return True
+
+
+def _verify_local_request(request: Request, store: SessionStore) -> None:
+    if not store.allow_local_paths:
+        raise HTTPException(
+            status_code=403,
+            detail="Local filesystem path loading is disabled outside localhost mode.",
+        )
+    if not _is_trusted_loopback_request(request):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                "Local filesystem access requires a direct loopback request "
+                "(rejected forwarded, non-loopback Host, or cross-origin headers)."
+            ),
+        )
+
+
+def _verify_mutation_origin(request: Request, store: SessionStore) -> None:
+    if request.headers.get("sec-fetch-site", "").strip().lower() == "cross-site":
+        raise HTTPException(status_code=403, detail="Cross-site mutating requests are blocked.")
+    if store.allow_local_paths:
+        origin = request.headers.get("origin")
+        if origin is not None:
+            parsed_host = (urlparse(origin).hostname or "").strip().lower()
+            if parsed_host not in _LOOPBACK_HOSTS:
+                raise HTTPException(
+                    status_code=403, detail="Cross-origin request to localhost server blocked."
+                )
 
 
 def _store(request: Request) -> SessionStore:
@@ -541,14 +604,7 @@ def _locate_config_base_dir(
         return cwd
 
     if search_roots is None:
-        roots: list[Path] = []
-        for candidate in (cwd, cwd.parent, cwd.parent.parent, Path.home()):
-            try:
-                rp = candidate.resolve()
-            except OSError:
-                continue
-            if rp.is_dir() and rp != rp.parent and rp not in roots:
-                roots.append(rp)
+        roots = [cwd]
     else:
         roots = [Path(r).resolve() for r in search_roots if Path(r).is_dir()]
 
@@ -609,6 +665,14 @@ def build_router() -> APIRouter:
             state._compute_sem_loop = loop
             state._compute_sem = asyncio.Semaphore(2)
         return state._compute_sem
+
+    def _export_semaphore(request: Request) -> asyncio.Semaphore:
+        loop = asyncio.get_running_loop()
+        state = request.app.state
+        if getattr(state, "_export_sem_loop", None) is not loop:
+            state._export_sem_loop = loop
+            state._export_sem = asyncio.Semaphore(1)
+        return state._export_sem
 
     @router.get("/health")
     def health(request: Request) -> dict[str, Any]:
@@ -699,6 +763,7 @@ def build_router() -> APIRouter:
     @router.post("/models/demos")
     def load_demos(req: DemoLoadRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
         try:
             sid, models = store.load_demos(
                 req.session_id,
@@ -730,19 +795,23 @@ def build_router() -> APIRouter:
         center_dec_deg: Annotated[float | None, Form()] = None,
     ) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
         content = bytearray()
         while chunk := await file.read(min(1024 * 1024, store.max_upload_bytes - len(content) + 1)):
             if len(content) + len(chunk) > store.max_upload_bytes:
                 raise HTTPException(status_code=413, detail="Upload exceeds the file size limit.")
             content.extend(chunk)
         try:
-            sid, entry = store.add_uploaded_file(
-                session_id,
-                filename=file.filename or "upload.dat",
-                content=content,
-                kind=kind,
-                reference_frequency_hz=reference_frequency_hz,
-                attach_to_model_id=attach_to_model_id,
+            sid, entry = await run_in_threadpool(
+                partial(
+                    store.add_uploaded_file,
+                    session_id,
+                    filename=file.filename or "upload.dat",
+                    content=content,
+                    kind=kind,
+                    reference_frequency_hz=reference_frequency_hz,
+                    attach_to_model_id=attach_to_model_id,
+                )
             )
         except SessionLimitError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
@@ -750,7 +819,7 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        bucket = store.get(sid)
+        models_snapshot = store.list_models(sid) or [entry]
         return {
             "session_id": sid,
             "model": _serialize_stored_model(
@@ -760,7 +829,7 @@ def build_router() -> APIRouter:
                 _serialize_stored_model(
                     m, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
                 )
-                for m in (bucket.models.values() if bucket else [entry])
+                for m in models_snapshot
             ],
         }
 
@@ -777,6 +846,7 @@ def build_router() -> APIRouter:
         center_dec_deg: Annotated[float | None, Form()] = None,
     ) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
         if len(files) != len(relpaths) or not files:
             raise HTTPException(
                 status_code=400, detail="Provide matching non-empty files and relpaths lists."
@@ -794,12 +864,15 @@ def build_router() -> APIRouter:
                 buf.extend(chunk)
             collected.append((rel, buf))
         try:
-            sid, entry = store.add_uploaded_directory(
-                session_id,
-                files=collected,
-                kind=kind,
-                reference_frequency_hz=reference_frequency_hz,
-                attach_to_model_id=attach_to_model_id,
+            sid, entry = await run_in_threadpool(
+                partial(
+                    store.add_uploaded_directory,
+                    session_id,
+                    files=collected,
+                    kind=kind,
+                    reference_frequency_hz=reference_frequency_hz,
+                    attach_to_model_id=attach_to_model_id,
+                )
             )
         except SessionLimitError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
@@ -807,7 +880,7 @@ def build_router() -> APIRouter:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
-        bucket = store.get(sid)
+        models_snapshot = store.list_models(sid) or [entry]
         return {
             "session_id": sid,
             "model": _serialize_stored_model(
@@ -817,41 +890,46 @@ def build_router() -> APIRouter:
                 _serialize_stored_model(
                     m, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
                 )
-                for m in (bucket.models.values() if bucket else [entry])
+                for m in models_snapshot
             ],
         }
 
     @router.post("/models/local")
-    def attach_local_model(req: LocalModelRequest, request: Request) -> dict[str, Any]:
+    async def attach_local_model(req: LocalModelRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        _verify_local_request(request, store)
         try:
-            sid, entry = store.add_local_path(
-                req.session_id,
-                path_str=req.path,
-                kind=req.kind,
-                reference_frequency_hz=req.reference_frequency_hz,
-                attach_to_model_id=req.attach_to_model_id,
+            sid, entry = await run_in_threadpool(
+                partial(
+                    store.add_local_path,
+                    req.session_id,
+                    path_str=req.path,
+                    kind=req.kind,
+                    reference_frequency_hz=req.reference_frequency_hz,
+                    attach_to_model_id=req.attach_to_model_id,
+                )
             )
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(
+                status_code=404, detail="Requested local model path was not found."
+            ) from exc
         except SessionLimitError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         except (ValueError, KeyError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        bucket = store.get(sid)
+        models_snapshot = store.list_models(sid) or [entry]
         return {
             "session_id": sid,
             "model": _serialize_stored_model(entry),
-            "models": [
-                _serialize_stored_model(m) for m in (bucket.models.values() if bucket else [entry])
-            ],
+            "models": [_serialize_stored_model(m) for m in models_snapshot],
         }
 
     @router.post("/models/builder")
     def upsert_builder_model(req: InlineBuilderRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
         try:
             sid, entry = store.upsert_inline_catalogue(
                 req.session_id,
@@ -875,6 +953,7 @@ def build_router() -> APIRouter:
     @router.patch("/models/{model_id}")
     def toggle_model(model_id: str, req: ModelToggleRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
         try:
             entry = store.set_enabled(req.session_id, model_id, req.enabled)
         except KeyError as exc:
@@ -888,6 +967,7 @@ def build_router() -> APIRouter:
         session_id: str = Query(...),
     ) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
         try:
             store.delete_model(session_id, model_id)
         except KeyError as exc:
@@ -1155,6 +1235,11 @@ def build_router() -> APIRouter:
             },
             "detectability": [
                 {
+                    **(
+                        {"model_id": stored[idx].model_id}
+                        if idx < len(stored) and stored[idx].descriptor is run.models[idx]
+                        else {}
+                    ),
                     "name": d.name,
                     "apparent_flux_jy": float(d.apparent_flux_jy),
                     "peak_jy_per_beam": float(d.peak_jy_per_beam),
@@ -1162,7 +1247,7 @@ def build_router() -> APIRouter:
                     "above_5sigma": d.above_5sigma,
                     "larger_than_las": bool(d.larger_than_las),
                 }
-                for d in est.detectability
+                for idx, d in enumerate(est.detectability)
             ],
             "model_spectra": model_spectra,
             "checks": [_check_dict(c) for c in est.checks],
@@ -1182,9 +1267,7 @@ def build_router() -> APIRouter:
                 return {}
             return await run_in_threadpool(_sync_estimate, req, store)
 
-    @router.post("/solve-time")
-    def api_solve_time(req: SolveTimeRequest, request: Request) -> dict[str, Any]:
-        store = _store(request)
+    def _sync_solve_time(req: SolveTimeRequest, store: SessionStore) -> dict[str, Any]:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
@@ -1222,9 +1305,15 @@ def build_router() -> APIRouter:
             "provenance": est.sensitivity_provenance.value,
         }
 
-    @router.post("/psf")
-    def api_psf(req: ObservationRequest, request: Request) -> dict[str, Any]:
+    @router.post("/solve-time")
+    async def api_solve_time(req: SolveTimeRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return {}
+            return await run_in_threadpool(_sync_solve_time, req, store)
+
+    def _sync_psf(req: ObservationRequest, store: SessionStore) -> dict[str, Any]:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
@@ -1259,9 +1348,15 @@ def build_router() -> APIRouter:
             "provenance": Provenance.ESTIMATE.value,
         }
 
-    @router.post("/uv")
-    def api_uv(req: ObservationRequest, request: Request) -> dict[str, Any]:
+    @router.post("/psf")
+    async def api_psf(req: ObservationRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return {}
+            return await run_in_threadpool(_sync_psf, req, store)
+
+    def _sync_uv(req: ObservationRequest, store: SessionStore) -> dict[str, Any]:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
@@ -1296,6 +1391,14 @@ def build_router() -> APIRouter:
             "qmax_lambda": float(q.max()),
             "provenance": Provenance.ESTIMATE.value,
         }
+
+    @router.post("/uv")
+    async def api_uv(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return {}
+            return await run_in_threadpool(_sync_uv, req, store)
 
     def _sync_preview(req: PreviewRequest, store: SessionStore) -> Response:
         run, stored = _resolve_from_request(req, store)
@@ -1467,15 +1570,20 @@ def build_router() -> APIRouter:
     @router.post("/preview/fits")
     async def api_preview_fits(req: PreviewRequest, request: Request) -> Response:
         store = _store(request)
-        async with _compute_semaphore(request):
+        async with _export_semaphore(request):
             if await request.is_disconnected():
                 return Response(status_code=499)
             return await run_in_threadpool(_sync_preview_fits, req, store)
 
     @router.get("/models/{model_id}/catalogue")
     def catalogue(model_id: str, session_id: str, request: Request):
-        bucket = _store(request).get(session_id)
-        entry = bucket.models.get(model_id) if bucket else None
+        store = _store(request)
+        if store.allow_local_paths and not _is_trusted_loopback_request(request):
+            raise HTTPException(
+                403, "Localhost catalogue access requires a direct loopback request."
+            )
+        entries = store.list_models(session_id)
+        entry = next((m for m in entries if m.model_id == model_id), None)
         if entry is None:
             raise HTTPException(404, "Unknown session model")
         if entry.descriptor.kind != "component_sky_model":
@@ -1577,18 +1685,16 @@ def build_router() -> APIRouter:
     @router.post("/config/import")
     def api_config_import(req: ConfigImportRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
+        _verify_mutation_origin(request, store)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         base_dir = Path(".")
         raw_text = req.raw_json
         if req.config_path:
-            if not store.allow_local_paths:
-                raise HTTPException(
-                    status_code=403,
-                    detail="Local filesystem path loading is disabled outside localhost mode.",
-                )
+            _verify_local_request(request, store)
             cfg_file = Path(req.config_path).expanduser().resolve()
             if not cfg_file.is_file():
                 raise HTTPException(
-                    status_code=404, detail=f"SKASim config file not found: {cfg_file}"
+                    status_code=404, detail="Requested SKASim config file not found."
                 )
             raw_text = cfg_file.read_text(encoding="utf-8")
             base_dir = cfg_file.parent
@@ -1625,8 +1731,8 @@ def build_router() -> APIRouter:
                 sanitized_text = json.dumps(parsed_raw)
 
         # In localhost mode, if the browser uploaded a config JSON without its parent path,
-        # look for the matching directory on disk so relative sky models resolve automatically.
-        if not req.config_path and store.allow_local_paths:
+        # look for the matching directory under cwd so relative sky models resolve automatically.
+        if not req.config_path and trusted_local:
             rel_paths = _extract_relative_model_paths(parsed_raw)
             located = _locate_config_base_dir(
                 filename=req.filename, raw_text=raw_text, rel_paths=rel_paths
@@ -1638,7 +1744,7 @@ def build_router() -> APIRouter:
             cfg, checks = import_skasim_config(
                 sanitized_text,
                 base_dir=base_dir,
-                allow_external_paths=store.allow_local_paths,
+                allow_external_paths=trusted_local,
             )
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1646,11 +1752,7 @@ def build_router() -> APIRouter:
         config = cfg.model_dump(mode="json", exclude_none=True, exclude_unset=True)
         # Resolve a relative SEFD file on disk if it exists under base_dir.
         ni = config.get("noise_injection")
-        if (
-            isinstance(ni, dict)
-            and isinstance(ni.get("sefd_file"), str)
-            and store.allow_local_paths
-        ):
+        if isinstance(ni, dict) and isinstance(ni.get("sefd_file"), str) and trusted_local:
             sf = Path(ni["sefd_file"]).expanduser()
             if not sf.is_absolute() and (base_dir / sf).is_file():
                 ni["sefd_file"] = str((base_dir / sf).resolve())
@@ -1670,9 +1772,10 @@ def build_router() -> APIRouter:
         if dump_time_s is not None:
             out["dump_time_s"] = dump_time_s
 
-        # Always start from a clean session (no demo models) on config import, and in localhost
-        # mode automatically load any file-backed models found on disk under base_dir.
-        fresh_bucket = store.get_or_create(None)
+        # Reuse existing session cleanly if supplied (clearing previous models), or create fresh.
+        fresh_bucket = (
+            store.clear_models(req.session_id) if req.session_id else store.get_or_create(None)
+        )
         sid: str | None = fresh_bucket.session_id
         loaded_models: list[StoredModel] = []
         has_file_models = bool(
@@ -1685,7 +1788,7 @@ def build_router() -> APIRouter:
             or cfg.sky_file
             or cfg.fits_image
         )
-        if store.allow_local_paths and has_file_models:
+        if trusted_local and has_file_models:
             try:
                 for entry in cfg.models:
                     if entry.type == "component_sky_model" and entry.path:
@@ -1758,9 +1861,7 @@ def build_router() -> APIRouter:
         out["models"] = [_serialize_stored_model(m) for m in loaded_models]
         return out
 
-    @router.post("/export/summary")
-    def api_export_summary(req: SummaryExportRequest, request: Request) -> Response:
-        store = _store(request)
+    def _sync_export_summary(req: SummaryExportRequest, store: SessionStore) -> Response:
         run, _ = _resolve_from_request(req, store)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
@@ -1787,6 +1888,14 @@ def build_router() -> APIRouter:
             run, est, title=req.title, exact=req.exact, gridding=req.gridding
         )
         return Response(content=md, media_type="text/markdown; charset=utf-8")
+
+    @router.post("/export/summary")
+    async def api_export_summary(req: SummaryExportRequest, request: Request) -> Response:
+        store = _store(request)
+        async with _compute_semaphore(request):
+            if await request.is_disconnected():
+                return Response(status_code=499)
+            return await run_in_threadpool(_sync_export_summary, req, store)
 
     @router.post("/session/export")
     def api_session_export(req: SessionExportRequest) -> dict[str, Any]:

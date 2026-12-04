@@ -14,6 +14,7 @@ import type {
 } from "../api/client";
 import { downloadTextFile } from "../utils/canvasExport";
 import {
+  ALL_MANAGED_KEYS,
   CORE_OBSERVATORIES,
   combinedModelBounds,
   defaultConfigFor,
@@ -34,7 +35,6 @@ import {
   stripManagedWscleanFlags,
   switchObservatory,
   telescopeKey,
-  type ManagedWscleanKey,
   type ModelSkyBounds,
   type SpectralPair,
 } from "../utils/planner";
@@ -275,6 +275,7 @@ export function SetupPanel({
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
   const [flagsDraft, setFlagsDraft] = useState<string>("");
   const [flagsFocused, setFlagsFocused] = useState(false);
+  const skipFlagsBlurRef = useRef(false);
   useEffect(() => {
     setFlagsFocused(false);
   }, [state.active_tag]);
@@ -374,19 +375,8 @@ export function SetupPanel({
   const restLineMhz = presets?.lines.find((l) => l.name === lineName)?.freq_mhz ?? 1420.405752;
   const redshift = Math.max(0, restLineMhz / Math.max(obs.frequency_mhz, 1e-3) - 1);
 
-  const MANAGED_WSCLEAN_KEYS: readonly ManagedWscleanKey[] = [
-    "clean_iterations",
-    "mgain",
-    "auto_mask",
-    "auto_threshold",
-    "channels_out",
-    "multiscale",
-    "join_channels",
-    "local_rms",
-  ];
-
   const updatePass = (patch: Partial<ImagingPassConfig>) => {
-    const touchedManaged = MANAGED_WSCLEAN_KEYS.filter((k) => k in patch);
+    const touchedManaged = ALL_MANAGED_KEYS.filter((k) => k in patch);
     onChange((prev) => {
       const nextExtra =
         touchedManaged.length && prev.extra_flags[prev.active_tag]
@@ -1412,7 +1402,9 @@ export function SetupPanel({
 
             {modelError && <div role="alert" className="badge-err">{modelError}</div>}
             {models.map((m) => {
-              const det = estimate?.detectability.find((d) => d.name === m.name);
+              const det = estimate?.detectability.find((d) =>
+                d.model_id ? d.model_id === m.model_id : d.name === m.name,
+              );
               const isExp = expandedModel === m.model_id;
               const mBounds = combinedModelBounds([m]);
               return (
@@ -1824,7 +1816,10 @@ export function SetupPanel({
                 activePass.auto_mask != null ? `mask ${activePass.auto_mask}σ` : null,
                 activePass.auto_threshold != null ? `thresh ${activePass.auto_threshold}σ` : null,
                 activePass.multiscale ? "multiscale" : null,
+                activePass.multiscale_scales?.length ? `scales ${activePass.multiscale_scales.join(",")}` : null,
                 activePass.channels_out != null ? `${activePass.channels_out} ch` : null,
+                activePass.padding != null ? `pad ${activePass.padding}` : null,
+                activePass.threads != null ? `j=${activePass.threads}` : null,
                 activePass.join_channels === false ? "no-join" : null,
                 activePass.local_rms === false ? "no-local-rms" : null,
               ].filter(Boolean);
@@ -1943,7 +1938,7 @@ export function SetupPanel({
               const lineCount = Math.max(3, Math.min(8, shownFlags ? shownFlags.split("\n").length + (flagsFocused ? 1 : 0) : 3));
               const applyFlagsText = (text: string) => {
                 const tag = activePass.tag;
-                const { patch, cleanedExtra } = parseWscleanFlagsEditor(text);
+                const { patch, cleanedExtra } = parseWscleanFlagsEditor(text, activePass);
                 onChange((prev) => ({
                   ...prev,
                   extra_flags: { ...prev.extra_flags, [tag]: cleanedExtra },
@@ -1966,18 +1961,36 @@ export function SetupPanel({
                     data-field="extra_flags"
                     spellCheck={false}
                     placeholder={"-pol I\n-taper-gaussian 6asec\n-minuv-l 100"}
-                    title="Live two-way sync with the additional WSClean parameters above; one flag per line"
+                    title="Two-way sync with the additional WSClean parameters above (commit on blur or Ctrl/Cmd+Enter, Esc to revert)"
                     onFocus={() => {
+                      skipFlagsBlurRef.current = false;
                       setFlagsDraft(formattedFlags);
                       setFlagsFocused(true);
                     }}
                     onChange={(e) => {
-                      const next = e.target.value;
-                      setFlagsDraft(next);
-                      applyFlagsText(next);
+                      setFlagsDraft(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+                        e.preventDefault();
+                        applyFlagsText(flagsDraft);
+                      } else if (e.key === "Escape") {
+                        e.preventDefault();
+                        skipFlagsBlurRef.current = true;
+                        setFlagsDraft(formattedFlags);
+                        setFlagsFocused(false);
+                        e.currentTarget.blur();
+                      }
                     }}
                     onBlur={() => {
-                      applyFlagsText(flagsDraft);
+                      if (skipFlagsBlurRef.current) {
+                        skipFlagsBlurRef.current = false;
+                        setFlagsFocused(false);
+                        return;
+                      }
+                      if (flagsDraft !== formattedFlags) {
+                        applyFlagsText(flagsDraft);
+                      }
                       setFlagsFocused(false);
                     }}
                   />

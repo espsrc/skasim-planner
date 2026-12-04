@@ -11,6 +11,7 @@ from ..skasim_adapter import ResolvedRun
 
 ARCSEC = 3600 * 180 / np.pi
 EXACT_LIMIT = 25_000_000
+MAX_EXACT_VISIBILITIES = 250_000_000
 
 
 def enu_to_xyz(e, n, u, lat_deg):
@@ -37,7 +38,15 @@ def uv_subband_freqs(resolved_grid: ResolvedRun, legacy_half_channel_offset=Fals
 
 def dump_count(run, exact, budget):
     width = len(baseline_vectors(run.array)[0]) * len(uv_subband_freqs(run))
-    if exact or run.n_timesteps * width <= EXACT_LIMIT:
+    if exact:
+        total_vis = run.n_timesteps * width
+        if total_vis > MAX_EXACT_VISIBILITIES:
+            raise ValueError(
+                f"Exact synthesis requires {total_vis:,} visibility samples "
+                f"(limit {MAX_EXACT_VISIBILITIES:,}); use Fast mode or increase dump_time_s."
+            )
+        return run.n_timesteps
+    if run.n_timesteps * width <= EXACT_LIMIT:
         return run.n_timesteps
     return max(1, min(run.n_timesteps, budget // width))
 

@@ -99,8 +99,11 @@ export function BeamTrackTab({
     const [low, high] = estimate.grid.band_edges_mhz;
     const center = (low + high) / 2;
     const bandEdgePower = (theta: number, freq: number) => {
-      const field = Math.min(90, estimate.geometry.simulation_fov_deg * center / freq) * RAD;
-      return Math.exp(-8 * Math.LN2 * (Math.sin(theta * RAD) / Math.sin(field)) ** 2);
+      if (Math.abs(theta) > 90) return 0;
+      const field = Math.min(90, (estimate.geometry.simulation_fov_deg * center) / freq) * RAD;
+      const sinField = Math.sin(field);
+      if (!(sinField > 0)) return 0;
+      return Math.exp(-8 * Math.LN2 * (Math.sin(theta * RAD) / sinField) ** 2);
     };
     if (low > 0 && high > low && xs.length) {
       ctx.fillStyle = th.primaryFill;

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -88,6 +89,8 @@ class SessionStore:
         self.ttl_seconds = float(ttl_seconds)
         self.allow_local_paths = bool(allow_local_paths)
         self._owns_base = base_dir is None
+        if base_dir is None:
+            _sweep_orphan_temp_dirs(max_age_s=max(self.ttl_seconds * 2.0, 7200.0))
         self._base_dir = (
             Path(base_dir)
             if base_dir is not None
@@ -150,6 +153,21 @@ class SessionStore:
                 bucket.last_access = time.monotonic()
             return bucket
 
+    def list_models(self, session_id: str | None) -> list[StoredModel]:
+        with self._lock:
+            bucket = self.get(session_id)
+            return list(bucket.models.values()) if bucket is not None else []
+
+    def clear_models(self, session_id: str | None) -> SessionBucket:
+        with self._lock:
+            bucket = self.get_or_create(session_id)
+            for entry in list(bucket.models.values()):
+                for p in (entry.file_path, entry.alpha_path):
+                    if p is not None and p.parent == bucket.root_dir:
+                        _remove_owned_path(p)
+            bucket.models.clear()
+            return bucket
+
     def _check_size(self, bucket, entries, *, replacing=()):
         used = sum(m.storage_bytes for mid, m in bucket.models.items() if mid not in replacing)
         if used + sum(entries) > self.max_session_bytes:
@@ -207,15 +225,30 @@ class SessionStore:
                 f"Upload exceeds maximum allowed size of "
                 f"{self.max_upload_bytes / (1024 * 1024):.1f} MB."
             )
+        safe_name = Path(filename or "upload.dat").name
+        model_id = uuid.uuid4().hex[:12]
         with self._lock:
             bucket = self.get_or_create(session_id)
             if attach_to_model_id is None:
                 self._check_size(bucket, [len(content)])
-            safe_name = Path(filename or "upload.dat").name
-            model_id = uuid.uuid4().hex[:12]
+            sid = bucket.session_id
             dest = bucket.root_dir / f"{model_id}_{safe_name}"
-            try:
-                dest.write_bytes(content)
+        try:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            preloaded = (
+                None
+                if attach_to_model_id is not None
+                else _load_by_kind(
+                    dest,
+                    kind,
+                    safe_name,
+                    reference_frequency_hz,
+                    max_bytes=self.max_session_bytes,
+                )
+            )
+            with self._lock:
+                bucket = self.get_or_create(sid)
                 return self._register_path(
                     bucket,
                     model_id=model_id,
@@ -224,10 +257,11 @@ class SessionStore:
                     kind=kind,
                     reference_frequency_hz=reference_frequency_hz,
                     attach_to_model_id=attach_to_model_id,
+                    preloaded_desc=preloaded,
                 )
-            except Exception:
-                dest.unlink(missing_ok=True)
-                raise
+        except Exception:
+            dest.unlink(missing_ok=True)
+            raise
 
     def add_uploaded_directory(
         self,
@@ -258,20 +292,34 @@ class SessionStore:
         dir_name = next(iter(roots)) if len(roots) == 1 else "uploaded.model"
         strip_first = len(roots) == 1 and all(len(parts) > 1 for parts, _ in normalized)
 
+        model_id = uuid.uuid4().hex[:12]
+        safe_dir = Path(dir_name).name or "uploaded.model"
         with self._lock:
             bucket = self.get_or_create(session_id)
             if attach_to_model_id is None:
                 self._check_size(bucket, [total_bytes])
-            model_id = uuid.uuid4().hex[:12]
-            safe_dir = Path(dir_name).name or "uploaded.model"
+            sid = bucket.session_id
             dest_dir = bucket.root_dir / f"{model_id}_{safe_dir}"
-            try:
-                dest_dir.mkdir(parents=True, exist_ok=True)
-                for parts, data in normalized:
-                    sub_parts = parts[1:] if strip_first else parts
-                    target = dest_dir.joinpath(*sub_parts)
-                    target.parent.mkdir(parents=True, exist_ok=True)
-                    target.write_bytes(data)
+        try:
+            dest_dir.mkdir(parents=True, exist_ok=True)
+            for parts, data in normalized:
+                sub_parts = parts[1:] if strip_first else parts
+                target = dest_dir.joinpath(*sub_parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(data)
+            preloaded = (
+                None
+                if attach_to_model_id is not None
+                else _load_by_kind(
+                    dest_dir,
+                    kind,
+                    safe_dir,
+                    reference_frequency_hz,
+                    max_bytes=self.max_session_bytes,
+                )
+            )
+            with self._lock:
+                bucket = self.get_or_create(sid)
                 return self._register_path(
                     bucket,
                     model_id=model_id,
@@ -280,10 +328,11 @@ class SessionStore:
                     kind=kind,
                     reference_frequency_hz=reference_frequency_hz,
                     attach_to_model_id=attach_to_model_id,
+                    preloaded_desc=preloaded,
                 )
-            except Exception:
-                shutil.rmtree(dest_dir, ignore_errors=True)
-                raise
+        except Exception:
+            shutil.rmtree(dest_dir, ignore_errors=True)
+            raise
 
     def add_local_path(
         self,
@@ -303,9 +352,20 @@ class SessionStore:
             path = path.parent
         if not (path.is_file() or is_casa_image_dir(path)):
             raise FileNotFoundError(f"Model file or CASA .model/.image directory not found: {path}")
+        model_id = uuid.uuid4().hex[:12]
+        preloaded = (
+            None
+            if attach_to_model_id is not None
+            else _load_by_kind(
+                path,
+                kind,
+                path.name,
+                reference_frequency_hz,
+                max_bytes=self.max_session_bytes,
+            )
+        )
         with self._lock:
             bucket = self.get_or_create(session_id)
-            model_id = uuid.uuid4().hex[:12]
             return self._register_path(
                 bucket,
                 model_id=model_id,
@@ -314,6 +374,7 @@ class SessionStore:
                 kind=kind,
                 reference_frequency_hz=reference_frequency_hz,
                 attach_to_model_id=attach_to_model_id,
+                preloaded_desc=preloaded,
             )
 
     def _register_path(
@@ -326,7 +387,10 @@ class SessionStore:
         kind: str,
         reference_frequency_hz: float | None,
         attach_to_model_id: str | None,
+        preloaded_desc: SkyModelDescriptor | None = None,
     ) -> tuple[str, StoredModel]:
+        from ..models.loaders import FITSByteLimitError, _matching_celestial_wcs
+
         owned = path.parent == bucket.root_dir
         path_bytes = _path_bytes(path) if owned else 0
         if attach_to_model_id is not None:
@@ -335,26 +399,33 @@ class SessionStore:
                 raise KeyError(
                     f"Cannot attach companion map: target model {attach_to_model_id!r} not found."
                 )
-            if parent.descriptor.kind == "casa_taylor_terms" or is_casa_image_dir(parent.file_path):
-                desc = load_casa_image(
-                    parent.file_path,
-                    tt1_dir=path,
-                    reference_frequency_hz=(
-                        reference_frequency_hz or parent.descriptor.reference_frequency_hz
-                    ),
-                    name=parent.descriptor.name,
-                )
-            else:
-                desc = load_continuum_i_alpha(
-                    parent.file_path,
-                    path,
-                    reference_frequency_hz=reference_frequency_hz or 1.4e9,
-                    name=parent.descriptor.name,
-                )
+            try:
+                if parent.descriptor.kind == "casa_taylor_terms" or is_casa_image_dir(
+                    parent.file_path
+                ):
+                    desc = load_casa_image(
+                        parent.file_path,
+                        tt1_dir=path,
+                        reference_frequency_hz=(
+                            reference_frequency_hz or parent.descriptor.reference_frequency_hz
+                        ),
+                        name=parent.descriptor.name,
+                    )
+                else:
+                    desc = load_continuum_i_alpha(
+                        parent.file_path,
+                        path,
+                        reference_frequency_hz=reference_frequency_hz or 1.4e9,
+                        name=parent.descriptor.name,
+                        max_bytes=self.max_session_bytes,
+                    )
+            except FITSByteLimitError as exc:
+                raise SessionLimitError(str(exc)) from exc
             parent_owned = (
                 _path_bytes(parent.file_path) if parent.file_path.parent == bucket.root_dir else 0
             )
-            size = parent_owned + path_bytes
+            mem_bytes = _descriptor_bytes(desc) if desc.data is not None else 0
+            size = max(parent_owned + path_bytes, mem_bytes)
             self._check_size(bucket, [size], replacing=[parent.model_id])
             if parent.alpha_path and parent.alpha_path.parent == bucket.root_dir:
                 _remove_owned_path(parent.alpha_path)
@@ -363,24 +434,33 @@ class SessionStore:
             parent.alpha_path = path
             return bucket.session_id, parent
 
-        desc = _load_by_kind(path, kind, display_name, reference_frequency_hz)
-        # Transparently pair companion spectral-index maps (alpha FITS or CASA .tt1) with a
-        # matching Stokes I / CASA .tt0 model already in the session — in either upload order.
-        if kind == "auto" and desc.spatial_shape is not None:
+        desc = (
+            preloaded_desc
+            if preloaded_desc is not None
+            else _load_by_kind(
+                path,
+                kind,
+                display_name,
+                reference_frequency_hz,
+                max_bytes=self.max_session_bytes,
+            )
+        )
+        # Transparently pair companion spectral-index maps (alpha FITS or CASA .tt1) with an
+        # unambiguous matching Stokes I / CASA .tt0 model (same shape & celestial WCS).
+        if kind == "auto" and desc.spatial_shape is not None and desc.wcs is not None:
             if desc.kind == "alpha":
-                target = next(
-                    (
-                        m
-                        for m in reversed(list(bucket.models.values()))
-                        if not m.descriptor.demo
-                        and m.descriptor.kind == "static_stokes_maps"
-                        and m.file_path is not None
-                        and m.descriptor.alpha is None
-                        and m.descriptor.spatial_shape == desc.spatial_shape
-                    ),
-                    None,
-                )
-                if target is not None:
+                candidates = [
+                    m
+                    for m in reversed(list(bucket.models.values()))
+                    if not m.descriptor.demo
+                    and m.descriptor.kind == "static_stokes_maps"
+                    and m.file_path is not None
+                    and m.descriptor.alpha is None
+                    and m.descriptor.spatial_shape == desc.spatial_shape
+                    and m.descriptor.wcs is not None
+                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                ]
+                if len(candidates) == 1:
                     return self._register_path(
                         bucket,
                         model_id=model_id,
@@ -388,22 +468,21 @@ class SessionStore:
                         display_name=display_name,
                         kind=kind,
                         reference_frequency_hz=reference_frequency_hz,
-                        attach_to_model_id=target.model_id,
+                        attach_to_model_id=candidates[0].model_id,
                     )
             elif desc.kind == "casa_taylor_terms" and _is_tt1_name(display_name):
-                target = next(
-                    (
-                        m
-                        for m in reversed(list(bucket.models.values()))
-                        if not m.descriptor.demo
-                        and m.descriptor.kind == "casa_taylor_terms"
-                        and m.file_path is not None
-                        and m.descriptor.alpha is None
-                        and m.descriptor.spatial_shape == desc.spatial_shape
-                    ),
-                    None,
-                )
-                if target is not None:
+                candidates = [
+                    m
+                    for m in reversed(list(bucket.models.values()))
+                    if not m.descriptor.demo
+                    and m.descriptor.kind == "casa_taylor_terms"
+                    and m.file_path is not None
+                    and m.descriptor.alpha is None
+                    and m.descriptor.spatial_shape == desc.spatial_shape
+                    and m.descriptor.wcs is not None
+                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                ]
+                if len(candidates) == 1:
                     return self._register_path(
                         bucket,
                         model_id=model_id,
@@ -411,35 +490,41 @@ class SessionStore:
                         display_name=display_name,
                         kind=kind,
                         reference_frequency_hz=reference_frequency_hz,
-                        attach_to_model_id=target.model_id,
+                        attach_to_model_id=candidates[0].model_id,
                     )
             elif desc.kind == "static_stokes_maps":
-                orphan_alpha = next(
-                    (
-                        m
-                        for m in reversed(list(bucket.models.values()))
-                        if not m.descriptor.demo
-                        and m.descriptor.kind == "alpha"
-                        and m.file_path is not None
-                        and m.descriptor.spatial_shape == desc.spatial_shape
-                    ),
-                    None,
-                )
-                if orphan_alpha is not None and orphan_alpha.file_path is not None:
-                    paired = load_continuum_i_alpha(
-                        path,
-                        orphan_alpha.file_path,
-                        reference_frequency_hz=reference_frequency_hz
-                        or desc.reference_frequency_hz
-                        or 1.4e9,
-                        name=desc.name,
-                    )
+                candidates = [
+                    m
+                    for m in reversed(list(bucket.models.values()))
+                    if not m.descriptor.demo
+                    and m.descriptor.kind == "alpha"
+                    and m.file_path is not None
+                    and m.descriptor.spatial_shape == desc.spatial_shape
+                    and m.descriptor.wcs is not None
+                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                ]
+                if len(candidates) == 1 and candidates[0].file_path is not None:
+                    orphan_alpha = candidates[0]
+                    assert orphan_alpha.file_path is not None
+                    try:
+                        paired = load_continuum_i_alpha(
+                            path,
+                            orphan_alpha.file_path,
+                            reference_frequency_hz=reference_frequency_hz
+                            or desc.reference_frequency_hz
+                            or 1.4e9,
+                            name=desc.name,
+                            max_bytes=self.max_session_bytes,
+                        )
+                    except FITSByteLimitError as exc:
+                        raise SessionLimitError(str(exc)) from exc
                     alpha_owned = (
                         _path_bytes(orphan_alpha.file_path)
                         if orphan_alpha.file_path.parent == bucket.root_dir
                         else 0
                     )
-                    size = path_bytes + alpha_owned
+                    mem_bytes = _descriptor_bytes(paired) if paired.data is not None else 0
+                    size = max(path_bytes + alpha_owned, mem_bytes)
                     self._check_size(bucket, [size], replacing=[orphan_alpha.model_id])
                     bucket.models.pop(orphan_alpha.model_id, None)
                     entry = StoredModel(
@@ -455,11 +540,12 @@ class SessionStore:
                     bucket.models[model_id] = entry
                     return bucket.session_id, entry
 
-        self._check_size(bucket, [path_bytes])
+        effective_bytes = max(path_bytes, _descriptor_bytes(desc) if desc.data is not None else 0)
+        self._check_size(bucket, [effective_bytes])
         color = bucket.next_color % 6
         bucket.next_color += 1
         entry = StoredModel(
-            storage_bytes=path_bytes,
+            storage_bytes=effective_bytes,
             session_dir=bucket.root_dir,
             model_id=model_id,
             descriptor=desc,
@@ -590,54 +676,85 @@ def _is_alpha_filename(name: str) -> bool:
     )
 
 
+def _sweep_orphan_temp_dirs(*, max_age_s: float) -> None:
+    tmp_root = Path(tempfile.gettempdir())
+    now = time.time()
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    try:
+        for child in tmp_root.glob("skasim_planner_sessions_*"):
+            if not child.is_dir() or child.is_symlink():
+                continue
+            try:
+                st = child.stat()
+            except OSError:
+                continue
+            if uid is not None and st.st_uid != uid:
+                continue
+            if now - st.st_mtime > max_age_s:
+                shutil.rmtree(child, ignore_errors=True)
+    except OSError:
+        pass
+
+
 def _load_by_kind(
     path: Path,
     kind: str,
     name: str,
     reference_frequency_hz: float | None,
+    *,
+    max_bytes: int | None = 512 * 1024 * 1024,
 ) -> SkyModelDescriptor:
-    if path.is_dir() or kind == "casa_taylor_terms":
-        return load_casa_image(path, reference_frequency_hz=reference_frequency_hz, name=name)
-    if name == "table.dat" or name.startswith("table.f"):
-        raise ValueError(
-            f"{name!r} is an internal file of a CASA image directory — drop the whole .model "
-            "folder, use 'browse folder', or paste the folder path."
-        )
-    suffix = path.suffix.lower()
-    if kind == "catalogue" or (kind == "auto" and suffix in {".json", ".csv", ".txt"}):
-        return load_catalogue(path)
-    if kind == "spectral_cube":
-        return load_spectral_cube(path, name=name)
-    if kind == "alpha":
-        return load_alpha_fits(path, name=name)
-    if kind == "static_stokes_maps":
-        return load_stokes_i_fits(path, name=name)
-    # Auto-detect FITS dimensionality: >=3 non-degenerate axes with spectral axis -> cube.
-    from astropy.io import fits
+    from ..models.loaders import FITSByteLimitError, _first_image_hdu
 
-    from ..models.loaders import _first_image_hdu
-
-    with fits.open(path) as hdul:
-        try:
-            hdu = _first_image_hdu(hdul)
-        except ValueError as exc:
-            raise ValueError(f"No image data found in FITS file {name}.") from exc
-        header = hdu.header
-        naxis = int(header.get("NAXIS", 0))
-        has_spectral_axis = any(
-            any(
-                tok in str(header.get(f"CTYPE{ax}", "")).upper()
-                for tok in ("FREQ", "VEL", "VRAD", "VOPT", "FELO", "ZOPT")
+    try:
+        if path.is_dir() or kind == "casa_taylor_terms":
+            return load_casa_image(path, reference_frequency_hz=reference_frequency_hz, name=name)
+        if name == "table.dat" or name.startswith("table.f"):
+            raise ValueError(
+                f"{name!r} is an internal file of a CASA image directory — drop the whole .model "
+                "folder, use 'browse folder', or paste the folder path."
             )
-            and int(header.get(f"NAXIS{ax}", 1)) > 1
-            for ax in range(3, naxis + 1)
-        )
-    if has_spectral_axis:
-        return load_spectral_cube(path, name=name)
-    bunit = str(header.get("BUNIT", "")).strip().lower()
-    if kind == "auto" and bunit in {"", "1", "dimensionless", "none"} and _is_alpha_filename(name):
-        return load_alpha_fits(path, name=name)
-    desc = load_stokes_i_fits(path, name=name)
-    if reference_frequency_hz is not None and desc.reference_frequency_hz is None:
-        return replace(desc, reference_frequency_hz=reference_frequency_hz)
-    return desc
+        suffix = path.suffix.lower()
+        if kind == "catalogue" or (kind == "auto" and suffix in {".json", ".csv", ".txt"}):
+            return load_catalogue(path)
+        if kind == "spectral_cube":
+            return load_spectral_cube(path, name=name, max_bytes=max_bytes)
+        if kind == "alpha":
+            return load_alpha_fits(path, name=name, max_bytes=max_bytes)
+        if kind == "static_stokes_maps":
+            return load_stokes_i_fits(path, name=name, max_bytes=max_bytes)
+        # Auto-detect FITS dimensionality: >=3 non-degenerate axes with spectral axis -> cube.
+        from astropy.io import fits
+
+        with fits.open(path, memmap=False) as hdul:
+            try:
+                hdu = _first_image_hdu(hdul, max_bytes=max_bytes)
+            except FITSByteLimitError:
+                raise
+            except ValueError as exc:
+                raise ValueError(f"No image data found in FITS file {name}.") from exc
+            header = hdu.header
+            naxis = int(header.get("ZNAXIS", header.get("NAXIS", 0)) or 0)
+            has_spectral_axis = any(
+                any(
+                    tok in str(header.get(f"ZCTYPE{ax}", header.get(f"CTYPE{ax}", ""))).upper()
+                    for tok in ("FREQ", "VEL", "VRAD", "VOPT", "FELO", "ZOPT")
+                )
+                and int(header.get(f"ZNAXIS{ax}", header.get(f"NAXIS{ax}", 1)) or 1) > 1
+                for ax in range(3, naxis + 1)
+            )
+        if has_spectral_axis:
+            return load_spectral_cube(path, name=name, max_bytes=max_bytes)
+        bunit = str(header.get("BUNIT", "")).strip().lower()
+        if (
+            kind == "auto"
+            and bunit in {"", "1", "dimensionless", "none"}
+            and _is_alpha_filename(name)
+        ):
+            return load_alpha_fits(path, name=name, max_bytes=max_bytes)
+        desc = load_stokes_i_fits(path, name=name, max_bytes=max_bytes)
+        if reference_frequency_hz is not None and desc.reference_frequency_hz is None:
+            return replace(desc, reference_frequency_hz=reference_frequency_hz)
+        return desc
+    except FITSByteLimitError as exc:
+        raise SessionLimitError(str(exc)) from exc

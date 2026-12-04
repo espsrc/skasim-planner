@@ -59,24 +59,50 @@ def _check(
     )
 
 
-def _first_image_hdu(hdus: fits.HDUList):
-    hdu = next(
-        (
-            h
-            for h in hdus
-            if isinstance(h, (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU))
-            and getattr(h, "data", None) is not None
-        ),
-        None,
-    )
-    if hdu is None:
-        hdu = next((h for h in hdus if getattr(h, "data", None) is not None), None)
+class FITSByteLimitError(ValueError):
+    """Decoded FITS array exceeds the configured byte limit."""
+
+
+def _declared_fits_array_bytes(header: fits.Header) -> int:
+    naxis = int(header.get("ZNAXIS", header.get("NAXIS", 0)) or 0)
+    if naxis <= 0:
+        return 0
+    voxels = 1
+    for ax in range(1, naxis + 1):
+        dim = int(header.get(f"ZNAXIS{ax}", header.get(f"NAXIS{ax}", 0)) or 0)
+        if dim <= 0:
+            return 0
+        voxels *= dim
+    return voxels * 4
+
+
+def _first_image_hdu(hdus: fits.HDUList, *, max_bytes: int | None = None):
+    for h in hdus:
+        if isinstance(h, (fits.PrimaryHDU, fits.ImageHDU, fits.CompImageHDU)):
+            decl = _declared_fits_array_bytes(h.header)
+            if decl > 0:
+                if max_bytes is not None and decl > max_bytes:
+                    raise FITSByteLimitError(
+                        f"Decoded FITS array ({decl / (1024 * 1024):.1f} MB) "
+                        "exceeds maximum allowed model memory."
+                    )
+                if getattr(h, "data", None) is not None:
+                    return h
+    hdu = next((h for h in hdus if getattr(h, "data", None) is not None), None)
     if hdu is None:
         raise ValueError("The FITS file has no image data.")
+    decl = _declared_fits_array_bytes(hdu.header)
+    if max_bytes is not None and decl > max_bytes:
+        raise FITSByteLimitError(
+            f"Decoded FITS array ({decl / (1024 * 1024):.1f} MB) "
+            "exceeds maximum allowed model memory."
+        )
     return hdu
 
 
-def _read_fits(source: FITSInput) -> tuple[NDArray[np.float32], fits.Header, str | None]:
+def _read_fits(
+    source: FITSInput, *, max_bytes: int | None = 512 * 1024 * 1024
+) -> tuple[NDArray[np.float32], fits.Header, str | None]:
     path = str(Path(source).expanduser()) if isinstance(source, (str, Path)) else None
     if isinstance(source, bytes):
         stream = BytesIO(source)
@@ -85,8 +111,10 @@ def _read_fits(source: FITSInput) -> tuple[NDArray[np.float32], fits.Header, str
     else:
         stream = path
     with fits.open(stream, memmap=False) as hdus:
-        hdu = _first_image_hdu(hdus)
+        hdu = _first_image_hdu(hdus, max_bytes=max_bytes)
         raw = hdu.data
+        if max_bytes is not None and raw.size * 4 > max_bytes:
+            raise FITSByteLimitError("Decoded FITS array exceeds maximum allowed model memory.")
         blank = hdu.header.get("BLANK")
         data = np.array(raw, dtype=np.float32)
         if blank is not None and np.issubdtype(raw.dtype, np.integer):
@@ -204,8 +232,14 @@ def _matching_celestial_wcs(wcs_a: WCS, wcs_b: WCS) -> bool:
     )
 
 
-def _load_image(source: FITSInput, kind: ModelKind, name: str | None) -> SkyModelDescriptor:
-    data, header, path = _read_fits(source)
+def _load_image(
+    source: FITSInput,
+    kind: ModelKind,
+    name: str | None,
+    *,
+    max_bytes: int | None = 512 * 1024 * 1024,
+) -> SkyModelDescriptor:
+    data, header, path = _read_fits(source, max_bytes=max_bytes)
     plane, celestial = _squeeze_image_plane(data, header, kind)
     model = SkyModelDescriptor(
         kind=kind,
@@ -218,12 +252,16 @@ def _load_image(source: FITSInput, kind: ModelKind, name: str | None) -> SkyMode
     return replace(model, checks=_image_checks(model))
 
 
-def load_stokes_i_fits(source: FITSInput, *, name: str | None = None) -> SkyModelDescriptor:
-    return _load_image(source, "static_stokes_maps", name)
+def load_stokes_i_fits(
+    source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
+) -> SkyModelDescriptor:
+    return _load_image(source, "static_stokes_maps", name, max_bytes=max_bytes)
 
 
-def load_alpha_fits(source: FITSInput, *, name: str | None = None) -> SkyModelDescriptor:
-    return _load_image(source, "alpha", name)
+def load_alpha_fits(
+    source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
+) -> SkyModelDescriptor:
+    return _load_image(source, "alpha", name, max_bytes=max_bytes)
 
 
 def load_continuum_i_alpha(
@@ -232,11 +270,12 @@ def load_continuum_i_alpha(
     reference_frequency_hz: float,
     *,
     name: str | None = None,
+    max_bytes: int | None = 512 * 1024 * 1024,
 ) -> SkyModelDescriptor:
     if not np.isfinite(reference_frequency_hz) or reference_frequency_hz <= 0:
         raise ValueError("reference_frequency_hz must be finite and positive.")
-    model = load_stokes_i_fits(stokes_i, name=name)
-    alpha_map = load_alpha_fits(alpha)
+    model = load_stokes_i_fits(stokes_i, name=name, max_bytes=max_bytes)
+    alpha_map = load_alpha_fits(alpha, max_bytes=max_bytes)
     checks = [*model.checks, *alpha_map.checks]
     if model.spatial_shape != alpha_map.spatial_shape:
         checks.append(
@@ -306,9 +345,11 @@ def _spectral_samples(
     return frequencies[1::2].copy(), frequencies[::2].copy()
 
 
-def load_spectral_cube(source: FITSInput, *, name: str | None = None) -> SkyModelDescriptor:
+def load_spectral_cube(
+    source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
+) -> SkyModelDescriptor:
     """Load data as (channel, y, x), preserving ascending or descending order."""
-    data, header, path = _read_fits(source)
+    data, header, path = _read_fits(source, max_bytes=max_bytes)
     if data.ndim not in {3, 4}:
         raise ValueError(f"A spectral cube must be 3D or 4D. Found shape {data.shape}.")
     ctypes = [str(header.get(f"CTYPE{i + 1}", "")).strip().upper() for i in range(data.ndim)]

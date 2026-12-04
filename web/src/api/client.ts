@@ -138,6 +138,8 @@ export interface ImagingPassConfig {
   multiscale?: boolean | null;
   multiscale_scales?: number[] | null;
   channels_out?: number | null;
+  padding?: number | null;
+  threads?: number | null;
   wsclean_command?: string;
   local_rms?: boolean | null;
   join_channels?: boolean | null;
@@ -269,6 +271,7 @@ export interface EstimateResponse {
   };
   smearing: Record<string, { bandwidth_peak: number; time_peak: number }>;
   detectability: Array<{
+    model_id?: string;
     name: string;
     apparent_flux_jy: number;
     peak_jy_per_beam: number;
@@ -555,15 +558,18 @@ export const api = {
     }),
 
   toggleModel: (modelId: string, sessionId: string, enabled: boolean) =>
-    jsonReq<{ session_id: string; model: StoredModelInfo }>(`/api/models/${modelId}`, {
-      method: "PATCH",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ session_id: sessionId, enabled }),
-    }),
+    jsonReq<{ session_id: string; model: StoredModelInfo }>(
+      `/api/models/${encodeURIComponent(modelId)}`,
+      {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ session_id: sessionId, enabled }),
+      },
+    ),
 
   deleteModel: (modelId: string, sessionId: string) =>
     jsonReq<{ deleted: string }>(
-      `/api/models/${modelId}?session_id=${encodeURIComponent(sessionId)}`,
+      `/api/models/${encodeURIComponent(modelId)}?session_id=${encodeURIComponent(sessionId)}`,
       { method: "DELETE" },
     ),
 
@@ -615,6 +621,10 @@ export const api = {
     if (!metaHeader) throw new Error("Missing X-Preview-Meta header");
     const meta = JSON.parse(metaHeader) as PreviewMeta;
     const buf = await res.arrayBuffer();
+    const expectedBytes = meta.size * meta.size * 4;
+    if (buf.byteLength !== expectedBytes) {
+      throw new Error(`Truncated preview payload (${buf.byteLength} / ${expectedBytes} B)`);
+    }
     return { data: new Float32Array(buf), meta };
   },
 

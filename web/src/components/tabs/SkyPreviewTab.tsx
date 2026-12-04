@@ -137,6 +137,7 @@ function computeAxisGeometry(
   centerMDeg: number,
   fovDeg: number,
   boxPx: number,
+  imgSize: number,
 ): AxisGeometry {
   const unit = chooseOffsetUnit(fovDeg);
   const fovU = fovDeg * unit.scale;
@@ -150,6 +151,7 @@ function computeAxisGeometry(
   const minorStep = majorStep / subdiv;
   const decimals = Math.max(0, -Math.floor(Math.log10(majorStep) + 1e-9));
   const degPerPx = fovDeg / boxPx;
+  const centerPx = imgSize > 0 ? (imgSize / 2 + 0.5) * (boxPx / imgSize) : boxPx / 2;
 
   const fmtTick = (val: number) => {
     if (Math.abs(val) < majorStep * 1e-6) return "0";
@@ -158,14 +160,14 @@ function computeAxisGeometry(
   };
 
   const buildAxis = (centerDeg: number) => {
-    const loU = (centerDeg - fovDeg / 2) * unit.scale;
-    const hiU = (centerDeg + fovDeg / 2) * unit.scale;
+    const loU = (centerDeg - (boxPx - centerPx) * degPerPx) * unit.scale;
+    const hiU = (centerDeg + centerPx * degPerPx) * unit.scale;
     const kMin = Math.ceil(loU / majorStep - 1e-9);
     const kMax = Math.floor(hiU / majorStep + 1e-9);
     const major: AxisTick[] = [];
     for (let k = kMin; k <= kMax; k++) {
       const val = k * majorStep;
-      const posPx = boxPx / 2 - (val / unit.scale - centerDeg) / degPerPx;
+      const posPx = centerPx - (val / unit.scale - centerDeg) / degPerPx;
       if (posPx >= 0.5 && posPx <= boxPx - 0.5) {
         major.push({ posPx, label: fmtTick(val) });
       }
@@ -176,7 +178,7 @@ function computeAxisGeometry(
     for (let k = mMin; k <= mMax; k++) {
       if (k % subdiv === 0) continue;
       const val = k * minorStep;
-      const posPx = boxPx / 2 - (val / unit.scale - centerDeg) / degPerPx;
+      const posPx = centerPx - (val / unit.scale - centerDeg) / degPerPx;
       if (posPx >= 1 && posPx <= boxPx - 1) minorPx.push(posPx);
     }
     return { major, minorPx };
@@ -304,6 +306,9 @@ export function SkyPreviewTab({
   const [editingBound, setEditingBound] = useState<"min" | "max" | null>(null);
   const [minDraft, setMinDraft] = useState("");
   const [maxDraft, setMaxDraft] = useState("");
+  const initialBoundDraftRef = useRef("");
+  const skipBoundBlurRef = useRef(false);
+  const wheelAccumRef = useRef<{ accum: number; lastMs: number }>({ accum: 0, lastMs: 0 });
   const [contourInput, setContourInput] = useState("");
   const set = (patch: Partial<SkyDisplay>) => onDisplayChange((d) => ({ ...d, ...patch }));
   const { colormap, stretch, scaleMode, gain, lock } = display;
@@ -337,6 +342,7 @@ export function SkyPreviewTab({
       preview.meta.center_m_deg,
       preview.meta.fov_deg,
       boxPx,
+      preview.meta.size,
     );
   }, [preview, boxPx]);
 
@@ -437,7 +443,9 @@ export function SkyPreviewTab({
   const activeUnit = FLUX_UNITS.find((u) => u.id === activeUnitId) ?? FLUX_UNITS[0];
 
   const commitManualBound = (which: "min" | "max", raw: string) => {
-    const parsed = Number(raw.trim().replace(/−/g, "-"));
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === initialBoundDraftRef.current) return;
+    const parsed = Number(trimmed.replace(/−/g, "-"));
     if (!Number.isFinite(parsed)) return;
     const valJy = parsed / activeUnit.factor;
     const nextMin = which === "min" ? valJy : scale.vmin;
@@ -559,9 +567,10 @@ export function SkyPreviewTab({
     ctx.drawImage(off, 0, 0, boxPx, boxPx);
 
     const degPerPx = meta.fov_deg / boxPx;
+    const centerPx = (imgSize / 2 + 0.5) * (boxPx / imgSize);
     const lmToCanvas = (lDeg: number, mDeg: number): [number, number] => [
-      boxPx / 2 - (lDeg - meta.center_l_deg) / degPerPx,
-      boxPx / 2 - (mDeg - meta.center_m_deg) / degPerPx,
+      centerPx - (lDeg - meta.center_l_deg) / degPerPx,
+      centerPx - (mDeg - meta.center_m_deg) / degPerPx,
     ];
 
     // σ contours, aligned to pixel centres (see utils/contours.ts)
@@ -877,9 +886,10 @@ export function SkyPreviewTab({
     const ix = Math.min(meta.size - 1, Math.max(0, Math.floor((x / rect.width) * meta.size)));
     const iy = Math.min(meta.size - 1, Math.max(0, Math.floor((y / rect.height) * meta.size)));
     const val = data[iy * meta.size + ix];
-    const degPerPx = meta.fov_deg / rect.width;
-    const lDeg = meta.center_l_deg - (x - rect.width / 2) * degPerPx;
-    const mDeg = meta.center_m_deg - (y - rect.height / 2) * degPerPx;
+    const centerX = (meta.size / 2 + 0.5) * (rect.width / meta.size);
+    const centerY = (meta.size / 2 + 0.5) * (rect.height / meta.size);
+    const lDeg = meta.center_l_deg - (x - centerX) * (meta.fov_deg / rect.width);
+    const mDeg = meta.center_m_deg - (y - centerY) * (meta.fov_deg / rect.height);
     const coords = lmToRadec(lDeg, mDeg, meta.center_ra_deg, meta.center_dec_deg);
     if (!coords) {
       setCursorInfo({ coords: "Outside SIN projection", offset: "", flux: "", snr: null, pbPct: "", outside: true });
@@ -911,7 +921,28 @@ export function SkyPreviewTab({
     const handleWheel = (e: WheelEvent) => {
       e.preventDefault();
       if (e.deltaY === 0) return;
-      const step = Math.round(Math.log2(zoom)) + (e.deltaY < 0 ? 1 : -1);
+      const now = performance.now();
+      const w = wheelAccumRef.current;
+      if (now - w.lastMs > 200) {
+        w.accum = 0;
+      }
+      w.lastMs = now;
+
+      let dir = 0;
+      if (e.deltaMode !== 0 || Math.abs(e.deltaY) >= 40) {
+        dir = e.deltaY < 0 ? 1 : -1;
+        w.accum = 0;
+      } else {
+        if ((w.accum > 0 && e.deltaY < 0) || (w.accum < 0 && e.deltaY > 0)) {
+          w.accum = 0;
+        }
+        w.accum += e.deltaY;
+        if (Math.abs(w.accum) < 40) return;
+        dir = w.accum < 0 ? 1 : -1;
+        w.accum = 0;
+      }
+
+      const step = Math.round(Math.log2(zoom)) + dir;
       const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, step));
       if (nextZoom === zoom) return;
       const meta = preview?.meta;
@@ -922,8 +953,9 @@ export function SkyPreviewTab({
       }
       const rect = canvas.getBoundingClientRect();
       const fov = baseFov / zoom;
-      const deltaL = (0.5 - (e.clientX - rect.left) / rect.width) * fov;
-      const deltaM = (0.5 - (e.clientY - rect.top) / rect.height) * fov;
+      const cxFrac = meta && meta.size > 0 ? (meta.size / 2 + 0.5) / meta.size : 0.5;
+      const deltaL = (cxFrac - (e.clientX - rect.left) / rect.width) * fov;
+      const deltaM = (cxFrac - (e.clientY - rect.top) / rect.height) * fov;
       const blend = 1 - zoom / nextZoom;
       onZoomPan(nextZoom, centerL + deltaL * blend, centerM + deltaM * blend);
     };
@@ -934,9 +966,13 @@ export function SkyPreviewTab({
   const handleClick = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (!preview || !canvasRef.current) return;
     const rect = canvasRef.current.getBoundingClientRect();
-    const degPerPx = preview.meta.fov_deg / rect.width;
-    const lDeg = preview.meta.center_l_deg - (e.clientX - rect.left - rect.width / 2) * degPerPx;
-    const mDeg = preview.meta.center_m_deg - (e.clientY - rect.top - rect.height / 2) * degPerPx;
+    const { meta } = preview;
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const centerX = (meta.size / 2 + 0.5) * (rect.width / meta.size);
+    const centerY = (meta.size / 2 + 0.5) * (rect.height / meta.size);
+    const lDeg = meta.center_l_deg - (x - centerX) * (meta.fov_deg / rect.width);
+    const mDeg = meta.center_m_deg - (y - centerY) * (meta.fov_deg / rect.height);
     onZoomPan(zoom, lDeg, mDeg);
   };
 
@@ -971,10 +1007,11 @@ export function SkyPreviewTab({
   // the rendered preview); using active_fov_deg stays correct while a new preview loads.
   const baseFovDeg = meta ? (meta.active_fov_deg > 0 ? meta.active_fov_deg : meta.fov_deg * zoom) : 0;
   const neededZoom = meta
-    ? Math.min(
-        MAX_SKY_ZOOM,
-        Math.max(zoom * 2, Math.ceil((baseFovDeg * 3600) / ((meta.size * Math.max(meta.psf_min_arcsec, 1e-4)) / 2.5))),
-      )
+    ? (() => {
+        const rawNeeded = (baseFovDeg * 3600) / ((meta.size * Math.max(meta.psf_min_arcsec, 1e-4)) / 2.5);
+        const target = Math.max(zoom * 2, Number.isFinite(rawNeeded) ? rawNeeded : 0);
+        return Math.min(MAX_SKY_ZOOM, Math.max(1, 2 ** Math.ceil(Math.log2(target))));
+      })()
     : zoom;
   const canZoomToBeam = neededZoom > zoom + 1e-9;
   /** Zoom at which the display cell samples the synthesised beam. */
@@ -1286,21 +1323,32 @@ export function SkyPreviewTab({
                   aria-label="Minimum display flux"
                   value={editingBound === "min" ? minDraft : meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : ""}
                   onFocus={() => {
-                    setMinDraft(meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : "");
+                    const init = meta ? fmtEditableNumber(scale.vmin * activeUnit.factor) : "";
+                    skipBoundBlurRef.current = false;
+                    initialBoundDraftRef.current = init;
+                    setMinDraft(init);
                     setEditingBound("min");
                   }}
                   onChange={(e) => setMinDraft(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
+                      e.preventDefault();
+                      skipBoundBlurRef.current = true;
                       commitManualBound("min", minDraft);
                       setEditingBound(null);
                       e.currentTarget.blur();
                     } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      skipBoundBlurRef.current = true;
                       setEditingBound(null);
                       e.currentTarget.blur();
                     }
                   }}
                   onBlur={() => {
+                    if (skipBoundBlurRef.current) {
+                      skipBoundBlurRef.current = false;
+                      return;
+                    }
                     if (editingBound === "min") {
                       commitManualBound("min", minDraft);
                       setEditingBound(null);
@@ -1318,21 +1366,32 @@ export function SkyPreviewTab({
                   aria-label="Maximum display flux"
                   value={editingBound === "max" ? maxDraft : meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : ""}
                   onFocus={() => {
-                    setMaxDraft(meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : "");
+                    const init = meta ? fmtEditableNumber(scale.vmax * activeUnit.factor) : "";
+                    skipBoundBlurRef.current = false;
+                    initialBoundDraftRef.current = init;
+                    setMaxDraft(init);
                     setEditingBound("max");
                   }}
                   onChange={(e) => setMaxDraft(e.target.value)}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
+                      e.preventDefault();
+                      skipBoundBlurRef.current = true;
                       commitManualBound("max", maxDraft);
                       setEditingBound(null);
                       e.currentTarget.blur();
                     } else if (e.key === "Escape") {
+                      e.preventDefault();
+                      skipBoundBlurRef.current = true;
                       setEditingBound(null);
                       e.currentTarget.blur();
                     }
                   }}
                   onBlur={() => {
+                    if (skipBoundBlurRef.current) {
+                      skipBoundBlurRef.current = false;
+                      return;
+                    }
                     if (editingBound === "max") {
                       commitManualBound("max", maxDraft);
                       setEditingBound(null);

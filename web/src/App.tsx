@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import {
   api,
   type EstimateResponse,
+  type ImagingPassConfig,
   type InlineSourceInput,
   type PlannerState,
   type PresetsResponse,
@@ -26,6 +27,7 @@ import { DEFAULT_SKY_DISPLAY, MAX_SKY_ZOOM, SkyPreviewTab, type SkyDisplay } fro
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadTextFile } from "./utils/canvasExport";
 import {
+  ALL_MANAGED_KEYS,
   editableConfig,
   findTelescope,
   displayBandsFor,
@@ -36,6 +38,7 @@ import {
   spectralGrid,
   spectralPair,
   stripManagedWscleanFlags,
+  syncExtraWscleanFlags,
   telescopeKey as keyOfTelescope,
   updateSefdForReceiver,
   withUvCut,
@@ -243,6 +246,7 @@ export function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       if (e.key >= "1" && e.key <= "5") {
@@ -310,7 +314,7 @@ export function App() {
     return {
       config: state.config,
       active_tag: state.active_tag,
-      track_mode: "centred",
+      track_mode: state.track_mode,
       dump_time_s: state.dump_time_s ?? DEFAULT_DUMP_S,
       low_model: state.low_model,
       gridding: state.gridding,
@@ -324,9 +328,12 @@ export function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    state?.config, state?.active_tag, state?.dump_time_s, state?.low_model, state?.gridding, state?.exact, state?.min_el_deg,
-    state?.legacy_half_channel_offset, state?.extra_flags, sessionId, enabledModelIds, flaggedStations, requestEpoch,
+    state?.config, state?.active_tag, state?.track_mode, state?.dump_time_s, state?.low_model, state?.gridding,
+    state?.exact, state?.min_el_deg, state?.legacy_half_channel_offset, state?.extra_flags, sessionId, enabledModelIds,
+    flaggedStations, requestEpoch,
   ]);
+  const coreRequestRef = useRef(coreRequest);
+  coreRequestRef.current = coreRequest;
   const baseRequest = useMemo(
     () => (coreRequest ? { ...coreRequest, channel: activeChannel } : null),
     [coreRequest, activeChannel],
@@ -339,7 +346,7 @@ export function App() {
   // What each endpoint was last asked for (skip refetching unchanged views on tab switches).
   const lastEst = useRef<{ core: object; channel: number | null } | null>(null);
   const lastPrev = useRef<PreviewKey | null>(null);
-  const lastAux = useRef<{ core: object; channel: number | null } | null>(null);
+  const lastAux = useRef<{ core: object } | null>(null);
   const forgetRequests = () => {
     lastEst.current = null;
     lastPrev.current = null;
@@ -409,13 +416,14 @@ export function App() {
       api
         .estimate(baseRequest, ctrl.signal)
         .then((res) => {
+          if (ctrl.signal.aborted || estAbort.current !== ctrl) return;
           setEstimate(res);
           clearError("estimate");
         })
         .catch((e) => {
-          if (e instanceof DOMException && e.name === "AbortError") return;
+          if (ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
           if (lastEst.current?.core === coreRequest) lastEst.current = null; // allow a retry
-          showError("estimate", e);
+          if (estAbort.current === ctrl) showError("estimate", e);
         })
         .finally(() => {
           if (estAbort.current === ctrl) setBusyEstimate(false);
@@ -456,14 +464,17 @@ export function App() {
           ctrl.signal,
         )
         .then((res) => {
+          if (ctrl.signal.aborted || prevAbort.current !== ctrl) return;
           setPreview(res);
           clearError("preview");
         })
         .catch((e) => {
-          if (e instanceof DOMException && e.name === "AbortError") return;
+          if (ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
           // Never keep a stale key: the next zoom / pan / edit must refetch.
-          lastPrev.current = null;
-          showError("preview", e);
+          if (prevAbort.current === ctrl) {
+            lastPrev.current = null;
+            showError("preview", e);
+          }
         })
         .finally(() => {
           if (prevAbort.current === ctrl) setBusyPreview(false);
@@ -472,31 +483,32 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [coreRequest, baseRequest, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, blocked, showError, clearError]);
 
-  // /api/psf + /api/uv — only while Array & PSF is visible.
+  // /api/psf + /api/uv — only while Array & PSF is visible (independent of activeChannel).
   useEffect(() => {
-    if (!coreRequest || !baseRequest || tab !== "array" || blocked) return;
+    if (!coreRequest || tab !== "array" || blocked) return;
     const last = lastAux.current;
-    if (last && last.core === coreRequest && last.channel === activeChannel) return;
+    if (last && last.core === coreRequest) return;
     const timer = window.setTimeout(() => {
-      const key = { core: coreRequest, channel: activeChannel };
+      const key = { core: coreRequest };
       lastAux.current = key;
       auxAbort.current?.abort();
       const ctrl = new AbortController();
       auxAbort.current = ctrl;
-      Promise.all([api.psf(baseRequest, ctrl.signal), api.uv(baseRequest, ctrl.signal)])
+      Promise.all([api.psf(coreRequest, ctrl.signal), api.uv(coreRequest, ctrl.signal)])
         .then(([pRes, uRes]) => {
+          if (ctrl.signal.aborted || auxAbort.current !== ctrl) return;
           setPsf(pRes);
           setUv(uRes);
           clearError("aux");
         })
         .catch((e) => {
-          if (e instanceof DOMException && e.name === "AbortError") return;
+          if (ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
           if (lastAux.current === key) lastAux.current = null;
-          showError("aux", e);
+          if (auxAbort.current === ctrl) showError("aux", e);
         });
     }, DEBOUNCE.arrayAux);
     return () => window.clearTimeout(timer);
-  }, [coreRequest, baseRequest, activeChannel, tab, blocked, showError, clearError]);
+  }, [coreRequest, tab, blocked, showError, clearError]);
 
   const updateState = useCallback((updater: (prev: PlannerState) => PlannerState) => {
     setState((prev) => (prev ? updater(prev) : prev));
@@ -552,15 +564,19 @@ export function App() {
   };
 
   const handleSolveTime = async (targetRmsJy: number, mode: SolveMode): Promise<SolveOutcome> => {
-    if (!baseRequest) return { ok: false, error: "The planner is still loading." };
+    if (!baseRequest || !coreRequest) return { ok: false, error: "The planner is still loading." };
     if (noLayout) {
       return { ok: false, error: `${currentTel?.label ?? "This telescope"} has no station layout yet, so the duration cannot be solved.` };
     }
     if (geometryIssue) {
       return { ok: false, error: `Imaging pass “${geometryIssue.tag}” exceeds ${MAX_IMAGE_PX.toLocaleString()} px: fix its FoV or cell first.` };
     }
+    const reqCore = coreRequest;
     try {
       const res = await api.solveTime({ ...baseRequest, target_rms_jy: targetRmsJy, mode });
+      if (coreRequestRef.current !== reqCore) {
+        return { ok: false, error: "Observation parameters changed while solving; try again." };
+      }
       if (!(res.duration_s > 0) || !Number.isFinite(res.duration_s)) {
         return { ok: false, error: "The backend returned an invalid duration." };
       }
@@ -809,18 +825,26 @@ export function App() {
 
   const handleExportSummary = async (format: "markdown" | "json") => {
     if (!baseRequest) return;
-    const txt = await api.exportSummary({ ...baseRequest, title: state?.title, format });
-    downloadTextFile(
-      txt,
-      format === "markdown" ? "observation-summary.md" : "observation-summary.json",
-      format === "markdown" ? "text/markdown" : "application/json",
-    );
+    try {
+      const txt = await api.exportSummary({ ...baseRequest, title: state?.title, format });
+      downloadTextFile(
+        txt,
+        format === "markdown" ? "observation-summary.md" : "observation-summary.json",
+        format === "markdown" ? "text/markdown" : "application/json",
+      );
+    } catch (e) {
+      showError("other", e);
+    }
   };
 
   const handleExportSession = async () => {
     if (!state) return;
-    const res = await api.exportSession({ ...state, flagged_stations: flaggedStations } as unknown as Record<string, unknown>);
-    downloadTextFile(res.json, "skasim-planner-session.json", "application/json");
+    try {
+      const res = await api.exportSession({ ...state, flagged_stations: flaggedStations } as unknown as Record<string, unknown>);
+      downloadTextFile(res.json, "skasim-planner-session.json", "application/json");
+    } catch (e) {
+      showError("other", e);
+    }
   };
 
   const applyImportedConfig = async (
@@ -828,32 +852,35 @@ export function App() {
       | string
       | { raw_json?: string; filename?: string; config_path?: string; session_id?: string | null },
   ) => {
-    const res = await api.importConfig(payload);
+    const reqPayload =
+      typeof payload === "string"
+        ? { raw_json: payload, session_id: sessionId }
+        : { session_id: sessionId, ...payload };
+    const res = await api.importConfig(reqPayload);
     const rawTitle = (res.config as { title?: string }).title;
-    const config = editableConfig(res.config);
+    const baseConfig = editableConfig(res.config);
     if (res.session_id != null) {
       setSessionId(res.session_id);
       setModels(res.models ?? []);
     } else {
       setModels((prev) => prev.filter((m) => !m.demo));
     }
-    setFlagState({ telescope: flagKeyFor(config), stations: NO_FLAGS });
+    setFlagState({ telescope: flagKeyFor(baseConfig), stations: NO_FLAGS });
     setChannel(null);
     resetSkyView();
-    const ALL_MANAGED_WSCLEAN = [
-      "clean_iterations",
-      "mgain",
-      "auto_mask",
-      "auto_threshold",
-      "channels_out",
-      "multiscale",
-      "join_channels",
-      "local_rms",
-    ] as const;
     const cleanedFlags: Record<string, string> = {};
+    const patchesByTag: Record<string, Partial<ImagingPassConfig>> = {};
     for (const [k, v] of Object.entries(res.extra_flags ?? {})) {
-      cleanedFlags[k] = stripManagedWscleanFlags(v, ALL_MANAGED_WSCLEAN);
+      const { patch, cleanedExtra } = syncExtraWscleanFlags(v);
+      patchesByTag[k] = patch;
+      cleanedFlags[k] = stripManagedWscleanFlags(cleanedExtra, ALL_MANAGED_KEYS);
     }
+    const config = {
+      ...baseConfig,
+      imaging: baseConfig.imaging.map((p) =>
+        patchesByTag[p.tag] ? { ...p, ...patchesByTag[p.tag] } : p,
+      ),
+    };
     updateState((prev) => ({
       ...prev,
       title: rawTitle || prev.title,
@@ -868,7 +895,7 @@ export function App() {
   const handleImportConfigFile = async (file: File) => {
     try {
       const txt = await file.text();
-      await applyImportedConfig({ raw_json: txt, filename: file.name });
+      await applyImportedConfig({ raw_json: txt, filename: file.name, session_id: sessionId });
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
@@ -882,7 +909,7 @@ export function App() {
       const config = editableConfig(saved.config);
       setState({
         ...saved,
-        track_mode: "centred",
+        track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
         dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
         config,
         active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
@@ -1151,13 +1178,21 @@ export function App() {
           onAttachLocalPath={handleAttachLocalPath}
           onToggleModel={async (mid, enabled) => {
             if (!sessionId) return;
-            const res = await api.toggleModel(mid, sessionId, enabled);
-            setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
+            try {
+              const res = await api.toggleModel(mid, sessionId, enabled);
+              setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
+            } catch (e) {
+              showError("other", e);
+            }
           }}
           onDeleteModel={async (mid) => {
             if (!sessionId) return;
-            await api.deleteModel(mid, sessionId);
-            setModels((prev) => prev.filter((m) => m.model_id !== mid));
+            try {
+              await api.deleteModel(mid, sessionId);
+              setModels((prev) => prev.filter((m) => m.model_id !== mid));
+            } catch (e) {
+              showError("other", e);
+            }
           }}
           onOpenBuilder={(m) => setBuilderTarget(m ?? "new")}
           onApplyQuickPreset={applyQuickPreset}
@@ -1372,7 +1407,6 @@ export function App() {
                 focusStartTime={focusedSection?.field === "start_time" || focusedSection?.field === "observation.start_time"}
                 onStartTimeChange={(start_time) => updateState((prev) => ({
                   ...prev,
-                  track_mode: "centred",
                   config: { ...prev.config, observation: { ...prev.config.observation, start_time } },
                 }))}
                 onMinElChange={(minEl) => updateState((prev) => ({ ...prev, min_el_deg: minEl }))}

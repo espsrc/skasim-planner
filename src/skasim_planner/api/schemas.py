@@ -17,13 +17,13 @@ class ObservationRequest(BaseModel):
 
     config: dict[str, Any]
     flagged_stations: list[int] = Field(default_factory=list)
-    dump_time_s: float = Field(default=DUMP_TIME_S, gt=0.0, le=3600.0)
+    dump_time_s: float = Field(default=DUMP_TIME_S, gt=0.0, le=3600.0, allow_inf_nan=False)
     active_tag: str | None = None
     track_mode: Literal["centred", "skasim_culmination_start"] = "centred"
     low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
     gridding: Literal["kaiser_bessel", "nearest"] = "kaiser_bessel"
     exact: bool = False
-    min_el_deg: float = Field(default=15.0, ge=0.0, lt=90.0)
+    min_el_deg: float = Field(default=15.0, ge=0.0, lt=90.0, allow_inf_nan=False)
     legacy_half_channel_offset: bool = False
     channel: int | None = None
     session_id: str | None = None
@@ -35,15 +35,15 @@ class ObservationRequest(BaseModel):
 class PreviewRequest(ObservationRequest):
     view: Literal["restored", "dirty", "apparent", "model"] = "restored"
     size: int = Field(default=256, ge=64, le=512)
-    zoom: float = Field(default=1.0, gt=0.0, le=256.0)
-    center_l_deg: float = 0.0
-    center_m_deg: float = 0.0
+    zoom: float = Field(default=1.0, gt=0.0, le=1024.0, allow_inf_nan=False)
+    center_l_deg: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
+    center_m_deg: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
     seed: int = 1
     noise: bool | None = None
 
 
 class SolveTimeRequest(ObservationRequest):
-    target_rms_jy: float = Field(gt=0.0)
+    target_rms_jy: float = Field(gt=0.0, allow_inf_nan=False)
     mode: Literal["auto", "continuum", "channel"] = "auto"
 
 
@@ -53,7 +53,7 @@ class LocalModelRequest(BaseModel):
     kind: Literal[
         "auto", "catalogue", "static_stokes_maps", "casa_taylor_terms", "spectral_cube", "alpha"
     ] = "auto"
-    reference_frequency_hz: float | None = Field(default=None, gt=0.0)
+    reference_frequency_hz: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     attach_to_model_id: str | None = None
 
 
@@ -61,16 +61,16 @@ class InlineBuilderRequest(BaseModel):
     session_id: str | None = None
     model_id: str | None = None
     name: str = "Custom sources"
-    center_ra_deg: float = Field(ge=0.0, lt=360.0)
-    center_dec_deg: float = Field(ge=-90.0, le=90.0)
+    center_ra_deg: float = Field(ge=0.0, lt=360.0, allow_inf_nan=False)
+    center_dec_deg: float = Field(ge=-90.0, le=90.0, allow_inf_nan=False)
     sources: list[InlineSourceInput] = Field(min_length=1)
 
 
 class DemoLoadRequest(BaseModel):
     session_id: str | None = None
-    center_ra_deg: float = 150.0
-    center_dec_deg: float = -30.0
-    hi_freq_mhz: float = 1393.24
+    center_ra_deg: float = Field(default=150.0, allow_inf_nan=False)
+    center_dec_deg: float = Field(default=-30.0, ge=-90.0, le=90.0, allow_inf_nan=False)
+    hi_freq_mhz: float = Field(default=1393.24, gt=0.0, allow_inf_nan=False)
 
 
 class ModelToggleRequest(BaseModel):

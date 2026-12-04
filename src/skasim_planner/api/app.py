@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Any
 
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
@@ -47,6 +51,23 @@ def create_app(
         version=__version__,
         lifespan=lifespan,
     )
+
+    def _sanitize_json_numbers(obj: Any) -> Any:
+        if isinstance(obj, float):
+            return obj if math.isfinite(obj) else str(obj)
+        if isinstance(obj, dict):
+            return {k: _sanitize_json_numbers(v) for k, v in obj.items()}
+        if isinstance(obj, (list, tuple)):
+            return [_sanitize_json_numbers(v) for v in obj]
+        return obj
+
+    @app.exception_handler(RequestValidationError)
+    async def _validation_error_handler(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        safe_errors = _sanitize_json_numbers(jsonable_encoder(exc.errors()))
+        return JSONResponse(status_code=422, content={"detail": safe_errors})
+
     app.state.session_store = store
     app.include_router(build_router())
 

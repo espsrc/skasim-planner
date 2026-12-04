@@ -376,7 +376,7 @@ export function resolveBandExcluded(
 /* uv-range cuts carried as WSClean flags (-minuv-l / -maxuv-l)         */
 /* ------------------------------------------------------------------ */
 
-const UV_FLAG_RE = /(^|\s)-(minuv|maxuv)-l(?:\s+(\S+))?(?=\s|$)/g;
+const UV_FLAG_RE = /(^|\s)-(minuv|maxuv)-l(?:\s+(?!--?[a-z])(\S+))?(?=\s|$)/gi;
 
 export interface UvCut {
   min: number | null;
@@ -388,9 +388,10 @@ export function parseUvCut(flags: string | null | undefined): UvCut {
   const cut: UvCut = { min: null, max: null };
   if (!flags) return cut;
   for (const m of flags.matchAll(UV_FLAG_RE)) {
+    if (m[3] === undefined) continue;
     const v = Number(m[3]);
     if (!Number.isFinite(v) || v <= 0) continue;
-    if (m[2] === "minuv") cut.min = v;
+    if (m[2].toLowerCase() === "minuv") cut.min = v;
     else cut.max = v;
   }
   return cut;
@@ -416,6 +417,9 @@ export type ManagedWscleanKey =
   | "auto_mask"
   | "auto_threshold"
   | "channels_out"
+  | "padding"
+  | "threads"
+  | "multiscale_scales"
   | "multiscale"
   | "join_channels"
   | "local_rms";
@@ -431,6 +435,11 @@ const VALUE_FLAG_TO_KEY: Record<string, ManagedWscleanKey> = {
   "--auto-threshold": "auto_threshold",
   "-channels-out": "channels_out",
   "--channels-out": "channels_out",
+  "-padding": "padding",
+  "--padding": "padding",
+  "-j": "threads",
+  "-multiscale-scales": "multiscale_scales",
+  "--multiscale-scales": "multiscale_scales",
 };
 
 const BOOL_FLAG_TO_ENTRY: Record<string, { key: "multiscale" | "join_channels" | "local_rms"; value: boolean }> = {
@@ -448,31 +457,86 @@ const BOOL_FLAG_TO_ENTRY: Record<string, { key: "multiscale" | "join_channels" |
   "--no-local-rms": { key: "local_rms", value: false },
 };
 
-const ALL_MANAGED_KEYS: readonly ManagedWscleanKey[] = [
+export const ALL_MANAGED_KEYS: readonly ManagedWscleanKey[] = [
   "clean_iterations",
   "mgain",
   "auto_mask",
   "auto_threshold",
   "channels_out",
+  "padding",
+  "threads",
+  "multiscale_scales",
   "multiscale",
   "join_channels",
   "local_rms",
 ];
 
+const IS_FLAG_RE = /^--?(?!(?:inf(?:inity)?|nan)$)[a-z]/i;
+
+function quoteFlagToken(tok: string): string {
+  return /\s/.test(tok) ? JSON.stringify(tok) : tok;
+}
+
 function tokenizeFlags(text: string): string[] {
   const tokens: string[] = [];
   const re = /"([^"\\]*(?:\\.[^"\\]*)*)"|'([^']*)'|(\S+)/g;
   for (const m of text.matchAll(re)) {
-    const raw = m[0];
+    const unquoted = m[1] !== undefined ? m[1].replace(/\\(.)/g, "$1") : m[2] !== undefined ? m[2] : m[3];
     // Split --flag=value or -flag=value for managed flags
-    const eq = raw.match(/^(--?[a-z][a-z0-9-]*)=(.+)$/i);
+    const eq = unquoted.match(/^(--?[a-z][a-z0-9-]*)=(.+)$/i);
     if (eq && (VALUE_FLAG_TO_KEY[eq[1].toLowerCase()] || BOOL_FLAG_TO_ENTRY[eq[1].toLowerCase()])) {
       tokens.push(eq[1], eq[2]);
     } else {
-      tokens.push(raw);
+      tokens.push(unquoted);
     }
   }
   return tokens;
+}
+
+function applyManagedValueFlag(
+  valKey: ManagedWscleanKey,
+  raw: string,
+  patch: Partial<ImagingPassConfig>,
+): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (valKey === "multiscale_scales") {
+    const parts = trimmed.split(",");
+    if (!parts.length || parts.some((p) => !p.trim())) return false;
+    const scales = parts.map((p) => Number(p));
+    if (scales.every((n) => Number.isFinite(n) && Number.isInteger(n) && n >= 0)) {
+      patch.multiscale_scales = scales;
+      return true;
+    }
+    return false;
+  }
+  const num = Number(trimmed);
+  if (!Number.isFinite(num)) return false;
+  if (valKey === "clean_iterations" && Number.isInteger(num) && num >= 0) {
+    patch.clean_iterations = num;
+    return true;
+  }
+  if (valKey === "channels_out" && Number.isInteger(num) && num >= 1) {
+    patch.channels_out = num;
+    return true;
+  }
+  if (valKey === "mgain" && num > 0 && num <= 1) {
+    patch.mgain = num;
+    return true;
+  }
+  if ((valKey === "auto_mask" || valKey === "auto_threshold") && num >= 0) {
+    patch[valKey] = num;
+    return true;
+  }
+  if (valKey === "padding" && num > 0) {
+    patch.padding = num;
+    return true;
+  }
+  if (valKey === "threads" && Number.isInteger(num) && num >= 1) {
+    patch.threads = num;
+    return true;
+  }
+  return false;
 }
 
 /** Strip specific managed WSClean flags from an extra_flags string so form fields never collide. */
@@ -489,14 +553,14 @@ export function stripManagedWscleanFlags(
     const low = tok.toLowerCase();
     const valKey = VALUE_FLAG_TO_KEY[low];
     if (valKey && drop.has(valKey)) {
-      if (i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) i++;
+      if (i + 1 < tokens.length && !IS_FLAG_RE.test(tokens[i + 1])) i++;
       continue;
     }
     const boolEntry = BOOL_FLAG_TO_ENTRY[low];
     if (boolEntry && drop.has(boolEntry.key)) {
       continue;
     }
-    out.push(tok);
+    out.push(quoteFlagToken(tok));
   }
   return out.join(" ");
 }
@@ -522,8 +586,17 @@ export function formatWscleanFlagsLines(
   if (pass.channels_out != null) {
     lines.push(`-channels-out ${pass.channels_out}`);
   }
+  if (pass.padding != null) {
+    lines.push(`-padding ${pass.padding}`);
+  }
+  if (pass.threads != null) {
+    lines.push(`-j ${pass.threads}`);
+  }
   if (pass.multiscale === true) {
     lines.push("-multiscale");
+  }
+  if (pass.multiscale_scales?.length) {
+    lines.push(`-multiscale-scales ${pass.multiscale_scales.join(",")}`);
   }
   if (pass.join_channels === false) {
     lines.push("-no-join-channels");
@@ -531,16 +604,18 @@ export function formatWscleanFlagsLines(
   if (pass.local_rms === false) {
     lines.push("-no-local-rms");
   }
-  const cleanExtra = stripManagedWscleanFlags(extra, ALL_MANAGED_KEYS);
+  // Strip valid managed flags already rendered above while preserving any invalid tokens in extra.
+  const { cleanedExtra: cleanExtra } = syncExtraWscleanFlags(extra ?? "");
   if (cleanExtra) {
     const tokens = tokenizeFlags(cleanExtra);
     let current: string[] = [];
     for (const tok of tokens) {
-      if (/^--?[a-z]/i.test(tok) && current.length) {
+      const emitted = quoteFlagToken(tok);
+      if (IS_FLAG_RE.test(tok) && current.length) {
         lines.push(current.join(" "));
-        current = [tok];
+        current = [emitted];
       } else {
-        current.push(tok);
+        current.push(emitted);
       }
     }
     if (current.length) lines.push(current.join(" "));
@@ -549,9 +624,13 @@ export function formatWscleanFlagsLines(
 }
 
 /** Parse the multiline WSClean flags editor back into full managed pass fields + passthrough extra_flags.
- * Managed flags omitted from the editor reset back to their defaults; half-typed managed flags are ignored
- * while editing so the backend never receives invalid tokens. */
-export function parseWscleanFlagsEditor(text: string): {
+ * Managed flags omitted from the editor reset back to their defaults (preserving explicit `true` for
+ * `join_channels` / `local_rms` since they are omitted as defaults when formatted); invalid managed value
+ * flags remain in `cleanedExtra` so backend diagnostics report `invalid_wsclean_flag`. */
+export function parseWscleanFlagsEditor(
+  text: string,
+  currentPass?: ImagingPassConfig,
+): {
   patch: Partial<ImagingPassConfig>;
   cleanedExtra: string;
 } {
@@ -562,9 +641,12 @@ export function parseWscleanFlagsEditor(text: string): {
     auto_mask: null,
     auto_threshold: null,
     channels_out: null,
+    padding: null,
+    threads: null,
+    multiscale_scales: null,
     multiscale: false,
-    join_channels: null,
-    local_rms: null,
+    join_channels: currentPass?.join_channels === true ? true : null,
+    local_rms: currentPass?.local_rms === true ? true : null,
   };
   const kept: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
@@ -572,21 +654,16 @@ export function parseWscleanFlagsEditor(text: string): {
     const low = tok.toLowerCase();
     const valKey = VALUE_FLAG_TO_KEY[low];
     if (valKey) {
-      if (i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) {
-        const num = Number(tokens[i + 1]);
-        if (Number.isFinite(num)) {
-          if (valKey === "clean_iterations" && Number.isInteger(num) && num >= 0) {
-            patch.clean_iterations = num;
-          } else if (valKey === "channels_out" && Number.isInteger(num) && num >= 1) {
-            patch.channels_out = num;
-          } else if (valKey === "mgain" && num > 0 && num <= 1) {
-            patch.mgain = num;
-          } else if ((valKey === "auto_mask" || valKey === "auto_threshold") && num >= 0) {
-            patch[valKey] = num;
-          }
+      if (i + 1 < tokens.length && !IS_FLAG_RE.test(tokens[i + 1])) {
+        if (applyManagedValueFlag(valKey, tokens[i + 1], patch)) {
+          i++;
+          continue;
         }
+        kept.push(quoteFlagToken(tok), quoteFlagToken(tokens[i + 1]));
         i++;
+        continue;
       }
+      kept.push(quoteFlagToken(tok));
       continue;
     }
     const boolEntry = BOOL_FLAG_TO_ENTRY[low];
@@ -594,7 +671,7 @@ export function parseWscleanFlagsEditor(text: string): {
       patch[boolEntry.key] = boolEntry.value;
       continue;
     }
-    kept.push(tok);
+    kept.push(quoteFlagToken(tok));
   }
   return { patch, cleanedExtra: kept.join(" ") };
 }
@@ -611,33 +688,25 @@ export function syncExtraWscleanFlags(extra: string): {
     const tok = tokens[i];
     const low = tok.toLowerCase();
     const valKey = VALUE_FLAG_TO_KEY[low];
-    if (valKey && i + 1 < tokens.length && !/^--?[a-z]/i.test(tokens[i + 1])) {
-      const raw = tokens[i + 1];
-      const num = Number(raw);
-      if (Number.isFinite(num)) {
-        if ((valKey === "clean_iterations" || valKey === "channels_out") && Number.isInteger(num) && num >= 0) {
-          patch[valKey] = num;
+    if (valKey) {
+      if (i + 1 < tokens.length && !IS_FLAG_RE.test(tokens[i + 1])) {
+        if (applyManagedValueFlag(valKey, tokens[i + 1], patch)) {
           i++;
           continue;
         }
-        if (valKey === "mgain" && num > 0 && num <= 1) {
-          patch.mgain = num;
-          i++;
-          continue;
-        }
-        if ((valKey === "auto_mask" || valKey === "auto_threshold") && num >= 0) {
-          patch[valKey] = num;
-          i++;
-          continue;
-        }
+        kept.push(quoteFlagToken(tok), quoteFlagToken(tokens[i + 1]));
+        i++;
+        continue;
       }
+      kept.push(quoteFlagToken(tok));
+      continue;
     }
     const boolEntry = BOOL_FLAG_TO_ENTRY[low];
     if (boolEntry) {
       patch[boolEntry.key] = boolEntry.value;
       continue;
     }
-    kept.push(tok);
+    kept.push(quoteFlagToken(tok));
   }
   return { patch, cleanedExtra: kept.join(" ") };
 }

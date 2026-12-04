@@ -370,9 +370,60 @@ def _next_smooth_even(n: int) -> int:
         m += 2
 
 
+def _sky_jacobian_arcsec(wcs, shape, stride: int, ra0: float, dec0: float):
+    cy, cx = (shape[0] - 1) / 2.0, (shape[1] - 1) / 2.0
+    step = 0.5 * stride
+    px = np.array([cx + step, cx - step, cx, cx], dtype=np.float64)
+    py = np.array([cy, cy, cy + step, cy - step], dtype=np.float64)
+    ra, dec = wcs_pixel_to_icrs_deg(wcs, px, py)
+    e, n = off_deg(ra, dec, ra0, dec0)
+    if np.all(np.isfinite(e)) and np.all(np.isfinite(n)):
+        return (
+            float((e[0] - e[1]) * 3600.0),
+            float((e[2] - e[3]) * 3600.0),
+            float((n[0] - n[1]) * 3600.0),
+            float((n[2] - n[3]) * 3600.0),
+        )
+    psm = wcs.pixel_scale_matrix * (3600.0 * stride)
+    return float(psm[0, 0]), float(psm[0, 1]), float(psm[1, 0]), float(psm[1, 1])
+
+
+@lru_cache(maxsize=16)
+def _beam_kernel_rfft(
+    py: int,
+    px: int,
+    rad: int,
+    j_ex: float,
+    j_ey: float,
+    j_nx: float,
+    j_ny: float,
+    beam_maj_arcsec: float,
+    beam_min_arcsec: float,
+    beam_pa_deg: float,
+) -> np.ndarray:
+    fwhm_to_sigma = 1.0 / np.sqrt(8.0 * np.log(2.0))
+    a_arc = max(beam_maj_arcsec * fwhm_to_sigma, 1e-9)
+    b_arc = max(beam_min_arcsec * fwhm_to_sigma, 1e-9)
+    ky = np.fft.fftfreq(py) * py
+    kx = np.fft.fftfreq(px) * px
+    de = j_ex * kx[None, :] + j_ey * ky[:, None]
+    dn = j_nx * kx[None, :] + j_ny * ky[:, None]
+    pa = np.deg2rad(beam_pa_deg)
+    sin_pa, cos_pa = np.sin(pa), np.cos(pa)
+    major = (de * sin_pa + dn * cos_pa) / a_arc
+    minor = (de * cos_pa - dn * sin_pa) / b_arc
+    kern = np.where(
+        (np.abs(kx[None, :]) <= rad) & (np.abs(ky[:, None]) <= rad),
+        np.exp(-0.5 * (major**2 + minor**2)),
+        0.0,
+    ).astype(np.float32)
+    return np.fft.rfft2(kern)
+
+
 def _convolved_peak_jy_per_beam(
     planes: np.ndarray,
-    cell_eff_arcsec: float,
+    jac_arcsec: tuple[float, float, float, float],
+    cell_area_arcsec2: float,
     beam_maj_arcsec: float,
     beam_min_arcsec: float,
     beam_pa_deg: float,
@@ -388,34 +439,41 @@ def _convolved_peak_jy_per_beam(
         np.pi
         * beam_maj_arcsec
         * beam_min_arcsec
-        / (4.0 * np.log(2.0) * max(cell_eff_arcsec**2, 1e-30))
+        / (4.0 * np.log(2.0) * max(cell_area_arcsec2, 1e-30))
     )
     if beam_solid_px <= 1.0:
         return max_raw
+    j_ex, j_ey, j_nx, j_ny = jac_arcsec
+    step_min = max(min(np.hypot(j_ex, j_nx), np.hypot(j_ey, j_ny)), 1e-9)
     fwhm_to_sigma = 1.0 / np.sqrt(8.0 * np.log(2.0))
-    a = beam_maj_arcsec * fwhm_to_sigma / max(cell_eff_arcsec, 1e-12)
-    b = beam_min_arcsec * fwhm_to_sigma / max(cell_eff_arcsec, 1e-12)
+    max_sigma_px = (beam_maj_arcsec * fwhm_to_sigma) / step_min
     ny, nx = arr.shape[-2], arr.shape[-1]
-    rad = min(max(ny, nx), max(3, int(np.ceil(4.5 * max(a, b))) + 1))
+    rad = min(max(ny, nx), max(3, int(np.ceil(4.5 * max_sigma_px)) + 1))
     py = _next_smooth_even(ny + 2 * rad)
     px = _next_smooth_even(nx + 2 * rad)
-    ky = np.fft.fftfreq(py) * py
-    kx = np.fft.fftfreq(px) * px
-    pa = np.deg2rad(beam_pa_deg)
-    sin_pa, cos_pa = np.sin(pa), np.cos(pa)
-    major = (kx[None, :] * sin_pa + ky[:, None] * cos_pa) / max(a, 1e-6)
-    minor = (kx[None, :] * cos_pa - ky[:, None] * sin_pa) / max(b, 1e-6)
-    kern = np.where(
-        (np.abs(kx[None, :]) <= rad) & (np.abs(ky[:, None]) <= rad),
-        np.exp(-0.5 * (major**2 + minor**2)),
-        0.0,
-    ).astype(np.float32)
-    kern_rfft = np.fft.rfft2(kern)
-    f32 = np.asarray(arr, dtype=np.float32)
-    conv = np.fft.irfft2(
-        np.fft.rfft2(f32, s=(py, px), axes=(-2, -1)) * kern_rfft, s=(py, px), axes=(-2, -1)
+    kern_rfft = _beam_kernel_rfft(
+        py,
+        px,
+        rad,
+        round(j_ex, 7),
+        round(j_ey, 7),
+        round(j_nx, 7),
+        round(j_ny, 7),
+        round(beam_maj_arcsec, 6),
+        round(beam_min_arcsec, 6),
+        round(beam_pa_deg, 5),
     )
-    return float(np.max(conv[:, :ny, :nx]))
+    peak_val = 0.0
+    chunk_k = max(1, min(arr.shape[0], 4_000_000 // max(py * px, 1)))
+    for k0 in range(0, arr.shape[0], chunk_k):
+        f32 = np.asarray(arr[k0 : k0 + chunk_k], dtype=np.float32)
+        conv = np.fft.irfft2(
+            np.fft.rfft2(f32, s=(py, px), axes=(-2, -1)) * kern_rfft,
+            s=(py, px),
+            axes=(-2, -1),
+        )
+        peak_val = max(peak_val, float(np.max(conv[:, :ny, :nx])))
+    return peak_val
 
 
 def _emission_extent_arcsec(
@@ -526,19 +584,22 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
         peak = 0.0
     else:
         shape = model.spatial_shape
-        stride = max(1, (max(shape) + 511) // 512)
-        east, north = _cached_strided_offsets(
-            model.wcs, shape, stride, float(run.center.ra.deg), float(run.center.dec.deg)
-        )
-        pixel_area = abs(np.linalg.det(model.wcs.pixel_scale_matrix)) * 3600**2
-        cell_eff = float(np.sqrt(max(pixel_area, 1e-30)) * stride)
+        psm = model.wcs.pixel_scale_matrix
+        pixel_area = abs(np.linalg.det(psm)) * 3600**2
+        cell_min = float(np.min(np.hypot(psm[:, 0], psm[:, 1])) * 3600.0)
+        max_safe_stride = max(1, int(np.floor(beam_min / max(2.5 * cell_min, 1e-12))))
+        stride = min(max(1, (max(shape) + 511) // 512), max_safe_stride)
+        ra0 = float(run.center.ra.deg)
+        dec0 = float(run.center.dec.deg)
+        east, north = _cached_strided_offsets(model.wcs, shape, stride, ra0, dec0)
+        cell_area_eff = float(pixel_area * (stride**2))
+        jac = _sky_jacobian_arcsec(model.wcs, shape, stride, ra0, dec0)
         half_fov = run.geometries[tag].effective_fov_deg / 2
         inside_fov = (
             np.isfinite(east)
             & np.isfinite(north)
             & (np.maximum(np.abs(east), np.abs(north)) <= half_fov)
         )
-        apparent_flux_override: float | None = None
         if inside_fov.any():
             if model.kind == "spectral_cube":
                 rms = channel_rms
@@ -549,35 +610,17 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                 if len(freqs):
                     reduced_sum = _block_reduce(model.data, stride, np.add)
                     env = np.zeros_like(east, dtype=np.float64)
-                    all_batches: list[np.ndarray] = []
                     chan_sums: list[float] = []
-                    total_voxels = len(freqs) * east.size
                     for batch in _apparent_cube_batches(
                         model, run, freqs, east, north, data=reduced_sum
                     ):
                         batch_fov = batch * inside_fov
                         chan_sums.extend(float(v) for v in batch.sum(axis=(1, 2)))
                         env = np.maximum(env, np.max(batch_fov, axis=0))
-                        if total_voxels <= 4_000_000:
-                            peak = max(
-                                peak,
-                                _convolved_peak_jy_per_beam(
-                                    batch_fov, cell_eff, beam_maj, beam_min, beam_pa
-                                ),
-                            )
-                        else:
-                            all_batches.append(batch_fov)
-                    if total_voxels > 4_000_000 and all_batches:
-                        stacked = np.concatenate(all_batches, axis=0)
-                        c_max = stacked.max(axis=(1, 2))
-                        c_sum = stacked.sum(axis=(1, 2))
-                        top_idx = np.unique(
-                            np.concatenate([np.argsort(c_max)[-6:], np.argsort(c_sum)[-6:]])
-                        )
                         peak = max(
                             peak,
                             _convolved_peak_jy_per_beam(
-                                stacked[top_idx], cell_eff, beam_maj, beam_min, beam_pa
+                                batch_fov, jac, cell_area_eff, beam_maj, beam_min, beam_pa
                             ),
                         )
                     extent = _emission_extent_arcsec(env, east, north, inside_fov)
@@ -589,7 +632,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                     apparent_flux_override = 0.0
             else:
                 pb = primary_beam(run, east, north, f)
-                if stride == 1:
+                if stride == 1 and max(shape) <= 1024:
                     plane = spectral_plane(model, f, run.grid.channel_width_mhz * 1e6) * pb
                 elif (
                     model.kind == "casa_taylor_terms"
@@ -625,7 +668,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                         )
                 extent = _emission_extent_arcsec(plane, east, north, inside_fov)
                 peak = _convolved_peak_jy_per_beam(
-                    plane * inside_fov, cell_eff, beam_maj, beam_min, beam_pa
+                    plane * inside_fov, jac, cell_area_eff, beam_maj, beam_min, beam_pa
                 )
         elif model.kind == "spectral_cube":
             apparent_flux_override = 0.0

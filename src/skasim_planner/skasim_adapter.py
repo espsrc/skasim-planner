@@ -21,7 +21,7 @@ from astropy.wcs import WcsError
 from numpy.typing import ArrayLike, NDArray
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .flags import extra_checks, parse_extra, split_wsclean_command
+from .flags import extra_checks, extra_from_import, parse_extra, split_wsclean_command
 from .models import (
     SkyModelDescriptor,
     load_casa_image,
@@ -55,6 +55,9 @@ SKASIM_PIPELINE_DUMP_S = 7.997
 SIDEREAL_DAY_S = 86164.0905
 MIN_IMAGE_PIXELS = 64
 MAX_IMAGE_PIXELS = 16384
+MAX_N_CHANNELS = 65_536
+MAX_N_TIMESTEPS = 1_000_000
+MAX_OBSERVATION_TIME_S = 30 * 86400
 TOLERANCE = 1e-6
 
 CatalogName = Literal["MIGHTEE", "GLEAM", "SKAMid"]
@@ -110,6 +113,8 @@ def resolve_grid(
         raise ValueError(f"Inconsistent grid. {bw=:g}, but {n} × {df:g} = {n * df:g} MHz.")
     _positive("resolved bandwidth_mhz", bw)
     _positive("resolved channel_width_mhz", df)
+    if int(n) > MAX_N_CHANNELS:
+        raise ValueError(f"n_channels ({int(n)}) exceeds the maximum of {MAX_N_CHANNELS}.")
     return SpectralGrid(bw, int(n), df)
 
 
@@ -365,9 +370,9 @@ class NoiseInjectionConfig(_ConfigModel):
 class ObsConfig(_ConfigModel):
     frequency_mhz: float = Field(default=700, gt=0, allow_inf_nan=False)
     bandwidth_mhz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    n_channels: int | None = Field(default=None, ge=1)
+    n_channels: int | None = Field(default=None, ge=1, le=MAX_N_CHANNELS)
     channel_width_mhz: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    observation_time_s: int = Field(default=600, gt=0)
+    observation_time_s: int = Field(default=600, gt=0, le=MAX_OBSERVATION_TIME_S)
     start_time: datetime | None = None
 
     @model_validator(mode="before")
@@ -1110,6 +1115,11 @@ def resolve_run(
     grid = resolve_grid(obs.bandwidth_mhz, obs.n_channels, obs.channel_width_mhz)
     bw, n, df = grid
     times = max(1, int(obs.observation_time_s / dump_time_s))
+    if times > MAX_N_TIMESTEPS:
+        raise ValueError(
+            f"Resolved dump count ({times}) exceeds the maximum of {MAX_N_TIMESTEPS}; "
+            "increase dump_time_s or shorten observation_time_s."
+        )
     lo, hi = freq - bw / 2, freq + bw / 2
     channels = channel_frequencies(
         freq, n, df, legacy_half_channel_offset=legacy_half_channel_offset
@@ -1466,13 +1476,33 @@ def export_skasim_config(
             flags = parse_extra(extra)
             if flags.bad:
                 raise ValueError(f"[{block.tag}] Invalid WSClean arguments {flags.bad!r}.")
+            imaging.update(flags.managed_fields)
             imaging.update(flags.fields)
             if flags.passthrough:
+                imported = extra_from_import(block)
+                cmd_parsed = parse_extra(imported.extra)
+                merged_groups: list[list[str]] = []
+                seen_flags: dict[str, int] = {}
+                for tokens_src in (cmd_parsed.passthrough, flags.passthrough):
+                    idx_t = 0
+                    while idx_t < len(tokens_src):
+                        fl = tokens_src[idx_t]
+                        idx_t += 1
+                        st = idx_t
+                        while idx_t < len(tokens_src) and not re.match(
+                            r"^-{1,2}(?!(?:inf(?:inity)?|nan)$)[a-z]", tokens_src[idx_t], re.I
+                        ):
+                            idx_t += 1
+                        grp = [fl, *tokens_src[st:idx_t]]
+                        key_fl = fl.lower()
+                        if key_fl in seen_flags:
+                            merged_groups[seen_flags[key_fl]] = grp
+                        else:
+                            seen_flags[key_fl] = len(merged_groups)
+                            merged_groups.append(grp)
+                flat_pass = [tok for grp in merged_groups for tok in grp]
                 imaging["wsclean_command"] = shlex.join(
-                    [
-                        *split_wsclean_command(block.wsclean_command),
-                        *flags.passthrough,
-                    ]
+                    [*split_wsclean_command(imported.cmd), *flat_pass]
                 )
         if remaining:
             raise ValueError(f"Unknown imaging tags {', '.join(remaining)}.")

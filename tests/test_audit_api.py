@@ -290,3 +290,208 @@ def test_configured_noise_mode(client, config, oskar):
     preview = client.post("/api/preview", json=req)
     assert json.loads(preview.headers["X-Preview-Meta"])["sigma_jy"] == 0
     assert client.post("/api/solve-time", json={**req, "target_rms_jy": 1e-5}).status_code == 422
+
+
+def test_input_bounds_and_nan_inf_rejected_422(client, config):
+    # 1. Absurd channel count rejected before allocating np.arange
+    bad_ch = json.loads(json.dumps(config))
+    bad_ch["observation"]["n_channels"] = 1_000_000_000
+    bad_ch["observation"]["bandwidth_mhz"] = None
+    assert client.post("/api/resolve", json={"config": bad_ch}).status_code == 422
+
+    # 2. Derived huge n_channels from tiny channel_width_mhz also rejected cleanly
+    bad_df = json.loads(json.dumps(config))
+    bad_df["observation"]["n_channels"] = None
+    bad_df["observation"]["bandwidth_mhz"] = 1000.0
+    bad_df["observation"]["channel_width_mhz"] = 1e-6
+    assert client.post("/api/resolve", json={"config": bad_df}).status_code == 422
+
+    # 3. Raw Infinity / NaN in PreviewRequest rejected with 422 (never 500)
+    raw_inf = (
+        '{"config":' + json.dumps(config) + ',"center_l_deg":Infinity,"size":64,"view":"model"}'
+    )
+    resp_inf = client.post(
+        "/api/preview", content=raw_inf, headers={"Content-Type": "application/json"}
+    )
+    assert resp_inf.status_code == 422
+
+    # 4. Runaway exact=True visibility work budget rejected with 422
+    huge_obs = json.loads(json.dumps(config))
+    huge_obs["observation"]["observation_time_s"] = 86400 * 5
+    resp_exact = client.post(
+        "/api/psf",
+        json={"config": huge_obs, "dump_time_s": 0.5, "exact": True},
+    )
+    assert resp_exact.status_code == 422
+
+
+def test_gzip_fits_bomb_blocked_413():
+    import gzip
+
+    # ~16 KB compressed zeros expanding to 16 MB float32 (2048 x 2048 x 4 B)
+    raw_fits = _fits_bytes(np.zeros((2048, 2048), dtype=np.float32))
+    gz_fits = gzip.compress(raw_fits, compresslevel=9)
+    assert len(gz_fits) < 100_000
+
+    app = create_app(max_upload_bytes=500_000, max_session_bytes=1_000_000)
+    with TestClient(app) as c:
+        res = c.post(
+            "/api/models",
+            files={"file": ("bomb.fits.gz", gz_fits, "application/gzip")},
+        )
+        assert res.status_code == 413
+
+
+def test_loopback_host_origin_and_forwarded_guards(tmp_path):
+    secret_cat = tmp_path / "local.csv"
+    secret_cat.write_text("ra,dec,I\n150,-30,1.0\n")
+
+    with TestClient(create_app(allow_local_paths=True)) as local_client:
+        # Direct loopback succeeds
+        ok = local_client.post("/api/models/local", json={"path": str(secret_cat)})
+        assert ok.status_code == 200
+        sid = ok.json()["session_id"]
+        mid = ok.json()["model"]["model_id"]
+
+        # Reverse-proxy X-Forwarded-For blocked
+        r_xff = local_client.post(
+            "/api/models/local",
+            json={"path": str(secret_cat)},
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert r_xff.status_code == 403
+
+        # DNS-rebinding Host header blocked
+        r_host = local_client.post(
+            "/api/models/local",
+            json={"path": str(secret_cat)},
+            headers={"Host": "attacker.example:8081"},
+        )
+        assert r_host.status_code == 403
+
+        # Cross-origin browser POST blocked
+        r_origin = local_client.post(
+            "/api/models/local",
+            json={"path": str(secret_cat)},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert r_origin.status_code == 403
+
+        # Sec-Fetch-Site: cross-site blocked on upload
+        r_sfs = local_client.post(
+            "/api/models",
+            files={"file": ("sky.csv", b"ra,dec,I\n150,-30,1\n")},
+            headers={"Sec-Fetch-Site": "cross-site"},
+        )
+        assert r_sfs.status_code == 403
+
+        # Catalogue exfiltration blocked behind X-Forwarded-For
+        r_cat = local_client.get(
+            f"/api/models/{mid}/catalogue",
+            params={"session_id": sid},
+            headers={"X-Forwarded-For": "203.0.113.10"},
+        )
+        assert r_cat.status_code == 403
+
+
+def test_wsclean_export_dedup_and_astra_physics_refinements(client, config):
+    from types import SimpleNamespace
+
+    from astropy.wcs import WCS
+
+    from skasim_planner.estimate.preview import _restoring_kernel, model_plane, spec_freqs
+    from skasim_planner.estimate.smearing import model_detectability
+    from skasim_planner.models.schemas import SkyModelDescriptor
+    from skasim_planner.skasim_adapter import export_skasim_config, resolve_run
+
+    # 1. WSClean export maps -weight briggs / -niter / -channels-out and deduplicates passthrough
+    cfg_ws = json.loads(json.dumps(config))
+    cfg_ws["imaging"] = [
+        {
+            "tag": "cont",
+            "imager": "wsclean",
+            "fov_deg": 0.5,
+            "wsclean_command": "wsclean -taper-gaussian 5asec",
+        }
+    ]
+    exported = json.loads(
+        export_skasim_config(
+            cfg_ws,
+            extra_flags={
+                "cont": "-weight briggs -0.5 -niter 12000 -channels-out 4 -taper-gaussian 5asec"
+            },
+        )
+    )
+    img0 = exported["imaging"][0]
+    assert img0["robust"] == pytest.approx(-0.5)
+    assert img0["clean_iterations"] == 12000
+    assert img0["channels_out"] == 4
+    assert img0["wsclean_command"] == "wsclean -taper-gaussian 5asec"
+
+    # 2. Detectability PA orientation with negative-RA FITS & unmerged 1024-row stride
+    wcs = WCS(naxis=2)
+    wcs.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    wcs.wcs.crval = [150.0, -30.0]
+    wcs.wcs.crpix = [64.5, 64.5]
+    wcs.wcs.cdelt = [-0.25 / 3600.0, 0.25 / 3600.0]
+    yy, xx = np.indices((128, 128), dtype=np.float64)
+    # Sky offsets in arcsec: East = -(x - 63.5)*0.25, North = +(y - 63.5)*0.25
+    de = -(xx - 63.5) * 0.25
+    dn = (yy - 63.5) * 0.25
+    fwhm_to_sig = 1.0 / np.sqrt(8.0 * np.log(2.0))
+    pa_rad = np.deg2rad(45.0)
+    maj_c = (de * np.sin(pa_rad) + dn * np.cos(pa_rad)) / (10.0 * fwhm_to_sig)
+    min_c = (de * np.cos(pa_rad) - dn * np.sin(pa_rad)) / (2.0 * fwhm_to_sig)
+    g_src = np.exp(-0.5 * (maj_c**2 + min_c**2))
+    g_src = (g_src / g_src.sum()).astype(np.float32)  # 1.0 Jy total flux
+    m_rot = SkyModelDescriptor(
+        kind="static_stokes_maps", name="rot45", data=g_src, wcs=wcs, bunit="Jy/pixel"
+    )
+    run = resolve_run(config)
+    psf_aligned = SimpleNamespace(maj_arcsec=10.0, min_arcsec=2.0, pa_deg=45.0)
+    det_aligned = model_detectability(m_rot, run, "cont", psf_aligned, 60.0, 1e-4, 1e-4)
+    # Convolving a 1 Jy Gaussian with an identical unit-peak Gaussian halves peak -> 0.5 Jy/beam
+    assert det_aligned.peak_jy_per_beam == pytest.approx(0.5, rel=0.03)
+
+    # Separated 1 Jy pixels in a 1024-row image with a 0.8" beam on 1.0" px stay 1.0 Jy/beam
+    wcs1k = WCS(naxis=2)
+    wcs1k.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    wcs1k.wcs.crval = [150.0, -30.0]
+    wcs1k.wcs.crpix = [32.5, 512.5]
+    wcs1k.wcs.cdelt = [-1.0 / 3600.0, 1.0 / 3600.0]
+    arr1k = np.zeros((1024, 64), dtype=np.float32)
+    arr1k[512, 30] = 1.0
+    arr1k[513, 31] = 1.0
+    m_1k = SkyModelDescriptor(
+        kind="static_stokes_maps", name="sep1k", data=arr1k, wcs=wcs1k, bunit="Jy/pixel"
+    )
+    psf_small = SimpleNamespace(maj_arcsec=0.8, min_arcsec=0.8, pa_deg=0.0)
+    det_1k = model_detectability(m_1k, run, "cont", psf_small, 60.0, 1e-4, 1e-4)
+    assert det_1k.peak_jy_per_beam == pytest.approx(1.0, rel=0.02)
+
+    # 3. 5-subband wideband MFS single-channel line equals exact 1/64 Jy (no subband distortion)
+    run_wb = reference(low=True, duration=8)
+    wt_5 = SimpleNamespace(
+        frequencies_mhz=np.linspace(80.0, 320.0, 5),
+        subband_shares=np.full(5, 0.2),
+    )
+    f9, sh9 = spec_freqs(run_wb, wt_5)
+    edges64 = np.linspace(run_wb.band_edges_mhz[0] * 1e6, run_wb.band_edges_mhz[1] * 1e6, 65)
+    centers64 = 0.5 * (edges64[:-1] + edges64[1:])
+    c64 = np.zeros((64, 32, 32), dtype=np.float32)
+    c64[32, 16, 16] = 1.0
+    cube_wb = SkyModelDescriptor(
+        kind="spectral_cube",
+        name="wb_line",
+        data=c64,
+        wcs=wcs,
+        bunit="Jy/pixel",
+        frequencies_hz=centers64,
+        frequency_edges_hz=edges64,
+    )
+    wb_plane = model_plane(run_wb, [cube_wb], f9, sh9, 64, 1.0 / 3600.0, 0.0, 0.0, False)
+    assert float(wb_plane.sum()) == pytest.approx(1.0 / 64.0, rel=1e-3)
+
+    # 4. Clipped narrow rotated restoring beam (sigmas 10, 0.05 px at PA 45 deg, n=64)
+    kern_rot = np.fft.fftshift(_restoring_kernel(64, 10.0, 0.05, np.deg2rad(45.0)))
+    assert float(kern_rot[32, 32]) == pytest.approx(0.16712, rel=0.02)

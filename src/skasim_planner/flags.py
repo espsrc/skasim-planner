@@ -23,8 +23,11 @@ _FIELDS = {
     "-multiscale-scales": "multiscale_scales",
 }
 _KEPT = ("multiscale", "local_rms", "join_channels", "channels_out", "wsclean_predict_command")
-_FLAG = re.compile(r"^-{1,2}[a-z]", re.IGNORECASE)
-_ANGLE = re.compile(r"(\d+(?:\.\d*)?|\.\d+)(asec|arcsec|amin|arcmin|deg|[\"'])?", re.IGNORECASE)
+_FLAG = re.compile(r"^-{1,2}(?!(?:inf(?:inity)?|nan)$)[a-z]", re.IGNORECASE)
+_ANGLE = re.compile(
+    r"((?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(masec|marcsec|mas|asec|arcsec|amin|arcmin|deg|[\"'])?",
+    re.IGNORECASE,
+)
 FlagValue = float | int | list[int]
 
 
@@ -32,6 +35,7 @@ FlagValue = float | int | list[int]
 class ParsedExtra:
     passthrough: list[str] = field(default_factory=list)
     fields: dict[str, FlagValue] = field(default_factory=dict)
+    managed_fields: dict[str, Any] = field(default_factory=dict)
     managed: list[str] = field(default_factory=list)
     bad: list[str] = field(default_factory=list)
     taper: float = 0.0  # arcsec
@@ -64,7 +68,15 @@ def _angle_arcsec(value: str) -> float:
     if match is None:
         raise ValueError("Expected an angle in arcsec, arcmin, or degrees")
     number, unit = match.groups()
-    scale = {"deg": 3600, "amin": 60, "arcmin": 60, "'": 60}.get((unit or "").lower(), 1)
+    scale = {
+        "deg": 3600.0,
+        "amin": 60.0,
+        "arcmin": 60.0,
+        "'": 60.0,
+        "masec": 1e-3,
+        "marcsec": 1e-3,
+        "mas": 1e-3,
+    }.get((unit or "").lower(), 1.0)
     return _number(number) * scale
 
 
@@ -80,11 +92,12 @@ def _field_value(flag: str, value: str) -> FlagValue:
 
 
 def split_wsclean_command(command: str) -> list[str]:
-    # Accept a bare angular suffix in the planner input before shell tokenization.
+    # Accept bare angular quote suffixes on -taper-gaussian and -beam-size before shlex.
     command = re.sub(
-        r"""(?<!\S)(-taper-gaussian\s+(?:\d+(?:\.\d*)?|\.\d+))(["'])(?=\s|$)""",
+        r"""(?<!\S)(-(?:taper-gaussian|beam-size)\s+(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(["'])(?=\s|$)""",
         lambda m: m[1] + ("asec" if m[2] == '"' else "amin"),
         command,
+        flags=re.IGNORECASE,
     )
     return shlex.split(command)
 
@@ -113,6 +126,21 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
         args = tokens[start:index]
         if flag in MANAGED:
             result.managed.append(flag)
+            try:
+                if flag == "-weight" and len(args) == 2 and args[0].lower() == "briggs":
+                    rob = _number(args[1])
+                    if -2.0 <= rob <= 2.0:
+                        result.managed_fields["robust"] = rob
+                elif flag == "-niter" and len(args) == 1:
+                    nit = _number(args[0])
+                    if nit.is_integer() and nit >= 0:
+                        result.managed_fields["clean_iterations"] = int(nit)
+                elif flag == "-channels-out" and len(args) == 1:
+                    nout = _number(args[0])
+                    if nout.is_integer() and nout >= 1:
+                        result.managed_fields["channels_out"] = int(nout)
+            except ValueError:
+                pass
             continue
         try:
             if flag in _FIELDS:

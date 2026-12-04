@@ -22,6 +22,36 @@ export function traceContour(
   offsetX = 0,
   offsetY = 0,
 ) {
+  if (size < 2) return;
+  const stride = 2 * size + 1;
+  const edgeToVert = new Map<number, number>();
+  const vx: number[] = [];
+  const vy: number[] = [];
+  const adj: number[][] = [];
+  const segA: number[] = [];
+  const segB: number[] = [];
+
+  const getVert = (edgeId: number, x: number, y: number): number => {
+    let v = edgeToVert.get(edgeId);
+    if (v === undefined) {
+      v = vx.length;
+      edgeToVert.set(edgeId, v);
+      vx.push(offsetX + (x + 0.5) * scale);
+      vy.push(offsetY + (y + 0.5) * scale);
+      adj.push([]);
+    }
+    return v;
+  };
+
+  const addSeg = (v0: number, v1: number) => {
+    if (v0 === v1) return;
+    const s = segA.length;
+    segA.push(v0);
+    segB.push(v1);
+    adj[v0].push(s);
+    adj[v1].push(s);
+  };
+
   for (let y = 0; y < size - 1; y++) {
     for (let x = 0; x < size - 1; x++) {
       const i = y * size + x;
@@ -32,28 +62,73 @@ export function traceContour(
       const mask = Number(a >= 0) | (Number(b >= 0) << 1) | (Number(c >= 0) << 2) | (Number(d >= 0) << 3);
       if (mask === 0 || mask === 15 || !Number.isFinite(a + b + c + d)) continue;
 
-      const crossings: [number, number][] = [];
-      if ((a >= 0) !== (b >= 0)) crossings.push([x + a / (a - b), y]);
-      if ((b >= 0) !== (c >= 0)) crossings.push([x + 1, y + b / (b - c)]);
-      if ((d >= 0) !== (c >= 0)) crossings.push([x + d / (d - c), y + 1]);
-      if ((a >= 0) !== (d >= 0)) crossings.push([x, y + a / (a - d)]);
+      const crossings: number[] = [];
+      if ((a >= 0) !== (b >= 0)) {
+        crossings.push(getVert(y * stride + x, x + a / (a - b), y));
+      }
+      if ((b >= 0) !== (c >= 0)) {
+        crossings.push(getVert(y * stride + size + (x + 1), x + 1, y + b / (b - c)));
+      }
+      if ((d >= 0) !== (c >= 0)) {
+        crossings.push(getVert((y + 1) * stride + x, x + d / (d - c), y + 1));
+      }
+      if ((a >= 0) !== (d >= 0)) {
+        crossings.push(getVert(y * stride + size + x, x, y + a / (a - d)));
+      }
 
-      const segment = (first: number, second: number) => {
-        const [x0, y0] = crossings[first];
-        const [x1, y1] = crossings[second];
-        sink.moveTo(offsetX + (x0 + 0.5) * scale, offsetY + (y0 + 0.5) * scale);
-        sink.lineTo(offsetX + (x1 + 0.5) * scale, offsetY + (y1 + 0.5) * scale);
-      };
       if (crossings.length === 2) {
-        segment(0, 1);
+        addSeg(crossings[0], crossings[1]);
       } else if (a * c >= b * d) {
         // Use the bilinear saddle to choose the connection in an ambiguous cell.
-        segment(0, 1);
-        segment(2, 3);
+        addSeg(crossings[0], crossings[1]);
+        addSeg(crossings[2], crossings[3]);
       } else {
-        segment(0, 3);
-        segment(1, 2);
+        addSeg(crossings[0], crossings[3]);
+        addSeg(crossings[1], crossings[2]);
       }
+    }
+  }
+
+  const nSegs = segA.length;
+  if (nSegs === 0) return;
+
+  const used = new Uint8Array(nSegs);
+  const nextUnusedSeg = (v: number): number => {
+    const list = adj[v];
+    for (let i = 0; i < list.length; i++) {
+      const s = list[i];
+      if (!used[s]) return s;
+    }
+    return -1;
+  };
+
+  const walkFrom = (startVert: number, firstSeg: number) => {
+    used[firstSeg] = 1;
+    sink.moveTo(vx[startVert], vy[startVert]);
+    let cur = segA[firstSeg] === startVert ? segB[firstSeg] : segA[firstSeg];
+    sink.lineTo(vx[cur], vy[cur]);
+    while (adj[cur].length === 2) {
+      const nextSeg = nextUnusedSeg(cur);
+      if (nextSeg === -1) break;
+      used[nextSeg] = 1;
+      cur = segA[nextSeg] === cur ? segB[nextSeg] : segA[nextSeg];
+      sink.lineTo(vx[cur], vy[cur]);
+    }
+  };
+
+  // Walk open chains first (degree != 2 endpoints), then closed loops.
+  for (let v = 0; v < vx.length; v++) {
+    if (adj[v].length !== 2) {
+      let s = nextUnusedSeg(v);
+      while (s !== -1) {
+        walkFrom(v, s);
+        s = nextUnusedSeg(v);
+      }
+    }
+  }
+  for (let s = 0; s < nSegs; s++) {
+    if (!used[s]) {
+      walkFrom(segA[s], s);
     }
   }
 }
