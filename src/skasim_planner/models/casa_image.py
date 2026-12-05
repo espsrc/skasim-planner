@@ -378,14 +378,14 @@ def _extract_casa_wcs_and_axes(
             dir_rec = val
         elif key.startswith("stokes"):
             s_idx = int(key.replace("stokes", ""))
+            labels = [str(s).strip().upper() for s in val.get("stokes", [])]
+            if labels and "I" not in labels:
+                raise ValueError(f"CASA image Stokes axis {labels} does not contain Stokes I.")
             pmap = coords.get(f"pixelmap{s_idx}")
             if pmap is not None and len(pmap) == 1 and int(pmap[0]) >= 0:
                 stokes_axis_np = ndim - 1 - int(pmap[0])
-                labels = [str(s).strip().upper() for s in val.get("stokes", [])]
                 if "I" in labels:
                     stokes_i_index = labels.index("I")
-                elif labels:
-                    raise ValueError(f"CASA image Stokes axis {labels} does not contain Stokes I.")
         elif key.startswith("spectral"):
             sp_idx = int(key.replace("spectral", ""))
             spec_rec = val

@@ -190,7 +190,7 @@ def _fast_primary_beam(run, east, north, f_hz):
 
 
 @lru_cache(maxsize=2)
-def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
+def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg, nx_m: int = 0, ny_m: int = 0):
     """Reuse the inverse sky projection across channels of a loaded FITS model."""
     offsets = (np.arange(n) - n // 2) * cs
     east = cl - offsets[None, :]
@@ -203,13 +203,22 @@ def _fits_preview_pixels(wcs, n, cs, cl, cm, ra_deg, dec_deg):
         ra_g, dec_g = lm_to_radec(eg, ng, ra_deg, dec_deg)
         xg, yg = wcs_icrs_deg_to_pixel(wcs, ra_g, dec_g)
         if np.all(np.isfinite(xg)) and np.all(np.isfinite(yg)):
-            u = np.arange(n, dtype=np.float64) * (64.0 / (n - 1))
-            return (
-                np.broadcast_to(east, (n, n)),
-                np.broadcast_to(north, (n, n)),
-                _bilerp_grid(xg, u, u),
-                _bilerp_grid(yg, u, u),
+            wrap_x = nx_m > 8 and (
+                float(np.abs(np.diff(xg, axis=0)).max()) > 0.25 * nx_m
+                or float(np.abs(np.diff(xg, axis=1)).max()) > 0.25 * nx_m
             )
+            wrap_y = ny_m > 8 and (
+                float(np.abs(np.diff(yg, axis=0)).max()) > 0.25 * ny_m
+                or float(np.abs(np.diff(yg, axis=1)).max()) > 0.25 * ny_m
+            )
+            if not (wrap_x or wrap_y):
+                u = np.arange(n, dtype=np.float64) * (64.0 / (n - 1))
+                return (
+                    np.broadcast_to(east, (n, n)),
+                    np.broadcast_to(north, (n, n)),
+                    _bilerp_grid(xg, u, u),
+                    _bilerp_grid(yg, u, u),
+                )
     ra, dec = lm_to_radec(east, north, ra_deg, dec_deg)
     return (
         np.broadcast_to(east, (n, n)),
@@ -223,10 +232,34 @@ def _cached_fits_bilerp(
     wcs, ny_m: int, nx_m: int, n: int, cs: float, cl: float, cm: float, ra0: float, dec0: float
 ):
     """Cache flat bilinear indices & weights for projecting `(ny_m, nx_m)` onto `(n, n)`."""
-    east, north, x, y = _fits_preview_pixels(wcs, n, cs, cl, cm, ra0, dec0)
+    east, north, x, y = _fits_preview_pixels(wcs, n, cs, cl, cm, ra0, dec0, nx_m, ny_m)
     neighbors = list(_neighbors(x, y, nx_m, ny_m))
     if not any(len(i) for i, _, _, _ in neighbors):
         return None
+    overlap = np.zeros((n, n), dtype=bool)
+    for _, _, keep, _ in neighbors:
+        overlap |= keep
+    area = abs(float(np.linalg.det(wcs.pixel_scale_matrix)))
+    l_rad = np.deg2rad(east)
+    m_rad = np.deg2rad(north)
+    cos_theta = np.sqrt(np.maximum(1.0 - l_rad * l_rad - m_rad * m_rad, 0.0))
+    fallback_jac = (cs * cs / max(area, 1e-30)) / np.maximum(cos_theta, 1e-6)
+    if n >= 2:
+        dx_dr, dx_dc = np.gradient(x)
+        dy_dr, dy_dc = np.gradient(y)
+        wrap = np.zeros((n, n), dtype=bool)
+        if nx_m > 8:
+            wrap |= (np.abs(dx_dr) > 0.25 * nx_m) | (np.abs(dx_dc) > 0.25 * nx_m)
+        if ny_m > 8:
+            wrap |= (np.abs(dy_dr) > 0.25 * ny_m) | (np.abs(dy_dc) > 0.25 * ny_m)
+        step = np.maximum(np.hypot(dx_dr, dy_dr), np.hypot(dx_dc, dy_dc))
+        valid_step = overlap & ~wrap & np.isfinite(step)
+        if valid_step.any() and float(step[valid_step].max()) > 1.0 / 1.5:
+            return "fallback"
+        jac = np.abs(dx_dr * dy_dc - dx_dc * dy_dr)
+        jac = np.where(np.isfinite(jac) & ~wrap, jac, fallback_jac)
+    else:
+        jac = fallback_jac
     imin = min(int(i.min()) for i, _, _, _ in neighbors if len(i))
     imax = max(int(i.max()) for i, _, _, _ in neighbors if len(i)) + 1
     jmin = min(int(j.min()) for _, j, _, _ in neighbors if len(j))
@@ -240,18 +273,6 @@ def _cached_fits_bilerp(
             dst_parts.append(np.flatnonzero(keep).astype(np.int32))
             src_parts.append(((j - jmin) * sub_nx + (i - imin)).astype(np.int32))
             w_parts.append(np.asarray(coeff, dtype=np.float32))
-    area = abs(float(np.linalg.det(wcs.pixel_scale_matrix)))
-    l_rad = np.deg2rad(east)
-    m_rad = np.deg2rad(north)
-    cos_theta = np.sqrt(np.maximum(1.0 - l_rad * l_rad - m_rad * m_rad, 0.0))
-    fallback_jac = (cs * cs / max(area, 1e-30)) / np.maximum(cos_theta, 1e-6)
-    if n >= 2:
-        dx_dr, dx_dc = np.gradient(x)
-        dy_dr, dy_dc = np.gradient(y)
-        jac = np.abs(dx_dr * dy_dc - dx_dc * dy_dr)
-        jac = np.where(np.isfinite(jac), jac, fallback_jac)
-    else:
-        jac = fallback_jac
     return (
         east,
         north,
@@ -504,13 +525,18 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             and m.alpha is None
             and getattr(m, "tt1_data", None) is None
         )
-        if min_scale > 1.5 * cs:
+        use_bilerp = min_scale > 1.5 * cs
+        bilerp = None
+        if use_bilerp:
             ny_m, nx_m = m.spatial_shape
             bilerp = _cached_fits_bilerp(
                 m.wcs, ny_m, nx_m, n, float(cs), float(cl), float(cm), ra0, dec0
             )
             if bilerp is None:
                 continue
+            if bilerp == "fallback":
+                use_bilerp = False
+        if use_bilerp:
             east, north, ys, xs, flat_dst, flat_src, flat_w, jac = bilerp
             if is_flat:
                 plane = np.ascontiguousarray(
@@ -711,10 +737,21 @@ def _wide_restoring_params(size: int, a: float, b: float) -> tuple[int, int, int
     n_c = size_c + 2 * r_c
     n_c += n_c % 2
     if n_c > 1024:
-        n_c = 1024
+        # Relax coarsening up to the Gaussian Nyquist limit (b_c >= 2.5 px) before clamping n_c.
+        s_nyq = max(1, int(min_ab // 2.5))
+        s_cap = max(1, int(np.ceil(w_need / 1016.0)))
+        s_relaxed = min(s_want, s_nyq, s_cap)
+        if s_relaxed > s:
+            s = s_relaxed
+            size_c = int(np.ceil(size / s))
+            r_c = max(3, int(np.ceil(5.5 * max_ab / s)) + 1)
+            n_c = size_c + 2 * r_c
+            n_c += n_c % 2
+        if n_c > 1024:
+            n_c = 1024
     max_dist = (n_c + size_c) // 2
-    r_eff = min(r_c, max(n_c // 2 - 1, 1))
-    n_fft = _next_smooth_even(max(2 * r_eff + 2, max_dist + r_eff + 2, n_c))
+    r_fft = min(r_c, 2048)
+    n_fft = _next_smooth_even(max(2 * r_fft + 2, max_dist + r_fft + 2, n_c))
     return s, n_c, n_fft
 
 

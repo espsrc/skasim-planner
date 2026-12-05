@@ -1302,6 +1302,8 @@ def resolve_run(
             or (block.spectral_mode == "continuum" and block.channels_out is None)
         ):
             flag_block["join_channels"] = False
+        if block.imager == "wsclean" and effective_mode == "cube":
+            flag_block["multiscale"] = False
         if extra_flags and extra_flags.get(block.tag):
             flag_block["extra"] = extra_flags[block.tag]
         flag_blocks.append(flag_block)

@@ -45,7 +45,7 @@ Sparse arrays can produce a half-power contour whose ellipse fit is unbounded.
 In that case the planner measures the two full widths directly at the half-power
 crossings along the fitted principal directions.
 
-**Approximation:** The planner measures the true 0.5-power contour along 12 azimuths (matching PoC v2.1), whereas WSClean's default restoring-beam fit (`-beam-fitting-size 10`) runs an unweighted 2-D least-squares Gaussian fit over a `10 × FWHM` box. On core-heavy SKA-MID and SKA-LOW arrays at `robust ≥ 0`, the dirty PSF consists of a narrow long-baseline spike atop a broad short-baseline plateau, so WSClean's default `10×` fit reports a `20%–62%` wider restoring beam (e.g. `2.80″` vs `2.23″` on MID `R = 0`, `19.4″` vs `12.1″` on LOW `R = 0`) unless `-beam-fitting-size 2` is passed.
+**Approximation:** The planner measures the true 0.5-power contour along 12 azimuths (matching PoC v2.1), whereas WSClean's default restoring-beam fit (`-beam-fitting-size 10`) runs an unweighted 2-D least-squares Gaussian fit over a `10 × FWHM` box. On core-heavy SKA-MID and SKA-LOW arrays at `robust ≥ 0`, the dirty PSF consists of a narrow long-baseline spike atop a broad short-baseline plateau, so WSClean's default `10×` fit reports a `25%–116%` (up to `~2.2×`) wider restoring beam (e.g. `2.80″` vs `2.23″` on MID `R = 0`, `19.4″` vs `12.1″` on LOW `R = 0`, `15.3″` vs `7.10″` on MID `R = +2`) unless `-beam-fitting-size 2` is passed.
 
 ## Fourier preview (Estimate)
 

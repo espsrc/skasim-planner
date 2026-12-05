@@ -183,7 +183,7 @@ def _check_stokes_header_card(header: fits.Header) -> None:
     if "STOKES" not in header:
         return
     raw = header["STOKES"]
-    if raw is None:
+    if raw is None or isinstance(raw, fits.card.Undefined):
         return
     if isinstance(raw, (int, float, np.integer, np.floating)):
         if not np.isclose(float(raw), 1.0):

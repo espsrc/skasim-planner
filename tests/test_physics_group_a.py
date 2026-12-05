@@ -15,6 +15,9 @@ from test_preview_and_reviews import point
 
 from skasim_planner.estimate import _details, _sensitivity
 from skasim_planner.estimate.preview import (
+    _cached_fits_bilerp,
+    _convolve_restored_wide,
+    _wide_restoring_params,
     model_plane,
     render_sky_preview,
     render_sky_preview_fits,
@@ -27,7 +30,10 @@ from skasim_planner.estimate.residuals import (
     prepare_split,
 )
 from skasim_planner.estimate.smearing import SmearingModel, exact_boxcar_retention
+from skasim_planner.flags import extra_checks
+from skasim_planner.models.casa_image import _extract_casa_wcs_and_axes
 from skasim_planner.models.loaders import (
+    _check_stokes_header_card,
     load_spectral_cube,
     load_stokes_i_fits,
     validate_models,
@@ -523,3 +529,267 @@ def test_f12_specsys_warning_and_fits_history():
         assert hdr["SPECSYS"] == "TOPOCENT"
         history = " ".join(str(line) for line in hdr.get("HISTORY", []))
         assert "BARYCENT" in history and "TOPOCENT" in history
+
+
+# ---------------------------------------------------------------------------------------------
+# Follow-up S1: F-02 inverse-bilinear gate must account for cos(theta) foreshortening
+# ---------------------------------------------------------------------------------------------
+
+
+def test_s1_f02_bilerp_gate_accounts_for_cos_theta_foreshortening():
+    run = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h00m00s +00d00m00s",
+            "observation": {"frequency_mhz": 1400.0, "bandwidth_mhz": 25.0, "n_channels": 1},
+            "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 0.7}],
+        }
+    )
+    cm60 = math.degrees(math.sin(math.radians(60.0)))
+
+    # 1) Single-pixel 1 Jy TAN source at Delta-dec = 60 deg (cos(theta) = 0.5):
+    #    both sides of the old 1.5 threshold (1.49 and 1.51) and just below the foreshortened
+    #    3.0 threshold (2.95) must stay in forward-splat and conserve flux to 1e-3 across pans.
+    m_delta = _tan_model(150.0, 60.0, -0.02, 0.02, n=9)
+    for factor in (1.49, 1.51, 2.95):
+        cs = 0.02 / factor
+        for sh in (0.0, 0.25, 0.5):
+            plane = model_plane(
+                run,
+                (m_delta,),
+                np.array([1400.0]),
+                np.array([1.0]),
+                64,
+                cs,
+                0.0,
+                cm60 + sh * cs,
+                pb=False,
+            )
+            assert float(plane.sum()) == pytest.approx(1.0, rel=1e-3)
+
+    # 2) Resolved 1 Jy TAN Gaussian (sigma = 3 px) at Delta-dec = 60 deg on both sides of the
+    #    foreshortened threshold (2.95 -> forward splat fallback; 3.10 -> inverse bilerp):
+    #    flux must be conserved to 1e-3 on both sides across sub-pixel pans.
+    yy, xx = np.mgrid[-12:13, -12:13]
+    gauss = np.exp(-0.5 * (xx**2 + yy**2) / 3.0**2)
+    gauss = (gauss / gauss.sum()).astype(np.float32)
+    wcs_g = WCS(naxis=2)
+    wcs_g.wcs.crval = [150.0, 60.0]
+    wcs_g.wcs.crpix = [13.0, 13.0]
+    wcs_g.wcs.cdelt = [-0.02, 0.02]
+    wcs_g.wcs.ctype = ["RA---TAN", "DEC--TAN"]
+    m_gauss = SkyModelDescriptor(
+        kind="static_stokes_maps", name="tan_gauss", data=gauss, wcs=wcs_g, bunit="Jy/pixel"
+    )
+    assert _cached_fits_bilerp(wcs_g, 25, 25, 160, 0.02 / 1.51, 0.0, cm60, 150.0, 0.0) == "fallback"
+    assert _cached_fits_bilerp(wcs_g, 25, 25, 160, 0.02 / 2.95, 0.0, cm60, 150.0, 0.0) == "fallback"
+    assert isinstance(
+        _cached_fits_bilerp(wcs_g, 25, 25, 160, 0.02 / 3.10, 0.0, cm60, 150.0, 0.0), tuple
+    )
+    for factor in (1.51, 2.95, 3.10):
+        cs = 0.02 / factor
+        for sh in (0.0, 0.25, 0.5):
+            plane = model_plane(
+                run,
+                (m_gauss,),
+                np.array([1400.0]),
+                np.array([1.0]),
+                160,
+                cs,
+                0.0,
+                cm60 + sh * cs,
+                pb=False,
+            )
+            assert float(plane.sum()) == pytest.approx(1.0, rel=1e-3)
+
+
+# ---------------------------------------------------------------------------------------------
+# Follow-up S2: F-02 CAR all-sky wrap seam must not produce a Jacobian spike
+# ---------------------------------------------------------------------------------------------
+
+
+def test_s2_f02_car_allsky_wrap_seam_no_jacobian_spike():
+    wcs_car = WCS(naxis=2)
+    wcs_car.wcs.crval = [0.0, 0.0]
+    wcs_car.wcs.crpix = [180.5, 90.5]
+    wcs_car.wcs.cdelt = [-1.0, 1.0]
+    wcs_car.wcs.ctype = ["RA---CAR", "DEC--CAR"]
+    m_car = SkyModelDescriptor(
+        kind="static_stokes_maps",
+        name="allsky_car",
+        data=np.ones((180, 360), dtype=np.float32),
+        wcs=wcs_car,
+        bunit="Jy/pixel",
+    )
+    run_seam = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "center": "180.0d +0.0d",
+            "observation": {"frequency_mhz": 1400.0, "bandwidth_mhz": 25.0, "n_channels": 1},
+            "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 0.7}],
+        }
+    )
+    for n in (64, 128):
+        plane = model_plane(
+            run_seam, (m_car,), np.array([1400.0]), np.array([1.0]), n, 0.1, 0.0, 0.0, pb=False
+        )
+        assert float(plane.max()) < 0.011
+        assert float(np.median(plane)) == pytest.approx(0.01, rel=1e-2)
+
+
+# ---------------------------------------------------------------------------------------------
+# Follow-up S3: H5 extreme (> 9:1) fan beam must have no wrap ghost and match 2*pi*a*b sheet
+# ---------------------------------------------------------------------------------------------
+
+
+def test_s3_h5_extreme_fan_beam_no_wrap_or_sheet_clip():
+    size, a, b, pa = 256, 300.0, 10.0, math.pi / 2.0
+    params = _wide_restoring_params(size, a, b)
+    assert params is not None
+    s, n_c, n_fft = params
+
+    # 1) Off-centre 1 Jy point source at +492 fine px East of centre: check left edge (k=0)
+    #    matches the exact unwrapped Gaussian with no periodic wrap ghost.
+    dx_c = round(492.0 / s)
+    src_x = n_c // 2 + dx_c
+    plane = np.zeros((n_c, n_c), dtype=np.float32)
+    plane[n_c // 2, src_x] = 1.0
+    conv = _convolve_restored_wide(plane, size, s, n_fft, a, b, pa)
+    dx_fine = (n_c // 2 - (size // 2) / s - src_x) * s
+    true_left = math.exp(-0.5 * (dx_fine / a) ** 2)
+    assert float(conv[size // 2, 0]) == pytest.approx(true_left, rel=0.02, abs=1e-4)
+
+    # 2) Uniform 1 Jy / fine-pixel sheet (s^2 Jy / coarse-pixel) must integrate to 2*pi*a*b.
+    sheet = np.full((n_c, n_c), float(s * s), dtype=np.float32)
+    conv_sheet = _convolve_restored_wide(sheet, size, s, n_fft, a, b, pa)
+    assert float(conv_sheet[size // 2, size // 2]) == pytest.approx(2.0 * math.pi * a * b, rel=1e-3)
+
+    # 3) Razor beam where minor axis prevents coarsening (b = 2 px, a = 120 px) still sizes
+    #    n_fft from the unclipped radius so the kernel is unclipped and wrap-free.
+    params_r = _wide_restoring_params(size, 120.0, 2.0)
+    assert params_r is not None
+    s_r, nc_r, nfft_r = params_r
+    r_c_r = int(np.ceil(5.5 * 120.0 / s_r)) + 1
+    assert nfft_r // 2 - 1 >= r_c_r
+    plane_r = np.zeros((nc_r, nc_r), dtype=np.float32)
+    src_xr = nc_r - 20
+    plane_r[nc_r // 2, src_xr] = 1.0
+    conv_r = _convolve_restored_wide(plane_r, size, s_r, nfft_r, 120.0, 2.0, pa)
+    dx_r = (nc_r // 2 - (size // 2) / s_r - src_xr) * s_r
+    true_r = math.exp(-0.5 * (dx_r / 120.0) ** 2)
+    assert float(conv_r[size // 2, 0]) == pytest.approx(true_r, rel=0.02, abs=1e-5)
+
+
+# ---------------------------------------------------------------------------------------------
+# Follow-up N3 & N4: empty FITS STOKES card (Undefined) and unmapped CASA Stokes labels
+# ---------------------------------------------------------------------------------------------
+
+
+def test_n3_n4_empty_fits_stokes_card_and_casa_unmapped_stokes():
+    # N3: Empty FITS STOKES card (both astropy.io.fits.card.Undefined and serialized empty card).
+    hdr_undef = fits.Header.fromstring(
+        "SIMPLE  =                    T /                                                "
+        "BITPIX  =                  -32 /                                                "
+        "NAXIS   =                    2 /                                                "
+        "NAXIS1  =                   16 /                                                "
+        "NAXIS2  =                   16 /                                                "
+        "CTYPE1  = 'RA---SIN'           /                                                "
+        "CTYPE2  = 'DEC--SIN'           /                                                "
+        "CRVAL1  =                150.0 /                                                "
+        "CRVAL2  =                -30.0 /                                                "
+        "CRPIX1  =                  8.0 /                                                "
+        "CRPIX2  =                  8.0 /                                                "
+        "CDELT1  =               -0.001 /                                                "
+        "CDELT2  =                0.001 /                                                "
+        "BUNIT   = 'Jy/pixel'           /                                                "
+        "STOKES  =                      / empty stokes card                              "
+        "END                                                                             "
+    )
+    h_direct = fits.Header()
+    h_direct["STOKES"] = fits.card.Undefined()
+    _check_stokes_header_card(h_direct)
+    buf = io.BytesIO()
+    fits.PrimaryHDU(np.zeros((16, 16), dtype=np.float32), header=hdr_undef).writeto(buf)
+    loaded = load_stokes_i_fits(buf.getvalue())
+    assert loaded.spatial_shape == (16, 16)
+
+    # N4: CASA image with world-only Stokes coordinate (pixelmap = [-1]) must still reject non-I.
+    rad_per_deg = math.pi / 180.0
+    step_rad = (1.0 / 3600.0) * rad_per_deg
+    base_coords = {
+        "direction0": {
+            "system": "J2000",
+            "projection": "SIN",
+            "crval": np.array([150.0 * rad_per_deg, -30.0 * rad_per_deg]),
+            "cdelt": np.array([-step_rad, step_rad]),
+            "crpix": np.array([7.5, 7.5]),
+            "pc": np.eye(2),
+            "units": ["rad", "rad"],
+        },
+        "pixelmap0": np.array([0, 1], dtype=np.int32),
+        "pixelmap1": np.array([-1], dtype=np.int32),
+    }
+    with pytest.raises(ValueError, match="Stokes"):
+        _extract_casa_wcs_and_axes({**base_coords, "stokes1": {"stokes": ["Q"]}}, (16, 16))
+    # World-only Stokes I with pixelmap = [-1] is accepted.
+    wcs_i, _, _, stokes_ax, _, _, _ = _extract_casa_wcs_and_axes(
+        {**base_coords, "stokes1": {"stokes": ["I"]}}, (16, 16)
+    )
+    assert wcs_i is not None
+    assert stokes_ax is None
+
+
+# ---------------------------------------------------------------------------------------------
+# Follow-up N5: wsclean_defaults diagnostic lists all SKASim implicit defaults
+# ---------------------------------------------------------------------------------------------
+
+
+def test_n5_wsclean_defaults_diagnostic_lists_all_skasim_defaults():
+    checks = extra_checks([{"tag": "cont", "imager": "wsclean"}])
+    default_checks = [c for c in checks if c.code == "wsclean_defaults"]
+    assert len(default_checks) == 1
+    msg = default_checks[0].message
+    for token in (
+        "-local-rms",
+        "-join-channels",
+        "-multiscale",
+        "-auto-threshold 0.3",
+        "-auto-mask 3.0",
+    ):
+        assert token in msg
+
+    # Cube pass omits -multiscale and -join-channels, keeps -local-rms and auto thresholds.
+    run_cube = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h -30d",
+            "observation": {"frequency_mhz": 1400.0, "bandwidth_mhz": 25.0, "n_channels": 8},
+            "imaging": [
+                {"tag": "hi", "imager": "wsclean", "spectral_mode": "cube", "fov_deg": 0.1}
+            ],
+        }
+    )
+    cube_defaults = [c for c in run_cube.checks if c.code == "wsclean_defaults"]
+    assert len(cube_defaults) == 1
+    cube_msg = cube_defaults[0].message
+    assert "-local-rms" in cube_msg
+    assert "-auto-threshold 0.3" in cube_msg
+    assert "-auto-mask 3.0" in cube_msg
+    assert "-multiscale" not in cube_msg
+    assert "-join-channels" not in cube_msg
+
+    # Explicitly disabling/overriding all five suppresses wsclean_defaults.
+    suppressed = extra_checks(
+        [
+            {
+                "tag": "clean",
+                "imager": "wsclean",
+                "local_rms": False,
+                "join_channels": False,
+                "multiscale": False,
+                "auto_threshold": 0.0,
+                "auto_mask": 0.0,
+            }
+        ]
+    )
+    assert not any(c.code == "wsclean_defaults" for c in suppressed)

@@ -139,7 +139,15 @@ def test_flag_diagnostics():
                 "extra": "-niter 2 -mgain no -minuv-l -100 -taper-gaussian 6asec -padding 1.3",
             },
             {"tag": "dirty", "extra": "-j 2"},
-            {"tag": "clean", "imager": "wsclean", "local_rms": False, "join_channels": False},
+            {
+                "tag": "clean",
+                "imager": "wsclean",
+                "local_rms": False,
+                "join_channels": False,
+                "multiscale": False,
+                "auto_threshold": 0.0,
+                "auto_mask": 0.0,
+            },
         ]
     )
     assert sum(check.code == "invalid_wsclean_flag" for check in checks) == 2

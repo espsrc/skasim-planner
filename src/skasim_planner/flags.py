@@ -269,15 +269,28 @@ def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[Diagn
             )
         defaults = [
             flag
-            for flag, name in (("-local-rms", "local_rms"), ("-join-channels", "join_channels"))
-            if data.get(name) is not False
+            for flag, name in (
+                ("-local-rms", "local_rms"),
+                ("-join-channels", "join_channels"),
+                ("-multiscale", "multiscale"),
+            )
+            if data.get(name) is not False and flag not in parsed.passthrough
         ]
+        if data.get("auto_threshold") is None and "auto_threshold" not in parsed.fields:
+            defaults.append("-auto-threshold 0.3")
+        if data.get("auto_mask") is None and "auto_mask" not in parsed.fields:
+            defaults.append("-auto-mask 3.0")
         if defaults:
+            joined = (
+                defaults[0]
+                if len(defaults) == 1
+                else f"{', '.join(defaults[:-1])} and {defaults[-1]}"
+            )
             add(
                 CheckSeverity.INFO,
                 "SKASim runtime",
                 "wsclean_defaults",
-                f"SKASim adds {' and '.join(defaults)} unless explicitly disabled.",
+                f"SKASim adds {joined} unless explicitly disabled or overridden.",
             )
     return checks
 
