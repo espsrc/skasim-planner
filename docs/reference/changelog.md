@@ -9,7 +9,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 ### Sky models & synthetic background
 
 - **Demo field at the phase centre:** One-click **Add demo field** control in **Target & sky models** placing the three built-in demo models (FR II radio galaxy, field component catalogue, and HI disc galaxy) at the current phase centre (or the centre of the loaded non-demo models; RA 150°, Dec −30° when neither is set). To put it elsewhere, change the phase centre and add it again.
-- **One-click synthetic background sources:** Generates a deterministic extragalactic radio source catalogue around the active phase centre using Matthews et al. (2021) 1.4 GHz source counts, Windhorst et al. (1990) + `1″` median floor elliptical Gaussian sizes, configurable field diameter (`10%`–`200%` of the PB FWHM, default `200%`, or explicit degrees), surface density (`10`–`30,000 deg⁻²`, default `1,000 deg⁻²`), seed (`1–5`), and a physical `1 µJy` faint flux floor.
+- **One-click synthetic background sources:** Generates a deterministic extragalactic radio source catalogue around the active phase centre using Matthews et al. (2021) 1.4 GHz source counts, literature-based elliptical Gaussian sizes (sub-arcsecond star-forming galaxies, compact and mas-scale AGN cores; validated against e-MERGE), configurable field diameter (`10%`–`200%` of the PB FWHM, default `200%`, or explicit degrees), surface density (`10`–`30,000 deg⁻²`, default `1,000 deg⁻²`), seed (`1–5`), and a physical `1 µJy` faint flux floor.
 
 ### Sky preview, overlays & primary beams
 

@@ -155,13 +155,14 @@ The **Sky** tab renders interactive Fourier-plane sky previews on a GPU-accelera
 8. **Lock scale** — freezes `[min, max, β]` across zooms, views, and parameter edits.
 
 <figure markdown="span">
-  ![Comparison of Auto asinh, Faint asinh, and Min-Max linear colour-scale presets at 2x zoom](../assets/screenshots/annotated/compare-colour-scale.webp){ .screenshot }
-  <figcaption>Effect of colour-scale presets and stretch functions on the same `2×` view.</figcaption>
+  ![Colour-scale comparison showing three presets on the demo field and Auto asinh on an empty field](../assets/screenshots/annotated/compare-colour-scale.webp){ .screenshot }
+  <figcaption>Three colour scales on the demo field at 2× zoom. The fourth panel shows Auto on an empty field at 1× zoom.</figcaption>
 </figure>
 
 1. **Auto · asinh** — noise-anchored default balancing bright peaks and faint emission.
 2. **Faint · asinh** — lower saturation ceiling (`25σ`) emphasising diffuse structure and the noise floor.
 3. **Min–Max · linear** — linear mapping over the full pixel range, highlighting only the brightest peaks.
+4. **Auto · asinh on an empty field** — the colour scale runs from $-2.5\sigma$ to $+4\sigma$, with zero near the middle of the bar.
 
 <figure markdown="span">
   ![Annotated Display panel Overlays and Preview & export sections](../assets/screenshots/annotated/sky-display-overlays.webp){ .screenshot }
@@ -253,14 +254,14 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
   <figcaption><strong>Array &amp; PSF</strong> tab: four linked diagnostic panels with live Briggs robust and uv-range controls at the top.</figcaption>
 </figure>
 
-1. **Briggs robust** — live weighting slider for the active imaging pass.
+1. **Briggs robust** — live weighting slider for the active imaging pass, with ticks every `0.5` from `−2` to `+2`.
 2. **uv range cut** — dual-handle slider for `-minuv-l` / `-maxuv-l`.
 3. **PSF summary chips** — fitted beam FWHM, PA, highest sidelobe, weighting noise penalty, and LAS.
 4. **Exact** — uses every physical dump instead of adaptive thinning.
 5. **Station layout** — true 1:1 map; click any station marker to flag or unflag it.
 6. **Active stations** — live count of active vs total stations.
 7. **Layout zoom** — switch between the whole array and dense core, or zoom manually.
-8. **uv coverage** — $(u, v)$ and $(-u, -v)$ tracks with $B_{\max}/\lambda$ circle and uv-cut zones.
+8. **uv coverage** — $(u, v)$ and $(-u, -v)$ tracks with uv-cut zones and a $B_{\max}/\lambda$ circle at the highest sampled sub-band frequency.
 9. **uv zoom** — zoom presets and controls for the $uv$ plane.
 10. **Synthesised PSF** — 2-D dirty beam with dashed `50%` contour and green fitted FWHM ellipse.
 11. **PSF stretch** — switch between `asinh`, `dB`, and `linear` display scales.
@@ -270,7 +271,7 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
 The top toolbar provides live **Briggs robust** and **uv range** sliders (synced with **Imaging passes**), summary chips (**PSF**, **PA**, **Sidelobe**, **Penalty**, **LAS**), and the **Exact** dump-sampling checkbox. Below sit four exportable (`PNG`) panels:
 
 1. **Station layout:** true 1:1 $(\Delta E, \Delta N)$ map with concentric radius rings, **Full** / **Core** zoom presets, wheel/button zoom, distinct colours for SKA vs MeerKAT dishes, hollow rings for band-excluded dishes, and interactive **click-to-flag** (`×` markers) with **Unflag all**.
-2. **uv coverage:** $(u, v)$ and Hermitian conjugate $(-u, -v)$ tracks in $\lambda$/$\mathrm{k}\lambda$/$\mathrm{M}\lambda$, dashed red $B_{\max}/\lambda$ circle for the active post-flagging array, zoom controls, and amber shaded exclusion regions whenever `-minuv-l` / `-maxuv-l` cuts are active.
+2. **uv coverage:** $(u, v)$ and Hermitian conjugate $(-u, -v)$ tracks in $\lambda$/$\mathrm{k}\lambda$/$\mathrm{M}\lambda$. The dashed red $B_{\max}/\lambda$ circle uses the longest active baseline after flagging, and its legend gives the radius and frequency. The panel includes zoom controls and shades the exclusions in amber when `-minuv-l` / `-maxuv-l` cuts are active.
 3. **Synthesised PSF:** band-limited resampled 2-D dirty beam in **asinh**, **dB** (default, `-30` to `0 dB`), or **linear** scale with dashed white 50% contour and solid green fitted FWHM ellipse.
 4. **PSF cuts & uv weights:** top sub-plot shows major and minor principal-axis cuts (solid/dashed) with the 50% level; bottom sub-plot compares **Natural** vs **Briggs / Imaging** weight share across logarithmic baseline length bins (with shaded uv-cut edges).
 

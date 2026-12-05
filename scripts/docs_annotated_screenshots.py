@@ -1276,7 +1276,7 @@ def shot_tab_array(r: Runner, shot: Shot) -> None:
     tab(page, "Array & PSF")
     w = ".workspace"
     callouts = [
-        C("Briggs robust of the active pass", f'{w} [aria-label="Briggs robust"]', "b"),
+        C("Briggs robust of the active pass", f'{w} [aria-label="Briggs robust"]', "t"),
         C("uv range cut", f'{w} [aria-label="Maximum uv distance (-maxuv-l)"]', "r"),
         C("PSF fit, sidelobe level, noise penalty, LAS", f"{w} .stat-chips", "l"),
         C("Exact: use every dump for the PSF", f'{w} label:has-text("Exact")', "r"),
@@ -1578,7 +1578,27 @@ def shot_compare_colour(r: Runner, shot: Shot) -> None:
                 f"Scale preset {preset}, stretch {stretch}, zoom 2",
             )
         )
-    r.panels(shot, out, cols=3)
+    models = section(page, "models")
+    remove = models.locator('button[title="Remove model"]')
+    while remove.count() > 0:
+        remove.first.click()
+        wait_idle(page)
+    set_zoom(page, 1)
+    display_panel(page, True)
+    page.locator('[aria-label="Display stretch"]').select_option("asinh")
+    page.locator('[aria-label="Scale clip preset"] button:text-is("Auto")').click()
+    display_panel(page, False)
+    wait_idle(page)
+    out.append(
+        (
+            "Auto · asinh on an empty field",
+            "Thermal noise only · scale −2.5σ to +4σ · zoom 1×",
+            sky_snap(r, page),
+            PLOT,
+            "Demo models removed, scale preset Auto, stretch asinh, zoom 1",
+        )
+    )
+    r.panels(shot, out, cols=2)
 
 
 def psf_snap(r: Runner, page: Page) -> Image.Image:

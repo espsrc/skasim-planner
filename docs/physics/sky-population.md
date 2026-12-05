@@ -326,8 +326,8 @@ Because the core is flatter than the arms, the arm-to-core flux ratio grows by $
   <figcaption>Synthetic background at 150 MHz on SKA-LOW AA* with Briggs −0.5, a field diameter of 25% PB, a density of 1,000 deg⁻², and seed 2. Both panels show 64× zoom.</figcaption>
 </figure>
 
-1. **Without extended radio galaxies** — the same draw rendered strictly as single elliptical Gaussians.
-2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″, with an integrated flux of 336 mJy at 150 MHz. The generator preserves the host's integrated 1.4 GHz flux and position; neighbouring positions and fluxes stay the same (compact AGN also become sub-arcsecond or mas-scale cores, unresolved at this resolution).
+1. **Without extended radio galaxies.** Each host appears as a single elliptical Gaussian.
+2. **With extended radio galaxies.** The central host has a flat-spectrum core and bent, steep-spectrum arms spanning about 64″, with an integrated flux of 25 mJy at 150 MHz. Both draws place the hosts at the same positions and give them the same integrated 1.4 GHz fluxes. The changed spectra can alter their fluxes at 150 MHz, and each panel has its own colour scale.
 
 ### 2.7 What each population looks like
 

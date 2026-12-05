@@ -82,7 +82,7 @@ Longer tracks rotate baselines further through the $(u, v)$ plane, filling radia
 
 <figure markdown="span">
   ![Comparison of uv coverage for 15 min snapshot, 1 h track, and 8 h track on SKA-MID AA*](../assets/screenshots/annotated/compare-uv-track.webp){ .screenshot }
-  <figcaption>Effect of observation duration on SKA-MID AA* uv coverage at $\delta = -30^\circ$ (centred on transit).</figcaption>
+  <figcaption>Effect of observation duration on SKA-MID AA* uv coverage at $\delta = -30^\circ$, centred on transit. The dashed circle marks 605 kλ at 1.679 GHz, the highest sampled sub-band frequency in this setup.</figcaption>
 </figure>
 
 1. **15 min snapshot** (`0.25 h`) — sparse radial arms with little azimuthal coverage.

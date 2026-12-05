@@ -57,8 +57,8 @@ The **Background** row generates a realistic extragalactic radio source catalogu
   <figcaption>Synthetic background at 150 MHz on SKA-LOW AA* with Briggs −0.5, a field diameter of 25% PB, a density of 1,000 deg⁻², and seed 2. Both panels show 64× zoom.</figcaption>
 </figure>
 
-1. **Without extended radio galaxies** — every galaxy is rendered as a single elliptical Gaussian from the Matthews et al. (2021) counts and the sub-arcsecond SFG size distribution.
-2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″. The generator preserves the host's integrated 1.4 GHz flux and position; neighbouring positions and fluxes are unchanged (compact AGN also become sub-arcsecond or mas-scale cores, unresolved at this resolution).
+1. **Without extended radio galaxies.** Each host appears as a single elliptical Gaussian, with its size drawn from the star-forming galaxy distribution.
+2. **With extended radio galaxies.** The central host has a flat-spectrum core and bent, steep-spectrum arms spanning about 64″, with an integrated flux of 25 mJy at 150 MHz. Both draws preserve host positions and integrated 1.4 GHz fluxes. Each panel has its own colour scale.
 
 ### Controls
 

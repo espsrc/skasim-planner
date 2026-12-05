@@ -6,7 +6,7 @@ It runs offline on your laptop or on a shared regional-centre server with minima
 
 <figure markdown="span">
   ![skasim-planner main interface showing SKA-MID AA* sky preview, setup panel, and results column](assets/screenshots/01-overview-light.webp){ .screenshot }
-  <figcaption>Default worked example (SKA-MID AA* in Band 2) with the setup panel on the left, interactive Sky preview in the centre, and live KPIs and diagnostic checks on the right.</figcaption>
+  <figcaption>The default SKA-MID AA* Band 2 continuum plan uses a centre frequency of 1,355 MHz, an 810 MHz bandwidth, and 64 channels. The setup panel, Sky preview, and live results show the <code>cont</code> pass.</figcaption>
 </figure>
 
 ---
