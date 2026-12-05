@@ -422,3 +422,75 @@ def test_f03_oskar_noise_rms_ramp_discrete_and_per_channel():
     e0 = estimate_observation(cfg10, tag="cont", channel=0)
     e9 = estimate_observation(cfg10, tag="cont", channel=9)
     assert e9.channel_rms_jy / e0.channel_rms_jy == pytest.approx(2.8, rel=1e-6)
+
+
+def test_f04_heterogeneous_oskar_dirty_unweighted():
+    """F-04: heterogeneous oskar-dirty passes are unweighted in noise and PSF."""
+    import numpy as np
+
+    from skasim_planner.registry import get_array, station_sefds
+
+    # 1. e-MERLIN 1500 MHz (Lovell 40 Jy + outstations 175-450 Jy), zero Nyquist drop
+    cfg_em = {
+        "telescope": "e-MERLIN",
+        "center": "10h00m00.00s +40d00m00.0s",
+        "observation": {
+            "frequency_mhz": 1500.0,
+            "bandwidth_mhz": 100.0,
+            "n_channels": 8,
+            "observation_time_s": 3600,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/emerlin-sefd.json",
+            "eta_c": 0.88,
+        },
+        "imaging": [
+            {
+                "tag": "dirty",
+                "imager": "oskar-dirty",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.01,
+                "pixels": 2048,
+                "robust": 0.0,
+            }
+        ],
+    }
+    est_em = estimate_observation(cfg_em, tag="dirty")
+    assert est_em.dropped_fraction == 0.0
+    sefds = station_sefds(get_array("e-MERLIN"), 1500.0).value
+    i, j = np.triu_indices(len(sefds), 1)
+    sij = sefds[i] * sefds[j]
+    expected_ratio = float(np.sqrt(np.mean(sij) * np.mean(1.0 / sij)))
+    assert expected_ratio == pytest.approx(1.6532, rel=1e-3)
+    assert est_em.continuum_rms_jy / est_em.natural_rms_jy == pytest.approx(
+        expected_ratio, rel=1e-3
+    )
+
+    # PSF must match unweighted (homogeneous noise_rms_start) oskar-dirty, not 1/(Si*Sj)-weighted
+    cfg_em_unw = {
+        **cfg_em,
+        "noise_injection": {"enabled": False},
+        "noise_rms_start": 1.0,
+    }
+    est_em_unw = estimate_observation(cfg_em_unw, tag="dirty")
+    assert est_em.maj_arcsec == pytest.approx(est_em_unw.maj_arcsec, rel=1e-4)
+    assert est_em.min_arcsec == pytest.approx(est_em_unw.min_arcsec, rel=1e-4)
+
+    # 2. SKA-MID AA* Band 2 oskar-dirty (303.85 Jy SKA + 461.23 Jy MeerKAT -> ~1.0433x)
+    cfg_mid = _mid_config(
+        observation={"observation_time_s": 3600, "bandwidth_mhz": 100.0},
+        imaging=[
+            {
+                "tag": "dirty",
+                "imager": "oskar-dirty",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.1,
+                "pixels": 4096,
+                "robust": 0.0,
+            }
+        ],
+    )
+    est_mid = estimate_observation(cfg_mid, tag="dirty")
+    assert est_mid.dropped_fraction == 0.0
+    assert est_mid.continuum_rms_jy / est_mid.natural_rms_jy == pytest.approx(1.0433, rel=2e-3)

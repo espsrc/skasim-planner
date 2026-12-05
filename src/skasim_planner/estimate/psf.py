@@ -217,6 +217,11 @@ def grid_visibilities(
 
     bx, by, bz, perm = baseline_vectors_ordered(run.array)
     nat32 = np.ascontiguousarray(weights.density.natural[perm], dtype=np.float32)
+    var32 = (
+        np.ascontiguousarray(weights.density.noise_var[perm], dtype=np.float32)
+        if (noise and weights.density.noise_var is not None)
+        else None
+    )
     nb = len(bx)
     sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
@@ -242,6 +247,7 @@ def grid_visibilities(
             byb = by[b0:b1, None]
             bzb = bz[b0:b1, None]
             natb = nat32[b0:b1, None]
+            varb = var32[b0:b1, None] if var32 is not None else None
             um = bxb * sh + byb * ch
             vm = (-sd) * (bxb * ch - byb * sh) + cd * bzb
 
@@ -253,7 +259,11 @@ def grid_visibilities(
                     wt = (natb * gain).astype(np.float32, copy=False)
                     sw_inc = float(2.0 * wt.sum(dtype=np.float64))
                     if noise:
-                        power = (wt * gain).astype(np.float32, copy=False)
+                        power = (
+                            (wt * gain * varb).astype(np.float32, copy=False)
+                            if varb is not None
+                            else (wt * gain).astype(np.float32, copy=False)
+                        )
                         sn_inc = float(2.0 * power.sum(dtype=np.float64))
                     else:
                         power = None
@@ -285,7 +295,11 @@ def grid_visibilities(
                         wt_full = (natb * gain).astype(np.float32, copy=False)
                         sw += float(2.0 * wt_full.sum(dtype=np.float64))
                         if noise:
-                            pw_full = (wt_full * gain).astype(np.float32, copy=False)
+                            pw_full = (
+                                (wt_full * gain * varb).astype(np.float32, copy=False)
+                                if varb is not None
+                                else (wt_full * gain).astype(np.float32, copy=False)
+                            )
                             sn += float(2.0 * pw_full.sum(dtype=np.float64))
                         else:
                             pw_full = None
@@ -349,7 +363,11 @@ def grid_visibilities(
                         wt_tile = (natb * gain).astype(np.float32, copy=False)
                         sw += float(2.0 * wt_tile.sum(dtype=np.float64))
                         if noise:
-                            pw_tile = (wt_tile * gain).astype(np.float32, copy=False)
+                            pw_tile = (
+                                (wt_tile * gain * varb).astype(np.float32, copy=False)
+                                if varb is not None
+                                else (wt_tile * gain).astype(np.float32, copy=False)
+                            )
                             sn += float(2.0 * pw_tile.sum(dtype=np.float64))
                         else:
                             pw_tile = None

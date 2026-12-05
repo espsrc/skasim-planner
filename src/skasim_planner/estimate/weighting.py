@@ -41,6 +41,9 @@ class DensityGrid:
     total_inside_weight: float = 0.0
     total_weight: float = 0.0
     frequencies_mhz: np.ndarray | None = None
+    var_grid: np.ndarray | None = None
+    noise_var: np.ndarray | None = None
+    total_inv_var_weight: float = 0.0
 
     def cells(self, u, v):
         n = len(self.grid)
@@ -98,9 +101,19 @@ def compute_density_grid(run, uv, tag, *, exact=False):
         n = min(n, max(128, int(3 * lim / max(step, 1e-9))))
     n = max(2, n - n % 2)
     grid = np.zeros((n, n))
-    natural = visibility_natural_weights(
+    inv_var = visibility_natural_weights(
         run.array, run.sefd, "inject" if run.config.noise_injection.enabled else "none"
     )
+    # Karabo OskarDirtyImager forms an unweighted sum (w_img = 1), ignoring the post-simulation
+    # WEIGHT column written by inject_noise (ref-imaging.py:86-108).
+    if block.imager == "oskar-dirty":
+        natural = np.ones(len(inv_var), dtype=float)
+        hetero_dirty = bool(
+            run.config.noise_injection.enabled and len(inv_var) > 0 and np.ptp(inv_var) > 0
+        )
+    else:
+        natural = inv_var
+        hetero_dirty = False
     d = DensityGrid(
         grid, 2 * lim / n, natural, flags.minuv, flags.maxuv, nt, 0, geo.effective_pixels / n, []
     )
@@ -120,6 +133,10 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     bx, by, bz, perm = baseline_vectors_ordered(run.array)
     nat_ordered = natural[perm]
     unit_weights = bool(np.all(nat_ordered == 1.0))
+    noise_var = (1.0 / inv_var) if hetero_dirty else None
+    var_ordered = noise_var[perm] if noise_var is not None else None
+    var_grid = np.zeros((n, n), dtype=np.float64) if hetero_dirty else None
+    var_target = var_grid.ravel() if var_grid is not None else None
     use_bincount = n <= 512
     n_cells = n * n
     n_idx = np.int32(n) if n <= 32768 else np.intp(n)
@@ -149,6 +166,9 @@ def compute_density_grid(run, uv, tag, *, exact=False):
             um = bxb * sh + byb * ch
             vm = (-sd) * (bxb * ch - byb * sh) + cd * bzb
             w_tile = None if unit_weights else np.broadcast_to(nat_ordered[b0:b1, None], um.shape)
+            v_tile = (
+                None if var_ordered is None else np.broadcast_to(var_ordered[b0:b1, None], um.shape)
+            )
             for k in range(nf):
                 # WSClean grids all inside-Nyquist visibilities before FinishGridding();
                 # minuv/maxuv cuts are applied afterwards to the finished weight grid.
@@ -169,6 +189,13 @@ def compute_density_grid(run, uv, tag, *, exact=False):
                         np.add.at(target, flat, 1.0)
                     else:
                         np.add.at(target, flat, w_tile.ravel())
+                    if var_target is not None:
+                        if use_bincount:
+                            var_target += np.bincount(
+                                flat, weights=v_tile.ravel(), minlength=n_cells
+                            )
+                        else:
+                            np.add.at(var_target, flat, v_tile.ravel())
                 else:
                     if unit_weights:
                         drop += float(inside.size - int(np.count_nonzero(inside)))
@@ -203,6 +230,13 @@ def compute_density_grid(run, uv, tag, *, exact=False):
                             np.add.at(target, flat, 1.0)
                         else:
                             np.add.at(target, flat, w_tile[inside])
+                        if var_target is not None:
+                            if use_bincount:
+                                var_target += np.bincount(
+                                    flat, weights=v_tile[inside], minlength=n_cells
+                                )
+                            else:
+                                np.add.at(var_target, flat, v_tile[inside])
 
     if nf > 1 and track_subbands:
         for k in range(nf):
@@ -211,6 +245,11 @@ def compute_density_grid(run, uv, tag, *, exact=False):
             d.subband_cells.append((occupied, band_flat[occupied]))
             grid += bands[k]
     grid[1:, 1:] += grid[:0:-1, :0:-1].copy()
+    if var_grid is not None:
+        var_grid[1:, 1:] += var_grid[:0:-1, :0:-1].copy()
+        d.var_grid = var_grid
+        d.noise_var = noise_var
+        d.total_inv_var_weight = 2 * float(inv_var.sum()) * nt * len(fr)
     total_weight = natural.sum() * nt * len(fr)
     d.dropped_fraction = drop / total_weight
     if not has_eff_filter:
@@ -409,8 +448,12 @@ def compute_weights(run, uv, tag, *, exact=False):
     sg = np.sum(w * g)
     if sg <= 0:
         raise ValueError("The taper removed all visibility weight")
-    total_ref = max(w.sum(), d.total_weight or d.total_inside_weight)
-    pen = np.sqrt(total_ref * np.sum(w * g * g)) / sg
+    if d.var_grid is not None:
+        var_kept = float(np.sum(d.var_grid[y, x] * g * g))
+        pen = float(np.sqrt(d.total_inv_var_weight * var_kept) / sg)
+    else:
+        total_ref = max(w.sum(), d.total_weight or d.total_inside_weight)
+        pen = np.sqrt(total_ref * np.sum(w * g * g)) / sg
     freq = run.config.observation.frequency_mhz
     edges = np.geomspace(max(1, run.array.bmin_m * freq * 1e6 / C_M_S * 0.05), uv.umax * 1.5, 201)
     q = np.hypot(uv.u, uv.v)
