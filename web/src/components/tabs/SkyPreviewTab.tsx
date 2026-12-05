@@ -3,13 +3,15 @@ import type { ImagingPassConfig, PreviewResult, PreviewView, PrimaryBeamProfile 
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import {
   COLORMAP_OPTIONS,
+  computePresetScale,
   noiseAnchoredBeta,
   paintColorbar,
   referenceSigma,
-  unitToValue,
+  snapMidpointToZero,
   valueToUnit,
   type ColormapId,
   type DisplayScale,
+  type ScaleMode,
   type SigmaRefMode,
   type StretchMode,
 } from "../../utils/colormaps";
@@ -22,7 +24,7 @@ import { SkyRasterRenderer } from "../../utils/webglRaster";
 import { Icon } from "../Icons";
 import { Switch } from "../Switch";
 
-export type ScaleMode = "auto" | "faint" | "p99.5" | "p99" | "p95" | "minmax";
+export type { ScaleMode };
 
 type FluxUnitId = "Jy" | "mJy" | "uJy" | "nJy";
 const FLUX_UNITS: Array<{ id: FluxUnitId; label: string; factor: number }> = [
@@ -50,7 +52,7 @@ const SCALE_PRESETS: Array<{ id: ScaleMode; label: string; title: string }> = [
   {
     id: "auto",
     label: "Auto",
-    title: "Auto uses the peak for asinh (β = 3σ). For sqrt, linear and PB-corrected views it uses the 99.97th percentile with a 10σ floor.",
+    title: "Auto spans −2.5σ to the peak (minimum 4σ) for asinh (β = 3σ). For sqrt, linear and PB-corrected views it uses the 99.97th percentile with a 4σ–10σ noise floor.",
   },
   {
     id: "faint",
@@ -781,48 +783,16 @@ export function SkyPreviewTab({
   const stats = histStats;
 
   /** Unlocked scale for a given preset mode and gain. */
-  const presetScale = (mode: ScaleMode, g: number): { vmin: number; vmax: number; beta: number } => {
-    if (!stats) return { vmin: 0, vmax: 1, beta: 1 / 300 };
-    if (mode === "p99.5" || mode === "p99" || mode === "p95") {
-      const [loRaw, hiRaw] =
-        mode === "p99.5"
-          ? [stats.q0025, stats.q9975]
-          : mode === "p99"
-            ? [stats.q005, stats.q995]
-            : [stats.q025, stats.q975];
-      if (isSignedStokes) {
-        const half = Math.max(Math.abs(loRaw), Math.abs(hiRaw), 3 * sigma, 1e-9) * g;
-        return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
-      }
-      const vmin = loRaw;
-      const base = hiRaw > vmin ? hiRaw : vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
-      const vmax = vmin + (base - vmin) * g;
-      return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
-    }
-    if (mode === "minmax") {
-      const vmin = stats.min;
-      const base = stats.peak > vmin ? stats.peak : vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
-      const vmax = vmin + (base - vmin) * g;
-      return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
-    }
-    if (isSignedStokes) {
-      const absPeak = meta?.pb_corrected
-        ? Math.max(Math.abs(stats.q0025), Math.abs(stats.p9997), 5 * sigma, 1e-9)
-        : Math.max(Math.abs(stats.peak), Math.abs(stats.min), 5 * sigma, 1e-9);
-      const half = (mode === "faint" && sigma > 0 ? 25 * sigma : absPeak) * g;
-      return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
-    }
-    const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, meta?.pb_corrected ? stats.q0025 : stats.min);
-    let base: number;
-    const robust = sigma > 0 ? Math.min(stats.robustPeak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.robustPeak);
-    if (mode === "faint" && sigma > 0) base = 25 * sigma;
-    // Auto: the noise-anchored asinh already compresses bright cores, so it can
-    // span to the peak; sqrt/linear need a robust (99.97th percentile) clip.
-    else base = stretch === "asinh" && !meta?.pb_corrected ? stats.peak : robust;
-    if (!(base > vmin) || !Number.isFinite(base)) base = vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
-    const vmax = vmin + (base - vmin) * g;
-    return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
-  };
+  const presetScale = (mode: ScaleMode, g: number): { vmin: number; vmax: number; beta: number } =>
+    computePresetScale({
+      stats,
+      mode,
+      gain: g,
+      sigma,
+      stretch,
+      isSignedStokes,
+      pbCorrected: Boolean(meta?.pb_corrected),
+    });
 
   const auto = presetScale(scaleMode, gain);
   const phys = lock ?? auto;
@@ -1339,9 +1309,10 @@ export function SkyPreviewTab({
   }, [boxPx, dpr, colormap]);
 
   const cbarTicks = useMemo(() => {
+    const vMid = snapMidpointToZero(scale, sigma);
     const major = [
       { v: scale.vmax, t: 1, label: fmtJy(scale.vmax), cls: "major" },
-      { v: unitToValue(0.5, scale), t: 0.5, label: fmtJy(unitToValue(0.5, scale)), cls: "major" },
+      { v: vMid, t: 0.5, label: vMid === 0 ? "0" : fmtJy(vMid), cls: "major" },
       { v: scale.vmin, t: 0, label: fmtJy(scale.vmin), cls: "major" },
     ];
     const minor: typeof major = [];

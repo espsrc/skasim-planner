@@ -252,6 +252,111 @@ export function noiseAnchoredBeta(vmin: number, vmax: number, sigma: number): nu
   return Math.max(3 * sigma, span * BETA_SPAN_FLOOR);
 }
 
+export type ScaleMode = "auto" | "faint" | "p99.5" | "p99" | "p95" | "minmax";
+
+export interface PreviewScaleStats {
+  peak: number;
+  robustPeak: number;
+  min: number;
+  p9997: number;
+  q0025: number;
+  q9975: number;
+  q005: number;
+  q995: number;
+  q025: number;
+  q975: number;
+}
+
+/** Lower noise anchor (in units of reference σ) for Stokes I Auto/Faint scales. */
+export const AUTO_MIN_SIGMA = -2.5;
+/**
+ * Minimum upper anchor (in units of reference σ) for Stokes I Auto scales when noise is present.
+ * Matches the ~4σ positive peak of a 256² full-resolution Gaussian noise field and places v = 0
+ * at the midpoint of the default β = 3σ asinh ramp, preventing pixel-averaged empty/faint views
+ * (where displayed peak ≪ σ_img) from collapsing into a negative-heavy colour bar.
+ */
+export const AUTO_NOISE_TOP_SIGMA = 4;
+/** Robust 99.97th-percentile floor (in units of σ) for sqrt/linear/PB-corrected Auto scales. */
+export const AUTO_ROBUST_FLOOR_SIGMA = 10;
+/** Upper anchor (in units of σ) for the Faint preset. */
+export const FAINT_MAX_SIGMA = 25;
+
+export interface PresetScaleInputs {
+  stats: PreviewScaleStats | null;
+  mode: ScaleMode;
+  gain: number;
+  sigma: number;
+  stretch: StretchMode;
+  isSignedStokes: boolean;
+  pbCorrected: boolean;
+}
+
+/** Compute unlocked colour-scale bounds (vmin, vmax, beta) for a preset mode and gain. */
+export function computePresetScale({
+  stats,
+  mode,
+  gain: g,
+  sigma,
+  stretch,
+  isSignedStokes,
+  pbCorrected,
+}: PresetScaleInputs): { vmin: number; vmax: number; beta: number } {
+  if (!stats) return { vmin: 0, vmax: 1, beta: BETA_NOISELESS };
+  if (mode === "p99.5" || mode === "p99" || mode === "p95") {
+    const [loRaw, hiRaw] =
+      mode === "p99.5"
+        ? [stats.q0025, stats.q9975]
+        : mode === "p99"
+          ? [stats.q005, stats.q995]
+          : [stats.q025, stats.q975];
+    if (isSignedStokes) {
+      const half = Math.max(Math.abs(loRaw), Math.abs(hiRaw), 3 * sigma, 1e-9) * g;
+      return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
+    }
+    const vmin = loRaw;
+    const base = hiRaw > vmin ? hiRaw : vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
+    const vmax = vmin + (base - vmin) * g;
+    return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
+  }
+  if (mode === "minmax") {
+    const vmin = stats.min;
+    const base = stats.peak > vmin ? stats.peak : vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
+    const vmax = vmin + (base - vmin) * g;
+    return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
+  }
+  if (isSignedStokes) {
+    const absPeak = pbCorrected
+      ? Math.max(Math.abs(stats.q0025), Math.abs(stats.p9997), 5 * sigma, 1e-9)
+      : Math.max(Math.abs(stats.peak), Math.abs(stats.min), 5 * sigma, 1e-9);
+    const half = (mode === "faint" && sigma > 0 ? FAINT_MAX_SIGMA * sigma : absPeak) * g;
+    return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
+  }
+  const vmin =
+    sigma > 0 ? AUTO_MIN_SIGMA * sigma : Math.min(0, pbCorrected ? stats.q0025 : stats.min);
+  let base: number;
+  const robust =
+    sigma > 0
+      ? Math.min(stats.robustPeak, Math.max(AUTO_ROBUST_FLOOR_SIGMA * sigma, stats.p9997))
+      : stats.p9997 > vmin
+        ? stats.p9997
+        : stats.robustPeak;
+  if (mode === "faint" && sigma > 0) {
+    base = FAINT_MAX_SIGMA * sigma;
+  } else {
+    // Auto: the noise-anchored asinh already compresses bright cores, so it can
+    // span to the peak; sqrt/linear/PB-corrected need a robust (99.97th percentile)
+    // clip. Floor vmax at +4σ when noise is present so zoomed-out (pixel-averaged)
+    // empty or faint fields keep a balanced scale around zero.
+    const raw = stretch === "asinh" && !pbCorrected ? stats.peak : robust;
+    base = sigma > 0 ? Math.max(raw, AUTO_NOISE_TOP_SIGMA * sigma) : raw;
+  }
+  if (!(base > vmin) || !Number.isFinite(base)) {
+    base = vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
+  }
+  const vmax = vmin + (base - vmin) * g;
+  return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
+}
+
 /** Forward transfer v → t ∈ [0, 1]. */
 export function valueToUnit(value: number, s: DisplayScale): number {
   if (!Number.isFinite(value)) return 0;
@@ -436,4 +541,15 @@ export function paintColorbar(
     words.fill(color, y * w, (y + 1) * w);
   }
   ctx.putImageData(img, 0, 0);
+}
+
+/** Colour-bar midpoint value, snapped to exactly 0 only when zero lies inside the range, sits
+ * visually at the midpoint (|t(0) − 0.5| < 1e-3) and the raw midpoint is within 1% of σ (float
+ * round-off when σ = 0). Avoids labelling e.g. +964σ on a high-dynamic-range asinh bar as "0". */
+export function snapMidpointToZero(scale: DisplayScale, sigma: number): number {
+  const vMidRaw = unitToValue(0.5, scale);
+  const span = scale.vmax - scale.vmin;
+  if (!(scale.vmin < 0 && scale.vmax > 0 && span > 0)) return vMidRaw;
+  const fluxTol = sigma > 0 ? Math.min(1e-2 * sigma, 1e-3 * span) : 1e-9 * span;
+  return Math.abs(vMidRaw) <= fluxTol && Math.abs(valueToUnit(0, scale) - 0.5) < 1e-3 ? 0 : vMidRaw;
 }

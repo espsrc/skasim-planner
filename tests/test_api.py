@@ -594,3 +594,380 @@ def test_preview_grid_cache_counts_bare_arrays():
     assert _grid_tuple_bytes(a) == 256 + a.nbytes
     assert _grid_tuple_bytes((a, 1.0, a)) == 256 + 2 * a.nbytes
     assert _grid_tuple_bytes(None) == 256
+
+
+def _empty_field_config(
+    telescope: str,
+    version: str | None,
+    freq_mhz: float,
+    bw_mhz: float,
+    sefd_file: str,
+    center: str,
+    fov_deg: float = 0.5,
+) -> dict:
+    cfg = {
+        "telescope": telescope,
+        "center": center,
+        "observation": {
+            "frequency_mhz": freq_mhz,
+            "bandwidth_mhz": bw_mhz,
+            "n_channels": 32,
+            "observation_time_s": 3600.0,
+        },
+        "noise_injection": {"enabled": True, "sefd_file": sefd_file, "eta_c": 0.88},
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": fov_deg,
+                "pixels": 4096,
+                "robust": 0.0,
+                "clean_iterations": 1000,
+            }
+        ],
+    }
+    if version is not None:
+        cfg["telescope_version"] = version
+    return cfg
+
+
+def _preview_stats_from_image(img: np.ndarray) -> dict[str, float]:
+    fin = img[np.isfinite(img)]
+    s = np.sort(fin.astype(np.float64))
+
+    def q(frac: float) -> float:
+        pos = max(0.0, min(len(s) - 1, frac * (len(s) - 1)))
+        lo = int(np.floor(pos))
+        hi = min(len(s) - 1, lo + 1)
+        return float(s[lo] + (pos - lo) * (s[hi] - s[lo]))
+
+    return {
+        "peak": float(s[-1]),
+        "robustPeak": float(s[-1]),
+        "min": float(s[0]),
+        "p9997": q(0.9997),
+        "q0025": q(0.0025),
+        "q9975": q(0.9975),
+        "q005": q(0.005),
+        "q995": q(0.995),
+        "q025": q(0.025),
+        "q975": q(0.975),
+    }
+
+
+def _node_ts_command() -> list[str] | None:
+    """Node command that can import a .ts module, or None (Node missing or older than 22.6)."""
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        return None
+    try:
+        ver = subprocess.run(
+            [node, "-p", "process.versions.node"], check=True, capture_output=True, text=True
+        ).stdout.strip()
+        major, minor = (int(x) for x in ver.split(".")[:2])
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        return None
+    # Unflagged type stripping: Node >= 22.18 or >= 23.6; 22.6-22.17 and 23.0-23.5 need a flag.
+    if (major, minor) < (22, 6):
+        return None
+    unflagged = major >= 24 or (major == 22 and minor >= 18) or (major == 23 and minor >= 6)
+    return [node] if unflagged else [node, "--experimental-strip-types"]
+
+
+def _run_colormaps_node(
+    cases: list[dict], snap_cases: list[dict] | None = None
+) -> tuple[list[dict], list[float]] | None:
+    """Evaluate computePresetScale / snapMidpointToZero from colormaps.ts; None if Node can't."""
+    import subprocess
+    from pathlib import Path
+
+    cmd = _node_ts_command()
+    if cmd is None:
+        return None
+    colormaps_ts = Path(__file__).resolve().parents[1] / "web" / "src" / "utils" / "colormaps.ts"
+    script = (
+        "import { computePresetScale, snapMidpointToZero, valueToUnit } from "
+        f"{json.dumps(colormaps_ts.as_uri())};\n"
+        "const [cases, snaps] = JSON.parse(process.argv[1]);\n"
+        "const out = cases.map((c) => {\n"
+        "  const scale = computePresetScale(c);\n"
+        "  const t0 = valueToUnit(0, { ...scale, stretch: c.stretch });\n"
+        "  return { ...scale, t0 };\n"
+        "});\n"
+        "const mids = snaps.map((s) => snapMidpointToZero(s.scale, s.sigma));\n"
+        "process.stdout.write(JSON.stringify([out, mids]));\n"
+    )
+    proc = subprocess.run(
+        [*cmd, "--input-type=module", "-e", script, json.dumps([cases, snap_cases or []])],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    out, mids = json.loads(proc.stdout)
+    return out, mids
+
+
+@pytest.mark.parametrize(
+    ("label", "tel", "ver", "freq", "bw", "sefd", "center", "fov"),
+    [
+        (
+            "e-MERLIN",
+            "e-MERLIN",
+            None,
+            1510.0,
+            512.0,
+            "data/sefd/emerlin-sefd.json",
+            "12h00m00s +50d00m00s",
+            0.5,
+        ),
+        (
+            "VLA:a",
+            "VLA",
+            "a",
+            1500.0,
+            1000.0,
+            "data/sefd/vla-sefd-Lband.json",
+            "10h00m28.60s +02d12m21.0s",
+            0.5,
+        ),
+        (
+            "VLA:c",
+            "VLA",
+            "c",
+            1500.0,
+            1000.0,
+            "data/sefd/vla-sefd-Lband.json",
+            "10h00m28.60s +02d12m21.0s",
+            0.5,
+        ),
+        (
+            "SKA-MID-AAstar",
+            "SKA-MID-AAstar",
+            "ska-ost-array-config-2.3.1",
+            1393.24,
+            25.0,
+            "data/sefd/ska-mid-aastar-band2-sefd.json",
+            "10h00m00.00s -30d00m00.0s",
+            0.7,
+        ),
+    ],
+)
+def test_empty_field_noise_is_unbiased_and_colour_scale_is_balanced(
+    label, tel, ver, freq, bw, sefd, center, fov
+):
+    """Empty-field previews have zero-mean symmetric noise and a balanced Auto colour range."""
+    cfg = _empty_field_config(tel, ver, freq, bw, sefd, center, fov_deg=fov)
+    scale_cases = []
+    with TestClient(create_app()) as client:
+        for view in ("restored", "dirty"):
+            for pb_corrected in (False, True):
+                r = client.post(
+                    "/api/preview",
+                    json={
+                        "config": cfg,
+                        "active_tag": "cont",
+                        "view": view,
+                        "size": 128,
+                        "zoom": 1.0,
+                        "pb_corrected": pb_corrected,
+                        "residuals": True,
+                        "model_ids": [],
+                    },
+                )
+                assert r.status_code == 200, f"{label} {view} pb={pb_corrected}: {r.text}"
+                meta = json.loads(r.headers["X-Preview-Meta"])
+                img = np.frombuffer(r.content, dtype="<f4").reshape(meta["size"], meta["size"])
+                fin = img[np.isfinite(img)]
+                assert fin.size > 0
+                mean, std = float(fin.mean()), float(fin.std())
+                assert abs(mean) < 0.05 * std, f"{label} biased noise: mean={mean}, std={std}"
+                q_lo, q_hi = float(np.percentile(fin, 0.25)), float(np.percentile(fin, 99.75))
+                assert q_lo < 0 < q_hi
+                assert 0.75 < abs(q_lo) / q_hi < 1.35
+                assert 0.55 < abs(float(fin.min())) / float(fin.max()) < 1.8
+                assert meta["image_sigma_jy"] > 0
+                assert meta["sigma_jy"] == pytest.approx(meta["expected_sigma_jy"], rel=0.15)
+
+                stats = _preview_stats_from_image(img)
+                for stretch in ("asinh", "linear", "sqrt"):
+                    scale_cases.append(
+                        {
+                            "stats": stats,
+                            "mode": "auto",
+                            "gain": 1.0,
+                            "sigma": meta["image_sigma_jy"],
+                            "stretch": stretch,
+                            "isSignedStokes": False,
+                            "pbCorrected": pb_corrected,
+                        }
+                    )
+
+    node_out = _run_colormaps_node(scale_cases)
+    if node_out is None:
+        return  # backend noise assertions above still ran; colour-scale check needs Node >= 22.6
+    results = node_out[0]
+    for req_case, res in zip(scale_cases, results, strict=True):
+        sig = req_case["sigma"]
+        assert res["vmin"] == pytest.approx(-2.5 * sig, rel=1e-9)
+        assert res["vmax"] >= 4.0 * sig * (1 - 1e-9)
+        assert res["vmax"] > abs(res["vmin"])
+        if req_case["stretch"] == "asinh" and not req_case["pbCorrected"]:
+            assert 0.45 <= res["t0"] <= 0.55
+
+
+def test_preset_scale_preserves_sources_and_special_modes():
+    """The 4-sigma empty-field floor preserves bright-source, signed-Stokes, and noiseless modes."""
+    sigma = 4.8e-6
+    empty_stats = {
+        "peak": 0.7e-6,
+        "robustPeak": 0.7e-6,
+        "min": -0.7e-6,
+        "p9997": 0.5e-6,
+        "q0025": -0.45e-6,
+        "q9975": 0.45e-6,
+        "q005": -0.4e-6,
+        "q995": 0.4e-6,
+        "q025": -0.3e-6,
+        "q975": 0.3e-6,
+    }
+    bright_stats = {
+        "peak": 2.0e-3,
+        "robustPeak": 2.0e-3,
+        "min": -1.2e-5,
+        "p9997": 5.0e-4,
+        "q0025": -1.0e-5,
+        "q9975": 5.0e-5,
+        "q005": -9.0e-6,
+        "q995": 3.0e-5,
+        "q025": -6.0e-6,
+        "q975": 1.0e-5,
+    }
+    compact_bright_stats = {**bright_stats, "p9997": 1.5e-5}
+    zero_stats = {k: 0.0 for k in empty_stats}
+
+    cases = [
+        # 0: Pixel-averaged empty field (reproduces -12 vs +0.7 uJy report) -> [-2.5s, +4s]
+        {
+            "stats": empty_stats,
+            "mode": "auto",
+            "gain": 1.0,
+            "sigma": sigma,
+            "stretch": "asinh",
+            "isSignedStokes": False,
+            "pbCorrected": False,
+        },
+        # 1: Bright source with asinh -> spans full peak untouched
+        {
+            "stats": bright_stats,
+            "mode": "auto",
+            "gain": 1.0,
+            "sigma": sigma,
+            "stretch": "asinh",
+            "isSignedStokes": False,
+            "pbCorrected": False,
+        },
+        # 2: Bright extended source with linear -> uses p9997 untouched
+        {
+            "stats": bright_stats,
+            "mode": "auto",
+            "gain": 1.0,
+            "sigma": sigma,
+            "stretch": "linear",
+            "isSignedStokes": False,
+            "pbCorrected": False,
+        },
+        # 3: Compact bright source with linear -> keeps 10-sigma robust floor
+        {
+            "stats": compact_bright_stats,
+            "mode": "auto",
+            "gain": 1.0,
+            "sigma": sigma,
+            "stretch": "linear",
+            "isSignedStokes": False,
+            "pbCorrected": False,
+        },
+        # 4: Signed Stokes on empty field -> strictly symmetric +-5s
+        {
+            "stats": empty_stats,
+            "mode": "auto",
+            "gain": 1.0,
+            "sigma": sigma,
+            "stretch": "asinh",
+            "isSignedStokes": True,
+            "pbCorrected": False,
+        },
+        # 5: Noiseless empty field -> finite positive span
+        {
+            "stats": zero_stats,
+            "mode": "auto",
+            "gain": 1.0,
+            "sigma": 0.0,
+            "stretch": "asinh",
+            "isSignedStokes": False,
+            "pbCorrected": False,
+        },
+    ]
+    sig_snap = 1e-6
+    snap_cases = [
+        # Empty-field Auto range [-2.5σ, 4σ], asinh β = 3σ: midpoint is ~0 and snaps to 0.
+        {
+            "scale": {
+                "vmin": -2.5 * sig_snap,
+                "vmax": 4 * sig_snap,
+                "beta": 3 * sig_snap,
+                "stretch": "asinh",
+            },
+            "sigma": sig_snap,
+        },
+        # High-dynamic-range dirty view: the raw midpoint is far from 0 in σ; must NOT snap.
+        {
+            "scale": {"vmin": -12.1e-3, "vmax": 1.0, "beta": 3 * sig_snap, "stretch": "asinh"},
+            "sigma": sig_snap,
+        },
+        # Noiseless dirty view: β = span/300, small negative sidelobe; must NOT snap.
+        {
+            "scale": {
+                "vmin": -41.6e-3,
+                "vmax": 1.0,
+                "beta": (1.0 + 41.6e-3) / 300,
+                "stretch": "asinh",
+            },
+            "sigma": 0.0,
+        },
+        # Range not containing 0: unchanged.
+        {
+            "scale": {"vmin": 1e-6, "vmax": 1e-3, "beta": 3e-6, "stretch": "linear"},
+            "sigma": sig_snap,
+        },
+    ]
+    node_out = _run_colormaps_node(cases, snap_cases)
+    if node_out is None:
+        pytest.skip("Node >= 22.6 is required to evaluate web/src/utils/colormaps.ts")
+    res, mids = node_out
+    assert mids[0] == 0.0
+    assert mids[1] != 0.0
+    assert mids[2] != 0.0
+    assert mids[3] > 1e-6
+
+    assert res[0]["vmin"] == pytest.approx(-2.5 * sigma)
+    assert res[0]["vmax"] == pytest.approx(4.0 * sigma)
+    assert res[0]["t0"] == pytest.approx(0.5, abs=0.01)
+
+    assert res[1]["vmin"] == pytest.approx(-2.5 * sigma)
+    assert res[1]["vmax"] == pytest.approx(2.0e-3)
+
+    assert res[2]["vmin"] == pytest.approx(-2.5 * sigma)
+    assert res[2]["vmax"] == pytest.approx(5.0e-4)
+
+    assert res[3]["vmin"] == pytest.approx(-2.5 * sigma)
+    assert res[3]["vmax"] == pytest.approx(10.0 * sigma)
+
+    assert res[4]["vmin"] == pytest.approx(-5.0 * sigma)
+    assert res[4]["vmax"] == pytest.approx(5.0 * sigma)
+
+    assert res[5]["vmin"] == 0.0
+    assert res[5]["vmax"] > 0.0
