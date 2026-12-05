@@ -1305,9 +1305,300 @@ class ResidualLayer:
     # assumes, so the extended-emission part of the layer is a conservative upper bound.
     multiscale: bool = False
     uncleaned_fraction: float = 1.0  # share of the apparent flux inside the image left uncleaned
+    # Ratio of estimated full-resolution rms to displayed pixel-averaged rms (>= 1).
+    rms_scale: float = 1.0
 
 
 _LEVEL0_CACHE = _BoundedCache(256 * 2**20)
+_WEIGHT_POWER_CACHE = _BoundedCache(64 * 2**20)
+_N_UV_BINS = 64
+_N_RADIUS_QUANTILES = 16
+
+
+@dataclass(frozen=True)
+class SidelobeLevel:
+    """One level of the multi-scale sidelobe pyramid."""
+
+    cs: float  # cell size in deg
+    cl: float  # grid centre east offset in deg
+    cm: float  # grid centre north offset in deg
+    zone: Box  # sky region rendered on this level
+    coarse: bool  # True for cached coarse levels evaluated via _eval_rfft
+
+
+@dataclass(frozen=True)
+class LevelContribution:
+    """Variance and source region contributed by one sidelobe level."""
+
+    level: SidelobeLevel
+    excluded: Box | None
+    variance: float
+
+
+def sidelobe_ladder(
+    ef: float, size: int, cs: float, cl: float, cm: float, *, step: int = 4
+) -> tuple[SidelobeLevel, ...]:
+    """Ordered (finest to coarsest) sidelobe levels covering the view out to ZONE image widths.
+
+    The finest level is always view-centred at cell `cs`. When the view is zoomed or panned,
+    coarse levels cover wider zones at coarser UV cutoffs, ending with the phase-centred
+    full-field level at `cs0 = ef / size`. Intermediate levels begin at `z = 4` (active when
+    `zoom >= 8`) and grow by `step` (4 for dirty/residuals, 2 for calibration), keeping
+    `zoom < 8` on the exact two-level path.
+    """
+    cs0 = ef / size
+    view = SidelobeLevel(cs, cl, cm, Box(cl, cm, ZONE * size * cs), coarse=False)
+    same = abs(cs0 - cs) <= 1e-9 * cs0 and abs(cl) < 1e-12 and abs(cm) < 1e-12
+    if same:
+        return (view,)
+    zoom = cs0 / cs
+    mid_zooms: list[int] = []
+    z = 4
+    while zoom >= 2 * z - 1e-9:
+        mid_zooms.append(z)
+        z *= step
+    levels: list[SidelobeLevel] = [view]
+    for z in reversed(mid_zooms):
+        cs_k = cs0 / z
+        w_k = size * cs_k
+        snap = 0.5 * w_k
+        cl_k = round(cl / snap) * snap + 0.0
+        cm_k = round(cm / snap) * snap + 0.0
+        levels.append(SidelobeLevel(cs_k, cl_k, cm_k, Box(cl_k, cm_k, ZONE * w_k), coarse=True))
+    levels.append(SidelobeLevel(cs0, 0.0, 0.0, Box(0.0, 0.0, ZONE * size * cs0), coarse=True))
+    return tuple(levels)
+
+
+@lru_cache(maxsize=1)
+def _sinc2_avg_table() -> tuple[np.ndarray, np.ndarray]:
+    """Tabulate K(a) = (1/2pi) int_0^{2pi} sinc^2(a cos theta) dtheta on a log grid."""
+    theta = (np.arange(1024, dtype=np.float64) + 0.5) * (0.5 * np.pi / 1024)
+    ct = np.cos(theta)
+    a_grid = np.concatenate([[0.0], np.geomspace(1e-3, 1e4, 800)])
+    k_grid = np.empty_like(a_grid)
+    k_grid[0] = 1.0
+    k_grid[1:] = np.mean(np.sinc(a_grid[1:, None] * ct[None, :]) ** 2, axis=1)
+    return a_grid, k_grid
+
+
+def _k_sinc2_avg(a: np.ndarray) -> np.ndarray:
+    """Azimuthal average <sinc^2(a cos theta)>_theta; asymptotic 1/(pi a) for a > 1e4."""
+    a_grid, k_grid = _sinc2_avg_table()
+    arr = np.asarray(a, dtype=np.float64)
+    return np.where(
+        arr > 1e4, 1.0 / (np.pi * np.maximum(arr, 1e-30)), np.interp(arr, a_grid, k_grid)
+    )
+
+
+def weighted_quantiles(
+    values: np.ndarray, weights: np.ndarray, n: int = _N_RADIUS_QUANTILES
+) -> np.ndarray:
+    """Compress `(values, weights)` into `n` equal-weight midpoint quantiles."""
+    order = np.argsort(values)
+    v = values[order]
+    w = weights[order]
+    cdf = np.cumsum(w)
+    total = float(cdf[-1])
+    if total <= 0:
+        return np.linspace(float(v[0]), float(v[-1]), n)
+    cdf = (cdf - 0.5 * w) / total
+    probs = (np.arange(n, dtype=np.float64) + 0.5) / n
+    return np.interp(probs, cdf, v)
+
+
+def level_source_weights(
+    ctx: SplitContext,
+    split: Split,
+    zone: Box,
+    excluded: Box | None,
+    *,
+    max_sources: int = 32,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return `(east_deg, north_deg, norm_s2)` for the brightest sources in `zone \\ excluded`."""
+    comps = split.comps
+    keep = zone.contains(comps.east, comps.north) & (split.fraction != 0) & (comps.flux != 0)
+    if excluded is not None:
+        keep &= ~excluded.contains(comps.east, comps.north)
+    idx = np.flatnonzero(keep)
+    if len(idx):
+        w2 = (comps.flux[idx] * split.fraction[idx]) ** 2
+        if len(idx) > max_sources:
+            top = np.argpartition(-w2, max_sources)[:max_sources]
+            idx = idx[top]
+            w2 = w2[top]
+        total = float(w2.sum())
+        if total > 0:
+            return comps.east[idx], comps.north[idx], w2 / total
+    if split.uncleaned_images and ctx.stokes == "I":
+        ra0, dec0 = float(ctx.run.center.ra.deg), float(ctx.run.center.dec.deg)
+        zb = zone.bounds
+        es: list[float] = []
+        ns: list[float] = []
+        for m in split.uncleaned_images:
+            fp = np.asarray(_footprint(m, ra0, dec0), dtype=np.float64)
+            if not np.all(np.isfinite(fp)):
+                continue
+            e0, e1 = max(zb[0], fp[0]), min(zb[1], fp[1])
+            n0, n1 = max(zb[2], fp[2]), min(zb[3], fp[3])
+            if e1 < e0 or n1 < n0:
+                continue
+            ec, nc = 0.5 * (e0 + e1), 0.5 * (n0 + n1)
+            if excluded is not None and bool(excluded.contains(ec, nc)):
+                for ce, cn in ((e0, n0), (e0, n1), (e1, n0), (e1, n1)):
+                    if not bool(excluded.contains(ce, cn)):
+                        es.append(ce)
+                        ns.append(cn)
+            else:
+                es.append(ec)
+                ns.append(nc)
+        if es:
+            w = np.full(len(es), 1.0 / len(es), dtype=np.float64)
+            return np.asarray(es, dtype=np.float64), np.asarray(ns, dtype=np.float64), w
+    empty = np.zeros(0, dtype=np.float64)
+    return empty, empty, empty
+
+
+def _has_in_view_uncleaned(ctx: SplitContext, split: Split, view: Box) -> bool:
+    """True if any uncleaned catalogue component or image footprint lies inside `view`."""
+    comps = split.comps
+    if np.any(view.contains(comps.east, comps.north) & (split.fraction != 0) & (comps.flux != 0)):
+        return True
+    if split.uncleaned_images and ctx.stokes == "I":
+        ra0, dec0 = float(ctx.run.center.ra.deg), float(ctx.run.center.dec.deg)
+        vb = view.bounds
+        for m in split.uncleaned_images:
+            fp = np.asarray(_footprint(m, ra0, dec0), dtype=np.float64)
+            if not np.all(np.isfinite(fp)):
+                return True
+            if fp[1] >= vb[0] and fp[0] <= vb[1] and fp[3] >= vb[2] and fp[2] <= vb[3]:
+                return True
+    return False
+
+
+def _dirty_rms_factor(ctx: SplitContext, clip_cs_deg: float, box_cs_deg: float) -> float:
+    """Full-resolution / display rms factor from the dirty-PSF UV imaging-weight transfer."""
+    d = ctx.weights.density
+    cached = _WEIGHT_POWER_CACHE.get(("dirty-power", id(ctx.weights)), ctx.weights)
+    if cached is None:
+        w = np.asarray(d.grid, dtype=np.float64) * np.asarray(ctx.weights.gain, dtype=np.float64)
+        w2 = w * w
+        total = float(w2.sum())
+        cached = (w2, total)
+        _WEIGHT_POWER_CACHE.put(("dirty-power", id(ctx.weights)), ctx.weights, cached, w2.nbytes)
+    w2, total = cached
+    if total <= 0:
+        return 1.0
+    n = len(d.grid)
+    freq_scale = (
+        float(ctx.channel_freq_mhz) / float(ctx.run.channel_frequencies_mhz.mean())
+        if ctx.channel_freq_mhz is not None
+        else 1.0
+    )
+    kx = (np.arange(n, dtype=np.float64) - n // 2) * (d.du * freq_scale)
+    lim = 0.5 / math.radians(clip_cs_deg)
+    b = np.sinc(kx * math.radians(box_cs_deg)) * (np.abs(kx) < lim)
+    b2 = b * b
+    kept = float(b2 @ (w2 @ b2))
+    if kept <= 0:
+        return 1.0
+    return max(1.0, math.sqrt(total / kept))
+
+
+def _dirty_radial_hists(
+    ctx: SplitContext, clip_cs_deg: float, box_cs_deg: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Cached 64-bin radial `|u|` histograms of `W_img^2` (full and display-filtered)."""
+    d = ctx.weights.density
+    base = _WEIGHT_POWER_CACHE.get(("dirty-radial", id(ctx.weights)), ctx.weights)
+    if base is None:
+        cached = _WEIGHT_POWER_CACHE.get(("dirty-power", id(ctx.weights)), ctx.weights)
+        if cached is None:
+            w = np.asarray(d.grid, dtype=np.float64) * np.asarray(
+                ctx.weights.gain, dtype=np.float64
+            )
+            w2 = w * w
+            cached = (w2, float(w2.sum()))
+            _WEIGHT_POWER_CACHE.put(
+                ("dirty-power", id(ctx.weights)), ctx.weights, cached, w2.nbytes
+            )
+        w2, _ = cached
+        n = len(d.grid)
+        kx0 = (np.arange(n, dtype=np.float64) - n // 2) * d.du
+        u_rad = np.hypot(kx0[None, :], kx0[:, None]).ravel()
+        u_max = max(float(u_rad.max()), d.du, 1.0)
+        u_lo = max(1.0, min(d.du * 0.5, u_max * 1e-4))
+        u_edges = np.geomspace(u_lo, u_max * 1.01, _N_UV_BINS + 1)
+        u_c0 = np.sqrt(u_edges[:-1] * u_edges[1:])
+        bins = np.clip(np.searchsorted(u_edges, u_rad) - 1, 0, _N_UV_BINS - 1).astype(np.int16)
+        h_full = np.bincount(bins, weights=w2.ravel(), minlength=_N_UV_BINS)
+        base = (w2, kx0, u_c0, bins, h_full)
+        _WEIGHT_POWER_CACHE.put(
+            ("dirty-radial", id(ctx.weights)),
+            ctx.weights,
+            base,
+            bins.nbytes + kx0.nbytes + u_c0.nbytes + h_full.nbytes,
+        )
+    w2, kx0, u_c0, bins, h_full = base
+    freq_scale = (
+        float(ctx.channel_freq_mhz) / float(ctx.run.channel_frequencies_mhz.mean())
+        if ctx.channel_freq_mhz is not None
+        else 1.0
+    )
+    disp_key = (
+        "dirty-radial-disp",
+        id(ctx.weights),
+        round(float(clip_cs_deg), 12),
+        round(float(box_cs_deg), 12),
+        round(freq_scale, 9),
+    )
+    h_disp = _WEIGHT_POWER_CACHE.get(disp_key, ctx.weights)
+    if h_disp is None:
+        kx = kx0 * freq_scale
+        lim = 0.5 / math.radians(clip_cs_deg)
+        b = np.sinc(kx * math.radians(box_cs_deg)) * (np.abs(kx) < lim)
+        b2 = b * b
+        h_disp = np.bincount(bins, weights=(w2 * np.outer(b2, b2)).ravel(), minlength=_N_UV_BINS)
+        _WEIGHT_POWER_CACHE.put(disp_key, ctx.weights, h_disp, h_disp.nbytes)
+    return u_c0 * freq_scale, h_full, h_disp
+
+
+def _dirty_rms_factor_bw(
+    ctx: SplitContext,
+    split: Split,
+    contrib: LevelContribution,
+    *,
+    size: int,
+    cs: float,
+    cl: float,
+    cm: float,
+) -> float:
+    """Bandwidth-decorrelation-weighted full-res / display rms factor for off-view sidelobes."""
+    lv = contrib.level
+    bw_frac = (
+        float(ctx.run.grid.channel_width_mhz) / float(ctx.channel_freq_mhz)
+        if ctx.channel_freq_mhz is not None
+        else float(ctx.run.grid.bandwidth_mhz) / float(ctx.run.channel_frequencies_mhz.mean())
+    )
+    if bw_frac <= 0:
+        return _dirty_rms_factor(ctx, lv.cs, cs)
+    ee, nn, w2 = level_source_weights(ctx, split, lv.zone, contrib.excluded)
+    if len(ee) == 0:
+        return _dirty_rms_factor(ctx, lv.cs, cs)
+    u_c, h_full, h_disp = _dirty_radial_hists(ctx, lv.cs, cs)
+    offs = (np.arange(8, dtype=np.float64) + 0.5) / 8.0 - 0.5
+    gx, gy = np.meshgrid(cl + offs * (size * cs), cm + offs * (size * cs))
+    vx, vy = gx.ravel(), gy.ravel()
+    r_rad = np.deg2rad(np.hypot(vx[None, :] - ee[:, None], vy[None, :] - nn[:, None]))
+    r_floor = math.radians(max(cs, 1e-6))
+    # Dirty-PSF sidelobe variance decays ~1/r^2, so weight radii by S^2 / r^2 across the view.
+    joint_w = w2[:, None] / (np.maximum(r_rad, r_floor) ** 2)
+    r_q = weighted_quantiles(r_rad.ravel(), joint_w.ravel(), _N_RADIUS_QUANTILES)
+    k_bw = np.mean(_k_sinc2_avg(bw_frac * np.outer(u_c, r_q)), axis=1)
+    p_full = float(np.dot(h_full, k_bw))
+    p_disp = float(np.dot(h_disp, k_bw))
+    if p_disp <= 0:
+        return 1.0
+    return max(1.0, math.sqrt(p_full / p_disp))
 
 
 def _eval_rfft(spec, n, x, y, wx=1.0, wy=1.0):
@@ -1328,67 +1619,126 @@ def _eval_rfft(spec, n, x, y, wx=1.0, wy=1.0):
     return (ey @ spec.astype(np.complex64) @ ex).real / (n * n)
 
 
-def residual_layer(ctx: SplitContext, split: Split, *, size, cs, cl, cm) -> ResidualLayer:
-    """The uncleaned sky convolved with the dirty beam, cropped to the preview.
+def render_sidelobe_image(
+    ctx: SplitContext,
+    split: Split,
+    *,
+    size,
+    cs,
+    cl,
+    cm,
+    transfer=None,
+    transfer_key=None,
+    ladder_step: int = 4,
+    return_level_vars: bool = False,
+):
+    """Render a sky split through a sidelobe transfer on a multi-level zoom ladder.
 
-    Level 1 renders sources within ZONE view widths of the view centre on a grid PAD views
-    wide, wrap-free. Level 0 renders everything within ZONE image widths of the phase centre at
-    the full-field cell size; its band-limited result (minus the level-1 sources) is
-    interpolated onto zoomed or panned views. Sources beyond both zones are counted as dropped.
+    The finest level renders sources within ZONE view widths of the view centre on a grid PAD
+    views wide, wrap-free. Coarser levels cover successively wider zones (starting at zoom 4
+    when zoom >= 8, up to the phase-centred full-field grid at `effective_fov / size`); each
+    coarse level subtracts the already-rendered finer zone and evaluates onto the view pixels
+    by an exact separable Fourier sum. Sources beyond all zones are counted as dropped.
     """
     run, tag = ctx.run, ctx.tag
     ef = run.geometries[tag].effective_fov_deg
+    ladder = sidelobe_ladder(ef, size, cs, cl, cm, step=ladder_step)
     n1 = PAD * size
-    zone1 = Box(cl, cm, ZONE * size * cs)
+    view_lv = ladder[0]
     crop = slice(n1 // 2 - size // 2, n1 // 2 - size // 2 + size)
-    t1 = _sidelobe_transfer(ctx, n1, cs)
-    spec1, dropped1 = _level_spectrum(ctx, split, n1, cs, cl, cm, zone1)
+    t1 = _sidelobe_transfer(ctx, n1, cs) if transfer is None else transfer(cs)
+    spec1, dropped = _level_spectrum(ctx, split, n1, cs, cl, cm, view_lv.zone)
     image = _irfft2_crop(spec1 * t1, n1, crop)
-    cs0 = ef / size
-    zone0 = Box(0.0, 0.0, ZONE * size * cs0)
-    same = abs(cs0 - cs) <= 1e-9 * cs0 and abs(cl) < 1e-12 and abs(cm) < 1e-12
-    levels = 1
-    dropped = dropped1
-    if not same:
-        levels = 2
+    contribs: list[LevelContribution] = []
+    if return_level_vars:
+        contribs.append(LevelContribution(view_lv, None, float(image.var(dtype=np.float64))))
+    has_images = bool(split.uncleaned_images and ctx.stokes == "I")
+    offs = (np.arange(size) - size // 2) * cs if len(ladder) > 1 else None
+    prev_zone = view_lv.zone
+    for lv in ladder[1:]:
         n0 = PAD * size
-        t0 = _sidelobe_transfer(ctx, n0, cs0)
-        key = ("level0", ctx.key(), split.key, n0, round(cs0, 12))
+        cs_k, cl_k, cm_k, zone_k = lv.cs, lv.cl, lv.cm, lv.zone
+        t0 = _sidelobe_transfer(ctx, n0, cs_k) if transfer is None else transfer(cs_k)
+        if cl_k == 0.0 and cm_k == 0.0:
+            key = ("level0", ctx.key(), split.key, n0, round(cs_k, 12))
+        else:
+            key = (
+                "level0",
+                ctx.key(),
+                split.key,
+                n0,
+                round(cs_k, 12),
+                round(cl_k, 12),
+                round(cm_k, 12),
+            )
+        if transfer_key is not None:
+            key = (*key, transfer_key)
         hit = _LEVEL0_CACHE.get(key, ctx.weights)
         if hit is None:
             spec0, dropped0, exact_mask0 = _level_spectrum(
-                ctx, split, n0, cs0, 0.0, 0.0, zone0, return_exact_mask=True
+                ctx, split, n0, cs_k, cl_k, cm_k, zone_k, return_exact_mask=True
             )
             hit = ((spec0 * t0).astype(np.complex64), dropped0, exact_mask0)
             _LEVEL0_CACHE.put(key, ctx.weights, hit, hit[0].nbytes + hit[1].nbytes + hit[2].nbytes)
         full0, dropped0, exact_mask0 = hit
-        # Remove the level-0 rendering of the sources level 1 already drew at full resolution.
-        inter = _Intersect(zone0, zone1)
+        # Remove the coarse rendering of sources already drawn by finer levels.
+        inter = _Intersect(zone_k, prev_zone)
         ib = inter.bounds
-        has_images = bool(split.uncleaned_images and ctx.stokes == "I")
-        in0 = zone0.contains(split.comps.east, split.comps.north) & (split.fraction != 0)
-        in_both = in0 & zone1.contains(split.comps.east, split.comps.north)
+        in0 = zone_k.contains(split.comps.east, split.comps.north) & (split.fraction != 0)
+        in_both = in0 & prev_zone.contains(split.comps.east, split.comps.north)
         if ib[1] < ib[0] or ib[3] < ib[2] or (not has_images and not np.any(in_both)):
             far = full0
         elif not has_images and np.array_equal(in0, in_both):
             far = None
         else:
             spec_in, _ = _level_spectrum(
-                ctx, split, n0, cs0, 0.0, 0.0, inter, exact_mask_override=exact_mask0
+                ctx, split, n0, cs_k, cl_k, cm_k, inter, exact_mask_override=exact_mask0
             )
             far = full0 - spec_in * t0
+        var_k = 0.0
         if far is not None:
-            # The level-0 transfer averages over its own (larger) pixels: average over the view's
-            # (a separable weight, applied inside the evaluation).
+            # Each coarse transfer averages over its own larger pixels: re-box to the view's.
             ky = np.fft.fftfreq(n0)
             kx = np.fft.rfftfreq(n0)
-            r = cs / cs0
+            r = cs / cs_k
             wy, wx = (np.sinc(k * r) / np.sinc(k) for k in (ky, kx))
-            offs = (np.arange(size) - size // 2) * cs
-            x0 = n0 // 2 - (cl - offs) / cs0
-            y0 = n0 // 2 - (cm - offs) / cs0
-            image = image + _eval_rfft(far, n0, x0, y0, wx, wy)
-        dropped = dropped0 & dropped1
+            x0 = n0 // 2 - (cl - cl_k - offs) / cs_k
+            y0 = n0 // 2 - (cm - cm_k - offs) / cs_k
+            far_image = _eval_rfft(far, n0, x0, y0, wx, wy)
+            if return_level_vars:
+                var_k = float(far_image.var(dtype=np.float64))
+            image = image + far_image
+        if return_level_vars:
+            contribs.append(LevelContribution(lv, prev_zone, var_k))
+        dropped = dropped & dropped0
+        prev_zone = zone_k
+    levels = len(ladder)
+    if return_level_vars:
+        return image, dropped, levels, tuple(contribs)
+    return image, dropped, levels
+
+
+def residual_layer(ctx: SplitContext, split: Split, *, size, cs, cl, cm) -> ResidualLayer:
+    """The uncleaned sky convolved with the dirty beam, cropped to the preview."""
+    image, dropped, levels, contribs = render_sidelobe_image(
+        ctx, split, size=size, cs=cs, cl=cl, cm=cm, return_level_vars=True
+    )
+    var_disp = float(image.var(dtype=np.float64))
+    if var_disp > 0:
+        view_box = Box(cl, cm, 0.5 * size * cs)
+        in_view_l1 = _has_in_view_uncleaned(ctx, split, view_box)
+        var_full = var_disp
+        for contrib in contribs:
+            if contrib.variance <= 0:
+                continue
+            if not contrib.level.coarse and in_view_l1:
+                fk = _dirty_rms_factor(ctx, contrib.level.cs, cs)
+            else:
+                fk = _dirty_rms_factor_bw(ctx, split, contrib, size=size, cs=cs, cl=cl, cm=cm)
+            var_full += (fk * fk - 1.0) * contrib.variance
+        rms_scale = max(1.0, math.sqrt(max(var_full, 0.0) / var_disp))
+    else:
+        rms_scale = 1.0
     comps = split.comps
     outside = ~split.inside(comps.east, comps.north) & (comps.flux != 0)
     return ResidualLayer(
@@ -1402,6 +1752,7 @@ def residual_layer(ctx: SplitContext, split: Split, *, size, cs, cl, cm) -> Resi
         levels=levels,
         multiscale=split.depth.multiscale,
         uncleaned_fraction=split.uncleaned_fraction,
+        rms_scale=rms_scale,
     )
 
 

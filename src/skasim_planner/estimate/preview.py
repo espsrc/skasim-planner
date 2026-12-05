@@ -901,6 +901,7 @@ class SkyPreview:
     beam_pa_deg: float | None = None
     residuals: object | None = None  # residuals.ResidualLayer when CLEAN residuals are drawn
     smearing: object | None = None  # smearing.SmearingMeta when realistic smearing is enabled
+    calibration: object | None = None  # calerrors.CalibrationMeta in the observed views
 
 
 _STOKES_SEED_OFFSET = {"I": 0, "Q": 100_000, "U": 200_000, "V": 300_000}
@@ -1070,6 +1071,7 @@ def render_sky_preview(
     uv_grid_cache=None,
     residuals=False,
     smearing=False,
+    calibration=None,
 ):
     """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid).
 
@@ -1099,10 +1101,12 @@ def render_sky_preview(
     n = size * 2 if observed else size
     sky = run.models if models is None else models
     split = ctx = None
-    if view == "dirty" or (residuals and view == "restored"):
+    draw_cal = observed and calibration is not None and calibration.active
+    do_split = view == "dirty" or (residuals and view == "restored")
+    if do_split or draw_cal:
         from .residuals import SplitContext, generated_singleton, prepare_split
 
-        if models is None and not run.models:
+        if do_split and models is None and not run.models:
             single = generated_singleton(run, stokes)
             sky = tuple(sky) + ((single,) if single is not None else ())
         sim_noise = run.config.noise_injection.enabled or run.config.noise_rms_start is not None
@@ -1131,7 +1135,8 @@ def render_sky_preview(
             grid_cache=uv_grid_cache,
             smearing=bool(smearing),
         )
-        split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
+        if do_split:
+            split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
     smear_mod = smear_meta = None
     if smearing and observed:
         f_eff = float(np.dot(freqs, shares))
@@ -1197,7 +1202,7 @@ def render_sky_preview(
                 plane, plane_n // 2 + cl / plane_cs, plane_n // 2 + cm / plane_cs, singleton_flux
             )
     sigma = expected_sigma = 0.0
-    layer = None
+    layer = cal_meta = None
     if observed:
         if noise is None:
             cfg = run.config
@@ -1255,6 +1260,23 @@ def render_sky_preview(
 
             layer = residual_layer(ctx, split, size=size, cs=cs, cl=cl, cm=cm)
             plane = layer.image if plane is None else plane + layer.image
+        if calibration is not None:
+            from .calerrors import calibration_layer, zero_meta
+
+            if draw_cal:
+                cal_sky = tuple(sky)
+                if singleton and split is None:
+                    single = generated_singleton(run, stokes)
+                    if single is not None:
+                        cal_sky += (single,)
+                scatter, cal_meta = calibration_layer(
+                    ctx, split, cal_sky, calibration, size=size, cs=cs, cl=cl, cm=cm
+                )
+                plane = plane * np.float32(calibration.coherence) + scatter
+                if layer is not None and view == "restored":
+                    layer.image = layer.image * np.float32(calibration.coherence)
+            else:
+                cal_meta = zero_meta(run, calibration)
         if noise:
             rms = continuum_rms_jy * (np.sqrt(run.grid.n_channels) if channel is not None else 1)
             if channel is not None and channel_rms_jy is not None:
@@ -1291,6 +1313,7 @@ def render_sky_preview(
         beam_pa_deg=eff_pa,
         residuals=layer,
         smearing=smear_meta,
+        calibration=cal_meta,
     )
 
 
@@ -1318,20 +1341,21 @@ def render_sky_preview_fits(
     uv_grid_cache=None,
     residuals=False,
     smearing=False,
+    calibration=None,
 ) -> tuple[bytes, bool, int]:
     """Render the displayed sky preview viewport as a FITS image (2D) or spectral cube (3D).
 
     Automatically exports a 3D `(n_channels, size, size)` spectral cube whenever the
     active imaging pass uses `spectral_mode == "cube"` and `n_channels > 1`; otherwise
     exports the exact 2D image shown on screen (`render_sky_preview`, including the full-sky
-    dirty view and, with `residuals`, the CLEAN residual layer). Returns
+    dirty view and enabled CLEAN residual and calibration layers). Returns
     `(fits_bytes, is_cube, n_channels)`.
 
     Cubes use the per-channel plain path: the model plane on the 2x padded preview grid
     convolved with one dirty (or restoring) transfer per channel. A per-channel full-sky
     rendering would cost one padded sidelobe grid per channel, so a dirty cube omits sources
     beyond the padded preview grid, places point sources with the bilinear splat, and never
-    includes CLEAN residuals. The header says so (HISTORY).
+    includes CLEAN residuals or calibration errors. The header records the omissions.
     """
     is_cube = run.spectral_modes.get(tag) == "cube" and run.grid.n_channels > 1
     pflags = pass_imaging_flags(run, tag)
@@ -1363,6 +1387,7 @@ def render_sky_preview_fits(
             uv_grid_cache=uv_grid_cache,
             residuals=residuals,
             smearing=smearing,
+            calibration=calibration,
         )
         cs = prev.cell_arcsec / 3600.0
         cl, cm = prev.center_l_deg, prev.center_m_deg
@@ -1716,6 +1741,16 @@ def render_sky_preview_fits(
         )
     else:
         hdr["HISTORY"] = "SPECSYS is TOPOCENT (correlator frame; no Doppler conversion)."
+    if calibration is not None and calibration.active and view in ("restored", "dirty"):
+        if is_cube:
+            hdr["HISTORY"] = "Cube export omits the experimental calibration errors."
+        else:
+            cal = prev.calibration
+            hdr["HISTORY"] = "Includes experimental scalar antenna calibration errors."
+            hdr["CALAMP"] = (cal.amp_rms_pct, "Per-antenna amplitude RMS [%]")
+            hdr["CALPHASE"] = (cal.phase_rms_deg, "Per-antenna phase RMS [deg]")
+            hdr["CALINT"] = (cal.interval_s, "Calibration solution interval [s]")
+            hdr["CALSEED"] = (cal.seed, "Calibration random seed")
     buf = io.BytesIO()
     hdul = fits.HDUList([hdu, beams_hdu]) if beams_hdu is not None else fits.HDUList([hdu])
     hdul.writeto(buf)

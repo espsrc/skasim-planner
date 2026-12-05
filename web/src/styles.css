@@ -1314,6 +1314,37 @@ button:focus-visible,
   margin: 2px 0;
 }
 
+.effect-scope {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 2px 0;
+}
+.imaging-effect + .imaging-effect {
+  border-top: 1px solid var(--border-soft);
+  padding-top: 5px;
+}
+.effect-summary {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink-muted);
+}
+.effect-summary p {
+  margin: 0;
+}
+.effect-controls {
+  display: grid;
+  gap: 5px;
+  margin-top: 6px;
+}
+.effect-interval > .input-unit {
+  flex: 1;
+}
+.effect-interval .seg {
+  flex: none;
+}
+
 /* Generic muted subtitle text (plot heads, model sizes, …) */
 .section-summary {
   font-size: 11.5px;

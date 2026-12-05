@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   api,
+  DEFAULT_CALIBRATION,
+  type CalibrationParams,
   type DiagnosticCheck,
   type EstimateResponse,
   type ImagingPassConfig,
@@ -137,7 +139,8 @@ const makePreviewBaseSig = (
   seed: number,
   residuals: boolean,
   smearing: boolean,
-) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}|${residuals ? "r" : ""}|${smearing ? "s" : ""}`;
+  calibrationKey: string,
+) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}|${residuals ? "r" : ""}|${smearing ? "s" : ""}|${calibrationKey}`;
 
 const makePreviewCacheKey = (baseSig: string, ch: number | null) =>
   `${baseSig}|${ch ?? "mfs"}`;
@@ -153,12 +156,13 @@ interface PreviewKey {
   seed: number;
   residuals: boolean;
   smearing: boolean;
+  calibrationKey: string;
 }
 
 const sameExceptChannel = (a: PreviewKey, b: PreviewKey) =>
   a.core === b.core && a.view === b.view && a.size === b.size && a.zoom === b.zoom &&
   a.l === b.l && a.m === b.m && a.seed === b.seed && a.residuals === b.residuals &&
-  a.smearing === b.smearing;
+  a.smearing === b.smearing && a.calibrationKey === b.calibrationKey;
 
 /** Move WSClean flags that map onto structured pass fields into those fields (imports and edits). */
 function withSyncedWscleanFlags(
@@ -268,6 +272,8 @@ export function App() {
   const [residuals, setResiduals] = useState(false);
   /** Sky preview: include realistic anisotropic bandwidth and time-average smearing. */
   const [smearing, setSmearing] = useState(false);
+  const [calibrationOn, setCalibrationOn] = useState(false);
+  const [calibration, setCalibration] = useState<CalibrationParams>(DEFAULT_CALIBRATION);
   const [skyDisplay, setSkyDisplay] = useState<SkyDisplay>(DEFAULT_SKY_DISPLAY);
   const [resetKey, setResetKey] = useState(0);
   // Bumped by "Reset all" so every view refetches even if the state identity is unchanged.
@@ -610,6 +616,8 @@ export function App() {
     // The switch only changes the restored view: other views share one cache entry.
     const residualsOn = residuals && view === "restored";
     const smearingOn = smearing && (view === "restored" || view === "dirty");
+    const calibrationParams = calibrationOn && (view === "restored" || view === "dirty") ? calibration : null;
+    const calibrationKey = calibrationParams ? JSON.stringify(calibrationParams) : "";
     const baseSig = makePreviewBaseSig(
       coreId,
       view,
@@ -620,6 +628,7 @@ export function App() {
       noiseSeed,
       residualsOn,
       smearingOn,
+      calibrationKey,
     );
     if (inFlightPrevRef.current && inFlightPrevRef.current.baseSig !== baseSig) {
       inFlightPrevRef.current.ctrl.abort();
@@ -631,7 +640,9 @@ export function App() {
 
     const scheduleAdjacentPrefetch = (settledCh: number | null, dir: number) => {
       const totalCh = nChannelsRef.current;
-      if (settledCh == null || totalCh <= 1) return;
+      // Avoid speculative cold calibration grids while the user is scrubbing channels.
+      if (settledCh == null || totalCh <= 1 || calibrationParams?.amp_rms_pct ||
+          calibrationParams?.phase_rms_deg) return;
       const nextCh = Math.max(0, Math.min(totalCh - 1, settledCh + dir));
       if (nextCh === settledCh) return;
       const pfKey = makePreviewCacheKey(baseSig, nextCh);
@@ -656,6 +667,7 @@ export function App() {
               seed: noiseSeed,
               residuals: residualsOn,
               smearing: smearingOn,
+              calibration: calibrationParams,
             },
             pfCtrl.signal,
           )
@@ -683,6 +695,7 @@ export function App() {
       seed: noiseSeed,
       residuals: residualsOn,
       smearing: smearingOn,
+      calibrationKey,
     };
 
     // 0 ms client LRU cache hit
@@ -746,6 +759,7 @@ export function App() {
             seed: noiseSeed,
             residuals: residualsOn,
             smearing: smearingOn,
+            calibration: calibrationParams,
           },
           ctrl.signal,
         )
@@ -812,7 +826,7 @@ export function App() {
       DEBOUNCE.skyPreview,
     );
     return () => window.clearTimeout(timer);
-  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, blocked, showError, clearError]);
+  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, blocked, showError, clearError]);
 
   // /api/psf + /api/uv — only while Array & PSF is visible (independent of activeChannel).
   useEffect(() => {
@@ -1045,6 +1059,7 @@ export function App() {
         seed: noiseSeed,
         residuals: residuals && view === "restored",
         smearing: smearing && (view === "restored" || view === "dirty"),
+        calibration: calibrationOn && (view === "restored" || view === "dirty") ? calibration : null,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1059,7 +1074,7 @@ export function App() {
     } finally {
       setFitsBusy(false);
     }
-  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, showError]);
+  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, showError]);
 
   const handleResetAll = useCallback(async () => {
     const pre = cbDepsRef.current.presets;
@@ -1086,6 +1101,8 @@ export function App() {
     setNoiseSeed(1);
     setResiduals(false);
     setSmearing(false);
+    setCalibrationOn(false);
+    setCalibration(DEFAULT_CALIBRATION);
     setSkyDisplay(DEFAULT_SKY_DISPLAY);
     setTab("sky");
     setBuilderTarget(null);
@@ -1717,6 +1734,10 @@ export function App() {
           onSmearingChange={setSmearing}
           residuals={residuals}
           onResidualsChange={setResiduals}
+          calibration={calibration}
+          onCalibrationChange={setCalibration}
+          calibrationOn={calibrationOn}
+          onCalibrationToggle={setCalibrationOn}
           previewMeta={preview?.meta ?? null}
           previewView={view}
           busyPreview={busyPreview}

@@ -32,6 +32,13 @@ class ObservationRequest(BaseModel):
     title: str = "SKA Observation Plan"
 
 
+class CalibrationRequest(BaseModel):
+    amp_rms_pct: float = Field(default=2.0, ge=0.0, le=100.0)
+    phase_rms_deg: float = Field(default=5.0, ge=0.0, le=180.0)
+    interval_s: float | None = Field(default=60.0, gt=0.0, allow_inf_nan=False)
+    seed: int = Field(default=1, ge=0, le=2**32 - 1)
+
+
 class PreviewRequest(ObservationRequest):
     view: Literal["restored", "dirty", "apparent", "model"] = "restored"
     size: int = Field(default=256, ge=64, le=512)
@@ -45,6 +52,7 @@ class PreviewRequest(ObservationRequest):
     residuals: bool = False
     # Observed views: include realistic anisotropic bandwidth and time-average smearing.
     smearing: bool = False
+    calibration: CalibrationRequest | None = None
 
 
 class SolveTimeRequest(ObservationRequest):

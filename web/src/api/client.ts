@@ -403,6 +403,36 @@ export interface PreviewMeta {
   residuals?: ResidualMeta | null;
   /** Present when realistic bandwidth and time-average smearing is enabled in observed views. */
   smearing?: SmearingMeta | null;
+  calibration?: CalibrationMeta | null;
+}
+
+export interface CalibrationParams {
+  amp_rms_pct: number;
+  phase_rms_deg: number;
+  interval_s: number | null;
+  seed: number;
+}
+
+export const DEFAULT_CALIBRATION: CalibrationParams = {
+  amp_rms_pct: 2,
+  phase_rms_deg: 5,
+  interval_s: 60,
+  seed: 1,
+};
+
+export interface CalibrationMeta extends CalibrationParams {
+  interval_s: number;
+  solution_intervals: number;
+  coherence: number;
+  /** Full-resolution calibration scatter rms (pixel-averaging corrected), Jy/beam. */
+  layer_rms_jy: number;
+  /** Displayed (pixel-averaged) calibration scatter rms in the viewport, Jy/beam. */
+  layer_rms_display_jy?: number;
+  layer_peak_jy: number;
+  brightest_apparent_peak_jy: number | null;
+  predicted_dr: number | null;
+  measured_dr: number | null;
+  provenance: Provenance;
 }
 
 /** Bandwidth and time-average smearing summary for the displayed sky preview. */
@@ -428,9 +458,11 @@ export interface ResidualMeta {
   /** Sources too far out to render (beyond 1.5 image widths of the phase centre). */
   dropped_count: number;
   dropped_flux_jy: number | null;
-  /** Rms and peak of the residual layer in this view (null in the dirty view, where the
-   * layer is the whole image rather than something added to it). */
+  /** Full-resolution (pixel-averaging corrected) and displayed rms, plus displayed peak, of the
+   * residual layer in this view (null in the dirty view, where the layer is the whole image
+   * rather than something added to it). */
   layer_rms_jy: number | null;
+  layer_rms_display_jy?: number | null;
   layer_peak_jy: number | null;
   levels: number;
   /** WSClean runs multiscale CLEAN; the estimate assumes Högbom-like CLEAN, so the

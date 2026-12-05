@@ -12,6 +12,7 @@ import threading
 import time
 import zipfile
 from collections import OrderedDict, deque
+from dataclasses import asdict
 from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
@@ -30,6 +31,7 @@ from ..estimate import (
     _sensitivity,
     estimate_observation,
 )
+from ..estimate.calerrors import CalibrationErrors
 from ..estimate.preview import render_sky_preview, render_sky_preview_fits
 from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
@@ -223,6 +225,9 @@ def _residual_meta(layer: Any) -> dict[str, Any] | None:
     img = np.asarray(layer.image, dtype=np.float64)
     depth = layer.depth
     whole = depth.limited_by == "dirty view"
+    disp_rms = None if whole else (num(float(img.std())) if img.size else 0.0)
+    rms_scale = float(getattr(layer, "rms_scale", 1.0))
+    full_rms = None if disp_rms is None else num(disp_rms * rms_scale)
     return {
         "threshold_jy": num(depth.threshold_jy),
         "limited_by": depth.limited_by,
@@ -233,7 +238,8 @@ def _residual_meta(layer: Any) -> dict[str, Any] | None:
         "brightest_outside_jy": num(layer.brightest_outside_jy),
         "dropped_count": int(layer.dropped_count),
         "dropped_flux_jy": num(layer.dropped_flux_jy),
-        "layer_rms_jy": None if whole else num(float(img.std())) if img.size else 0.0,
+        "layer_rms_jy": full_rms,
+        "layer_rms_display_jy": disp_rms,
         "layer_peak_jy": None if whole else num(float(np.abs(img).max())) if img.size else 0.0,
         "levels": int(layer.levels),
         "multiscale": bool(layer.multiscale),
@@ -1675,6 +1681,9 @@ def build_router() -> APIRouter:
                 uv_grid_cache=partial(_cached_preview_grid, gkey),
                 residuals=req.residuals,
                 smearing=req.smearing,
+                calibration=CalibrationErrors(**req.calibration.model_dump())
+                if req.calibration
+                else None,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1757,6 +1766,7 @@ def build_router() -> APIRouter:
             "provenance": Provenance.ESTIMATE.value,
             "residuals": _residual_meta(prev.residuals),
             "smearing": _smearing_meta(prev.smearing),
+            "calibration": asdict(prev.calibration) if prev.calibration is not None else None,
         }
         return Response(
             content=np.asarray(arr, dtype="<f4").tobytes(),
@@ -1808,6 +1818,9 @@ def build_router() -> APIRouter:
                 uv_grid_cache=partial(_cached_preview_grid, gkey),
                 residuals=req.residuals,
                 smearing=req.smearing,
+                calibration=CalibrationErrors(**req.calibration.model_dump())
+                if req.calibration
+                else None,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

@@ -198,16 +198,17 @@ export interface SigmaRefInputs {
   sigma_jy: number;
   /** Full-resolution thermal noise of the image (zoom-independent); 0 or absent if unknown. */
   image_sigma_jy?: number;
-  residuals?: { layer_rms_jy: number | null } | null;
+  residuals?: { layer_rms_jy: number | null; layer_rms_display_jy?: number | null } | null;
+  calibration?: { layer_rms_jy: number; layer_rms_display_jy?: number } | null;
 }
 
 /**
  * Reference σ (Jy/beam) for the Auto stretch, β and σ contours.
  *
  * "image" (CARTA-like, default): the full-resolution image noise, so the scale does not change
- * when zooming even though zoomed-out display pixels average the noise down. When the CLEAN
- * residual layer is drawn, its rms in this view is added in quadrature: unremoved sidelobes act
- * as extra noise. Falls back to the displayed σ when the server reports no image noise.
+ * when zooming even though zoomed-out display pixels average the noise down. The full-resolution
+ * (pixel-averaging corrected) rms of each displayed artefact layer is added in quadrature. Falls
+ * back to the displayed σ (with displayed layer rms) when the server reports no image noise.
  * "display": the measured rms of the displayed pixels (drops as √N when pixel-averaged).
  */
 export function referenceSigma(meta: SigmaRefInputs | null | undefined, mode: SigmaRefMode): number {
@@ -215,10 +216,17 @@ export function referenceSigma(meta: SigmaRefInputs | null | undefined, mode: Si
   const shown = Number.isFinite(meta.sigma_jy) && meta.sigma_jy > 0 ? meta.sigma_jy : 0;
   if (mode === "display") return shown;
   const img = meta.image_sigma_jy;
-  const base = img != null && Number.isFinite(img) && img > 0 ? img : shown;
-  if (!(base > 0)) return 0;
-  const layer = meta.residuals?.layer_rms_jy;
-  return layer != null && Number.isFinite(layer) && layer > 0 ? Math.hypot(base, layer) : base;
+  const hasImg = img != null && Number.isFinite(img) && img > 0;
+  const base = hasImg ? img : shown;
+  const layer = hasImg
+    ? meta.residuals?.layer_rms_jy
+    : (meta.residuals?.layer_rms_display_jy ?? meta.residuals?.layer_rms_jy);
+  const clean = base > 0 && layer != null && Number.isFinite(layer) && layer > 0
+    ? Math.hypot(base, layer) : base;
+  const cal = hasImg || !(shown > 0)
+    ? meta.calibration?.layer_rms_jy
+    : (meta.calibration?.layer_rms_display_jy ?? meta.calibration?.layer_rms_jy);
+  return cal != null && Number.isFinite(cal) && cal > 0 ? Math.hypot(clean, cal) : clean;
 }
 
 /** Fraction of the display span below which a bright field starts to dominate β.

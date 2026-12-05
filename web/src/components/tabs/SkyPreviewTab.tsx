@@ -1954,7 +1954,7 @@ export function SkyPreviewTab({
                       "." +
                       (sigmaRefMode === "image"
                         ? sigma > imageSigma * 1.0005
-                          ? ` Combined in quadrature with the CLEAN residual layer rms, σ = ${fmtJy(sigma, "/b")} anchors the colour scale and σ contours.`
+                          ? ` Combined in quadrature with the full-resolution artefact layer rms, σ = ${fmtJy(sigma, "/b")} anchors the colour scale and σ contours.`
                           : " Anchors the colour scale and σ contours."
                         : "")
                     }
@@ -2064,8 +2064,7 @@ export function SkyPreviewTab({
                     onClick={() => set({ sigmaRef: "image" })}
                     title={
                       "Image (default, as in CARTA): σ of the full-resolution image, the same at every zoom. " +
-                      "In the restored view with CLEAN residuals on, their rms is added in quadrature. Zoomed out, the display pixels " +
-                      "average the noise down, so the scale and contours do not change when you zoom."
+                      "CLEAN residuals and calibration scatter add their full-resolution rms in quadrature when drawn."
                     }
                   >
                     Image

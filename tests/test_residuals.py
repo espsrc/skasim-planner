@@ -140,15 +140,19 @@ def small_field():
     return field(replace(run, array=array, sefd=sefd, dump_time_s=1e-6))
 
 
-def direct_sum(run, weights, src, pixels, cs_deg, band_cs_deg=None):
-    """Dirty image of a unit point source at given pixels: sum over every dump and 16 sub-bands.
+def direct_sum(
+    run, weights, src, pixels, cs_deg, band_cs_deg=None, *, freqs=None, nt=None, gain_factor=None
+):
+    """Direct image of a unit point source, by default over every dump and 16 sub-bands.
 
     Same imaging weights, uv limit and pixel averaging as the preview. The robust gain of a
     sample is read at its uv position scaled to the weights' nearest sub-band frequency, where
     the density grid is tabulated (the real density counts every channel).
     """
     f0, bw = run.channel_frequencies_mhz.mean(), run.grid.bandwidth_mhz
-    freqs = f0 + ((np.arange(16) + 0.5) / 16 - 0.5) * bw
+    if freqs is None:
+        freqs = f0 + ((np.arange(16) + 0.5) / 16 - 0.5) * bw
+    freqs = np.asarray(freqs)
     ref = np.asarray(weights.frequencies_mhz, dtype=float)
     ratio = ref[np.abs(freqs[:, None] - ref[None, :]).argmin(axis=1)] / freqs
     cell = np.deg2rad(cs_deg)
@@ -156,13 +160,22 @@ def direct_sum(run, weights, src, pixels, cs_deg, band_cs_deg=None):
     dl = np.deg2rad(pixels[0] - src[0])
     dm = np.deg2rad(pixels[1] - src[1])
     num, sw = np.zeros(len(dl)), 0.0
-    for k, u, v in uv_chunks(run, run.n_timesteps, freqs):
+    row = 0
+    for k, u, v in uv_chunks(run, nt or run.n_timesteps, freqs):
+        if k == 0:
+            time = slice(row, row + len(u))
+            row += len(u)
         wt = weights.density.natural * weights.sample_gain(u * ratio[k], v * ratio[k])
         sw += 2 * wt.sum()
-        k = (abs(u) < lim) & (abs(v) < lim)
-        uu, vv = u[k], v[k]
-        ww = wt[k] * np.sinc(uu * cell) * np.sinc(vv * cell)
-        num += 2 * (np.cos(2 * np.pi * (np.outer(dl, uu) + np.outer(dm, vv))) @ ww)
+        keep = (abs(u) < lim) & (abs(v) < lim)
+        uu, vv = u[keep], v[keep]
+        ww = wt[keep] * np.sinc(uu * cell) * np.sinc(vv * cell)
+        angle = 2 * np.pi * (np.outer(dl, uu) + np.outer(dm, vv))
+        if gain_factor is None:
+            num += 2 * (np.cos(angle) @ ww)
+        else:
+            change = gain_factor[time][keep]
+            num += 2 * (np.cos(angle) @ (ww * change.real) - np.sin(angle) @ (ww * change.imag))
     return num / sw
 
 
@@ -395,6 +408,8 @@ def test_preview_api_reports_residuals_and_estimate_notes_outside_sources():
         # Default continuum WSClean pass inherits SKASim's -multiscale and -auto-mask 3.0.
         assert meta["multiscale"] is True and 0 < meta["uncleaned_fraction"] < 1
         assert meta["auto_mask"] == pytest.approx(3.0) and meta["auto_mask_unmodelled"] is True
+        assert meta["layer_rms_display_jy"] > 0
+        assert meta["layer_rms_jy"] >= meta["layer_rms_display_jy"]
         # The dirty view ignores the switch: same pixels and header, no CLEAN layer rms.
         dirty = [
             client.post("/api/preview", json={**req, "size": 64, "view": "dirty", "residuals": r})
@@ -404,7 +419,8 @@ def test_preview_api_reports_residuals_and_estimate_notes_outside_sources():
         assert dirty[0].headers["X-Preview-Meta"] == dirty[1].headers["X-Preview-Meta"]
         dmeta = json.loads(dirty[0].headers["X-Preview-Meta"])["residuals"]
         assert dmeta["limited_by"] == "dirty view" and dmeta["uncleaned_fraction"] == 1.0
-        assert dmeta["layer_rms_jy"] is None and dmeta["outside_count"] == meta["outside_count"]
+        assert dmeta["layer_rms_jy"] is None and dmeta["layer_rms_display_jy"] is None
+        assert dmeta["outside_count"] == meta["outside_count"]
         disabled_cfg = {
             **req["config"],
             "imaging": [
@@ -582,3 +598,112 @@ def test_empty_sky_and_generated_singleton_get_a_residual_layer(mid_field):
     assert 0.8 * depth < single.residuals.image.max() <= 1.15 * depth
     plain = render_sky_preview(run, tag, psf, weights, 4.66e-6, zoom=32, size=128, noise=False)
     assert single.image.max() == pytest.approx(plain.image.max(), rel=1e-3)
+
+
+def test_residual_layer_full_resolution_rms_and_sigma_ref(mid_field):
+    run, tag, psf, weights = mid_field
+    # Uniformly distributed faint uncleaned sources (below the CLEAN depth).
+    rng = np.random.default_rng(11)
+    offs = rng.uniform(-1100.0, 1100.0, (120, 2))
+    sky = [catalogue(*[(10e-6, float(e), float(n)) for e, n in offs])]
+    opts = dict(models=sky, size=256, noise=True, seed=1, residuals=True)
+    z1 = render_sky_preview(run, tag, psf, weights, 4.66e-6, zoom=1, **opts)
+    z8 = render_sky_preview(run, tag, psf, weights, 4.66e-6, zoom=8, **opts)
+    # Zoom 1 display pixels strongly average the dirty beam; zooming in reduces the factor.
+    assert z1.residuals.rms_scale > 1.5
+    assert z8.residuals.rms_scale < z1.residuals.rms_scale
+    disp1 = float(z1.residuals.image.std(dtype=np.float64))
+    disp8 = float(z8.residuals.image.std(dtype=np.float64))
+    full1 = disp1 * z1.residuals.rms_scale
+    full8 = disp8 * z8.residuals.rms_scale
+    # Full-resolution correction keeps zoom-1 and zoom-8 rms consistent (display rms drops ~2x).
+    assert disp1 < 0.65 * disp8
+    assert abs(full1 - full8) / full8 < 0.25
+    # When sources lie inside level 1 at zoom 16, the correction approaches 1.
+    central = [catalogue((10e-6, 15.0, -10.0), (10e-6, -20.0, 12.0))]
+    z16 = render_sky_preview(
+        run,
+        tag,
+        psf,
+        weights,
+        4.66e-6,
+        models=central,
+        size=256,
+        zoom=16,
+        noise=False,
+        residuals=True,
+    )
+    assert 1.0 <= z16.residuals.rms_scale < 1.1
+    # Display thermal sigma still drops sharply when zoomed out.
+    assert z1.sigma_jy < 0.3 * z8.sigma_jy
+
+
+def test_sidelobe_ladder_levels_nesting_and_wrap_margin():
+    ef, size = 0.7, 256
+    cs0 = ef / size
+    # Zoom < 8 keeps the exact 1- or 2-level structure for both step=4 and step=2.
+    for step in (4, 2):
+        assert len(residuals_module.sidelobe_ladder(ef, size, cs0, 0.0, 0.0, step=step)) == 1
+        assert len(residuals_module.sidelobe_ladder(ef, size, cs0, 0.05, 0.0, step=step)) == 2
+        assert len(residuals_module.sidelobe_ladder(ef, size, cs0 / 4, 0.0, 0.0, step=step)) == 2
+    # Zoom >= 8 inserts intermediate levels cleanly from zoom without special cases.
+    assert [
+        round(cs0 / lv.cs)
+        for lv in residuals_module.sidelobe_ladder(ef, size, cs0 / 8, 0.0, 0.0, step=4)
+    ] == [8, 4, 1]
+    assert [
+        round(cs0 / lv.cs)
+        for lv in residuals_module.sidelobe_ladder(ef, size, cs0 / 16, 0.0, 0.0, step=4)
+    ] == [16, 4, 1]
+    assert [
+        round(cs0 / lv.cs)
+        for lv in residuals_module.sidelobe_ladder(ef, size, cs0 / 32, 0.0, 0.0, step=4)
+    ] == [32, 16, 4, 1]
+    assert [
+        round(cs0 / lv.cs)
+        for lv in residuals_module.sidelobe_ladder(ef, size, cs0 / 16, 0.0, 0.0, step=2)
+    ] == [16, 8, 4, 1]
+    # Strict zone nesting and 3-width wrap-free margin hold even on heavily panned views.
+    for step in (4, 2):
+        for zoom in (8, 16, 32):
+            for cl, cm in ((0.0, 0.0), (0.19, -0.14), (-0.31, 0.27)):
+                ladder = residuals_module.sidelobe_ladder(ef, size, cs0 / zoom, cl, cm, step=step)
+                view_half = 0.5 * size * ladder[0].cs
+                for prev, cur in zip(ladder[:-2], ladder[1:-1], strict=True):
+                    # Inner zone strictly contained in outer intermediate zone.
+                    assert abs(prev.cl - cur.cl) + prev.zone.half <= cur.zone.half + 1e-12
+                    assert abs(prev.cm - cur.cm) + prev.zone.half <= cur.zone.half + 1e-12
+                    # View edge within 0.5 level widths of snapped centre -> >= 3w wrap margin.
+                    w_cur = size * cur.cs
+                    assert abs(cl - cur.cl) + view_half <= 0.5 * w_cur + 1e-12
+                    assert abs(cm - cur.cm) + view_half <= 0.5 * w_cur + 1e-12
+
+
+def test_high_zoom_midfield_dirty_and_residual_use_intermediate_level(small_field):
+    run, tag, psf, weights = small_field
+    # 7' offset at zoom 16 sits outside Level 1 (~3.9') and inside the z4 zone (~15.8').
+    e_arcsec = 7.0 * 60.0 * math.cos(math.radians(30.0))
+    n_arcsec = 7.0 * 60.0 * math.sin(math.radians(30.0))
+    sky = [catalogue((0.05, e_arcsec, n_arcsec))]
+    res_p = render_sky_preview(
+        run, tag, psf, weights, 4.66e-6, models=sky, size=128, zoom=16, noise=False, residuals=True
+    )
+    dirty_p = render_sky_preview(
+        run, tag, psf, weights, 4.66e-6, models=sky, size=128, zoom=16, noise=False, view="dirty"
+    )
+    assert res_p.residuals.levels == 3
+    assert dirty_p.residuals.levels == 3
+    cs = dirty_p.cell_arcsec / 3600.0
+    rows, cols = np.random.default_rng(23).integers(0, 128, (2, 64))
+    pixels = (
+        dirty_p.center_l_deg - (cols - 64) * cs,
+        dirty_p.center_m_deg - (rows - 64) * cs,
+    )
+    ctx = split_context(run, tag, psf, weights)
+    src = component_table(run, sky, ctx.freqs, ctx.shares, "I")
+    truth = src.flux[0] * direct_sum(run, weights, (src.east[0], src.north[0]), pixels, cs)
+    got = dirty_p.image[rows, cols]
+    ratio = np.linalg.norm(got) / np.linalg.norm(truth)
+    corr = float(np.corrcoef(got, truth)[0, 1])
+    assert 0.90 <= ratio <= 1.10
+    assert corr >= 0.90
