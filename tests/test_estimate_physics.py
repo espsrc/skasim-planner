@@ -149,8 +149,10 @@ def test_injected_weights_uv_cuts_and_natural_limit():
     uv = compute_uv_samples(run)
     wt = compute_weights(run, uv, "cont")
     uncut = compute_weights(reference(duration=40, robust=5), uv, "cont")
-    assert uncut.penalty == pytest.approx(1)
-    assert wt.penalty == pytest.approx(np.sqrt(uncut.density.grid.sum() / wt.density.grid.sum()))
+    assert uncut.penalty == pytest.approx(1.0 / np.sqrt(1.0 - uncut.density.dropped_fraction))
+    assert wt.penalty / uncut.penalty == pytest.approx(
+        np.sqrt(uncut.density.grid.sum() / wt.density.grid.sum())
+    )
     gain = wt.sample_gain(uv.u, uv.v)
     q = np.hypot(uv.u, uv.v)
     assert not gain[(q < 1000) | (q > 9000)].any()

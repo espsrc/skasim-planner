@@ -206,6 +206,18 @@ def estimate_observation(
                 "below one dish or station diameter.",
             )
         )
+    eff_drop = wt.density.effective_dropped_fraction
+    if eff_drop > 0.05:
+        checks.append(
+            DiagnosticCheck(
+                severity="warning",
+                code="nyquist_dropped_visibilities",
+                source="Planner",
+                message=f"{eff_drop:.1%} of natural weight lies beyond the "
+                "image pixel Nyquist limit (1 / 2 cell) and is dropped by the imager, "
+                "increasing thermal noise; reduce cell_size_arcsec or increase pixels.",
+            )
+        )
     radii = {"primary_beam_half_power": pb * 1800}
     radii.update({f"image_edge_{t}": g.effective_fov_deg * 1800 for t, g in run.geometries.items()})
     beam = np.sqrt(psf.maj_arcsec * psf.min_arcsec)

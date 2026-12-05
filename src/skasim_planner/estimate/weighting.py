@@ -30,7 +30,9 @@ class DensityGrid:
     super_weight: float
     subband_cells: list[tuple[np.ndarray, np.ndarray]]
 
+    effective_dropped_fraction: float = 0.0
     total_inside_weight: float = 0.0
+    total_weight: float = 0.0
 
     def cells(self, u, v):
         n = len(self.grid)
@@ -95,6 +97,13 @@ def compute_density_grid(run, uv, tag, *, exact=False):
         grid, 2 * lim / n, natural, flags.minuv, flags.maxuv, nt, 0, geo.effective_pixels / n, []
     )
     drop = 0.0
+    taper_alpha = (
+        (np.pi * flags.taper / ARCSEC) ** 2 / (4.0 * np.log(2.0))
+        if (block.imager == "wsclean" and flags.taper)
+        else 0.0
+    )
+    has_eff_filter = bool(taper_alpha > 0.0 or d.maxuv > 0.0 or d.minuv > 0.0)
+    eff_drop = 0.0
     fr = uv_subband_freqs(run)
     nf = len(fr)
     f_scales = np.asarray(fr, dtype=np.float64) * (1e6 / C_M_S)
@@ -152,6 +161,22 @@ def compute_density_grid(run, uv, tag, *, exact=False):
                             drop += float(inside.size - int(np.count_nonzero(inside)))
                         else:
                             drop += float(w_tile[~inside].sum())
+                        if has_eff_filter:
+                            out_mask = ~inside
+                            fs_k = float(f_scales[k])
+                            r2_out = (um[out_mask] ** 2 + vm[out_mask] ** 2) * (fs_k * fs_k)
+                            w_out = (
+                                np.ones(r2_out.shape, dtype=np.float64)
+                                if unit_weights
+                                else w_tile[out_mask].astype(np.float64, copy=True)
+                            )
+                            if d.maxuv:
+                                w_out = np.where(r2_out <= d.maxuv * d.maxuv, w_out, 0.0)
+                            if d.minuv:
+                                w_out = np.where(r2_out >= d.minuv * d.minuv, w_out, 0.0)
+                            if taper_alpha > 0.0:
+                                w_out = w_out * np.exp(-taper_alpha * r2_out)
+                            eff_drop += float(w_out.sum())
                     if keep.any():
                         flat = y[keep] * n_idx + x[keep]
                         if use_bincount:
@@ -173,6 +198,24 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     grid[1:, 1:] += grid[:0:-1, :0:-1].copy()
     total_weight = natural.sum() * nt * len(fr)
     d.dropped_fraction = drop / total_weight
+    if not has_eff_filter:
+        d.effective_dropped_fraction = d.dropped_fraction
+    else:
+        yy, xx = np.nonzero(grid)
+        half = n // 2
+        r2_in = ((xx - half) ** 2 + (yy - half) ** 2) * (d.du * d.du)
+        w_in = grid[yy, xx].astype(np.float64, copy=True)
+        if d.maxuv:
+            w_in = np.where(r2_in <= d.maxuv * d.maxuv, w_in, 0.0)
+        if d.minuv:
+            w_in = np.where(r2_in >= d.minuv * d.minuv, w_in, 0.0)
+        if taper_alpha > 0.0:
+            w_in = w_in * np.exp(-taper_alpha * r2_in)
+        eff_inside = float(w_in.sum())
+        eff_drop_2 = 2.0 * eff_drop
+        eff_tot = eff_inside + eff_drop_2
+        d.effective_dropped_fraction = eff_drop_2 / eff_tot if eff_tot > 0.0 else 0.0
+    d.total_weight = 2 * total_weight  # Include Hermitian conjugates (all visibilities).
     d.total_inside_weight = 2 * (total_weight - drop)  # Include Hermitian conjugates.
     return d
 
@@ -246,7 +289,8 @@ def compute_weights(run, uv, tag, *, exact=False):
     sg = np.sum(w * g)
     if sg <= 0:
         raise ValueError("The taper removed all visibility weight")
-    pen = np.sqrt(max(w.sum(), d.total_inside_weight) * np.sum(w * g * g)) / sg
+    total_ref = max(w.sum(), d.total_weight or d.total_inside_weight)
+    pen = np.sqrt(total_ref * np.sum(w * g * g)) / sg
     freq = run.config.observation.frequency_mhz
     edges = np.geomspace(max(1, run.array.bmin_m * freq * 1e6 / C_M_S * 0.05), uv.umax * 1.5, 201)
     q = np.hypot(uv.u, uv.v)

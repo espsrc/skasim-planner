@@ -187,8 +187,8 @@ In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table ta
 
 - **Natural per-baseline weight (`visibility_natural_weights`).** When `noise_injection.enabled` is true, `w_b = [1 / (SEFD_i · SEFD_j)] / max(w)`; otherwise `w_b = 1`.
 - **UV density grid (`compute_density_grid`).** With image cell `Δ` (rad), the image Nyquist limit is `u_lim = 1 / (2 Δ)`. Grid dimension `N_d` starts at `min(N_img, 2048)`. When adaptive time thinning is active (`n_t < N_t`), `N_d` is reduced to `min(N_d, max(128, floor(3 · u_lim / step_u)))` where `step_u = u_max · |H_end − H_start| / n_t`, then made even (`≥ 2`). The effective super-weight is `N_img / N_d`, and cell width is `du = 2 u_lim / N_d`.
-  - Samples are mapped to integer cell `(x, y) = floor(u / du + N_d/2 + 0.5)`. Samples outside `1 ≤ x, y < N_d` are dropped and their weight fraction is reported (`dropped_fraction`).
-  - Samples failing `-minuv-l` (`√(u² + v²) < u_min`) or `-maxuv-l` (`> u_max`) are excluded from the density grid (but remain in `total_inside_weight`, which counts all samples inside `u_lim` before UV cuts so the weighting penalty captures the SNR loss from UV cuts).
+  - Samples are mapped to integer cell `(x, y) = floor(u / du + N_d/2 + 0.5)`. Samples outside `1 ≤ x, y < N_d` are dropped and their raw weight fraction is reported (`dropped_fraction`). `compute_density_grid` also computes `effective_dropped_fraction` after applying any WSClean Gaussian taper and `-minuv-l`/`-maxuv-l` cuts, and `estimate_observation` emits warning `nyquist_dropped_visibilities` when `effective_dropped_fraction > 5%`.
+  - Samples failing `-minuv-l` (`√(u² + v²) < u_min`) or `-maxuv-l` (`> u_max`) are excluded from the density grid (while `total_weight` counts all visibilities, including Hermitian conjugates and Nyquist-dropped samples, so `F_wt` captures both UV-cut and Nyquist-drop SNR loss).
   - Hermitian conjugates `(−u, −v)` are added to the density grid.
 - **Briggs factor and Gaussian taper (`compute_weights`).** Over occupied cells with natural weight sum `W`:
   ```text
@@ -200,9 +200,9 @@ In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table ta
   where `R` is the Briggs robust parameter and `θ_taper` is the `-taper-gaussian` image-plane FWHM in radians. `oskar-dirty` always uses `g = 1` (natural weighting, no taper).
 - **Weighting penalty:**
   ```text
-  F_wt = sqrt( max(Σ W, W_inside) · Σ (W · g²) ) / Σ (W · g)
+  F_wt = sqrt( max(Σ W, W_total) · Σ (W · g²) ) / Σ (W · g)
   ```
-  Each visibility sample carries imaging weight `w_img = w_b · g` and noise power weight `w_noise = w_b · g²`.
+  where `W_total` (`DensityGrid.total_weight`) includes all natural visibility weight (including Hermitian conjugates, UV-cut samples, and Nyquist-dropped samples beyond `u_lim`), preserving the `1 / √(1 − f_drop)` noise penalty when visibilities exceed pixel Nyquist. Each visibility sample carries imaging weight `w_img = w_b · g` and noise power weight `w_noise = w_b · g²`.
 - **Sub-band shares and pass weights.** Each sub-band `k`'s imaging-weight share is `s_k = Σ_{cells in k} W_k · g / Σ_all`. Per-baseline and per-time imaging weight sums (`sample_baseline_weights`, `sample_time_weights`) are accumulated on `uv` (falling back to the density-grid stream if UV cuts exclude all display samples) and passed to the effective primary beam.
 
 ---
