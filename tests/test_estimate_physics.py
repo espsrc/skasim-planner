@@ -292,28 +292,31 @@ def test_flagged_station_layout_and_sensitivity():
 
 def test_psf_regrids_when_one_axis_has_no_crossing(monkeypatch):
     from skasim_planner.estimate import psf
-    from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples
+    from skasim_planner.estimate.uv import compute_uv_samples
     from skasim_planner.estimate.weighting import compute_weights
 
     run = reference(duration=8)
     uv = compute_uv_samples(run)
     weights = compute_weights(run, uv, "cont")
-    cells = []
+    calls = 0
     original = psf.grid_visibilities
 
-    def grid(run, weights, n, cell, gridding, exact):
-        cells.append(cell)
-        if len(cells) < 4:
+    def grid(run, weights, n, cell, gridding, exact, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
             # A single north-south baseline never reaches half power on the east-west cut.
             g = np.zeros((n, n))
             g[[10, -10], 0] = 1
             return g, 2, None, 0, 1
-        return original(run, weights, n, cell, gridding, exact)
+        return original(run, weights, n, cell, gridding, exact, **kwargs)
 
     monkeypatch.setattr(psf, "grid_visibilities", grid)
     detail = psf.compute_psf(run, uv, weights, gridding="nearest")
-    assert cells == pytest.approx(cells[0] * np.array([1, 2, 4, 8]))
-    assert detail.cell_arcsec == pytest.approx(cells[-1] * ARCSEC)
+    # Step 0 failed to find an E-W crossing and fell back to the unaliased 1-D projection path.
+    assert calls >= 2
+    assert detail.maj_arcsec >= detail.min_arcsec > 0
+    assert detail.image.shape == (512, 512)
 
 
 @pytest.mark.parametrize("imager", ["wsclean", "oskar-dirty"])

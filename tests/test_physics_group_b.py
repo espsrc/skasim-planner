@@ -318,3 +318,66 @@ def test_f08_briggs_uv_cut_order_and_snapshot_subbands():
     assert wt_4h.density.frequencies_mhz is not None
     assert len(wt_4h.density.frequencies_mhz) == 1
     _ = ARCSEC
+
+
+def test_f01_elongated_ew_psf_no_aliasing():
+    """F-01: ATCA:6a 60 s E-W PSF must not alias long baselines into a bloated minor axis."""
+    import numpy as np
+
+    from skasim_planner.estimate.psf import compute_psf
+    from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples, uv_chunks
+    from skasim_planner.estimate.weighting import compute_weights
+    from skasim_planner.skasim_adapter import resolve_run
+
+    cfg = {
+        "telescope": "ATCA",
+        "telescope_version": "6a",
+        "center": "12h00m00.00s -30d00m00.0s",
+        "observation": {
+            "frequency_mhz": 1400.0,
+            "bandwidth_mhz": 8.0,
+            "n_channels": 4,
+            "observation_time_s": 60,
+        },
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.5,
+                "pixels": 1024,
+                "robust": 0.0,
+            }
+        ],
+    }
+    run = resolve_run(cfg)
+    uv = compute_uv_samples(run)
+    wt = compute_weights(run, uv, "cont", exact=True)
+    psf = compute_psf(run, uv, wt, exact=True)
+
+    # Compute exact unaliased 1-D E-W (phi = 90 deg) half-power width directly from visibilities
+    us, ws = [], []
+    for _, u, v in uv_chunks(run, run.n_timesteps, wt.density.frequencies_mhz):
+        w = wt.density.natural * wt.sample_gain(u, v)
+        m = w > 0
+        us.append(np.abs(u[m]))
+        ws.append(w[m])
+    u_ew = np.concatenate(us)
+    w_ew = np.concatenate(ws)
+    sw = float(w_ew.sum())
+    # Bisect P_EW(r) = 0.5 on [0, 1 / u_ew.max()]
+    lo, hi = 0.0, 1.0 / float(u_ew.max())
+    for _ in range(30):
+        mid = 0.5 * (lo + hi)
+        if float(np.dot(np.cos(2.0 * np.pi * mid * u_ew), w_ew) / sw) > 0.5:
+            lo = mid
+        else:
+            hi = mid
+    exact_ew_fwhm = 2.0 * 0.5 * (lo + hi) * ARCSEC
+
+    assert psf.min_arcsec < 20.0
+    assert psf.min_arcsec == pytest.approx(exact_ew_fwhm, rel=0.05)
+    assert psf.maj_arcsec > 1000.0
+    assert psf.image.shape == (512, 512)
+    # Display PSF grid must not alias E-W baselines modulo grid Nyquist
+    assert ARCSEC / (2.0 * psf.cell_arcsec) >= float(u_ew.max())

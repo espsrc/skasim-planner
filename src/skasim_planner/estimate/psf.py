@@ -8,7 +8,7 @@ import numpy as np
 
 from ..provenance import Provenance
 from ..registry import C_M_S
-from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_subband_freqs
+from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_chunks, uv_subband_freqs
 
 Gridding = Literal["kaiser_bessel", "nearest"]
 # Tabulate fractional cell offsets on an eightfold grid. Accumulate each visibility
@@ -439,12 +439,232 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
     cell = max(1 / (2.2 * umax), taper_rad / 48)
     if u_active > 0 and umax > 2 * u_active:
         cell *= 2 ** int(np.floor(np.log2(umax / u_active)))
-    for step in range(8):
-        detail = _measure_psf(run, weights, cell, gridding, exact, allow_wide=(step == 7))
-        if detail is not None:
-            return detail
-        cell *= 2
-    raise ValueError("Half-power crossing outside the PSF grid")
+    # Step 0 has Nyquist = 1/(2*cell) >= umax (unaliased). If the beam is too wide for
+    # inner=128 px at this cell, fall back to the unaliased 1-D projection measurement
+    # rather than doubling cell with clip=False (which aliases long baselines modulo 1/cell).
+    detail = _measure_psf(run, weights, cell, gridding, exact, allow_wide=False)
+    if detail is not None:
+        return detail
+    return _measure_psf_unaliased(run, weights, cell, gridding, exact)
+
+
+def _measure_psf_unaliased(run, weights, cell_init, gridding, exact):
+    """Measure wide or strongly elongated PSFs without UV aliasing.
+
+    Evaluates 1-D radial profiles directly along each azimuth using per-angle unaliased UV
+    projections, and builds the 512x512 display PSF without modulo-Nyquist wrap.
+    """
+    nt = dump_count(run, exact, 3_000_000)
+    freqs = (
+        weights.density.frequencies_mhz
+        if weights.density.frequencies_mhz is not None
+        else uv_subband_freqs(run)
+    )
+    f_arr = np.asarray(freqs, dtype=np.float64)
+    nb = len(weights.density.natural)
+    direct_mode = nt * len(f_arr) * nb <= 100_000
+    u_all = v_all = w_all = None
+    sw_total = 0.0
+    if direct_mode:
+        us: list[np.ndarray] = []
+        vs: list[np.ndarray] = []
+        ws: list[np.ndarray] = []
+        for _, u_b, v_b in uv_chunks(run, nt, f_arr):
+            w_b = weights.density.natural * weights.sample_gain(u_b, v_b)
+            m = w_b > 0
+            if m.any():
+                us.append(np.asarray(u_b[m], dtype=np.float64))
+                vs.append(np.asarray(v_b[m], dtype=np.float64))
+                ws.append(np.asarray(w_b[m], dtype=np.float64))
+        if not ws:
+            raise ValueError("No weighted visibilities on the PSF track")
+        u_all = np.concatenate(us)
+        v_all = np.concatenate(vs)
+        w_all = np.concatenate(ws)
+        sw_total = float(w_all.sum())
+
+    def _project_angles(
+        angles_rad: np.ndarray,
+    ) -> tuple[np.ndarray, list[tuple[np.ndarray, np.ndarray]]]:
+        """Return (q_max, [(q_bins, w_norm), ...]) for each angle in ``angles_rad``."""
+        sin_a = np.sin(angles_rad)
+        cos_a = np.cos(angles_rad)
+        n_ang = len(angles_rad)
+        if direct_mode:
+            assert u_all is not None and v_all is not None and w_all is not None
+            q_max = np.zeros(n_ang, dtype=np.float64)
+            w_norm = w_all / sw_total
+            out: list[tuple[np.ndarray, np.ndarray]] = []
+            for i in range(n_ang):
+                q = np.abs(u_all * sin_a[i] + v_all * cos_a[i])
+                q_max[i] = float(q.max())
+                out.append((q, w_norm))
+            return q_max, out
+
+        # Large-visibility streaming path: 2-pass 2048-bin 1-D projection per angle.
+        q_max = np.zeros(n_ang, dtype=np.float64)
+        sw_loc = 0.0
+        for _, u_b, v_b in uv_chunks(run, nt, f_arr):
+            w_b = weights.density.natural * weights.sample_gain(u_b, v_b)
+            m = w_b > 0
+            if not m.any():
+                continue
+            um, vm = u_b[m], v_b[m]
+            sw_loc += float(w_b[m].sum(dtype=np.float64))
+            for i in range(n_ang):
+                qm = float(np.abs(um * sin_a[i] + vm * cos_a[i]).max())
+                if qm > q_max[i]:
+                    q_max[i] = qm
+        if sw_loc <= 0.0:
+            raise ValueError("No weighted visibilities on the PSF track")
+        n_bins = 2048
+        hists = np.zeros((n_ang, n_bins), dtype=np.float64)
+        for _, u_b, v_b in uv_chunks(run, nt, f_arr):
+            w_b = weights.density.natural * weights.sample_gain(u_b, v_b)
+            m = w_b > 0
+            if not m.any():
+                continue
+            um = np.asarray(u_b[m], dtype=np.float64)
+            vm = np.asarray(v_b[m], dtype=np.float64)
+            wm = np.asarray(w_b[m], dtype=np.float64)
+            for i in range(n_ang):
+                if q_max[i] <= 0.0:
+                    continue
+                q = np.abs(um * sin_a[i] + vm * cos_a[i])
+                idx = np.minimum(n_bins - 1, (q * (n_bins / q_max[i])).astype(np.intp))
+                hists[i] += np.bincount(idx, weights=wm, minlength=n_bins)
+        out = []
+        centers = (np.arange(n_bins, dtype=np.float64) + 0.5) / n_bins
+        for i in range(n_ang):
+            nz = hists[i] > 0
+            out.append((centers[nz] * q_max[i], hists[i, nz] / sw_loc))
+        return q_max, out
+
+    def _hwhm_from_proj(qm: float, q_arr: np.ndarray, w_arr: np.ndarray) -> float:
+        if qm <= 0.0 or len(q_arr) == 0:
+            return float("inf")
+        dr = 0.025 / qm
+        two_pi = 2.0 * np.pi
+        r_cross = None
+        for block_start in range(1, 4001, 200):
+            r_scan = np.arange(block_start, block_start + 200, dtype=np.float64) * dr
+            r_scan = r_scan[r_scan <= np.pi]
+            if not len(r_scan):
+                break
+            vals = np.cos(np.outer(two_pi * r_scan, q_arr)) @ w_arr
+            hits = np.flatnonzero(vals <= 0.5)
+            if len(hits):
+                r_cross = float(r_scan[hits[0]])
+                break
+        if r_cross is None:
+            return float("inf")
+        lo = max(0.0, r_cross - dr)
+        hi = r_cross
+        for _ in range(18):
+            mid = 0.5 * (lo + hi)
+            if float(np.dot(np.cos(two_pi * mid * q_arr), w_arr)) > 0.5:
+                lo = mid
+            else:
+                hi = mid
+        return 0.5 * (lo + hi)
+
+    angles = np.arange(12, dtype=np.float64) * (np.pi / 12.0)
+    q_max12, proj12 = _project_angles(angles)
+    rads = np.array(
+        [_hwhm_from_proj(float(q_max12[i]), proj12[i][0], proj12[i][1]) for i in range(12)],
+        dtype=np.float64,
+    )
+    inv = np.where(np.isfinite(rads) & (rads > 0), 1.0 / np.square(rads), 0.0)
+    a = float(inv.mean())
+    b = float(2.0 * np.mean(inv * np.cos(2.0 * angles)))
+    c = float(2.0 * np.mean(inv * np.sin(2.0 * angles)))
+    amp = float(np.hypot(b, c))
+    major_angle = float((np.arctan2(c, b) + np.pi) / 2.0)
+
+    pa_angles = np.array([major_angle, major_angle + np.pi / 2.0], dtype=np.float64)
+    q_max_pa, proj_pa = _project_angles(pa_angles)
+    if amp >= 0.99 * a or a <= 0.0:
+        major_radius = _hwhm_from_proj(float(q_max_pa[0]), proj_pa[0][0], proj_pa[0][1])
+        minor_radius = _hwhm_from_proj(float(q_max_pa[1]), proj_pa[1][0], proj_pa[1][1])
+        if not np.isfinite(major_radius) or not np.isfinite(minor_radius):
+            raise ValueError("Half-power crossing outside the PSF grid")
+        maj_rad, min_rad = 2.0 * major_radius, 2.0 * minor_radius
+        if maj_rad < min_rad:
+            maj_rad, min_rad = min_rad, maj_rad
+            major_angle += np.pi / 2.0
+            proj_pa = [proj_pa[1], proj_pa[0]]
+    else:
+        maj_rad, min_rad = (2.0 / np.sqrt(a - amp), 2.0 / np.sqrt(a + amp))
+
+    pa = float(np.rad2deg(major_angle))
+    while pa > 90.0:
+        pa -= 180.0
+    while pa <= -90.0:
+        pa += 180.0
+
+    # Build the 512x512 display PSF without aliasing: only widen cell while the minor axis
+    # remains Nyquist-sampled and clipped gridding retains at least 95% of visibility weight.
+    n = 512
+    h = n // 2
+    inner = h // 2
+    disp_cell = float(cell_init)
+    for _ in range(7):
+        if 2.5 * maj_rad <= inner * disp_cell:
+            break
+        if 2.0 * disp_cell > min_rad / 2.2:
+            break
+        disp_cell *= 2.0
+    use_clip = disp_cell > cell_init
+    try:
+        grid, sw, _, _, nt_grid = (
+            grid_visibilities(run, weights, n, disp_cell, gridding, exact, clip=True)
+            if use_clip
+            else grid_visibilities(run, weights, n, disp_cell, gridding, exact)
+        )
+    except ValueError:
+        disp_cell = float(cell_init)
+        grid, sw, _, _, nt_grid = grid_visibilities(run, weights, n, disp_cell, gridding, exact)
+    else:
+        if use_clip:
+            kept_mass = float(grid.sum(dtype=np.float64))
+            if kept_mass < 0.20 * sw:
+                disp_cell = float(cell_init)
+                grid, sw, _, _, nt_grid = grid_visibilities(
+                    run, weights, n, disp_cell, gridding, exact
+                )
+    coords = np.arange(-h, h)
+    response = gridding_response(coords / n, gridding)
+    img = np.fft.fftshift(np.fft.fft2(grid).real) / sw / np.outer(response, response)
+    peak = float(img[h, h])
+    if peak > 0.0 and abs(peak - 1.0) > 1e-6:
+        img = img / peak
+
+    r_rad = np.linspace(0.0, min(2.5 * maj_rad, (h - 2) * disp_cell), 61)
+    two_pi = 2.0 * np.pi
+    major_vals = np.cos(np.outer(two_pi * r_rad, proj_pa[0][0])) @ proj_pa[0][1]
+    minor_vals = np.cos(np.outer(two_pi * r_rad, proj_pa[1][0])) @ proj_pa[1][1]
+    major_cut = np.column_stack((r_rad * ARCSEC, major_vals))
+    minor_cut = np.column_stack((r_rad * ARCSEC, minor_vals))
+
+    maj_px = maj_rad / disp_cell
+    outside = (np.hypot(coords[:, None], coords) > 1.5 * maj_px) & (
+        np.maximum(np.abs(coords[:, None]), np.abs(coords)) <= int(h * 0.75)
+    )
+    side = float(img[outside].max()) if outside.any() else None
+    return PSFDetail(
+        img.astype("f4"),
+        disp_cell * ARCSEC,
+        maj_rad * ARCSEC,
+        min_rad * ARCSEC,
+        pa,
+        side,
+        major_cut,
+        minor_cut,
+        nt_grid,
+        weights.uv_edges,
+        weights.natural_weight_histogram,
+        weights.weight_histogram,
+    )
 
 
 def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):

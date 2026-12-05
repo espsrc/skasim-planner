@@ -216,7 +216,7 @@ In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table ta
 
 **Provenance.** `Estimate`.
 
-**Code.** `estimate/psf.py::VisibilityGrid`, `gridding_response`, `grid_visibilities`, `compute_psf`, `_measure_psf`, `display_psf_patch`.
+**Code.** `estimate/psf.py::VisibilityGrid`, `gridding_response`, `grid_visibilities`, `compute_psf`, `_measure_psf`, `_measure_psf_unaliased`, `display_psf_patch`.
 
 ### Gridding and deapodization (`VisibilityGrid`, `grid_visibilities`)
 
@@ -232,7 +232,7 @@ A dedicated visibility pass grids imaging weights `w_img = w_b · g` onto an `N 
 
 ### Adaptive cell size and half-power ellipse fit (`compute_psf`, `_measure_psf`)
 
-1. **Cell size.** Scale `u_max` from the display sample to the highest UV sub-band frequency; clip by `-maxuv-l` and by `2.2 / θ_taper` when tapered; set `cell = max(1 / (2.2 · u_max), θ_taper / 48)`. If active weighted cells span `< u_max / 2`, widen `cell` by powers of two. If any of the 12 azimuths fails to cross `0.5` inside `N/4` cells or if `2.5 · θ_maj > N/4`, double `cell` and retry (up to 8 steps).
+1. **Cell size and unaliased fallback.** Scale `u_max` from the display sample to the highest UV sub-band frequency; clip by `-maxuv-l` and by `2.2 / θ_taper` when tapered; set `cell = max(1 / (2.2 · u_max), θ_taper / 48)`. If active weighted cells span `< u_max / 2`, widen `cell` by powers of two (while keeping all active baselines below grid Nyquist). If any of the 12 azimuths fails to cross `0.5` inside `N/4` cells or if `2.5 · θ_maj > N/4` (e.g., highly elongated E–W fan beams), do **not** double `cell` with `clip=False` (which aliases long baselines modulo Nyquist); instead fall back to `_measure_psf_unaliased`, which measures the 12-azimuth half-power crossings and principal-axis cuts via unaliased 1-D cosine projections (direct for `≤ 100k` visibilities, 2048-bin per-angle projection above that), guards `q ≥ 0.99 · a` against catastrophic cancellation in `a − q`, and builds the display PSF with `clip=True` (widening `cell` only while the minor axis stays Nyquist-sampled, falling back to `cell_init` if clipped mass drops below `20%`).
 2. **Half-power contour.** Normalise the central peak to `1.0` (dividing by total weight `Σ w_img` and `C(0)²`). Along 12 position angles `PA_m = 15° · m` (`0° ≤ PA_m ≤ 165°`, north through east), march outward on the bilinearly interpolated PSF in quarter-cell steps to bracket the **first** crossing of `0.5`, then refine with 9 bisection steps using a direct cosine sum over the occupied half-plane UV cells divided by `C(r sin PA / N) · C(r cos PA / N)`.
 3. **Ellipse fit.** Fit `1 / r(PA)² = a + b cos(2 PA) + c sin(2 PA)` by discrete Fourier projection over the 12 angles. With `q = √(b² + c²)`:
    ```text
