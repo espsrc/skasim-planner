@@ -178,12 +178,30 @@ def _image_checks(model: SkyModelDescriptor) -> tuple[DiagnosticCheck, ...]:
     return tuple(checks)
 
 
+def _check_stokes_header_card(header: fits.Header) -> None:
+    """Reject FITS files whose scalar STOKES card denotes a non-I polarization."""
+    if "STOKES" not in header:
+        return
+    raw = header["STOKES"]
+    if raw is None:
+        return
+    if isinstance(raw, (int, float, np.integer, np.floating)):
+        if not np.isclose(float(raw), 1.0):
+            raise ValueError(f"Expected a Stokes I FITS image, found STOKES={raw!r}.")
+        return
+    text = str(raw).strip().upper()
+    if text and text not in ("I", "1", "1.0"):
+        raise ValueError(f"Expected a Stokes I FITS image, found STOKES={raw!r}.")
+
+
 def _squeeze_image_plane(
     data: NDArray[np.float32], header: fits.Header, kind: ModelKind
 ) -> tuple[NDArray[np.float32], WCS]:
     if data.ndim < 2:
         raise ValueError(f"{kind} requires a 2D FITS image. Found shape {data.shape}.")
     if data.ndim == 2:
+        if kind != "alpha":
+            _check_stokes_header_card(header)
         return data, _celestial_wcs(header)
     full_wcs = WCS(header)
     axis_types = full_wcs.get_axis_types()
@@ -193,6 +211,7 @@ def _squeeze_image_plane(
     if len(spatial_axes) != 2:
         raise ValueError("FITS image requires a two-dimensional celestial WCS.")
     idx: list[int | slice] = [slice(None)] * data.ndim
+    has_stokes_axis = False
     for ax_fits in range(data.ndim):
         if ax_fits in spatial_axes:
             continue
@@ -200,6 +219,7 @@ def _squeeze_image_plane(
         ctype_ax = str(header.get(f"CTYPE{ax_fits + 1}", "")).strip().upper()
         length = data.shape[np_ax]
         if ctype_ax.startswith("STOKES"):
+            has_stokes_axis = True
             stokes_vals = np.atleast_1d(
                 full_wcs.sub(["stokes"]).pixel_to_world_values(np.arange(length, dtype=float))
             )
@@ -211,6 +231,8 @@ def _squeeze_image_plane(
             idx[np_ax] = 0
         else:
             raise ValueError(f"{kind} requires a 2D FITS image. Found shape {data.shape}.")
+    if not has_stokes_axis and kind != "alpha":
+        _check_stokes_header_card(header)
     plane = data[tuple(idx)]
     x_np = data.ndim - 1 - spatial_axes[0]
     y_np = data.ndim - 1 - spatial_axes[1]
@@ -383,14 +405,17 @@ def load_spectral_cube(
     x_axis, y_axis = spatial_axes
     numpy_axes = tuple(data.ndim - 1 - i for i in (spec_axis, y_axis, x_axis))
     data = np.moveaxis(data, numpy_axes, (0, 1, 2))
+    has_stokes_axis = any(label.startswith("STOKES") for label in ctypes)
     if data.ndim == 4:
         if data.shape[3] != 1:
             raise ValueError("The fourth FITS axis must have length 1 for a Stokes I cube.")
-        if any(label.startswith("STOKES") for label in ctypes):
+        if has_stokes_axis:
             stokes = wcs.sub(["stokes"]).pixel_to_world_values(0)
             if float(stokes) != 1:
                 raise ValueError("The singleton Stokes axis must contain Stokes I.")
         data = data[..., 0]
+    if not has_stokes_axis:
+        _check_stokes_header_card(header)
     frequencies, edges = _spectral_samples(header, wcs, data.shape[0], velocity)
     model = SkyModelDescriptor(
         kind="spectral_cube",
@@ -619,6 +644,17 @@ def validate_models(
                             "MS channels are wider than cube channels. Rebinning smooths the line.",
                         )
                     )
+        if model.specsys and model.specsys.strip().upper() not in ("TOPOCENT", "TOPO"):
+            checks.append(
+                _check(
+                    model,
+                    Severity.WARNING,
+                    "cube_specsys_topocentric",
+                    f"Model spectral frame is {model.specsys!r}; no Doppler conversion is "
+                    "performed and SKASim treats channel frequencies as TOPOCENT.",
+                    "Planner",
+                )
+            )
         if frequency_mhz is not None:
             cols = model.source_columns
             references = set(cols.unique_ref_freqs) if cols is not None else set()

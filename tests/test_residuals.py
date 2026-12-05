@@ -102,7 +102,8 @@ def test_clean_settings_parse_wsclean_flags():
     assert (s.cleans, s.niter, s.gain, s.auto_threshold) == (True, 2000, 0.2, 3.0)
     assert s.threshold_jy == pytest.approx(5e-4)
     assert not clean_settings(pass_run(imager="oskar-dirty"), "cont").cleans
-    assert not s.multiscale
+    assert s.multiscale  # SKASim passes -multiscale by default on continuum passes
+    assert not clean_settings(pass_run(imager="wsclean", multiscale=False), "cont").multiscale
 
 
 def test_clean_settings_later_flags_win_and_multiscale_is_flagged():
@@ -391,7 +392,9 @@ def test_preview_api_reports_residuals_and_estimate_notes_outside_sources():
         assert meta["limited_by"] in ("niter", "threshold", "auto-threshold")
         assert meta["threshold_jy"] > 0 and meta["outside_count"] > 0
         assert meta["layer_rms_jy"] > 0
-        assert meta["multiscale"] is False and 0 < meta["uncleaned_fraction"] < 1
+        # Default continuum WSClean pass inherits SKASim's -multiscale and -auto-mask 3.0.
+        assert meta["multiscale"] is True and 0 < meta["uncleaned_fraction"] < 1
+        assert meta["auto_mask"] == pytest.approx(3.0) and meta["auto_mask_unmodelled"] is True
         # The dirty view ignores the switch: same pixels and header, no CLEAN layer rms.
         dirty = [
             client.post("/api/preview", json={**req, "size": 64, "view": "dirty", "residuals": r})
@@ -402,7 +405,22 @@ def test_preview_api_reports_residuals_and_estimate_notes_outside_sources():
         dmeta = json.loads(dirty[0].headers["X-Preview-Meta"])["residuals"]
         assert dmeta["limited_by"] == "dirty view" and dmeta["uncleaned_fraction"] == 1.0
         assert dmeta["layer_rms_jy"] is None and dmeta["outside_count"] == meta["outside_count"]
-        flagged = {**req, "extra_flags": {**req["extra_flags"], "cont": "-multiscale"}}
+        disabled_cfg = {
+            **req["config"],
+            "imaging": [
+                {**blk, "multiscale": False} if blk["tag"] == "cont" else blk
+                for blk in req["config"]["imaging"]
+            ],
+        }
+        no_ms = client.post(
+            "/api/preview", json={**req, "config": disabled_cfg, "size": 64, "residuals": True}
+        )
+        assert json.loads(no_ms.headers["X-Preview-Meta"])["residuals"]["multiscale"] is False
+        flagged = {
+            **req,
+            "config": disabled_cfg,
+            "extra_flags": {**req["extra_flags"], "cont": "-multiscale"},
+        }
         ms = client.post("/api/preview", json={**flagged, "size": 64, "residuals": True})
         assert json.loads(ms.headers["X-Preview-Meta"])["residuals"]["multiscale"] is True
         checks = client.post("/api/estimate", json=req).json()["checks"]

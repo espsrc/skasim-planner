@@ -237,6 +237,9 @@ def _residual_meta(layer: Any) -> dict[str, Any] | None:
         "layer_peak_jy": None if whole else num(float(np.abs(img).max())) if img.size else 0.0,
         "levels": int(layer.levels),
         "multiscale": bool(layer.multiscale),
+        "auto_mask": num(depth.auto_mask),
+        "auto_mask_unmodelled": bool(depth.auto_mask_unmodelled),
+        "defaults_provenance": depth.defaults_provenance.value,
         "uncleaned_fraction": num(layer.uncleaned_fraction),
     }
 

@@ -29,7 +29,8 @@ import numpy as np
 
 from ..flags import pass_imaging_flags
 from ..models.schemas import CatalogSource, SkyModelDescriptor
-from ..provenance import DiagnosticCheck
+from ..provenance import DiagnosticCheck, Provenance
+from ..skasim_adapter import SKASIM_WSCLEAN_AUTO_MASK, SKASIM_WSCLEAN_AUTO_THRESHOLD
 from .preview import (
     FWHM_TO_SIGMA,
     _cached_dirty_transfer_r32,
@@ -70,6 +71,8 @@ class CleanSettings:
     threshold_jy: float  # WSClean -threshold (0: none)
     auto_threshold: float  # WSClean -auto-threshold in sigma (0: none)
     multiscale: bool = False  # WSClean -multiscale: the Högbom-like split is an upper bound
+    auto_mask: float = 0.0  # WSClean -auto-mask in sigma (0: none; unmodelled in CLEAN depth)
+    defaults_provenance: Provenance = Provenance.SKASIM_RULE
 
 
 def _flag_value(tokens: list[str], flag: str) -> str | None:
@@ -89,7 +92,11 @@ def clean_settings(run, tag) -> CleanSettings:
     if blk.imager != "wsclean":
         return CleanSettings(False, 0, 0.1, 0.0, 0.0)
     flags = pass_imaging_flags(run, tag)
-    multiscale = bool(blk.multiscale) or "-multiscale" in flags.passthrough
+    is_cube = run.spectral_modes.get(tag) == "cube"
+    # SKASim's build_wsclean_argv passes -multiscale unless multiscale is False, and
+    # _resolve_spectral_cube_wsclean_config forces multiscale=False in cube mode.
+    default_multiscale = False if is_cube else (blk.multiscale is not False)
+    multiscale = default_multiscale or "-multiscale" in flags.passthrough
     gain, threshold = 0.1, 0.0
     if (raw := _flag_value(flags.passthrough, "-gain")) is not None:
         try:
@@ -105,9 +112,25 @@ def clean_settings(run, tag) -> CleanSettings:
             )
         except (ValueError, KeyError):
             pass
-    auto = flags.fields.get("auto_threshold", blk.auto_threshold) or 0.0
+    raw_auto = flags.fields.get("auto_threshold")
+    if raw_auto is None:
+        raw_auto = blk.auto_threshold
+    auto = SKASIM_WSCLEAN_AUTO_THRESHOLD if raw_auto is None else max(0.0, float(raw_auto))
+    raw_mask = flags.fields.get("auto_mask")
+    if raw_mask is None:
+        raw_mask = blk.auto_mask
+    auto_mask = SKASIM_WSCLEAN_AUTO_MASK if raw_mask is None else max(0.0, float(raw_mask))
     niter = int(flags.managed_fields.get("clean_iterations", blk.clean_iterations))
-    return CleanSettings(True, max(0, niter), gain, threshold, float(auto), multiscale)
+    return CleanSettings(
+        True,
+        max(0, niter),
+        gain,
+        threshold,
+        auto,
+        multiscale,
+        auto_mask,
+        Provenance.SKASIM_RULE,
+    )
 
 
 @dataclass(frozen=True)
@@ -121,6 +144,11 @@ class CleanDepth:
     # Multiscale CLEAN removes extended emission faster than the Högbom-like model assumed
     # here, so the extended-emission residual is a conservative upper bound.
     multiscale: bool = False
+    # WSClean -auto-mask (in sigma; SKASim defaults to 3.0) is not modelled by the unmasked
+    # Högbom depth estimate; recorded here so callers know it was active.
+    auto_mask: float = 0.0
+    auto_mask_unmodelled: bool = False
+    defaults_provenance: Provenance = Provenance.SKASIM_RULE
 
 
 @lru_cache(maxsize=1)
@@ -158,11 +186,16 @@ def clean_depth(
     expected count from the Gaussian tail. The threshold reached is the deeper of the flag
     threshold and the level the iteration budget allows, whichever stops CLEAN first.
     """
+    mask_val = settings.auto_mask if settings.cleans else 0.0
+    mask_unmodelled = bool(settings.cleans and settings.auto_mask > 0)
+    prov = settings.defaults_provenance
     if not settings.cleans:
-        return CleanDepth(math.inf, "imager", 0, sigma_jy, settings.multiscale)
+        return CleanDepth(math.inf, "imager", 0, sigma_jy, settings.multiscale, 0.0, False, prov)
     if settings.niter == 0:
-        return CleanDepth(math.inf, "niter", 0, sigma_jy, settings.multiscale)
-    loss = -math.log(1.0 - settings.gain) if settings.gain < 1 else 1.0
+        return CleanDepth(
+            math.inf, "niter", 0, sigma_jy, settings.multiscale, mask_val, mask_unmodelled, prov
+        )
+    loss = -math.log(max(1.0 - settings.gain, 1e-12))
     peaks = np.abs(np.asarray(peaks, dtype=np.float64))
     mult = np.asarray(multiplicity, dtype=np.float64)
 
@@ -176,10 +209,28 @@ def clean_depth(
     flag_t = max(settings.threshold_jy, auto)
     flag_name = "auto-threshold" if auto >= settings.threshold_jy and auto > 0 else "threshold"
     if flag_t > 0 and iterations(flag_t) <= settings.niter:
-        return CleanDepth(flag_t, flag_name, settings.niter, sigma_jy, settings.multiscale)
+        return CleanDepth(
+            flag_t,
+            flag_name,
+            settings.niter,
+            sigma_jy,
+            settings.multiscale,
+            mask_val,
+            mask_unmodelled,
+            prov,
+        )
     hi = max(float(peaks.max(initial=0.0)), 10 * sigma_jy, flag_t, 1e-12) * 2
     if iterations(hi) > settings.niter:
-        return CleanDepth(hi, "niter", settings.niter, sigma_jy, settings.multiscale)
+        return CleanDepth(
+            hi,
+            "niter",
+            settings.niter,
+            sigma_jy,
+            settings.multiscale,
+            mask_val,
+            mask_unmodelled,
+            prov,
+        )
     lo = max(flag_t, hi * 1e-12)
     for _ in range(80):
         mid = math.sqrt(lo * hi)
@@ -187,7 +238,9 @@ def clean_depth(
             lo = mid
         else:
             hi = mid
-    return CleanDepth(hi, "niter", settings.niter, sigma_jy, settings.multiscale)
+    return CleanDepth(
+        hi, "niter", settings.niter, sigma_jy, settings.multiscale, mask_val, mask_unmodelled, prov
+    )
 
 
 # --------------------------------------------------------------------------------------------
@@ -861,7 +914,16 @@ def prepare_split(ctx: SplitContext, models, sigma_jy: float, *, dirty: bool = F
     if dirty or not settings.cleans or settings.niter == 0:
         comps = component_table(run, catalogues, ctx.freqs, ctx.shares, ctx.stokes)
         if dirty:
-            depth = CleanDepth(math.inf, "dirty view", 0, sigma_jy, settings.multiscale)
+            depth = CleanDepth(
+                math.inf,
+                "dirty view",
+                0,
+                sigma_jy,
+                settings.multiscale,
+                0.0,
+                False,
+                settings.defaults_provenance,
+            )
         else:
             depth = clean_depth(settings, np.zeros(0), np.zeros(0), sigma_jy, 0.0)
         # Nothing is cleaned: all the flux inside the image stays, if there is any.
@@ -873,7 +935,8 @@ def prepare_split(ctx: SplitContext, models, sigma_jy: float, *, dirty: bool = F
         )  # fmt: skip
     comps, p_dirty, bright = _cached_split_inputs(ctx, catalogues, images)
     inside = np.maximum(np.abs(comps.east), np.abs(comps.north)) <= half
-    bmaj, bmin, _ = ctx.beam
+    # Noise peaks in the dirty image span dirty-beam areas, independent of -beam-size.
+    bmaj, bmin, _ = ctx.psf_beam
     beam_area = 1.1331 * bmaj * bmin  # arcsec^2
     # CLEAN needs about flux / dirty peak components per e-folding: one for a point source,
     # about one per dirty-beam volume for extended emission (per pixel: S / |S ⊛ PSF|).

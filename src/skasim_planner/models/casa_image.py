@@ -384,6 +384,8 @@ def _extract_casa_wcs_and_axes(
                 labels = [str(s).strip().upper() for s in val.get("stokes", [])]
                 if "I" in labels:
                     stokes_i_index = labels.index("I")
+                elif labels:
+                    raise ValueError(f"CASA image Stokes axis {labels} does not contain Stokes I.")
         elif key.startswith("spectral"):
             sp_idx = int(key.replace("spectral", ""))
             spec_rec = val

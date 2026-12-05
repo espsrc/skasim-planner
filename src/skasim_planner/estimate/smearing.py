@@ -935,13 +935,57 @@ _SMEAR_MODEL_LOCK = threading.Lock()
 _SMEAR_MODEL_CACHE: OrderedDict[tuple, tuple[weakref.ref[object], "SmearingModel"]] = OrderedDict()
 
 
+_VEC_ERF = np.vectorize(erf, otypes=[float])
+_GL16_X, _GL16_W = np.polynomial.legendre.leggauss(16)
+_GL16_U = 0.5 * (_GL16_X + 1.0)  # [0, 1]
+_GL16_WU = _GL16_W  # integrates f(u) on [0, 1] with factor 2 for [-s_max, s_max]
+
+
 def exact_boxcar_retention(beta):
     """Exact peak retention of a circular Gaussian (FWHM theta) convolved with L = beta * theta."""
     b = np.asarray(beta, dtype=np.float64)
     c_erf = math.sqrt(math.log(2.0))
     c_pre = 0.5 * math.sqrt(math.pi / math.log(2.0))
-    vec_erf = np.vectorize(erf, otypes=[float])
-    out = np.divide(c_pre * vec_erf(c_erf * b), b, out=np.ones_like(b), where=b > 1e-7)
+    out = np.divide(c_pre * _VEC_ERF(c_erf * b), b, out=np.ones_like(b), where=b > 1e-7)
+    return np.minimum(out, 1.0)
+
+
+def exact_2d_boxcar_retention(u1x, u1y, u2x, u2y):
+    """Exact 2-D peak retention of a unit-covariance Gaussian convolved with boxcars `u1`, `u2`.
+
+    `u1 = (u1x, u1y)` and `u2 = (u2x, u2y)` are the streak vectors in beam-whitened sigma units
+    (`||u|| = sqrt(8 ln 2) * beta`). Integrates the inner 1-D Gaussian analytically via `erf` and
+    the outer boxcar with 16-point Gauss-Legendre quadrature (exact to `< 1e-6` for all angles
+    between `u1` and `u2`, reducing identically to `R_box(beta1) * R_box(beta2)` when orthogonal).
+    """
+    u1x, u1y, u2x, u2y = np.broadcast_arrays(
+        np.asarray(u1x, dtype=np.float64),
+        np.asarray(u1y, dtype=np.float64),
+        np.asarray(u2x, dtype=np.float64),
+        np.asarray(u2y, dtype=np.float64),
+    )
+    a1 = u1x * u1x + u1y * u1y
+    a2 = u2x * u2x + u2y * u2y
+    swap = a2 > a1
+    a_hi = np.where(swap, a2, a1)
+    a_lo = np.where(swap, a1, a2)
+    b = u1x * u2x + u1y * u2y
+    out = np.ones_like(a_hi, dtype=np.float64)
+    nz = a_hi > 1e-14
+    if not np.any(nz):
+        return out
+    ah = a_hi[nz]
+    al = a_lo[nz]
+    bv = b[nz]
+    perp2 = np.maximum(0.0, al - (bv * bv) / ah)
+    s2_max = np.where(perp2 > 256.0, np.minimum(0.5, 8.0 / np.sqrt(np.maximum(perp2, 1.0))), 0.5)
+    s2 = s2_max[:, None] * _GL16_U[None, :]
+    w2 = s2_max[:, None] * _GL16_WU[None, :]
+    rt = np.sqrt(0.5 * ah)[:, None]
+    ba = (bv / ah)[:, None]
+    pref = np.sqrt(math.pi / (2.0 * ah))
+    inner = _VEC_ERF(rt * (0.5 + ba * s2)) + _VEC_ERF(rt * (0.5 - ba * s2))
+    out[nz] = pref * np.sum(w2 * np.exp(-0.5 * perp2[:, None] * (s2 * s2)) * inner, axis=1)
     return np.minimum(out, 1.0)
 
 
@@ -1181,23 +1225,54 @@ class SmearingModel:
             for w_k, dl_k, dm_k in self.time_segments_rad(l_rad, m_rad)
         ]
 
-    def retention_at(self, east_deg, north_deg, beam_arcsec) -> np.ndarray:
-        """Combined bandwidth x multi-segment time peak retention at `(east_deg, north_deg)`."""
+    @staticmethod
+    def _whiten(dl, dm, beam_maj_arcsec, beam_min_arcsec=None, beam_pa_deg: float = 0.0):
+        sig_maj = (
+            np.deg2rad(np.maximum(np.asarray(beam_maj_arcsec, dtype=np.float64), 1e-9) / 3600.0)
+            * _FWHM_TO_SIGMA
+        )
+        if beam_min_arcsec is None:
+            return dl / sig_maj, dm / sig_maj
+        sig_min = (
+            np.deg2rad(np.maximum(np.asarray(beam_min_arcsec, dtype=np.float64), 1e-9) / 3600.0)
+            * _FWHM_TO_SIGMA
+        )
+        pa = math.radians(float(beam_pa_deg))
+        sp, cp = math.sin(pa), math.cos(pa)
+        return (dl * sp + dm * cp) / sig_maj, (dl * cp - dm * sp) / sig_min
+
+    def retention_at(
+        self,
+        east_deg,
+        north_deg,
+        beam_arcsec,
+        *,
+        beam_min_arcsec=None,
+        beam_pa_deg: float = 0.0,
+    ) -> np.ndarray:
+        """Combined 2-D bandwidth x multi-segment time peak retention at `(east_deg, north_deg)`."""
         beam_arr = np.asarray(beam_arcsec, dtype=np.float64)
         if np.all(beam_arr <= 0):
             return np.ones_like(np.asarray(east_deg, dtype=np.float64))
-        beam_rad = np.deg2rad(np.maximum(beam_arr, 1e-9) / 3600.0)
         l_rad = np.deg2rad(east_deg)
         m_rad = np.deg2rad(north_deg)
         (dl_bw, dm_bw), _ = self.vectors_rad(l_rad, m_rad)
-        p_bw = exact_boxcar_retention(np.hypot(dl_bw, dm_bw) / beam_rad)
-        p_t = np.zeros_like(p_bw, dtype=np.float64)
+        u1x, u1y = self._whiten(dl_bw, dm_bw, beam_arr, beam_min_arcsec, beam_pa_deg)
+        p_joint = np.zeros_like(u1x, dtype=np.float64)
         for w_k, dl_k, dm_k in self.time_segments_rad(l_rad, m_rad):
-            p_t += w_k * exact_boxcar_retention(np.hypot(dl_k, dm_k) / beam_rad)
-        return np.clip(p_bw * p_t, 1e-4, 1.0)
+            u2x, u2y = self._whiten(dl_k, dm_k, beam_arr, beam_min_arcsec, beam_pa_deg)
+            p_joint += w_k * exact_2d_boxcar_retention(u1x, u1y, u2x, u2y)
+        return np.clip(p_joint, 1e-4, 1.0)
 
     def view_meta(
-        self, cl_deg: float, cm_deg: float, half_deg: float, beam_arcsec: float
+        self,
+        cl_deg: float,
+        cm_deg: float,
+        half_deg: float,
+        beam_arcsec: float,
+        *,
+        beam_min_arcsec: float | None = None,
+        beam_pa_deg: float = 0.0,
     ) -> SmearingMeta:
         corners_e = np.array(
             [cl_deg - half_deg, cl_deg + half_deg, cl_deg - half_deg, cl_deg + half_deg, cl_deg]
@@ -1212,16 +1287,18 @@ class SmearingModel:
         segs = self.time_segments_rad(l_rad, m_rad)
         max_len_t = np.max([np.hypot(dl_k, dm_k) for _, dl_k, dm_k in segs], axis=0)
         max_arcsec = float(np.rad2deg(np.max(len_bw + max_len_t)) * 3600.0)
-        if beam_arcsec <= 0:
+        if beam_arcsec <= 0 or (beam_min_arcsec is not None and beam_min_arcsec <= 0):
             return SmearingMeta(1.0, 1.0, 1.0, self.channel_width_mhz, self.dump_time_s, max_arcsec)
-        beam_rad = math.radians(beam_arcsec / 3600.0)
-        p_bw = exact_boxcar_retention(len_bw / beam_rad)
-        p_t = sum(
-            w_k * exact_boxcar_retention(np.hypot(dl_k, dm_k) / beam_rad)
-            for w_k, dl_k, dm_k in segs
-        )
+        u1x, u1y = self._whiten(dl_bw, dm_bw, beam_arcsec, beam_min_arcsec, beam_pa_deg)
+        p_bw = exact_boxcar_retention(np.hypot(u1x, u1y) * _FWHM_TO_SIGMA)
+        p_t = np.zeros_like(p_bw, dtype=np.float64)
+        p_joint = np.zeros_like(p_bw, dtype=np.float64)
+        for w_k, dl_k, dm_k in segs:
+            u2x, u2y = self._whiten(dl_k, dm_k, beam_arcsec, beam_min_arcsec, beam_pa_deg)
+            p_t += w_k * exact_boxcar_retention(np.hypot(u2x, u2y) * _FWHM_TO_SIGMA)
+            p_joint += w_k * exact_2d_boxcar_retention(u1x, u1y, u2x, u2y)
         return SmearingMeta(
-            min_retention=float(np.min(p_bw * p_t)),
+            min_retention=float(np.min(p_joint)),
             bw_min_retention=float(np.min(p_bw)),
             time_min_retention=float(np.min(p_t)),
             channel_width_mhz=self.channel_width_mhz,

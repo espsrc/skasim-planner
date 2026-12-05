@@ -18,6 +18,7 @@ from .sensitivity import sigma_natural_jy
 from .smearing import (
     _block_reduce,
     _cap_splat_pair,
+    _next_smooth_even,
     _splat_axis_count,
     _splat_box_rule,
     build_smearing_model,
@@ -238,6 +239,18 @@ def _cached_fits_bilerp(
             dst_parts.append(np.flatnonzero(keep).astype(np.int32))
             src_parts.append(((j - jmin) * sub_nx + (i - imin)).astype(np.int32))
             w_parts.append(np.asarray(coeff, dtype=np.float32))
+    area = abs(float(np.linalg.det(wcs.pixel_scale_matrix)))
+    l_rad = np.deg2rad(east)
+    m_rad = np.deg2rad(north)
+    cos_theta = np.sqrt(np.maximum(1.0 - l_rad * l_rad - m_rad * m_rad, 0.0))
+    fallback_jac = (cs * cs / max(area, 1e-30)) / np.maximum(cos_theta, 1e-6)
+    if n >= 2:
+        dx_dr, dx_dc = np.gradient(x)
+        dy_dr, dy_dc = np.gradient(y)
+        jac = np.abs(dx_dr * dy_dc - dx_dc * dy_dr)
+        jac = np.where(np.isfinite(jac), jac, fallback_jac)
+    else:
+        jac = fallback_jac
     return (
         east,
         north,
@@ -246,6 +259,7 @@ def _cached_fits_bilerp(
         np.concatenate(dst_parts),
         np.concatenate(src_parts),
         np.concatenate(w_parts),
+        jac,
     )
 
 
@@ -461,7 +475,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             # Image/cube models currently carry Stokes I only.
             continue
 
-        area = abs(np.linalg.det(m.wcs.pixel_scale_matrix))
+        psm = m.wcs.pixel_scale_matrix
+        axis_scales = np.hypot(psm[0, :], psm[1, :])
+        sx, sy = float(axis_scales[0]), float(axis_scales[1])
+        min_scale, max_scale = min(sx, sy), max(sx, sy)
         width = run.grid.channel_width_mhz * 1e6
         if m.kind == "spectral_cube" and len(freqs) > 1:
             sub_f = uv_subband_freqs(run)
@@ -486,14 +503,14 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             and m.alpha is None
             and getattr(m, "tt1_data", None) is None
         )
-        if np.sqrt(area) > 1.5 * cs:
+        if min_scale > 1.5 * cs:
             ny_m, nx_m = m.spatial_shape
             bilerp = _cached_fits_bilerp(
                 m.wcs, ny_m, nx_m, n, float(cs), float(cl), float(cm), ra0, dec0
             )
             if bilerp is None:
                 continue
-            east, north, ys, xs, flat_dst, flat_src, flat_w = bilerp
+            east, north, ys, xs, flat_dst, flat_src, flat_w, jac = bilerp
             if is_flat:
                 plane = np.ascontiguousarray(
                     _spectral_plane_slice(m, sample_freqs_mhz[0] * 1e6, sample_widths_hz[0], ys, xs)
@@ -509,7 +526,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                     if pb
                     else 1.0
                 )
-                out += values * (cs**2 / area) * pb_eff
+                out += values * jac * pb_eff
             else:
                 for f, w, w_hz in zip(
                     sample_freqs_mhz, sample_shares, sample_widths_hz, strict=True
@@ -521,7 +538,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                     out += (
                         w
                         * values
-                        * (cs**2 / area)
+                        * jac
                         * (_fast_primary_beam(run, east, north, f * 1e6) if pb else 1)
                     )
         else:
@@ -531,8 +548,8 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
             ys, xs = slice(y0, y1), slice(x0, x1)
             sub_max = max(y1 - y0, x1 - x0)
             stride = (
-                min(max(1, sub_max // 512), max(1, int(cs / (2 * np.sqrt(area)))))
-                if sub_max > 512 and cs >= 2 * np.sqrt(area)
+                min(max(1, sub_max // 512), max(1, int(cs / (2 * max_scale))))
+                if sub_max > 512 and cs >= 2 * max_scale
                 else 1
             )
             if stride > 1:
@@ -572,12 +589,16 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                     if acc.any():
                         _splat(out, *pixel(east, north), acc)
             else:
-                k = (
-                    1
-                    if np.sqrt(area) <= cs
-                    else min(6, max(1, int(np.ceil(1.5 * np.sqrt(area) / cs))))
-                )
-                shifts = (np.arange(k) + 0.5) / k - 0.5
+                kx = 1 if sx <= cs else min(32, max(1, int(np.ceil(1.5 * sx / cs))))
+                ky = 1 if sy <= cs else min(32, max(1, int(np.ceil(1.5 * sy / cs))))
+                while kx * ky > 36:
+                    if kx >= ky:
+                        kx -= 1
+                    else:
+                        ky -= 1
+                shifts_x = (np.arange(kx) + 0.5) / kx - 0.5
+                shifts_y = (np.arange(ky) + 0.5) / ky - 0.5
+                sub_norm = float(kx * ky)
                 if max(y1 - y0, x1 - x0) > 65:
                     east0, north0 = _subgrid_offsets(m.wcs, x0, x1, y0, y1, 1, 0.0, 0.0, ra0, dec0)
                     if is_flat:
@@ -594,7 +615,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                             if pb
                             else 1.0
                         )
-                        acc_base = (plane0 * pb_eff) / k**2
+                        acc_base = (plane0 * pb_eff) / sub_norm
                     else:
                         acc_base = np.zeros((y1 - y0, x1 - x0), dtype=np.float64)
                         for f, w, w_hz in zip(
@@ -603,14 +624,14 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                             plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
                             if plane.any():
                                 acc_base += (
-                                    (w / k**2)
+                                    (w / sub_norm)
                                     * plane
                                     * (_fast_primary_beam(run, east0, north0, f * 1e6) if pb else 1)
                                 )
                         if not acc_base.any():
                             continue
-                    for dy in shifts:
-                        for dx in shifts:
+                    for dy in shifts_y:
+                        for dx in shifts_x:
                             east, north = _subgrid_offsets(
                                 m.wcs, x0, x1, y0, y1, 1, float(dx), float(dy), ra0, dec0
                             )
@@ -622,11 +643,11 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                     ):
                         plane = _spectral_plane_slice(m, f * 1e6, w_hz, ys, xs)
                         if plane.any():
-                            planes.append((w / k**2, plane, f * 1e6))
+                            planes.append((w / sub_norm, plane, f * 1e6))
                     if not planes:
                         continue
-                    for dy in shifts:
-                        for dx in shifts:
+                    for dy in shifts_y:
+                        for dx in shifts_x:
                             east, north = _subgrid_offsets(
                                 m.wcs, x0, x1, y0, y1, 1, float(dx), float(dy), ra0, dec0
                             )
@@ -670,6 +691,58 @@ def _restoring_kernel(n, a, b, pa):
 @lru_cache(maxsize=32)
 def _restoring_transfer_r32(n: int, a_q: float, b_q: float, pa_q: float) -> np.ndarray:
     return np.fft.rfft2(_restoring_kernel(n, a_q, b_q, pa_q)).real.astype(np.float32)
+
+
+def _wide_restoring_params(size: int, a: float, b: float) -> tuple[int, int, int] | None:
+    """When a wide restoring halo would clip or wrap on `2*size`, return `(stride, n_c, n_fft)`."""
+    max_ab = max(a, b)
+    unclipped = max(3, int(np.ceil(5.5 * max_ab)) + 1)
+    if unclipped <= size // 2:
+        return None
+    min_ab = min(a, b)
+    w_need = size + 2 * unclipped
+    n_target = max(size, 256)
+    s_want = max(1, int(np.ceil(w_need / n_target)))
+    s_safe = max(1, int(min_ab // 12.0))
+    s = min(s_want, s_safe)
+    size_c = int(np.ceil(size / s))
+    r_c = max(3, int(np.ceil(5.5 * max_ab / s)) + 1)
+    n_c = size_c + 2 * r_c
+    n_c += n_c % 2
+    if n_c > 1024:
+        n_c = 1024
+    max_dist = (n_c + size_c) // 2
+    r_eff = min(r_c, max(n_c // 2 - 1, 1))
+    n_fft = _next_smooth_even(max(2 * r_eff + 2, max_dist + r_eff + 2, n_c))
+    return s, n_c, n_fft
+
+
+def _convolve_restored_wide(
+    plane_c: np.ndarray, size: int, s: int, n_fft: int, a: float, b: float, pa: float
+) -> np.ndarray:
+    """Linear (wrap-free) restoring convolution on an unclipped wide grid, resampled to `size`."""
+    n_c = plane_c.shape[0]
+    a_c, b_c = a / s, b / s
+    transfer_r = _restoring_transfer_r32(
+        n_fft, float(f"{float(a_c):.10g}"), float(f"{float(b_c):.10g}"), round(pa, 9)
+    )
+    padded = np.zeros((n_fft, n_fft), dtype=np.float32)
+    padded[:n_c, :n_c] = plane_c.astype(np.float32, copy=False)
+    spec = np.fft.rfft2(padded) * transfer_r
+    if s == 1:
+        start = n_c // 2 - size // 2
+        crop_c = slice(start, start + size)
+        return np.fft.irfft2(spec, s=(n_fft, n_fft))[crop_c, crop_c]
+    coords = n_c // 2 + (np.arange(size, dtype=np.float64) - size // 2) / s
+    ky = np.fft.fftfreq(n_fft)
+    kx = np.fft.rfftfreq(n_fft)
+    twice = np.full(len(kx), 2.0)
+    twice[0] = 1.0
+    if n_fft % 2 == 0:
+        twice[-1] = 1.0
+    ey = np.exp(2j * np.pi * np.outer(coords, ky)).astype(np.complex64)
+    ex = (np.exp(2j * np.pi * np.outer(kx, coords)) * twice[:, None]).astype(np.complex64)
+    return (ey @ spec.astype(np.complex64) @ ex).real / (n_fft * n_fft)
 
 
 @lru_cache(maxsize=16)
@@ -1025,12 +1098,15 @@ def render_sky_preview(
         split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
     smear_mod = smear_meta = None
     if smearing and observed:
-        import math as _math
-
         f_eff = float(np.dot(freqs, shares))
         smear_mod = build_smearing_model(run, weights, eff_freq_mhz=f_eff)
         smear_meta = smear_mod.view_meta(
-            float(cl), float(cm), 0.5 * size * cs, _math.sqrt(eff_maj * eff_min)
+            float(cl),
+            float(cm),
+            0.5 * size * cs,
+            eff_maj,
+            beam_min_arcsec=eff_min,
+            beam_pa_deg=eff_pa,
         )
     singleton = models is None and not run.models and len(run.config.source_flux_jy or ()) == 1
     singleton_flux = 0.0
@@ -1043,6 +1119,13 @@ def render_sky_preview(
         }.get(stokes)
         if gen_flux and len(gen_flux) == 1 and gen_flux[0]:
             singleton_flux = float(gen_flux[0])
+    wide_params = None
+    if view == "restored":
+        a_rest, b_rest = np.array([eff_maj, eff_min]) * FWHM_TO_SIGMA / (cs * 3600)
+        pa_rest = float(np.deg2rad(eff_pa))
+        wide_params = _wide_restoring_params(size, float(a_rest), float(b_rest))
+    plane_n = wide_params[1] if wide_params is not None else n
+    plane_cs = wide_params[0] * cs if wide_params is not None else cs
     if smear_mod is not None and view == "restored":
         restored_models = (
             split.component_models(1.0 - split.fraction) + split.cleaned_images
@@ -1050,19 +1133,33 @@ def render_sky_preview(
             else tuple(sky)
         )
         plane = _smeared_restored_plane(
-            run, restored_models, singleton_flux, freqs, shares, n, cs, cl, cm, stokes, smear_mod
+            run,
+            restored_models,
+            singleton_flux,
+            freqs,
+            shares,
+            plane_n,
+            plane_cs,
+            cl,
+            cm,
+            stokes,
+            smear_mod,
         )
     elif split is not None and view == "restored":
         from .residuals import cleaned_plane
 
-        plane = cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes)
+        plane = cleaned_plane(run, split, freqs, shares, plane_n, plane_cs, cl, cm, stokes)
     elif split is not None:
         plane = None  # the dirty view is drawn entirely by the residual layer
     else:
-        plane = model_plane(run, sky, freqs, shares, n, cs, cl, cm, view != "model", stokes=stokes)
+        plane = model_plane(
+            run, sky, freqs, shares, plane_n, plane_cs, cl, cm, view != "model", stokes=stokes
+        )
         if singleton_flux:
             # A generated singleton is represented at the resolved phase centre.
-            _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_flux)
+            _splat(
+                plane, plane_n // 2 + cl / plane_cs, plane_n // 2 + cm / plane_cs, singleton_flux
+            )
     sigma = expected_sigma = 0.0
     layer = None
     if observed:
@@ -1103,13 +1200,20 @@ def render_sky_preview(
             key = _uv_grid_key(False, n, cs, True, grid_freqs)
             _, _, g2, sn = build_grid() if uv_grid_cache is None else uv_grid_cache(key, build_grid)
         if view == "restored":
-            a, b = np.array([eff_maj, eff_min]) * FWHM_TO_SIGMA / (cs * 3600)
-            pa = float(np.deg2rad(eff_pa))
-            transfer_r = _restoring_transfer_r32(
-                n, float(f"{float(a):.10g}"), float(f"{float(b):.10g}"), round(pa, 9)
-            )
-            plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
-            plane = np.fft.irfft2(plane_rfft * transfer_r, s=(n, n))[crop, crop]
+            if wide_params is not None:
+                s_w, _, n_fft_w = wide_params
+                plane = _convolve_restored_wide(
+                    plane, size, s_w, n_fft_w, float(a_rest), float(b_rest), pa_rest
+                )
+            else:
+                transfer_r = _restoring_transfer_r32(
+                    n,
+                    float(f"{float(a_rest):.10g}"),
+                    float(f"{float(b_rest):.10g}"),
+                    round(pa_rest, 9),
+                )
+                plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
+                plane = np.fft.irfft2(plane_rfft * transfer_r, s=(n, n))[crop, crop]
         if split is not None:
             from .residuals import residual_layer
 
@@ -1200,6 +1304,7 @@ def render_sky_preview_fits(
     stokes = pflags.pol
     ra0 = float(run.center.ra.deg)
     dec0 = float(run.center.dec.deg)
+    active_models = run.models if models is None else models
 
     beams_hdu = None
     if not is_cube:
@@ -1255,7 +1360,6 @@ def render_sky_preview_fits(
         observed = view in ("restored", "dirty")
         n = size * 2 if observed else size
         crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
-        active_models = run.models if models is None else models
         all_freqs = run.channel_frequencies_mhz
         mean_freq = float(all_freqs.mean())
         narrow = run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz
@@ -1371,6 +1475,18 @@ def render_sky_preview_fits(
 
         for ch in range(n_chan):
             f_ch = float(all_freqs[ch])
+            wide_ch = None
+            a_ch = b_ch = pa_ch = 0.0
+            if view == "restored":
+                scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
+                maj_ch = eff_maj if fixed_beam else psf.maj_arcsec * scale_f
+                min_ch = eff_min if fixed_beam else psf.min_arcsec * scale_f
+                a_ch = float(maj_ch * FWHM_TO_SIGMA / (cs * 3600))
+                b_ch = float(min_ch * FWHM_TO_SIGMA / (cs * 3600))
+                pa_ch = float(np.deg2rad(eff_pa))
+                wide_ch = _wide_restoring_params(size, a_ch, b_ch)
+            ch_n = wide_ch[1] if wide_ch is not None else n
+            ch_cs = wide_ch[0] * cs if wide_ch is not None else cs
             if observed and smearing:
                 smear_ch = build_smearing_model(run, weights, eff_freq_mhz=f_ch)
                 plane = _smeared_restored_plane(
@@ -1379,8 +1495,8 @@ def render_sky_preview_fits(
                     singleton_val,
                     np.array([f_ch]),
                     np.array([1.0]),
-                    n,
-                    cs,
+                    ch_n,
+                    ch_cs,
                     cl,
                     cm,
                     stokes,
@@ -1392,15 +1508,15 @@ def render_sky_preview_fits(
                     active_models,
                     np.array([f_ch]),
                     np.array([1.0]),
-                    n,
-                    cs,
+                    ch_n,
+                    ch_cs,
                     cl,
                     cm,
                     view != "model",
                     stokes=stokes,
                 )
                 if singleton_val:
-                    _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_val)
+                    _splat(plane, ch_n // 2 + cl / ch_cs, ch_n // 2 + cm / ch_cs, singleton_val)
             if observed:
                 if view == "dirty":
                     f_grid = _dirty_channel_grid_freq(f_ch, mean_freq)
@@ -1412,31 +1528,54 @@ def render_sky_preview_fits(
                     )
                 if view == "dirty" or use_noise:
                     g, sw, g2, sn = _get_uv(f_grid)
-                if view == "dirty":
-                    transfer_r = _cached_dirty_transfer_r32(g, sw, gridding, cache=True)
+                if wide_ch is not None:
+                    plane = _convolve_restored_wide(
+                        plane, size, wide_ch[0], wide_ch[2], a_ch, b_ch, pa_ch
+                    )
+                    if use_noise:
+                        tn_base = local_tn.get(f_grid)
+                        if tn_base is None:
+                            tn_base = (
+                                np.sqrt(g2[:, :half]) * box_r32 * (noise_scale_geom / np.sqrt(sn))
+                            ).astype(np.float32, copy=False)
+                            local_tn[f_grid] = tn_base
+                            while len(local_tn) > 6:
+                                local_tn.popitem(last=False)
+                        else:
+                            local_tn.move_to_end(f_grid)
+                        white_f32 = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch).astype(
+                            np.float32, copy=False
+                        )
+                        noise_spec = np.fft.rfft2(white_f32) * (
+                            tn_base * np.float32(chan_rms_arr[ch])
+                        )
+                        plane = plane + np.fft.irfft2(noise_spec, s=(n, n))[crop, crop]
                 else:
-                    scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
-                    transfer_r = _get_restoring(scale_f)
-                plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
-                spec_c64 = plane_rfft * transfer_r
-                if use_noise:
-                    tn_base = local_tn.get(f_grid)
-                    if tn_base is None:
-                        tn_base = (
-                            np.sqrt(g2[:, :half]) * box_r32 * (noise_scale_geom / np.sqrt(sn))
-                        ).astype(np.float32, copy=False)
-                        local_tn[f_grid] = tn_base
-                        while len(local_tn) > 6:
-                            local_tn.popitem(last=False)
+                    if view == "dirty":
+                        transfer_r = _cached_dirty_transfer_r32(g, sw, gridding, cache=True)
                     else:
-                        local_tn.move_to_end(f_grid)
-                    white_f32 = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch).astype(
-                        np.float32, copy=False
-                    )
-                    spec_c64 = spec_c64 + np.fft.rfft2(white_f32) * (
-                        tn_base * np.float32(chan_rms_arr[ch])
-                    )
-                plane = np.fft.irfft2(spec_c64, s=(n, n))[crop, crop]
+                        scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
+                        transfer_r = _get_restoring(scale_f)
+                    plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
+                    spec_c64 = plane_rfft * transfer_r
+                    if use_noise:
+                        tn_base = local_tn.get(f_grid)
+                        if tn_base is None:
+                            tn_base = (
+                                np.sqrt(g2[:, :half]) * box_r32 * (noise_scale_geom / np.sqrt(sn))
+                            ).astype(np.float32, copy=False)
+                            local_tn[f_grid] = tn_base
+                            while len(local_tn) > 6:
+                                local_tn.popitem(last=False)
+                        else:
+                            local_tn.move_to_end(f_grid)
+                        white_f32 = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch).astype(
+                            np.float32, copy=False
+                        )
+                        spec_c64 = spec_c64 + np.fft.rfft2(white_f32) * (
+                            tn_base * np.float32(chan_rms_arr[ch])
+                        )
+                    plane = np.fft.irfft2(spec_c64, s=(n, n))[crop, crop]
             cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
 
         if observed and not fixed_beam:
@@ -1494,9 +1633,9 @@ def render_sky_preview_fits(
     hdr["CRVAL2"] = (dec0, "[deg] Phase centre Dec")
     hdr["CRPIX2"] = (float(size - size // 2) - cm / cs, "Reference pixel on axis 2")
     hdr["CDELT2"] = (float(cs), "[deg] Pixel scale on axis 2")
+    hdr["LONPOLE"] = (180.0, "[deg] Native longitude of celestial pole")
     hdr["RADESYS"] = "ICRS"
-    hdr["EQUINOX"] = 2000.0
-    hdr["SPECSYS"] = "TOPOCENT"
+    hdr["SPECSYS"] = ("TOPOCENT", "Topocentric correlator frequency frame")
     if is_cube:
         df_hz = float(run.grid.channel_width_mhz) * 1e6
         hdr["CTYPE3"] = ("FREQ", "Observed frequency")
@@ -1528,6 +1667,21 @@ def render_sky_preview_fits(
         hdr["HISTORY"] = "Includes the estimated CLEAN residual layer (experimental)."
     if smearing and view in ("restored", "dirty"):
         hdr["HISTORY"] = "Includes realistic anisotropic bandwidth and time-average smearing."
+    non_topo = sorted(
+        {
+            m.specsys.strip()
+            for m in active_models
+            if m.specsys and m.specsys.strip().upper() not in ("TOPOCENT", "TOPO")
+        }
+    )
+    if non_topo:
+        frames = ", ".join(non_topo)
+        hdr["HISTORY"] = (
+            f"SPECSYS is TOPOCENT; input model frame ({frames}) was used "
+            "without Doppler conversion."
+        )
+    else:
+        hdr["HISTORY"] = "SPECSYS is TOPOCENT (correlator frame; no Doppler conversion)."
     buf = io.BytesIO()
     hdul = fits.HDUList([hdu, beams_hdu]) if beams_hdu is not None else fits.HDUList([hdu])
     hdul.writeto(buf)
