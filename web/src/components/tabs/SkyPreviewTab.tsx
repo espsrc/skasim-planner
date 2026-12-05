@@ -2539,6 +2539,7 @@ export function SkyPreviewTab({
                   >
                     <option value={256}>256 px</option>
                     <option value={512}>512 px</option>
+                    <option value={1024}>1024 px</option>
                   </select>
                 </label>
                 <button className="btn btn-sm btn-ghost" onClick={onNewNoise} title="Generate a new thermal-noise realisation">

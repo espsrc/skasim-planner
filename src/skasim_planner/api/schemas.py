@@ -42,7 +42,7 @@ class CalibrationRequest(BaseModel):
 
 class PreviewRequest(ObservationRequest):
     view: Literal["restored", "dirty", "apparent", "model"] = "restored"
-    size: int = Field(default=256, ge=64, le=512)
+    size: int = Field(default=256, ge=64, le=1024)
     zoom: float = Field(default=1.0, gt=0.0, le=1024.0, allow_inf_nan=False)
     center_l_deg: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
     center_m_deg: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)

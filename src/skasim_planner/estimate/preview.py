@@ -1205,7 +1205,7 @@ def render_sky_preview(
     CLEAN removes and adds what it leaves behind (flux outside the imaged field and inside flux
     below the estimated CLEAN depth) convolved with the dirty beam.
     """
-    if not 2 <= size <= 512 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
+    if not 2 <= size <= 1024 or zoom <= 0 or view not in ("model", "apparent", "restored", "dirty"):
         raise ValueError("Invalid preview size, zoom or view")
     pflags = pass_imaging_flags(run, tag)
     stokes = pflags.pol
@@ -1598,7 +1598,7 @@ def render_sky_preview_fits(
                 "switch preview resolution to 256 px or reduce the channel count."
             )
         valid_views = ("model", "apparent", "restored", "dirty")
-        if not 2 <= size <= 512 or zoom <= 0 or view not in valid_views:
+        if not 2 <= size <= 1024 or zoom <= 0 or view not in valid_views:
             raise ValueError("Invalid preview size, zoom or view")
         ef = run.geometries[tag].effective_fov_deg
         cs = ef / (size * zoom)

@@ -971,3 +971,25 @@ def test_preset_scale_preserves_sources_and_special_modes():
 
     assert res[5]["vmin"] == 0.0
     assert res[5]["vmax"] > 0.0
+
+
+def test_preview_supports_1024_and_rejects_above():
+    app = create_app()
+    with TestClient(app) as client:
+        state = client.get("/api/presets").json()["default_state"]
+        req = {
+            "config": state["config"],
+            "track_mode": state["track_mode"],
+            "low_model": state["low_model"],
+            "gridding": state["gridding"],
+            "exact": False,
+            "min_el_deg": state["min_el_deg"],
+            "tag": state["active_tag"],
+        }
+        ok = client.post("/api/preview", json={**req, "view": "restored", "size": 1024, "zoom": 1.0})
+        assert ok.status_code == 200
+        arr = np.frombuffer(ok.content, dtype=np.float32)
+        assert arr.size == 1024 * 1024
+
+        too_big = client.post("/api/preview", json={**req, "view": "restored", "size": 1025, "zoom": 1.0})
+        assert too_big.status_code == 422
