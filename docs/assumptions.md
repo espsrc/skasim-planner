@@ -153,11 +153,11 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 - **(c)** On `SKA-LOW` `55 MHz` (`f_sub = 80 MHz`, `512 px`), `1 / W̄_occ = 4.89 × 10⁻³` vs true 1-ch outer-ring mean `1.77 × 10⁻²` under `uniform`, cutting dirty-image L2 error `5×` vs hardcoded `1.0` (`3.457 → 0.696` under `uniform`; `3.561 → 0.695` under `briggs -2`); at `R = 0`, global `fallback_gain` (`0.228`) gives smaller dirty L2 error (`0.529`) than an outer-edge average (`0.596`) because the 5-sub-band `in_ref` interior has mean `0.171` (`tests/test_physics_group_b_followup.py::test_m2_followup_out_of_ref_fallback_all_weight_modes`).
 - **(d)** Wide-fractional-band low-frequency cube channels with steep radial density gradients and substantial `dropped_fraction` where exact per-channel Briggs density gridding matters.
 
-### Per-channel linear `ν̄ / ν` beam scaling
-- **(a)** Single-channel previews and 3-D FITS `BEAMS` tables scale the band-mean PSF axes linearly as `ν̄ / ν` with fixed PA (`estimate/preview.py::render_sky_preview`, `render_sky_preview_fits`).
-- **(b)** Speed: avoids running a full `compute_psf` pass per channel (up to thousands of channels in a cube).
-- **(c)** Exact for untapered uniform-weight tracks; fails for tapered wide bands. On a `60″`-tapered SKA-LOW `68–332 MHz` cube, `ν̄ / ν` predicts `276.5″` at 68 MHz and `56.6″` at 332 MHz vs actual `116.8″` and `83.7″` (`handoff/work/physics-audit/REPORT.md` §2, H3).
-- **(d)** Wide-fractional-band cubes (`B / ν ≳ 0.2`) with a fixed angular `-taper-gaussian` or strong frequency-dependent `-minuv-l`/`-maxuv-l` cuts.
+### Per-channel beam scaling (untapered `ν̄ / ν` vs tapered anchor refit)
+- **(a)** For untapered passes, single-channel previews and 3-D FITS `BEAMS` tables scale the band-mean PSF axes linearly as `ν̄ / ν` with fixed PA (`estimate/psf.py::channel_psf_axes`, `channel_psf_table`). When `-taper-gaussian` is active, the planner refits single-channel weights and PSF at `2` endpoints (`f_hi / f_lo ≤ 1.05`) or up to `7` log-spaced anchors across wider bands and interpolates `(θ_maj, θ_min)` in log space and `2 · PA` circularly.
+- **(b)** Speed: avoids running a full `compute_psf` pass per channel (up to thousands of channels in a cube) while accurately tracking the transition between UV-limited and taper-limited regimes across wide bands.
+- **(c)** Exact for untapered uniform-weight tracks; for a `60″`-tapered SKA-LOW `68–332 MHz` cube, anchor refitting brings per-channel beams to `122.3″` at 68 MHz and `98.6″` at 332 MHz, within `≤ 2.8%` of 1-channel WSClean across the band (`tests/test_physics_group_b.py::test_h3_tapered_channel_psf_and_beams_scaling`).
+- **(d)** Wide-fractional-band untapered cubes (`B / ν ≳ 0.2`) with strong frequency-dependent `-minuv-l`/`-maxuv-l` cuts (where untapered passes still use `ν̄ / ν` scaling rather than anchor refitting).
 
 ### Continuum MFS dirty/residual factorisation
 - **(a)** Continuum dirty and CLEAN-residual previews factorise the band sum as `Σ_c s_c (S_c ⊛ B_c) ≈ (Σ_c s_c S_c) ⊛ (Σ_c s_c B_c)`.

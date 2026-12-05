@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from functools import lru_cache
+from types import SimpleNamespace
 from typing import Literal
 
 import numpy as np
@@ -464,6 +465,106 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
     if detail is not None:
         return detail
     return _measure_psf_unaliased(run, weights, cell, gridding, exact)
+
+
+def _tapered_psf_anchors(run, tag: str, weights, *, gridding: Gridding, exact: bool):
+    """Build and cache single-channel tapered PSF anchors across the band on ``weights``."""
+    cache = getattr(weights, "_channel_psf_cache", None)
+    key = (tag, gridding, bool(exact))
+    if cache is not None and key in cache:
+        return cache[key]
+    all_f = np.asarray(run.channel_frequencies_mhz, dtype=np.float64)
+    f_lo, f_hi = float(all_f.min()), float(all_f.max())
+    if f_hi <= f_lo * (1.0 + 1e-9):
+        a_freqs = np.array([f_lo], dtype=np.float64)
+    elif f_hi / f_lo <= 1.05:
+        a_freqs = np.array([f_lo, f_hi], dtype=np.float64)
+    elif len(all_f) <= 7:
+        a_freqs = np.sort(all_f)
+    else:
+        a_freqs = np.geomspace(f_lo, f_hi, 7)
+    from .weighting import compute_channel_weights
+
+    a_maj = np.empty(len(a_freqs), dtype=np.float64)
+    a_min = np.empty(len(a_freqs), dtype=np.float64)
+    a_pa = np.empty(len(a_freqs), dtype=np.float64)
+    for i, fc in enumerate(a_freqs):
+        ch_wt = compute_channel_weights(run, tag, float(fc), exact=exact)
+        uv_1ch = SimpleNamespace(
+            umax=float(run.array.bmax_m * float(fc) * 1e6 / C_M_S),
+            frequencies_mhz=np.array([float(fc)], dtype=np.float64),
+        )
+        ch_psf = compute_psf(run, uv_1ch, ch_wt, gridding=gridding, exact=exact)
+        a_maj[i] = float(ch_psf.maj_arcsec)
+        a_min[i] = float(ch_psf.min_arcsec)
+        a_pa[i] = float(ch_psf.pa_deg)
+    ang2 = np.deg2rad(2.0 * a_pa)
+    anchors = (np.log(a_freqs), np.log(a_maj), np.log(a_min), np.cos(ang2), np.sin(ang2))
+    if cache is not None:
+        cache[key] = anchors
+    return anchors
+
+
+def channel_psf_table(
+    run,
+    tag: str,
+    weights,
+    psf: PSFDetail,
+    freqs_mhz: np.ndarray,
+    *,
+    gridding: Gridding = "kaiser_bessel",
+    exact: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return per-channel ``(maj, min, pa)`` arrays for a spectral cube (H3).
+
+    Untapered passes retain exact ``mean_freq / freq_mhz`` scaling with fixed PA.
+    Passes with ``-taper-gaussian`` refit single-channel weights and PSF at band
+    anchor frequencies (matching WSClean's ``ImageWeightCache::recalculateWeights``
+    + ``SetGaussianTaper``) and log-interpolate across the band, cached on ``weights``.
+    """
+    f_arr = np.asarray(freqs_mhz, dtype=np.float64)
+    n_ch = len(f_arr)
+    if getattr(weights, "taper_arcsec", 0.0) <= 0.0:
+        scales = float(run.channel_frequencies_mhz.mean()) / f_arr
+        return (
+            psf.maj_arcsec * scales,
+            psf.min_arcsec * scales,
+            np.full(n_ch, float(psf.pa_deg), dtype=np.float64),
+        )
+    log_af, log_maj, log_min, cos2, sin2 = _tapered_psf_anchors(
+        run, tag, weights, gridding=gridding, exact=exact
+    )
+    log_f = np.log(f_arr)
+    maj_out = np.exp(np.interp(log_f, log_af, log_maj))
+    min_out = np.exp(np.interp(log_f, log_af, log_min))
+    c_pa = np.interp(log_f, log_af, cos2)
+    s_pa = np.interp(log_f, log_af, sin2)
+    pa_out = np.rad2deg(0.5 * np.arctan2(s_pa, c_pa))
+    pa_out = np.where(pa_out <= -90.0, pa_out + 180.0, pa_out)
+    return maj_out, min_out, pa_out
+
+
+def channel_psf_axes(
+    run,
+    tag: str,
+    weights,
+    psf: PSFDetail,
+    freq_mhz: float,
+    *,
+    gridding: Gridding = "kaiser_bessel",
+    exact: bool = False,
+) -> tuple[float, float, float]:
+    """Return per-channel ``(maj_arcsec, min_arcsec, pa_deg)`` at ``freq_mhz`` (H3)."""
+    maj, mn, pa = channel_psf_table(
+        run,
+        tag,
+        weights,
+        psf,
+        np.array([float(freq_mhz)], dtype=np.float64),
+        gridding=gridding,
+        exact=exact,
+    )
+    return float(maj[0]), float(mn[0]), float(pa[0])
 
 
 def _measure_psf_unaliased(run, weights, cell_init, gridding, exact):

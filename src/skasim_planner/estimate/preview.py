@@ -21,7 +21,7 @@ from .primary_beam import (
     resolve_primary_beam,
 )
 from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
-from .psf import grid_visibilities, gridding_response
+from .psf import channel_psf_axes, channel_psf_table, grid_visibilities, gridding_response
 from .sensitivity import (
     effective_cube_channels,
     output_channel_frequencies_mhz,
@@ -1203,14 +1203,17 @@ def render_sky_preview(
     freqs, shares = spec_freqs(run, weights, channel, tag=tag)
     n_out = effective_cube_channels(run, tag)
     df_out_mhz = float(run.grid.bandwidth_mhz) / n_out if channel is not None else None
-    beam_scale = run.channel_frequencies_mhz.mean() / freqs[0] if channel is not None else 1.0
+    if channel is not None:
+        ch_maj, ch_min, ch_pa = channel_psf_axes(
+            run, tag, weights, psf, float(freqs[0]), gridding=gridding, exact=exact
+        )
+    else:
+        ch_maj, ch_min, ch_pa = float(psf.maj_arcsec), float(psf.min_arcsec), float(psf.pa_deg)
     if view == "restored" and pflags.beam_size > 0:
         eff_maj = eff_min = float(pflags.beam_size)
         eff_pa = 0.0
     else:
-        eff_maj = float(psf.maj_arcsec * beam_scale)
-        eff_min = float(psf.min_arcsec * beam_scale)
-        eff_pa = float(psf.pa_deg)
+        eff_maj, eff_min, eff_pa = ch_maj, ch_min, ch_pa
     observed = view in ("restored", "dirty")
     if pb_corrected and not observed:
         raise ValueError("Primary-beam correction requires a restored or dirty view")
@@ -1241,11 +1244,7 @@ def render_sky_preview(
             tuple(float(s) for s in shares),
             stokes,
             (eff_maj, eff_min, eff_pa),
-            (
-                float(psf.maj_arcsec * beam_scale),
-                float(psf.min_arcsec * beam_scale),
-                float(psf.pa_deg),
-            ),
+            (ch_maj, ch_min, ch_pa),
             gridding=gridding,
             exact=exact,
             channel_freq_mhz=float(freqs[0]) if channel is not None else None,
@@ -1645,7 +1644,7 @@ def render_sky_preview_fits(
             chan_rms_arr = np.full(n_chan, float(base_chan_rms or 0.0), dtype=np.float64)
 
         local_uv: OrderedDict[tuple, tuple] = OrderedDict()
-        local_kernel: OrderedDict[float, np.ndarray] = OrderedDict()
+        local_kernel: OrderedDict[tuple[float, float, float], np.ndarray] = OrderedDict()
 
         def _get_uv(f_key_mhz: float):
             key = _uv_grid_key(view == "dirty", n, cs, use_noise, (f_key_mhz,))
@@ -1674,22 +1673,29 @@ def render_sky_preview_fits(
                 local_uv.popitem(last=False)
             return val
 
-        def _get_restoring(scale_factor: float) -> np.ndarray:
-            q = round(scale_factor, 5)
-            if q in local_kernel:
-                local_kernel.move_to_end(q)
-                return local_kernel[q]
-            maj = eff_maj if fixed_beam else psf.maj_arcsec * q
-            mn = eff_min if fixed_beam else psf.min_arcsec * q
+        def _get_restoring(maj: float, mn: float, pa_deg: float) -> np.ndarray:
+            key_r = (round(maj, 5), round(mn, 5), round(pa_deg, 4))
+            if key_r in local_kernel:
+                local_kernel.move_to_end(key_r)
+                return local_kernel[key_r]
             a, b = np.array([maj, mn]) * FWHM_TO_SIGMA / (cs * 3600)
-            pa_q = round(float(np.deg2rad(eff_pa)), 9)
+            pa_q = round(float(np.deg2rad(pa_deg)), 9)
             kern_r32 = _restoring_transfer_r32(
                 n, float(f"{float(a):.10g}"), float(f"{float(b):.10g}"), pa_q
             )
-            local_kernel[q] = kern_r32
+            local_kernel[key_r] = kern_r32
             while len(local_kernel) > 8:
                 local_kernel.popitem(last=False)
             return kern_r32
+
+        if observed and not fixed_beam:
+            maj_arr, min_arr, pa_arr = channel_psf_table(
+                run, tag, weights, psf, all_freqs, gridding=gridding, exact=exact
+            )
+        else:
+            maj_arr = np.full(n_chan, eff_maj, dtype=np.float64)
+            min_arr = np.full(n_chan, eff_min, dtype=np.float64)
+            pa_arr = np.full(n_chan, eff_pa, dtype=np.float64)
 
         local_tn: OrderedDict[float, np.ndarray] = OrderedDict()
         cube = np.empty((n_chan, size, size), dtype=np.float32)
@@ -1710,12 +1716,12 @@ def render_sky_preview_fits(
             wide_ch = None
             a_ch = b_ch = pa_ch = 0.0
             if view == "restored":
-                scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
-                maj_ch = eff_maj if fixed_beam else psf.maj_arcsec * scale_f
-                min_ch = eff_min if fixed_beam else psf.min_arcsec * scale_f
+                maj_ch = float(maj_arr[ch])
+                min_ch = float(min_arr[ch])
+                pa_ch_deg = float(pa_arr[ch])
                 a_ch = float(maj_ch * FWHM_TO_SIGMA / (cs * 3600))
                 b_ch = float(min_ch * FWHM_TO_SIGMA / (cs * 3600))
-                pa_ch = float(np.deg2rad(eff_pa))
+                pa_ch = float(np.deg2rad(pa_ch_deg))
                 wide_ch = _wide_restoring_params(size, a_ch, b_ch)
             ch_n = wide_ch[1] if wide_ch is not None else n
             ch_cs = wide_ch[0] * cs if wide_ch is not None else cs
@@ -1783,8 +1789,7 @@ def render_sky_preview_fits(
                     if view == "dirty":
                         transfer_r = _cached_dirty_transfer_r32(g, sw, gridding, cache=True)
                     else:
-                        scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
-                        transfer_r = _get_restoring(scale_f)
+                        transfer_r = _get_restoring(maj_ch, min_ch, pa_ch_deg)
                     plane_rfft = rfft2(plane.astype(np.float32, copy=False))
                     spec_c64 = plane_rfft * transfer_r
                     if use_noise:
@@ -1811,26 +1816,25 @@ def render_sky_preview_fits(
             cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
 
         if observed and not fixed_beam:
-            scales = mean_freq / all_freqs
             beams_hdu = fits.BinTableHDU.from_columns(
                 [
                     fits.Column(
                         name="BMAJ",
                         format="E",
                         unit="arcsec",
-                        array=(psf.maj_arcsec * scales).astype(np.float32),
+                        array=maj_arr.astype(np.float32),
                     ),
                     fits.Column(
                         name="BMIN",
                         format="E",
                         unit="arcsec",
-                        array=(psf.min_arcsec * scales).astype(np.float32),
+                        array=min_arr.astype(np.float32),
                     ),
                     fits.Column(
                         name="BPA",
                         format="E",
                         unit="deg",
-                        array=np.full(n_chan, float(psf.pa_deg), dtype=np.float32),
+                        array=pa_arr.astype(np.float32),
                     ),
                     fits.Column(
                         name="CHAN",

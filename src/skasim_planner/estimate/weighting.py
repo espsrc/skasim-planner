@@ -89,13 +89,21 @@ def _weighting_flags(run, block):
     return parse_extra(f"{imported} {run.extra_flags.get(block.tag, '')}")
 
 
-def compute_density_grid(run, uv, tag, *, exact=False):
+def compute_density_grid(run, uv, tag, *, exact=False, frequencies_mhz=None):
     geo = run.geometries[tag]
     block = next(b for b in run.config.imaging if b.tag == tag)
     flags = _weighting_flags(run, block)
     nt = dump_count(run, exact, 16_000_000)
     lim = ARCSEC / (2 * geo.effective_cell_size_arcsec)
-    step = uv.umax * (run.hour_angle_end_rad - run.hour_angle_start_rad) / nt
+    fr_override = (
+        np.asarray(frequencies_mhz, dtype=np.float64) if frequencies_mhz is not None else None
+    )
+    umax = (
+        uv.umax
+        if uv is not None
+        else float(run.array.bmax_m * float(fr_override.max()) * 1e6 / C_M_S)
+    )
+    step = umax * (run.hour_angle_end_rad - run.hour_angle_start_rad) / nt
     n = min(geo.effective_pixels, 2048)
     if nt < run.n_timesteps:
         n = min(n, max(128, int(3 * lim / max(step, 1e-9))))
@@ -125,10 +133,10 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     )
     has_eff_filter = bool(taper_alpha > 0.0 or d.maxuv > 0.0 or d.minuv > 0.0)
     eff_drop = 0.0
-    fr = density_subband_freqs(run, d.du)
+    fr = fr_override if fr_override is not None else density_subband_freqs(run, d.du)
     d.frequencies_mhz = fr
     nf = len(fr)
-    track_subbands = len(uv_subband_freqs(run)) > 1
+    track_subbands = fr_override is None and len(uv_subband_freqs(run)) > 1
     f_scales = np.asarray(fr, dtype=np.float64) * (1e6 / C_M_S)
     bx, by, bz, perm = baseline_vectors_ordered(run.array)
     nat_ordered = natural[perm]
@@ -293,6 +301,7 @@ class Weights:
     sample_baseline_weights: np.ndarray | None = None
     sample_time_weights: np.ndarray | None = None
     sample_uv: object = field(default=None, repr=False)
+    _channel_psf_cache: dict = field(default_factory=dict, repr=False, compare=False)
 
     def sample_gain(self, u, v, *, density_scale: float = 1.0):
         if density_scale == 1.0:
@@ -388,10 +397,8 @@ class Weights:
         return out
 
 
-def compute_weights(run, uv, tag, *, exact=False):
-    d = compute_density_grid(run, uv, tag, exact=exact)
-    block = next(b for b in run.config.imaging if b.tag == tag)
-    flags = _weighting_flags(run, block)
+def _compute_gain_grid(d, block, flags, tag):
+    """Apply WSClean FinishGridding() weight mode, Gaussian taper, and UV cuts."""
     y, x = np.nonzero(d.grid)
     w = d.grid[y, x]
     if not len(w):
@@ -445,6 +452,40 @@ def compute_weights(run, uv, tag, *, exact=False):
         gain[y, x] = g
     else:
         gain = briggs_gain
+    return briggs_gain, gain, g, w, y, x, fallback_gain
+
+
+def compute_channel_weights(run, tag, freq_mhz: float, *, exact=False) -> Weights:
+    """Compute single-channel weights at ``freq_mhz`` (ImageWeightCache::recalculateWeights)."""
+    f_arr = np.array([float(freq_mhz)], dtype=np.float64)
+    d = compute_density_grid(run, None, tag, exact=exact, frequencies_mhz=f_arr)
+    block = next(b for b in run.config.imaging if b.tag == tag)
+    flags = _weighting_flags(run, block)
+    briggs_gain, gain, g, w, _, _, fallback_gain = _compute_gain_grid(d, block, flags, tag)
+    if float(np.sum(w * g)) <= 0.0:
+        raise ValueError("The taper removed all visibility weight")
+    return Weights(
+        d,
+        gain,
+        1.0,
+        0.0,
+        0.0,
+        f_arr,
+        np.ones(1),
+        np.empty(0),
+        np.empty(0),
+        np.empty(0),
+        taper_arcsec=flags.taper if block.imager == "wsclean" else 0.0,
+        briggs_gain=briggs_gain,
+        fallback_gain=fallback_gain,
+    )
+
+
+def compute_weights(run, uv, tag, *, exact=False):
+    d = compute_density_grid(run, uv, tag, exact=exact)
+    block = next(b for b in run.config.imaging if b.tag == tag)
+    flags = _weighting_flags(run, block)
+    briggs_gain, gain, g, w, y, x, fallback_gain = _compute_gain_grid(d, block, flags, tag)
     sg = np.sum(w * g)
     if sg <= 0:
         raise ValueError("The taper removed all visibility weight")

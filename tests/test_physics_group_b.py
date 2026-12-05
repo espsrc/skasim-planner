@@ -795,3 +795,104 @@ def test_m4_consistent_noise_f_grid_between_2d_preview_and_fits_cube():
     img_3d = np.asarray(plane0, dtype=np.float64)
     rel_diff = float(np.linalg.norm(img_2d - img_3d) / np.linalg.norm(img_2d))
     assert rel_diff < 1e-4
+
+
+def test_h3_tapered_channel_psf_and_beams_scaling():
+    """H3: tapered single-channel preview/BEAMS refit per channel; untapered keeps nu_bar/nu."""
+    import io
+
+    from astropy.io import fits
+
+    from skasim_planner.estimate import _details, _sensitivity
+    from skasim_planner.estimate.preview import render_sky_preview, render_sky_preview_fits
+
+    cfg = {
+        "telescope": "SKA-LOW-AAstar",
+        "telescope_version": "ska-ost-array-config-2.3.1",
+        "center": "10h00m00.00s -30d00m00.0s",
+        "observation": {
+            "frequency_mhz": 200.0,
+            "bandwidth_mhz": 288.0,
+            "n_channels": 12,
+            "observation_time_s": 600,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
+            "eta_c": 0.88,
+        },
+        "imaging": [
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "fov_deg": 4.0,
+                "pixels": 1024,
+                "robust": 0.0,
+            }
+        ],
+    }
+    extra = {"cube": "-taper-gaussian 60asec"}
+    run, tag, wt, psf = _details(cfg, "cube", "kaiser_bessel", False, {"extra_flags": extra})
+    _, cont_rms, _ = _sensitivity(run, wt, tag=tag)
+
+    # Reference single-channel tapered PSFs at ch 0 (68 MHz), ch 6 (212 MHz), ch 11 (332 MHz)
+    ref_beams = {}
+    for ch in (0, 6, 11):
+        fc = float(run.channel_frequencies_mhz[ch])
+        cfg_1 = {
+            **cfg,
+            "observation": {
+                **cfg["observation"],
+                "frequency_mhz": fc,
+                "bandwidth_mhz": 24.0,
+                "n_channels": 1,
+            },
+        }
+        _, _, _, p1 = _details(cfg_1, "cube", "kaiser_bessel", False, {"extra_flags": extra})
+        ref_beams[ch] = (p1.maj_arcsec, p1.min_arcsec, p1.pa_deg)
+
+    p0 = render_sky_preview(
+        run, tag, psf, wt, cont_rms, size=32, view="restored", channel=0, noise=False, models=()
+    )
+    p11 = render_sky_preview(
+        run, tag, psf, wt, cont_rms, size=32, view="restored", channel=11, noise=False, models=()
+    )
+    assert p0.beam_maj_arcsec == pytest.approx(ref_beams[0][0], rel=0.05)
+    assert p0.beam_min_arcsec == pytest.approx(ref_beams[0][1], rel=0.05)
+    assert p11.beam_maj_arcsec == pytest.approx(ref_beams[11][0], rel=0.05)
+    assert p11.beam_min_arcsec == pytest.approx(ref_beams[11][1], rel=0.05)
+    assert p11.beam_min_arcsec > 60.0  # must never shrink below the 60" taper
+
+    raw, is_cube, _ = render_sky_preview_fits(
+        run, tag, psf, wt, cont_rms, size=32, view="restored", noise=False, models=()
+    )
+    assert is_cube is True
+    with fits.open(io.BytesIO(raw)) as hdul:
+        beams = hdul["BEAMS"].data
+        assert float(beams["BMAJ"][0]) == pytest.approx(p0.beam_maj_arcsec, rel=1e-3)
+        assert float(beams["BMIN"][0]) == pytest.approx(p0.beam_min_arcsec, rel=1e-3)
+        assert float(beams["BMAJ"][11]) == pytest.approx(p11.beam_maj_arcsec, rel=1e-3)
+        assert float(beams["BMIN"][11]) == pytest.approx(p11.beam_min_arcsec, rel=1e-3)
+        assert float(beams["BMAJ"][6]) == pytest.approx(ref_beams[6][0], rel=0.05)
+        assert float(beams["BMIN"][6]) == pytest.approx(ref_beams[6][1], rel=0.05)
+
+    # Untapered cube MUST retain exact mean_freq / f_ch scaling and fixed PA.
+    run_u, tag_u, wt_u, psf_u = _details(cfg, "cube", "kaiser_bessel", False, {})
+    _, cont_u, _ = _sensitivity(run_u, wt_u, tag=tag_u)
+    pu0 = render_sky_preview(
+        run_u,
+        tag_u,
+        psf_u,
+        wt_u,
+        cont_u,
+        size=32,
+        view="restored",
+        channel=0,
+        noise=False,
+        models=(),
+    )
+    scale0 = float(run_u.channel_frequencies_mhz.mean() / run_u.channel_frequencies_mhz[0])
+    assert pu0.beam_maj_arcsec == pytest.approx(psf_u.maj_arcsec * scale0, rel=1e-6)
+    assert pu0.beam_min_arcsec == pytest.approx(psf_u.min_arcsec * scale0, rel=1e-6)
+    assert pu0.beam_pa_deg == pytest.approx(psf_u.pa_deg, abs=1e-6)
