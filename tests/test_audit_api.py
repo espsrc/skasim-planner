@@ -468,7 +468,8 @@ def test_wsclean_export_dedup_and_astra_physics_refinements(client, config):
     # Convolving a 1 Jy Gaussian with an identical unit-peak Gaussian halves peak -> 0.5 Jy/beam
     assert det_aligned.peak_jy_per_beam == pytest.approx(0.5, rel=0.03)
 
-    # Separated 1 Jy pixels in a 1024-row image with a 0.8" beam on 1.0" px stay 1.0 Jy/beam
+    # Separated 1 Jy/pixel cells in a 1024-row image with a 0.8" beam on 1.0" px stay unmerged
+    # at 1.0 * Omega_beam / cell_area = pi * 0.8^2 / (4 ln 2) Jy/beam (H4c surface-brightness rule).
     wcs1k = WCS(naxis=2)
     wcs1k.wcs.ctype = ["RA---SIN", "DEC--SIN"]
     wcs1k.wcs.crval = [150.0, -30.0]
@@ -482,7 +483,7 @@ def test_wsclean_export_dedup_and_astra_physics_refinements(client, config):
     )
     psf_small = SimpleNamespace(maj_arcsec=0.8, min_arcsec=0.8, pa_deg=0.0)
     det_1k = model_detectability(m_1k, run, "cont", psf_small, 60.0, 1e-4, 1e-4)
-    assert det_1k.peak_jy_per_beam == pytest.approx(1.0, rel=0.02)
+    assert det_1k.peak_jy_per_beam == pytest.approx(np.pi * 0.8**2 / (4.0 * np.log(2.0)), rel=0.02)
 
     # 3. 5-subband wideband MFS single-channel line equals exact 1/64 Jy (no subband distortion)
     run_wb = reference(low=True, duration=8)

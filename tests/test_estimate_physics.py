@@ -246,8 +246,17 @@ def test_cube_batch_reductions_match_scalar_planes():
         assert apparent_spectrum(model, run, subset / 1e6) == pytest.approx(
             [plane.sum() for plane in planes], rel=1e-6
         )
-        det = model_detectability(model, run, "cont", psf, 1, 1, 1)
-        assert det.peak_jy_per_beam == pytest.approx(np.max(planes), rel=1e-6)
+        # H4(a)+(c): continuum pass averages cube over n_channels and converts Jy/px -> Jy/beam.
+        cell_area = abs(np.linalg.det(model.wcs.pixel_scale_matrix)) * 3600**2
+        beam_solid_px = np.pi * psf.maj_arcsec * psf.min_arcsec / (4.0 * np.log(2.0) * cell_area)
+        det_cont = model_detectability(model, run, "cont", psf, 1, 1, 1)
+        mfs_peak = float(np.max(np.abs(np.sum(planes, axis=0) / run.grid.n_channels)))
+        assert det_cont.peak_jy_per_beam == pytest.approx(mfs_peak * beam_solid_px, rel=1e-6)
+        run_cube = replace(run, spectral_modes={"cont": "cube"})
+        det_cube = model_detectability(model, run_cube, "cont", psf, 1, 1, 1)
+        assert det_cube.peak_jy_per_beam == pytest.approx(
+            float(np.max(np.abs(planes))) * beam_solid_px, rel=1e-6
+        )
 
 
 @pytest.mark.parametrize(

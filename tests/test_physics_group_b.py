@@ -624,3 +624,100 @@ def test_f13_oskar_effective_dump_interval_in_smearing():
     wt_600 = compute_weights(run_600, compute_uv_samples(run_600), "cont")
     sm_600 = build_smearing_model(run_600, wt_600)
     assert sm_600.dump_time_s == pytest.approx(600.0)
+
+
+def test_h4_model_detectability_edge_cases():
+    """H4(a-d): cube on continuum pass, non-I Stokes, Jy/pixel vs Jy/beam, negative-only cube."""
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    import numpy as np
+    from astropy.wcs import WCS
+
+    from skasim_planner.estimate import _details
+    from skasim_planner.estimate.smearing import model_detectability
+    from skasim_planner.models.schemas import CatalogSource, SkyModelDescriptor
+
+    cfg = _mid_config(observation={"observation_time_s": 64, "n_channels": 8})
+    run, _, _, psf = _details(cfg, "cont", "nearest", False, {})
+
+    wcs_f = WCS(naxis=2)
+    wcs_f.wcs.crval = [150.0, -30.0]
+    wcs_f.wcs.crpix = [33.0, 33.0]
+    wcs_f.wcs.cdelt = [-0.1 / 3600.0, 0.1 / 3600.0]
+    wcs_f.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    f_arr = run.channel_frequencies_mhz * 1e6
+    df_hz = float(f_arr[1] - f_arr[0])
+    edges_hz = np.r_[f_arr - df_hz / 2.0, f_arr[-1] + df_hz / 2.0]
+    im_cube = np.zeros((8, 65, 65), dtype=np.float32)
+    im_cube[0, 32, 32] = 1.0  # 1 Jy in channel 0 only -> MFS continuum average = 0.125 Jy
+    cube_mod = SkyModelDescriptor(
+        "spectral_cube",
+        "line",
+        data=im_cube,
+        wcs=wcs_f,
+        bunit="Jy/pixel",
+        frequencies_hz=f_arr,
+        frequency_edges_hz=edges_hz,
+    )
+
+    # (a) Cube on continuum pass uses continuum_rms and band-averaged MFS peak
+    det_a = model_detectability(cube_mod, run, "cont", psf, 100.0, 0.01, 0.01 * math.sqrt(8.0))
+    assert det_a.apparent_flux_jy == pytest.approx(0.125, rel=1e-3)
+    assert det_a.peak_jy_per_beam == pytest.approx(0.125, rel=1e-2)
+    assert det_a.peak_snr == pytest.approx(12.5, rel=1e-2)
+
+    # (b) Non-I Stokes (-pol Q): Stokes-I map -> 0 flux; polarised catalogue -> Q flux
+    map_i = SkyModelDescriptor("static_stokes_maps", "stokes_i", data=im_cube[0], wcs=wcs_f)
+    run_q = replace(run, extra_flags={"cont": "-pol Q"})
+    det_b_map = model_detectability(map_i, run_q, "cont", psf, 100.0, 0.01, 0.028)
+    assert det_b_map.apparent_flux_jy == 0.0
+    assert det_b_map.peak_jy_per_beam == 0.0
+
+    src_pol = CatalogSource(
+        ra=150.0,
+        dec=-30.0,
+        I=10.0,
+        Q=0.5,
+        U=0.0,
+        V=0.0,
+        ref_freq=1.4e9,
+        spec_index=0.0,
+        rot_meas=0.0,
+        major_axis=0.0,
+        minor_axis=0.0,
+        pa=0.0,
+        true_redshift=0.0,
+        obs_redshift=0.0,
+    )
+    cat_pol = SkyModelDescriptor("component_sky_model", "pol_cat", sources=(src_pol,))
+    det_b_cat = model_detectability(cat_pol, run_q, "cont", psf, 100.0, 0.01, 0.028)
+    assert det_b_cat.apparent_flux_jy == pytest.approx(0.5, rel=1e-4)
+    assert det_b_cat.peak_jy_per_beam == pytest.approx(0.5, rel=1e-4)
+
+    # (c) Jy/pixel vs Jy/beam when beam_solid_px <= 1 (10" sheet with 1" beam; continuous at 1.0)
+    psf_1as = SimpleNamespace(maj_arcsec=1.0, min_arcsec=1.0, pa_deg=0.0)
+    peaks_c = {}
+    for cell_as in (1.06, 1.07, 10.0):
+        wc = WCS(naxis=2)
+        wc.wcs.crval = [150.0, -30.0]
+        wc.wcs.crpix = [33.0, 33.0]
+        wc.wcs.cdelt = [-cell_as / 3600.0, cell_as / 3600.0]
+        wc.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+        sheet = SkyModelDescriptor(
+            "static_stokes_maps", "sheet", data=np.ones((65, 65), dtype=np.float32), wcs=wc
+        )
+        peaks_c[cell_as] = model_detectability(
+            sheet, run, "cont", psf_1as, 1e4, 1.0, 1.0
+        ).peak_jy_per_beam
+    true_10 = math.pi / (4.0 * math.log(2.0) * 100.0)
+    assert peaks_c[10.0] == pytest.approx(true_10, rel=1e-3)
+    assert abs(peaks_c[1.06] - peaks_c[1.07]) / peaks_c[1.06] < 0.03
+
+    # (d) Negative-only (absorption) cube detects peak magnitude & non-zero apparent flux
+    cube_neg = replace(cube_mod, data=-im_cube)
+    run_cube = replace(run, spectral_modes={"cont": "cube"})
+    det_d = model_detectability(cube_neg, run_cube, "cont", psf, 100.0, 0.01, 0.028)
+    assert det_d.apparent_flux_jy == pytest.approx(-1.0, rel=1e-3)
+    assert det_d.peak_jy_per_beam == pytest.approx(1.0, rel=1e-2)
+    assert det_d.peak_snr == pytest.approx(1.0 / 0.028, rel=1e-2)

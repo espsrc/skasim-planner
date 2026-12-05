@@ -262,7 +262,7 @@ def _apparent_cube_batches(
         yield planes
 
 
-def apparent_spectrum(model, run, frequencies_mhz, *, effective_beam=None):
+def apparent_spectrum(model, run, frequencies_mhz, *, stokes: str = "I", effective_beam=None):
     beam = effective_beam or resolve_primary_beam(run)
     freqs = np.atleast_1d(frequencies_mhz) * 1e6
     if model.kind == "component_sky_model":
@@ -274,7 +274,8 @@ def apparent_spectrum(model, run, frequencies_mhz, *, effective_beam=None):
             for source in model.sources:
                 east, north = off_deg(source.ra, source.dec, run.center.ra.deg, run.center.dec.deg)
                 total += [
-                    catalogue_flux(source, run, east, north, f, effective_beam=beam) for f in freqs
+                    catalogue_flux(source, run, east, north, f, stokes=stokes, effective_beam=beam)
+                    for f in freqs
                 ]
             return total
         east, north = off_deg(cols.ra, cols.dec, run.center.ra.deg, run.center.dec.deg)
@@ -282,10 +283,10 @@ def apparent_spectrum(model, run, frequencies_mhz, *, effective_beam=None):
         valid = np.isfinite(radius2)
         if not valid.any():
             return np.zeros(len(freqs))
-        east, north = east[valid], north[valid]
-        flux_i = cols.flux_i[valid]
-        ref = cols.ref_freq[valid]
-        alpha = cols.spec_index[valid]
+        valid_idx = np.flatnonzero(valid)
+        east, north = east[valid_idx], north[valid_idx]
+        ref = cols.ref_freq[valid_idx]
+        alpha = cols.spec_index[valid_idx]
         total = np.zeros(len(freqs), dtype=np.float64)
         step = 8192
         for s0 in range(0, len(east), step):
@@ -293,10 +294,13 @@ def apparent_spectrum(model, run, frequencies_mhz, *, effective_beam=None):
             ref_b = ref[sl]
             safe_ref = np.where(ref_b > 0, ref_b, 1.0)
             ratio = np.where(ref_b > 0, freqs[:, None] / safe_ref, 1.0)
-            spec = flux_i[sl] * (ratio ** alpha[sl])
+            base_stokes = stokes_flux_columns(cols, valid_idx[sl], freqs, stokes)
+            spec = base_stokes * (ratio ** alpha[sl])
             pb = beam.power_2d(east[sl], north[sl], freqs[:, None])
             total += np.sum(spec * pb, axis=1)
         return total
+    if stokes != "I":
+        return np.zeros(len(freqs), dtype=np.float64)
 
     shape = model.spatial_shape
     stride = max(1, (max(shape) + 511) // 512)
@@ -466,9 +470,9 @@ def _convolved_map_and_peak(
     arr = planes[None, :, :] if planes.ndim == 2 else planes
     if arr.size == 0:
         return 0.0, None
-    max_raw = float(np.max(arr))
-    if max_raw <= 0.0:
-        return max(0.0, max_raw), None
+    max_abs = float(np.max(np.abs(arr)))
+    if max_abs <= 0.0:
+        return 0.0, None
     beam_solid_px = (
         np.pi
         * beam_maj_arcsec
@@ -476,8 +480,9 @@ def _convolved_map_and_peak(
         / (4.0 * np.log(2.0) * max(cell_area_arcsec2, 1e-30))
     )
     if beam_solid_px <= 1.0:
-        env = np.max(arr, axis=0) if return_envelope else None
-        return max_raw, env
+        # Surface-brightness conversion I_nu * Omega_beam (continuous across beam_solid_px = 1).
+        env = (np.max(np.abs(arr), axis=0) * beam_solid_px) if return_envelope else None
+        return max_abs * beam_solid_px, env
     j_ex, j_ey, j_nx, j_ny = jac_arcsec
     step_min = max(min(np.hypot(j_ex, j_nx), np.hypot(j_ey, j_ny)), 1e-9)
     fwhm_to_sigma = 1.0 / np.sqrt(8.0 * np.log(2.0))
@@ -504,9 +509,10 @@ def _convolved_map_and_peak(
     for k0 in range(0, arr.shape[0], chunk_k):
         f32 = np.asarray(arr[k0 : k0 + chunk_k], dtype=np.float32)
         conv = irfft2(rfft2(f32, s=(py, px)) * kern_rfft, s=(py, px))[:, :ny, :nx]
-        peak_val = max(peak_val, float(np.max(conv)))
+        abs_conv = np.abs(conv)
+        peak_val = max(peak_val, float(np.max(abs_conv)))
         if conv_env is not None:
-            np.maximum(conv_env, np.max(conv, axis=0), out=conv_env)
+            np.maximum(conv_env, np.max(abs_conv, axis=0), out=conv_env)
     return peak_val, conv_env
 
 
@@ -642,6 +648,7 @@ def model_detectability(
     elif stokes != "I":
         # Image/cube models currently carry Stokes I only.
         peak = 0.0
+        apparent_flux_override = 0.0
     else:
         shape = model.spatial_shape
         ny_full, nx_full = shape
@@ -671,7 +678,7 @@ def model_detectability(
             for arr_m in (raw_map, conv_map):
                 if arr_m is None or arr_m.size == 0:
                     continue
-                flat = arr_m.ravel()
+                flat = np.abs(arr_m).ravel()
                 k = min(4, len(flat))
                 top_idx = np.argpartition(flat, -k)[-k:]
                 top_idx = top_idx[np.argsort(flat[top_idx])[::-1]]
@@ -709,8 +716,9 @@ def model_detectability(
 
         if inside_fov.any():
             if model.kind == "spectral_cube":
-                rms = channel_rms
-                if run.spectral_modes[tag] == "cube":
+                is_cube_pass = run.spectral_modes[tag] == "cube"
+                if is_cube_pass:
+                    rms = channel_rms
                     slab_freqs_mhz, slab_width_mhz = output_channel_frequencies_mhz(run, tag)
                     width = slab_width_mhz * 1e6
                     channels = slab_freqs_mhz * 1e6
@@ -741,37 +749,62 @@ def model_detectability(
                     best_batch_peak = -1.0
                     chan_sums: list[float] = []
                     f_offset = 0
-                    for batch in _apparent_cube_batches(
-                        model,
-                        run,
-                        freqs,
-                        east,
-                        north,
-                        data=reduced_sum,
-                        effective_beam=beam,
-                        width_hz=width,
-                    ):
-                        batch_fov = batch * inside_fov
-                        chan_sums.extend(float(v) for v in batch.sum(axis=(1, 2)))
-                        env = np.maximum(env, np.max(batch_fov, axis=0))
-                        b_peak, b_conv = _convolved_map_and_peak(
-                            batch_fov,
+                    if is_cube_pass:
+                        for batch in _apparent_cube_batches(
+                            model,
+                            run,
+                            freqs,
+                            east,
+                            north,
+                            data=reduced_sum,
+                            effective_beam=beam,
+                            width_hz=width,
+                        ):
+                            batch_fov = batch * inside_fov
+                            chan_sums.extend(float(v) for v in batch.sum(axis=(1, 2)))
+                            env = np.maximum(env, np.max(np.abs(batch_fov), axis=0))
+                            b_peak, b_conv = _convolved_map_and_peak(
+                                batch_fov,
+                                jac,
+                                cell_area_eff,
+                                beam_maj,
+                                beam_min,
+                                beam_pa,
+                                return_envelope=conv_env_all is not None,
+                            )
+                            if b_peak > best_batch_peak:
+                                best_batch_peak = b_peak
+                                ch_peaks = (
+                                    np.abs(batch_fov).reshape(batch_fov.shape[0], -1).max(axis=1)
+                                )
+                                best_freq_hz = float(freqs[f_offset + int(np.argmax(ch_peaks))])
+                            peak = max(peak, b_peak)
+                            if conv_env_all is not None and b_conv is not None:
+                                np.maximum(conv_env_all, b_conv, out=conv_env_all)
+                            f_offset += batch.shape[0]
+                        extent = _emission_extent_arcsec(env, east, north, inside_fov)
+                    else:
+                        # Continuum MFS pass: band-average all in-band cube channels before
+                        # measuring the beam-convolved peak against continuum_rms.
+                        mfs_plane = np.zeros_like(east, dtype=np.float64)
+                        for batch in _apparent_cube_batches(
+                            model, run, freqs, east, north, data=reduced_sum, effective_beam=beam
+                        ):
+                            chan_sums.extend(float(v) for v in batch.sum(axis=(1, 2)))
+                            mfs_plane += batch.sum(axis=0)
+                        mfs_plane /= float(run.grid.n_channels)
+                        mfs_fov = mfs_plane * inside_fov
+                        env = np.abs(mfs_fov)
+                        extent = _emission_extent_arcsec(mfs_plane, east, north, inside_fov)
+                        peak, conv_env_all = _convolved_map_and_peak(
+                            mfs_fov,
                             jac,
                             cell_area_eff,
                             beam_maj,
                             beam_min,
                             beam_pa,
-                            return_envelope=conv_env_all is not None,
+                            return_envelope=stride > max_safe_stride,
                         )
-                        if b_peak > best_batch_peak:
-                            best_batch_peak = b_peak
-                            ch_peaks = batch_fov.reshape(batch_fov.shape[0], -1).max(axis=1)
-                            best_freq_hz = float(freqs[f_offset + int(np.argmax(ch_peaks))])
-                        peak = max(peak, b_peak)
-                        if conv_env_all is not None and b_conv is not None:
-                            np.maximum(conv_env_all, b_conv, out=conv_env_all)
-                        f_offset += batch.shape[0]
-                    extent = _emission_extent_arcsec(env, east, north, inside_fov)
                     if stride > max_safe_stride and peak > 0:
                         fine_s = max_safe_stride
                         fine_jac = _sky_jacobian_arcsec(model.wcs, shape, fine_s, ra0, dec0)
@@ -815,20 +848,45 @@ def model_detectability(
                             sub_cube = model.data[:, y0:y1, x0:x1]
                             if fine_s > 1:
                                 sub_cube = _block_reduce(sub_cube, fine_s, np.add)
-                            for b_sub in _apparent_cube_batches(
-                                model,
-                                run,
-                                np.array([best_freq_hz]),
-                                ep,
-                                np_,
-                                data=sub_cube,
-                                effective_beam=beam,
-                                width_hz=width,
-                            ):
+                            if is_cube_pass:
+                                for b_sub in _apparent_cube_batches(
+                                    model,
+                                    run,
+                                    np.array([best_freq_hz]),
+                                    ep,
+                                    np_,
+                                    data=sub_cube,
+                                    effective_beam=beam,
+                                    width_hz=width,
+                                ):
+                                    fine_peak = max(
+                                        fine_peak,
+                                        _convolved_peak_jy_per_beam(
+                                            b_sub * in_p,
+                                            fine_jac,
+                                            fine_area,
+                                            beam_maj,
+                                            beam_min,
+                                            beam_pa,
+                                        ),
+                                    )
+                            else:
+                                fine_mfs = np.zeros_like(ep, dtype=np.float64)
+                                for b_sub in _apparent_cube_batches(
+                                    model,
+                                    run,
+                                    freqs,
+                                    ep,
+                                    np_,
+                                    data=sub_cube,
+                                    effective_beam=beam,
+                                ):
+                                    fine_mfs += b_sub.sum(axis=0)
+                                fine_mfs /= float(run.grid.n_channels)
                                 fine_peak = max(
                                     fine_peak,
                                     _convolved_peak_jy_per_beam(
-                                        b_sub * in_p,
+                                        fine_mfs * in_p,
                                         fine_jac,
                                         fine_area,
                                         beam_maj,
@@ -838,7 +896,10 @@ def model_detectability(
                                 )
                         if fine_peak > 0:
                             peak = fine_peak
-                    apparent_flux_override = max(chan_sums, default=0.0)
+                    if is_cube_pass:
+                        apparent_flux_override = max(chan_sums, key=abs, default=0.0)
+                    else:
+                        apparent_flux_override = float(np.sum(chan_sums) / run.grid.n_channels)
                 else:
                     apparent_flux_override = 0.0
             else:
@@ -932,7 +993,7 @@ def model_detectability(
     app_flux = (
         apparent_flux_override
         if apparent_flux_override is not None
-        else float(apparent_spectrum(model, run, [f / 1e6], effective_beam=beam)[0])
+        else float(apparent_spectrum(model, run, [f / 1e6], stokes=stokes, effective_beam=beam)[0])
     )
     return Detectability(
         model.name,

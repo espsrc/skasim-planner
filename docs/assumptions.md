@@ -251,6 +251,12 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 - **(c)** Provisional; uncalibrated against full SKASim imaging recovery (planned for Phase 5 comparisons).
 - **(d)** Judging exact flux recovery of diffuse emission near `LAS`, which depends strongly on weighting (`robust < 0` shrinks the effective LAS) and deconvolution (`-multiscale`), whereas `LAS` here uses natural weights.
 
+### Unweighted continuum MFS dilution for spectral cubes in `model_detectability`
+- **(a)** When a `spectral_cube` model is evaluated on a `continuum` MFS pass, `estimate/smearing.py::model_detectability` averages in-band channels with uniform `1 / n_channels` weights rather than wideband imaging `subband_shares`.
+- **(b)** Keeps cube detectability simple and independent of sub-band discretisation; exact on narrow/moderate bands where sub-band shares are nearly uniform.
+- **(c)** Minor accepted approximation (review NIT-5): for a narrow line inside an ultra-wide fractional band (`B / ν ≳ 0.5`) with strongly non-uniform sub-band weights (e.g., strong UV cuts or steep Briggs density gradients across the band), the true MFS weight of the line's sub-band can differ from `1 / n_channels`.
+- **(d)** Estimating exact continuum MFS S/N of a narrow spectral line embedded in an ultra-wideband pass with heavily frequency-dependent UV weights.
+
 ### Ionosphere and Measurement Set size
 - **(a)** `low_ionosphere` is a heuristic warning (`ν < 200 MHz` and `B_max > 10 km`); thermal noise, PSF, and sky previews do not simulate ionospheric phase screens. `ms_size_bytes` estimates uncompressed CASA MS storage (`120 + n · (48 + 32 · has_images)` bytes/row).
 - **(b)** No propagation simulator in the dependency-light planner; simple per-row storage formula.
