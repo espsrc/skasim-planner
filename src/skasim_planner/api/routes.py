@@ -362,6 +362,10 @@ def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
         float(wflags.taper) if blk.imager == "wsclean" else 0.0,
         float(wflags.minuv),
         float(wflags.maxuv),
+        wflags.weight_mode if blk.imager == "wsclean" else None,
+        float(wflags.weight_robust)
+        if blk.imager == "wsclean" and wflags.weight_robust is not None
+        else None,
     )
     return (
         *_uv_key(run),

@@ -43,6 +43,9 @@ class ParsedExtra:
     pol: str = "I"  # Stokes polarization (I, Q, U, V)
     minuv: float = 0.0  # wavelengths
     maxuv: float = 0.0  # wavelengths
+    weight_mode: str | None = None  # "briggs", "natural", or "uniform"
+    weight_robust: float | None = None  # Briggs R when weight_mode == "briggs"
+    unsupported_weight: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -127,10 +130,23 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
         if flag in MANAGED:
             result.managed.append(flag)
             try:
-                if flag == "-weight" and len(args) == 2 and args[0].lower() == "briggs":
-                    rob = _number(args[1])
-                    if -2.0 <= rob <= 2.0:
+                if flag == "-weight":
+                    if len(args) == 2 and args[0].lower() == "briggs":
+                        rob = _number(args[1])
+                        result.weight_mode = "briggs"
+                        result.weight_robust = rob
                         result.managed_fields["robust"] = rob
+                    elif len(args) == 1 and args[0].lower() in ("natural", "uniform"):
+                        result.weight_mode = args[0].lower()
+                        result.weight_robust = None
+                        result.managed_fields.pop("robust", None)
+                    elif not args:
+                        result.bad.append(flag)
+                    else:
+                        result.weight_mode = None
+                        result.weight_robust = None
+                        result.managed_fields.pop("robust", None)
+                        result.unsupported_weight.append(shlex.join([flag, *args]))
                 elif flag == "-niter" and len(args) == 1:
                     nit = _number(args[0])
                     if nit.is_integer() and nit >= 0:
@@ -140,7 +156,8 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
                     if nout.is_integer() and nout >= 1:
                         result.managed_fields["channels_out"] = int(nout)
             except ValueError:
-                pass
+                if flag == "-weight":
+                    result.bad.append(shlex.join([flag, *args]))
             continue
         try:
             if flag in _FIELDS:
@@ -244,6 +261,15 @@ def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[Diagn
                 "SKASim runtime",
                 "managed_wsclean_flag",
                 f"SKASim sets {flag} after wsclean_command. Use the imaging fields to change it.",
+            )
+        for spec in parsed.unsupported_weight:
+            add(
+                CheckSeverity.WARNING,
+                "Planner",
+                "unsupported_wsclean_weight",
+                f"Unsupported weighting {spec!r}; the planner supports "
+                "-weight briggs <R>, -weight natural, and -weight uniform. "
+                "Falling back to the imaging pass robust value.",
             )
         for flag in parsed.bad:
             add(

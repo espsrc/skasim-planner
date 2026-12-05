@@ -271,12 +271,29 @@ def compute_weights(run, uv, tag, *, exact=False):
     w = d.grid[y, x]
     if not len(w):
         raise ValueError(f"No visibilities inside the image uv limits for {tag!r}")
-    f2 = (
-        (5 * 10 ** (-block.robust)) ** 2 * w.sum() / np.sum(w * w)
-        if block.imager == "wsclean" and block.robust < 5
-        else 0
-    )
-    g = 1 / (1 + w * f2)
+    if block.imager != "wsclean":
+        g = np.ones_like(w)
+    elif flags.weight_mode == "natural":
+        g = np.ones_like(w)
+    elif flags.weight_mode == "uniform":
+        g = 1.0 / w
+    elif flags.weight_mode == "briggs":
+        robust = float(flags.weight_robust)
+        if robust <= -150.0:
+            g = 1.0 / w
+        elif robust >= 150.0:
+            g = np.ones_like(w)
+        else:
+            f2 = (5.0 * 10.0 ** (-robust)) ** 2 * w.sum() / np.sum(w * w)
+            g = 1.0 / (1.0 + w * f2)
+    elif block.robust < 5:
+        if block.robust <= -150.0:
+            g = 1.0 / w
+        else:
+            f2 = (5.0 * 10.0 ** (-block.robust)) ** 2 * w.sum() / np.sum(w * w)
+            g = 1.0 / (1.0 + w * f2)
+    else:
+        g = np.ones_like(w)
     if block.imager == "wsclean" and flags.taper:
         half = len(d.grid) // 2
         g *= np.exp(

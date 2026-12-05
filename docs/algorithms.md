@@ -78,7 +78,7 @@ Warnings are emitted when `θ_ref / cell < 3` (under-sampled) or `> 10` (over-sa
 ### Station filtering and WSClean flags (`SKASim rule` / `Estimate`)
 
 - **Flagged and band-excluded stations.** User-flagged stations (`flagged_stations`, `Estimate`) and SKA-MID MeerKAT stations in Bands 3, 4, 5a, or 5b (`band_excluded_stations`, where MeerKAT has no receiver) are removed from `run.array` via `registry.py::filter_array` before geometry, UV, PSF, and primary-beam calculations. At least two stations must remain.
-- **WSClean flags (`flags.py::parse_extra`, `flags.py::extra_checks`, `skasim_adapter.py::resolve_run`).** SKASim-managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`) warn because SKASim sets them after `wsclean_command`. Supported planner flags are `-taper-gaussian`, `-minuv-l`, `-maxuv-l`, `-beam-size`, `-pol`, `-gain`, `-threshold`, `-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale`, and `-multiscale-scales`. When a flag appears more than once, the last occurrence wins. Absent WSClean defaults reported by `wsclean_defaults` (`SKASim rule`) are `-local-rms`, `-auto-threshold 0.3`, `-auto-mask 3.0`, `-multiscale` (continuum only; disabled in `cube` mode), and `-join-channels` (disabled in `cube` mode or when `spectral_mode="continuum"` with `channels_out=None`; note that when `spectral_mode="auto"` resolves to `continuum` with `channels_out=None`, `skasim_adapter.py` does not clear `join_channels`, so `wsclean_defaults` still lists `-join-channels`). `SKASIM_WSCLEAN_MGAIN = 0.8` is recorded as a constant in `skasim_adapter.py` to match SKASim's `build_wsclean_argv`, but is neither reported in `wsclean_defaults` nor consumed by `estimate/residuals.py::clean_settings`.
+- **WSClean flags (`flags.py::parse_extra`, `flags.py::extra_checks`, `skasim_adapter.py::resolve_run`).** SKASim-managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`) warn because SKASim sets them after `wsclean_command`, though `-weight briggs <R>` (any finite `R`, including `|R| > 2`), `-weight natural`, and `-weight uniform` are honoured in `compute_weights` across both Python and HTTP APIs (an unsupported or malformed `-weight` emits `unsupported_wsclean_weight` or `invalid_wsclean_flag`, and a later unsupported `-weight` resets any earlier `-weight` override back to the pass's `robust`). Supported planner flags are `-taper-gaussian`, `-minuv-l`, `-maxuv-l`, `-beam-size`, `-pol`, `-gain`, `-threshold`, `-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale`, and `-multiscale-scales`. When a flag appears more than once, the last occurrence wins. Absent WSClean defaults reported by `wsclean_defaults` (`SKASim rule`) are `-local-rms`, `-auto-threshold 0.3`, `-auto-mask 3.0`, `-multiscale` (continuum only; disabled in `cube` mode), and `-join-channels` (disabled in `cube` mode or when `spectral_mode="continuum"` with `channels_out=None`; note that when `spectral_mode="auto"` resolves to `continuum` with `channels_out=None`, `skasim_adapter.py` does not clear `join_channels`, so `wsclean_defaults` still lists `-join-channels`). `SKASIM_WSCLEAN_MGAIN = 0.8` is recorded as a constant in `skasim_adapter.py` to match SKASim's `build_wsclean_argv`, but is neither reported in `wsclean_defaults` nor consumed by `estimate/residuals.py::clean_settings`.
 - **Sky-model checks (`models/loaders.py::validate_models`).** Spectral cubes must lie inside the observing band within `±1%` of `B` (`cube_outside_band`); non-`TOPOCENT` spectral frames emit `cube_specsys_topocentric` because no Doppler conversion is applied; non-Stokes-I image/cube headers are rejected; image corners must project within `90°` of the phase centre.
 
 ---
@@ -190,14 +190,16 @@ In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table ta
   - Samples are mapped to integer cell `(x, y) = floor(u / du + N_d/2 + 0.5)`. Samples outside `1 ≤ x, y < N_d` are dropped and their raw weight fraction is reported (`dropped_fraction`). `compute_density_grid` also computes `effective_dropped_fraction` after applying any WSClean Gaussian taper and `-minuv-l`/`-maxuv-l` cuts, and `estimate_observation` emits warning `nyquist_dropped_visibilities` when `effective_dropped_fraction > 5%`.
   - Samples failing `-minuv-l` (`√(u² + v²) < u_min`) or `-maxuv-l` (`> u_max`) are excluded from the density grid (while `total_weight` counts all visibilities, including Hermitian conjugates and Nyquist-dropped samples, so `F_wt` captures both UV-cut and Nyquist-drop SNR loss).
   - Hermitian conjugates `(−u, −v)` are added to the density grid.
-- **Briggs factor and Gaussian taper (`compute_weights`).** Over occupied cells with natural weight sum `W`:
+- **Briggs / natural / uniform weighting and Gaussian taper (`compute_weights`).** Over occupied cells with natural weight sum `W` (for `imager == "wsclean"`, honouring any `-weight briggs <R>`, `-weight natural`, or `-weight uniform` flag over `block.robust`):
   ```text
-  f² = (5 · 10⁻ᴿ)² · (Σ W) / (Σ W²)    (for imager == "wsclean" and R < 5; else f² = 0)
-  g_Briggs = 1 / (1 + W · f²)
+  natural:                  g_weight = 1
+  uniform (or R ≤ −150):    g_weight = 1 / W
+  briggs (any finite R):    f² = (5 · 10⁻ᴿ)² · (Σ W) / (Σ W²)   (0 if R ≥ 150)
+                            g_weight = 1 / (1 + W · f²)
   g_taper(u, v) = exp( −(π · θ_taper)² · (u² + v²) / (4 ln 2) )
-  g = g_Briggs · g_taper
+  g = g_weight · g_taper
   ```
-  where `R` is the Briggs robust parameter and `θ_taper` is the `-taper-gaussian` image-plane FWHM in radians. `oskar-dirty` always uses `g = 1` (natural weighting, no taper).
+  where `R` is the Briggs robust parameter (any finite value; no `R < 5` cutoff) and `θ_taper` is the `-taper-gaussian` image-plane FWHM in radians. `oskar-dirty` always uses `g = 1` (natural weighting, no taper).
 - **Weighting penalty:**
   ```text
   F_wt = sqrt( max(Σ W, W_total) · Σ (W · g²) ) / Σ (W · g)

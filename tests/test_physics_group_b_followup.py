@@ -128,3 +128,34 @@ def test_h7_followup_warning_post_taper_maxuv_and_5pct_threshold():
     run_t = resolve_run(cfg_512, extra_flags={"cont": "-taper-gaussian 60asec"})
     wt_t = compute_weights(run_t, compute_uv_samples(run_t), "cont")
     assert wt_t.density.effective_dropped_fraction < 1e-6
+
+
+def test_m5_followup_later_unsupported_weight_resets_earlier_weight():
+    """M5 follow-up: a later unsupported -weight clears an earlier -weight override."""
+    from skasim_planner.flags import parse_extra
+
+    parsed = parse_extra("-weight briggs -1 -weight briggsabs -0.5")
+    assert parsed.weight_mode is None
+    assert parsed.weight_robust is None
+    assert "robust" not in parsed.managed_fields
+    assert parsed.unsupported_weight == ["-weight briggsabs -0.5"]
+
+    cfg = _mid_config(
+        observation={"observation_time_s": 60},
+        imaging=[
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.7,
+                "pixels": 8192,
+                "robust": 0.0,
+            }
+        ],
+    )
+    est_r0 = estimate_observation(cfg, tag="cont")
+    est_seq = estimate_observation(
+        cfg, tag="cont", extra_flags={"cont": "-weight briggs -1 -weight briggsabs -0.5"}
+    )
+    assert "unsupported_wsclean_weight" in [c.code for c in est_seq.checks]
+    assert est_seq.weighting_factor == pytest.approx(est_r0.weighting_factor, rel=1e-9)
