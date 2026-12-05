@@ -36,10 +36,10 @@
 | VLA | **A**, B, C, D, BnA, CnB, DnC (27) | 4, P, L, S, C, X, Ku, K, Ka, Q | L band (placeholder in other bands) |
 | e-MERLIN | **with Lovell** (7), without Lovell (6) | L, C, K | L band (placeholder in other bands) |
 | LOFAR | **Dutch** (62), ILT (76) | LBA, HBA low/mid/high | None: supply an SEFD file or a visibility rms |
-| ALMA | **cycle11.1** – cycle11.10 (43) | – | None |
-| ATCA | **6a** and 15 others (6) | – | None |
-| CARMA | **A** – E (15) | – | None |
-| SMA | **compact** and 4 others (7) | – | None |
+| ALMA | **cycle11.1** – cycle11.10 (43) | Bands 1, 3–10 (35–950 GHz) | None |
+| ATCA | **6a** and 15 others (6) | 16cm, 4cm, 15mm, 7mm, 3mm | None |
+| CARMA | **A** – E (15) | 1cm, 3mm, 1mm | None |
+| SMA | **compact** and 4 others (7) | 230 GHz, 345 GHz | None |
 
 Bold entries are the default configurations (for multi-configuration observatories). Details of beams, diameters and known layout quirks are in the [Telescope & Array](https://espsrc.github.io/skasim-planner/user/telescope-array/) guide.
 

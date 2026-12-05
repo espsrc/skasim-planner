@@ -228,7 +228,7 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
 <!-- -->
 
 - **Top panel — Receiver coverage & observed band:**
-  - Displays all defined receiver bands for the active observatory; **click any band** to tune to its continuum preset.
+  - Displays all defined receiver bands for the active observatory; **click any band** to tune to the active observatory's continuum preset for it.
   - Drag the amber **Observed** bar to shift $\nu_{\mathrm{center}}$, or drag its left/right grip handles to resize bandwidth $B$ live.
   - Plots log–log primary-beam-attenuated spectra for every enabled model plus rest/redshifted line markers (toggle **Show OH lines** in the toolbar).
 - **Bottom panel — Observed band:**

@@ -11,6 +11,15 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Demo field at the phase centre:** One-click **Add demo field** control in **Target & sky models** placing the three built-in demo models (FR II radio galaxy, field component catalogue, and HI disc galaxy) at the current phase centre (or the centre of the loaded non-demo models; RA 150°, Dec −30° when neither is set). To put it elsewhere, change the phase centre and add it again.
 - **One-click synthetic background sources:** Generates a deterministic extragalactic radio source catalogue around the active phase centre using Matthews et al. (2021) 1.4 GHz source counts, literature-based elliptical Gaussian sizes (sub-arcsecond star-forming galaxies, compact and mas-scale AGN cores; validated against e-MERGE), configurable field diameter (`10%`–`200%` of the PB FWHM, default `200%`, or explicit degrees), surface density (`10`–`30,000 deg⁻²`, default `1,000 deg⁻²`), seed (`1–5`), and a physical `1 µJy` faint flux floor.
 
+### Default start, receiver bands & UI polish
+
+- **Continuum default start:** The planner opens on SKA-MID AA\* Band 2 continuum (`1355 MHz` centre, `810 MHz` bandwidth, 64 channels, one `cont` pass). The HI example moved to **Quick setup → MID AA\* HI** (`hi_state` in `GET /api/presets`; `default_state` is the continuum plan).
+- **Band-aware observatory switching:** Switching observatory resets the bandwidth to the new observatory's continuum preset for the receiver band that holds the current frequency (e.g. VLA L-band `1000 MHz` instead of a carried-over `25 MHz`); **Spectrum**-tab band clicks use the active observatory's presets.
+- **ATCA, ALMA, SMA & CARMA receiver bands:** Added official receiver bands and continuum presets for the four observatories (ten observatories now have receiver bands).
+- **uv-coverage $B_{\max}/\lambda$ circle:** Drawn at the highest sampled sub-band frequency so wideband samples stay inside it; the legend reads `B_max/λ = … (at <freq>)`.
+- **Briggs robust ticks:** The robust sliders on **Array & PSF** and **Imaging passes** show ticks from `−2` to `+2` every `0.5`.
+- **Balanced empty-field colour scale:** Stokes I **Auto** uses `[−2.5σ, ≥ +4σ]` with the `asinh` stretch, so a noise-only preview no longer collapses to `[−2.5σ, ~0]`.
+
 ### Sky preview, overlays & primary beams
 
 - **Zoom out below `1×` & PB cutoff (`61b46b9`, `9a183ff`):** Extended sky-preview zoom down to `1/16×` to inspect off-field sources outside the imaged FoV; added compact overlay chips, a **PB cutoff** selector including **None** (only $P < 10^{-6}$ blanked), and `-primary-beam-limit` flag support.
