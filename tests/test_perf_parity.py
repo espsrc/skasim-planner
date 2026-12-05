@@ -646,6 +646,11 @@ def test_benchmark_metadata_git_archive_and_override(tmp_path, monkeypatch):
     assert meta_none["git_commit"] is None
     assert meta_none["git_commit_short"] is None
     assert meta_none["git_dirty"] is None
+    # No local absolute paths or host names in committed results
+    assert meta_none["skasim_planner_file"] == "<external>/archive_src/skasim_planner/__init__.py"
+    assert "hostname" not in meta_none
+    repo_init = bench.REPO_ROOT / "src" / "skasim_planner" / "__init__.py"
+    assert bench._package_path_label(repo_init) == "src/skasim_planner/__init__.py"
 
     # Explicit --git-commit override
     meta_flag = bench._collect_metadata(

@@ -129,13 +129,25 @@ def _git_info(target_dir: Path) -> tuple[str | None, str | None, bool | None]:
             text=True,
         ).strip()
         dirty_out = subprocess.check_output(
-            ["git", "-C", str(target_dir), "status", "--porcelain"],
+            # Tracked files only: untracked results or mockups do not change the measured code.
+            ["git", "-C", str(target_dir), "status", "--porcelain", "--untracked-files=no"],
             stderr=subprocess.DEVNULL,
             text=True,
         ).strip()
         return commit, commit[:7], bool(dirty_out)
     except (OSError, subprocess.CalledProcessError):
         return None, None, None
+
+
+def _package_path_label(pkg_path: Path) -> str:
+    """Where the measured package was imported from, without local absolute paths.
+
+    Inside this repository the path is repo-relative; elsewhere (an archived base checkout)
+    only its last three components are kept, since the commit field identifies the code.
+    """
+    if pkg_path.is_relative_to(REPO_ROOT):
+        return pkg_path.relative_to(REPO_ROOT).as_posix()
+    return "<external>/" + "/".join(pkg_path.parts[-3:])
 
 
 def _blas_summary() -> dict[str, Any]:
@@ -203,7 +215,6 @@ def _collect_metadata(
         "git_commit": git_commit,
         "git_commit_short": git_short,
         "git_dirty": git_dirty,
-        "hostname": platform.node(),
         "os": f"{platform.system()} {platform.release()}",
         "cpu_model": _cpu_model(),
         "cpu_cores_logical": os.cpu_count(),
@@ -212,7 +223,7 @@ def _collect_metadata(
         "python_version": platform.python_version(),
         "numpy_version": np.__version__,
         "skasim_planner_version": getattr(skasim_planner, "__version__", "unknown"),
-        "skasim_planner_file": str(pkg_path),
+        "skasim_planner_file": _package_path_label(pkg_path),
         "blas_config": _blas_summary(),
         "thread_env": {
             var: os.environ.get(var)
