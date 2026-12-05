@@ -1,0 +1,32 @@
+[
+  {
+    "n": 1,
+    "label": "Thermal-noise mode",
+    "selector": "[aria-label=\"Thermal noise mode\"]"
+  },
+  {
+    "n": 2,
+    "label": "SEFD file used by SKASim",
+    "selector": "[aria-label=\"SEFD file\"]"
+  },
+  {
+    "n": 3,
+    "label": "Generate and download the SEFD table",
+    "selector": "section[data-section=\"noise\"] button:has-text(\"SEFD JSON\")"
+  },
+  {
+    "n": 4,
+    "label": "Correlator efficiency ηc",
+    "selector": "[aria-label=\"Correlator efficiency\"]"
+  },
+  {
+    "n": 5,
+    "label": "Gridding kernel of the preview engine",
+    "selector": "[aria-label=\"Gridding kernel\"]"
+  },
+  {
+    "n": 6,
+    "label": "Dump sampling: Exact uses every dump",
+    "selector": "section[data-section=\"noise\"] .field-inline:has(.fi-label:text-is(\"Dump sampling\"))"
+  }
+]

@@ -3,9 +3,22 @@
 `skasim-planner` separates **SKASim simulation inputs** (portable configs and run bundles for running OSKAR/WSClean) from **planner sessions** (which also remember planner-only settings like active pass, station flags, beam model, and display state). Both are accessible from the header **Export** dropdown and the **Config** tab (`5`).
 
 <figure markdown="span">
-  ![Config tab showing Open a file, Export for SKASim bundle preview, Summary & session, and editable JSON](../assets/screenshots/11-config-export.webp){ .screenshot }
-  <figcaption><strong>Config</strong> tab: open configs or sessions, inspect the run bundle contents, download reports, and edit <code>skasim-plan.json</code> live.</figcaption>
+  ![Annotated Config tab showing Open a file, Export for SKASim, Summary and session, Run commands, and live JSON editor](../assets/screenshots/annotated/tab-config.webp){ .screenshot }
+  <figcaption><strong>Config</strong> tab: open files, configure the SKASim run bundle, export summaries or sessions, and edit <code>skasim-plan.json</code> live.</figcaption>
 </figure>
+
+1. **Open a file** — drop or browse a planner session or SKASim config JSON (auto-detected).
+2. **Load from server path** — read a SKASim config directly from disk (localhost only).
+3. **Output dir** — directory name written into `output_dir` in the config.
+4. **Random seed** — optional SKASim visibility-noise random seed.
+5. **Config options** — toggles stored in the config (uv-coverage plot, merge component catalogues).
+6. **Run bundle contents** — live file manifest and sizes packaged into the `.zip`.
+7. **Download run bundle / Config only** — download the complete `.zip` directory or `skasim-plan.json` alone.
+8. **Observation summary** — download a human-readable `.md` or machine-readable `.json` report.
+9. **Save planner session** — save full planner state (including planner-only settings) to reopen later.
+10. **Commands to run SKASim** — ready-to-copy shell commands for running the downloaded bundle.
+11. **Live SKASim config JSON** — editable, syntax-highlighted `skasim-plan.json`.
+12. **Copy / Download JSON** — copy the config to clipboard or download it directly.
 
 ---
 
@@ -33,7 +46,22 @@ The right pane of the **Config** tab shows the generated, syntax-highlighted SKA
 
 ## Exporting for SKASim
 
-Under **Export for SKASim** (in the **Config** tab) you can configure SKASim run options:
+Under **Export for SKASim** (in the **Config** tab) — or from the top-right **Export** dropdown in the header — you can configure and download SKASim run options:
+
+<figure markdown="span">
+  ![Annotated Export dropdown menu showing run bundle, config, summary reports, save session, and open options](../assets/screenshots/annotated/menu-export.webp){ .screenshot }
+  <figcaption>Header <strong>Export</strong> menu for one-click downloads and session management.</figcaption>
+</figure>
+
+1. **Export button** — opens this menu from any workspace tab.
+2. **Run bundle (`.zip`)** — SKASim config plus every sky-model file.
+3. **Config only (`.json`)** — the SKASim input file alone.
+4. **Observation summary (`.md`)** — human-readable Markdown report.
+5. **Observation summary (`.json`)** — machine-readable JSON report.
+6. **Save session (`.json`)** — saves full planner state to reopen later.
+7. **Open…** — loads a planner session or a SKASim config JSON.
+
+<!-- -->
 
 - **Output dir:** directory name written to `output_dir` in `skasim-plan.json` (default `skasim_output`).
 - **Random seed:** optional non-negative integer for reproducible SKASim visibility noise.

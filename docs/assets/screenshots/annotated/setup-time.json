@@ -1,0 +1,42 @@
+[
+  {
+    "n": 1,
+    "label": "Observation duration and unit",
+    "selector": "[aria-label=\"Observation duration unit\"]"
+  },
+  {
+    "n": 2,
+    "label": "Duration slider (log scale, 1 min – 12 h)",
+    "selector": "[aria-label^=\"Observation duration (log scale\"]"
+  },
+  {
+    "n": 3,
+    "label": "Correlator dump time τ",
+    "selector": "[aria-label^=\"Correlator integration dump\"]"
+  },
+  {
+    "n": 4,
+    "label": "Dump-time presets (s)",
+    "selector": "section[data-section=\"time\"] .seg:has(button:text-is(\"½\"))"
+  },
+  {
+    "n": 5,
+    "label": "Number of dumps and PB-edge time-smearing retention",
+    "selector": "section[data-section=\"time\"] >> text=/dumps ·/"
+  },
+  {
+    "n": 6,
+    "label": "Target rms for the time solver",
+    "selector": "[aria-label=\"Target rms in µJy per beam\"]"
+  },
+  {
+    "n": 7,
+    "label": "Which rms the target refers to: Auto, Continuum or Per channel",
+    "selector": "section[data-section=\"time\"] .field-inline:has(.fi-label:text-is(\"Time for rms\")) select"
+  },
+  {
+    "n": 8,
+    "label": "Solve: set the duration that reaches the target rms",
+    "selector": "section[data-section=\"time\"] button:text-is(\"Solve\")"
+  }
+]

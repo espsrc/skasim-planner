@@ -1,0 +1,14 @@
+[
+  {
+    "n": 1,
+    "label": "SKA-MID AA* (worked example)",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Receiver coverage\"))",
+    "state": "default worked example"
+  },
+  {
+    "n": 2,
+    "label": "SKA-LOW AA*",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Receiver coverage\"))",
+    "state": "Observatory SKA-LOW, centre 150 MHz, bandwidth 75 MHz"
+  }
+]

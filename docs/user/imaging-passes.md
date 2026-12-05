@@ -3,9 +3,21 @@
 A single SKASim observation can run one or more **imaging passes** (for example, a wide-field continuum pass `cont` alongside a zoomed spectral-line cube pass `hi`) on the same simulated Measurement Set. The **Imaging passes** section configures every pass and its WSClean options.
 
 <figure markdown="span">
-  ![Setup panel showing Target and sky models and Imaging passes sections](../assets/screenshots/06-setup-models-imaging.webp){ .screenshot }
-  <figcaption>The <strong>Target &amp; sky models</strong> and <strong>Imaging passes</strong> sections expanded on the left, showing the demo field and background controls, pass chips and geometry controls.</figcaption>
+  ![Annotated Imaging passes section showing pass selector, imager, geometry, weighting, uv range, and WSClean flags](../assets/screenshots/annotated/setup-imaging.webp){ .screenshot }
+  <figcaption><strong>Imaging passes</strong> section of the setup panel.</figcaption>
 </figure>
+
+1. **Imaging passes** — click a pass chip to make it active.
+2. **Add / remove pass** — append (`+`) a new pass or remove (`−`) the active pass.
+3. **Imager** — switch between **WSClean** and **OSKAR dirty**.
+4. **Mode** — **Auto**, **Continuum (MFS)**, or **Cube**.
+5. **Geometry inputs** — choose which two of `(FoV, pixels, cell)` you type in.
+6. **Field of view and image size** — active geometry parameters.
+7. **Suggest buttons** — auto-fill FoV (primary beam) and/or cell (`PSF / 5`).
+8. **Briggs robust weighting** — slider from `−2.0` (uniform-like) to `+2.0` (natural-like).
+9. **uv range** — dual-handle slider synced with `-minuv-l` and `-maxuv-l`.
+10. **Additional WSClean parameters** — expandable drawer for CLEAN iterations, `mgain`, masks, `channels_out`, and toggles.
+11. **Extra WSClean flags** — free-form flags box kept in two-way sync with the structured controls.
 
 ---
 
@@ -47,6 +59,15 @@ Like the spectral grid, image geometry follows SKASim's two-of-three rule (<span
 
 - **Briggs robust** slider (`−2.0` to `+2.0`, step `0.1`; disabled for `oskar-dirty`): `−2` approaches uniform weighting (sharper PSF, higher noise), `0` balances resolution and sensitivity, and `+2` approaches natural weighting (lowest noise, broader PSF). Passing `-weight` in extra flags overrides this slider for both weighting and PSF calculations.
 - **uv range** dual-handle logarithmic slider (synchronised with the **Array & PSF** toolbar and `-minuv-l` / `-maxuv-l` flags): trims short baselines (`-minuv-l`, suppressing diffuse emission and shrinking LAS) and/or long baselines (`-maxuv-l`, lowering resolution). Baseline lengths are shown in both wavelengths ($\lambda$) and physical metres/kilometres at band centre.
+
+<figure markdown="span">
+  ![Comparison of Natural, Briggs 0, and Briggs 0 plus 4 arcsec Gaussian taper PSFs on SKA-MID AA*](../assets/screenshots/annotated/compare-psf-weighting.webp){ .screenshot }
+  <figcaption>Synthesised PSF and weighting noise penalty on SKA-MID AA* (Band 2) under three weighting choices.</figcaption>
+</figure>
+
+1. **Natural (robust +2)** — lowest noise penalty (`×1.01`) with a broader PSF (`7.10″ × 6.50″`).
+2. **Briggs robust 0** — sharper PSF (`2.23″ × 1.99″`) at a moderate sensitivity cost (`×1.40`).
+3. **Briggs 0 + 4″ Gaussian taper** (`-taper-gaussian 4asec`) — tapers long baselines to recover a smoother, rounder beam (`5.77″ × 5.56″`, penalty `×1.44`) for extended surface brightness.
 
 ---
 

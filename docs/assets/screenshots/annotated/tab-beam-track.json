@@ -1,0 +1,42 @@
+[
+  {
+    "n": 1,
+    "label": "Start time (UTC); empty = centred on transit",
+    "selector": ".workspace .toolbar input >> nth=0"
+  },
+  {
+    "n": 2,
+    "label": "Minimum elevation",
+    "selector": ".workspace .toolbar input >> nth=1"
+  },
+  {
+    "n": 3,
+    "label": "Site latitude and track timing",
+    "selector": ".workspace .toolbar >> text=/track centred/"
+  },
+  {
+    "n": 4,
+    "label": "Primary-beam power vs offset, with the image edge",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Primary beam power\"))"
+  },
+  {
+    "n": 5,
+    "label": "Provenance badge (Est = planner estimate)",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Primary beam power\")) .plot-card-head >> text=Est"
+  },
+  {
+    "n": 6,
+    "label": "Elevation vs hour angle: full day, observed track, transit",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Elevation\"))"
+  },
+  {
+    "n": 7,
+    "label": "Bandwidth and time smearing at the PB half power and image edges",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Bandwidth & time smearing\"))"
+  },
+  {
+    "n": 8,
+    "label": "Download the plot as PNG",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Elevation\")) button:has-text(\"PNG\")"
+  }
+]

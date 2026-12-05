@@ -1,0 +1,62 @@
+[
+  {
+    "n": 1,
+    "label": "Open a planner session or SKASim config (drop or browse)",
+    "selector": ".workspace .cfg-card >> nth=0"
+  },
+  {
+    "n": 2,
+    "label": "Load a config from a server path",
+    "selector": "[aria-label=\"SKASim config path on the server\"]"
+  },
+  {
+    "n": 3,
+    "label": "Output directory written into the config",
+    "selector": "[aria-label=\"SKASim output directory\"]"
+  },
+  {
+    "n": 4,
+    "label": "SKASim random seed",
+    "selector": "[aria-label=\"Random seed\"]"
+  },
+  {
+    "n": 5,
+    "label": "Options stored in the config",
+    "selector": ".workspace .cfg-card .switch-row >> nth=0"
+  },
+  {
+    "n": 6,
+    "label": "Run bundle contents",
+    "selector": ".workspace .cfg-card .file-row >> nth=0"
+  },
+  {
+    "n": 7,
+    "label": "Download run bundle (.zip) or config only",
+    "selector": ".workspace .cfg-card button:has-text(\"Download run bundle\")"
+  },
+  {
+    "n": 8,
+    "label": "Observation summary (.md / .json)",
+    "selector": ".workspace .cfg-card button:text-is(\".json\")"
+  },
+  {
+    "n": 9,
+    "label": "Save planner session",
+    "selector": ".workspace .cfg-card button:has-text(\"Save planner session\")"
+  },
+  {
+    "n": 10,
+    "label": "Commands to run SKASim (copy buttons)",
+    "selector": "[aria-label=\"Copy the command\"] >> nth=0"
+  },
+  {
+    "n": 11,
+    "label": "Live SKASim config JSON (editable)",
+    "selector": ".workspace .code-head"
+  },
+  {
+    "n": 12,
+    "label": "Copy or download the JSON",
+    "selector": ".workspace .code-head button:has-text(\"Copy\")"
+  }
+]

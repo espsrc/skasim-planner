@@ -1,0 +1,20 @@
+[
+  {
+    "n": 1,
+    "label": "Natural (robust +2)",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Synthesised PSF\"))",
+    "state": "Briggs robust 2"
+  },
+  {
+    "n": 2,
+    "label": "Briggs robust 0",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Synthesised PSF\"))",
+    "state": "Briggs robust 0"
+  },
+  {
+    "n": 3,
+    "label": "Briggs 0 + 4″ Gaussian taper",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Synthesised PSF\"))",
+    "state": "Briggs robust 0, -taper-gaussian 4asec"
+  }
+]

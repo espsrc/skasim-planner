@@ -1,0 +1,26 @@
+[
+  {
+    "n": 1,
+    "label": "Model × PB",
+    "selector": ".sky-plot-group",
+    "state": "Image product: Model × PB"
+  },
+  {
+    "n": 2,
+    "label": "Restored",
+    "selector": ".sky-plot-group",
+    "state": "Image product: Restored"
+  },
+  {
+    "n": 3,
+    "label": "Restored + CLEAN residuals",
+    "selector": ".sky-plot-group",
+    "state": "Image product: Restored, CLEAN residuals on"
+  },
+  {
+    "n": 4,
+    "label": "Dirty",
+    "selector": ".sky-plot-group",
+    "state": "Image product: Dirty"
+  }
+]

@@ -1,0 +1,57 @@
+[
+  {
+    "n": 1,
+    "label": "Imaging passes: select a pass",
+    "selector": "section[data-section=\"imaging\"] button.chip:text-is(\"cont\")"
+  },
+  {
+    "n": 2,
+    "label": "Add (+) or remove (−) a pass",
+    "selector": "section[data-section=\"imaging\"] button.chip:has-text(\"Remove\")"
+  },
+  {
+    "n": 3,
+    "label": "Imager: WSClean or OSKAR dirty",
+    "selector": "section[data-section=\"imaging\"] .field-inline:has(.fi-label:text-is(\"Imager\"))"
+  },
+  {
+    "n": 4,
+    "label": "Mode: Auto, Continuum (MFS) or Cube",
+    "selector": "section[data-section=\"imaging\"] .field-inline:has(.fi-label:text-is(\"Mode\"))"
+  },
+  {
+    "n": 5,
+    "label": "Geometry inputs (FoV, pixels, cell)",
+    "selector": "[aria-label=\"Image geometry inputs\"]"
+  },
+  {
+    "n": 6,
+    "label": "Field of view and image size",
+    "selector": "section[data-section=\"imaging\"] .field-inline:has(.fi-label:text-is(\"FoV · pixels\"))"
+  },
+  {
+    "n": 7,
+    "label": "Suggest FoV (primary beam) and cell (PSF / 5)",
+    "selector": "[role=\"group\"][aria-label=\"Auto-fill image geometry\"]"
+  },
+  {
+    "n": 8,
+    "label": "Briggs robust weighting",
+    "selector": "section[data-section=\"imaging\"] .field-inline:has(.fi-label:text-is(\"Briggs robust\"))"
+  },
+  {
+    "n": 9,
+    "label": "uv range (-minuv-l / -maxuv-l)",
+    "selector": "section[data-section=\"imaging\"] .field-inline:has(.fi-label:text-is(\"uv range\"))"
+  },
+  {
+    "n": 10,
+    "label": "Additional WSClean parameters",
+    "selector": "section[data-section=\"imaging\"] details summary"
+  },
+  {
+    "n": 11,
+    "label": "Extra WSClean flags, two-way synced",
+    "selector": "section[data-section=\"imaging\"] textarea.wsclean-flags-box"
+  }
+]

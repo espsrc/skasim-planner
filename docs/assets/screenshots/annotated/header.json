@@ -1,0 +1,47 @@
+[
+  {
+    "n": 1,
+    "label": "Plan title (click to edit)",
+    "selector": "[aria-label=\"Observation plan title\"]"
+  },
+  {
+    "n": 2,
+    "label": "Workspace tabs: Sky, Spectrum, Array & PSF, Beam & track, Config (keys 1–5)",
+    "selector": "[role=\"tablist\"][aria-label=\"Workspace views\"]"
+  },
+  {
+    "n": 3,
+    "label": "Sync status: estimates and preview up to date",
+    "selector": ".sync-dot"
+  },
+  {
+    "n": 4,
+    "label": "Checks chip: count of warnings and errors",
+    "selector": ".checks-chip"
+  },
+  {
+    "n": 5,
+    "label": "Reset plan to the worked example",
+    "selector": "[aria-label=\"Reset plan\"]"
+  },
+  {
+    "n": 6,
+    "label": "Export menu",
+    "selector": "header.app-header button.btn-primary:has-text(\"Export\")"
+  },
+  {
+    "n": 7,
+    "label": "Help: provenance legend and shortcuts",
+    "selector": "[aria-label=\"Help\"]"
+  },
+  {
+    "n": 8,
+    "label": "Light / dark theme",
+    "selector": "[aria-label=\"Toggle theme\"]"
+  },
+  {
+    "n": 9,
+    "label": "Show / hide the Results column",
+    "selector": "[aria-label=\"Toggle results column\"]"
+  }
+]

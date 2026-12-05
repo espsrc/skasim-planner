@@ -1,0 +1,42 @@
+[
+  {
+    "n": 1,
+    "label": "Imaging pass the results refer to",
+    "selector": ".results-rail [aria-label=\"Imaging pass\"]"
+  },
+  {
+    "n": 2,
+    "label": "Plan summary: array, frequency, time, target, image",
+    "selector": ".results-rail .rail-plan"
+  },
+  {
+    "n": 3,
+    "label": "Headline sensitivity: image rms with weighting",
+    "selector": ".results-rail .rail-hero"
+  },
+  {
+    "n": 4,
+    "label": "Natural-weight rms × weighting penalty",
+    "selector": ".results-rail .rail-hero-sub"
+  },
+  {
+    "n": 5,
+    "label": "Result tiles (hover for definitions)",
+    "selector": ".results-rail .rail-tile >> nth=0"
+  },
+  {
+    "n": 6,
+    "label": "Provenance dot: estimate, SKASim rule or placeholder",
+    "selector": ".results-rail .rail-tile .prov-dot >> nth=1"
+  },
+  {
+    "n": 7,
+    "label": "Checks filter by severity",
+    "selector": ".results-rail [aria-label=\"Filter checks by severity\"]"
+  },
+  {
+    "n": 8,
+    "label": "A check: click to jump to the setting",
+    "selector": ".results-rail .check-row >> nth=0"
+  }
+]

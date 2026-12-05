@@ -1,0 +1,52 @@
+[
+  {
+    "n": 1,
+    "label": "Scope: affects the sky preview and FITS exports only",
+    "selector": "section[data-section=\"effects\"] .effect-scope"
+  },
+  {
+    "n": 2,
+    "label": "Primary-beam model",
+    "selector": "[aria-label=\"Primary beam model\"]"
+  },
+  {
+    "n": 3,
+    "label": "Realistic bandwidth and time smearing",
+    "selector": "section[data-section=\"effects\"] .switch-row:has-text(\"Realistic smearing\") input[role=\"switch\"]"
+  },
+  {
+    "n": 4,
+    "label": "CLEAN residuals in the Restored image",
+    "selector": "section[data-section=\"effects\"] .switch-row:has-text(\"CLEAN residuals\") input[role=\"switch\"]"
+  },
+  {
+    "n": 5,
+    "label": "Calibration errors",
+    "selector": "section[data-section=\"effects\"] .switch-row:has-text(\"Calibration errors\") input[role=\"switch\"]"
+  },
+  {
+    "n": 6,
+    "label": "Calibration quality presets",
+    "selector": "[aria-label=\"Calibration quality\"]"
+  },
+  {
+    "n": 7,
+    "label": "Per-antenna gain rms: amplitude (%) and phase (°)",
+    "selector": "section[data-section=\"effects\"] .field-inline:has(.fi-label:text-is(\"Gain rms\"))"
+  },
+  {
+    "n": 8,
+    "label": "Solution interval and presets",
+    "selector": "section[data-section=\"effects\"] .field-inline:has(.fi-label:text-is(\"Solution interval\"))"
+  },
+  {
+    "n": 9,
+    "label": "Seed of the gain errors",
+    "selector": "[aria-label=\"Calibration seed\"]"
+  },
+  {
+    "n": 10,
+    "label": "Summary of each effect on the current preview",
+    "selector": "section[data-section=\"effects\"] .effect-summary >> nth=-1"
+  }
+]

@@ -1,0 +1,42 @@
+[
+  {
+    "n": 1,
+    "label": "Colour map",
+    "selector": "[aria-label=\"Colour map\"]"
+  },
+  {
+    "n": 2,
+    "label": "Stretch: asinh (noise-anchored), sqrt, linear",
+    "selector": "[aria-label=\"Display stretch\"]"
+  },
+  {
+    "n": 3,
+    "label": "Scale presets: Auto, Faint, clip percentiles, Min–Max",
+    "selector": "[aria-label=\"Scale clip preset\"]"
+  },
+  {
+    "n": 4,
+    "label": "Noise reference σ: full-resolution image or displayed pixels",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Colour scale')) .sky-sigma-ref-label"
+  },
+  {
+    "n": 5,
+    "label": "Reference σ value",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Colour scale')) .sky-sigma-ref .sky-side-meta"
+  },
+  {
+    "n": 6,
+    "label": "Minimum and maximum of the colour scale",
+    "selector": "[aria-label=\"Minimum display flux\"]"
+  },
+  {
+    "n": 7,
+    "label": "Flux unit",
+    "selector": "[aria-label=\"Display flux unit\"]"
+  },
+  {
+    "n": 8,
+    "label": "Lock scale across zooms, views and edits",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Colour scale')) .switch-row:has-text('Lock scale')"
+  }
+]

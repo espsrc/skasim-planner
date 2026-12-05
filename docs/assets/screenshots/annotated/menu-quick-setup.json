@@ -1,0 +1,37 @@
+[
+  {
+    "n": 1,
+    "label": "Quick setup menu: replaces the plan with a starter setup",
+    "selector": "[aria-label=\"Quick setup\"]"
+  },
+  {
+    "n": 2,
+    "label": "Expand / collapse every setup section",
+    "selector": ".quick-setups-bar button:has-text(\"Expand all\")"
+  },
+  {
+    "n": 3,
+    "label": "SKA-MID AA* HI spectral-line setup",
+    "selector": "[aria-label=\"Quick setup options\"] option:text-is(\"MID AA* HI\")"
+  },
+  {
+    "n": 4,
+    "label": "SKA-MID AA2 continuum setup",
+    "selector": "[aria-label=\"Quick setup options\"] option:text-is(\"MID AA2 continuum\")"
+  },
+  {
+    "n": 5,
+    "label": "SKA-LOW AA* full-band continuum setup",
+    "selector": "[aria-label=\"Quick setup options\"] option:text-is(\"LOW AA* full band\")"
+  },
+  {
+    "n": 6,
+    "label": "MeerKAT L-band continuum setup",
+    "selector": "[aria-label=\"Quick setup options\"] option:text-is(\"MeerKAT L-band continuum\")"
+  },
+  {
+    "n": 7,
+    "label": "VLA A-configuration L-band continuum setup",
+    "selector": "[aria-label=\"Quick setup options\"] option:text-is(\"VLA-A L-band continuum\")"
+  }
+]

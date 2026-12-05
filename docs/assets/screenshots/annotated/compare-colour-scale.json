@@ -1,0 +1,20 @@
+[
+  {
+    "n": 1,
+    "label": "Auto · asinh",
+    "selector": ".sky-plot-group",
+    "state": "Scale preset Auto, stretch asinh, zoom 2"
+  },
+  {
+    "n": 2,
+    "label": "Faint · asinh",
+    "selector": ".sky-plot-group",
+    "state": "Scale preset Faint, stretch asinh, zoom 2"
+  },
+  {
+    "n": 3,
+    "label": "Min–Max · linear",
+    "selector": ".sky-plot-group",
+    "state": "Scale preset Min–Max, stretch linear, zoom 2"
+  }
+]

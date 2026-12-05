@@ -13,7 +13,7 @@ build/
 dist/
 
 # Node / frontend build deps (built static assets under src/skasim_planner/static ARE shipped)
-web/node_modules/
+web/node_modules
 web/.vite/
 
 # Temporary / editor

@@ -1,0 +1,22 @@
+[
+  {
+    "n": 1,
+    "label": "Section header: summary of the array (click to fold)",
+    "selector": "section[data-section=\"telescope\"] button.section-head"
+  },
+  {
+    "n": 2,
+    "label": "Observatory buttons (SKA-MID, SKA-LOW, MeerKAT, ...)",
+    "selector": "section[data-section=\"telescope\"] button.chip:text-is(\"VLA\")"
+  },
+  {
+    "n": 3,
+    "label": "Other observatories known to SKASim",
+    "selector": "[aria-label=\"Other observatories\"]"
+  },
+  {
+    "n": 4,
+    "label": "Assembly / configuration: stations and maximum baseline",
+    "selector": "section[data-section=\"telescope\"] select[data-field=\"telescope\"]"
+  }
+]

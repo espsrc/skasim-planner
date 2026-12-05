@@ -1,0 +1,14 @@
+[
+  {
+    "n": 1,
+    "label": "PB cutoff: None",
+    "selector": ".sky-plot-group",
+    "state": "PB corrected, PB cutoff None, zoom 0.25"
+  },
+  {
+    "n": 2,
+    "label": "PB cutoff: 20 %",
+    "selector": ".sky-plot-group",
+    "state": "PB corrected, PB cutoff 0.2, zoom 0.25"
+  }
+]

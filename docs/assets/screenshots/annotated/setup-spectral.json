@@ -1,0 +1,37 @@
+[
+  {
+    "n": 1,
+    "label": "Spectral mode: Continuum, Zoom or Line",
+    "selector": "section[data-section=\"observation\"] .seg:has(button:text-is(\"Zoom\"))"
+  },
+  {
+    "n": 2,
+    "label": "Receiver band",
+    "selector": "section[data-section=\"observation\"] .field-inline:has(.fi-label:text-is(\"Band\"))"
+  },
+  {
+    "n": 3,
+    "label": "Receiver range of the selected band",
+    "selector": "section[data-section=\"observation\"] >> text=/receiver:/"
+  },
+  {
+    "n": 4,
+    "label": "Centre frequency",
+    "selector": "[aria-label=\"Centre frequency in MHz\"]"
+  },
+  {
+    "n": 5,
+    "label": "Which grid quantities you type in",
+    "selector": "[aria-label=\"Spectral grid inputs\"]"
+  },
+  {
+    "n": 6,
+    "label": "Bandwidth and channel width",
+    "selector": "section[data-section=\"observation\"] .field-inline:has(.fi-label:text-is(\"BW · Δν\"))"
+  },
+  {
+    "n": 7,
+    "label": "Derived channel count and effective bandwidth",
+    "selector": "section[data-section=\"observation\"] >> text=/effective BW/"
+  }
+]

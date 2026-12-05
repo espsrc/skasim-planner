@@ -23,6 +23,16 @@ The **Telescope** section at the top of the left setup panel selects the observa
 
 The six core observatories (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-MERLIN**, **LOFAR**) appear as direct quick-select pills; the remaining observatories (**ALMA**, **ATCA**, **CARMA**, **SMA**, plus any custom `.tm` telescopes) live in the **Other…** dropdown.
 
+<figure markdown="span">
+  ![Annotated Telescope section showing observatory buttons, Other dropdown, and assembly selector](../assets/screenshots/annotated/setup-telescope.webp){ .screenshot }
+  <figcaption><strong>Telescope</strong> section of the left setup panel.</figcaption>
+</figure>
+
+1. **Section header** — displays a summary of the active array; click to expand or fold.
+2. **Observatory buttons** — quick-select pills for SKA-MID, SKA-LOW, MeerKAT, VLA, e-MERLIN, and LOFAR.
+3. **Other observatories** — dropdown for ALMA, ATCA, CARMA, SMA, and any custom `.tm` layouts.
+4. **Assembly / configuration** — selects the station subset or configuration, showing station count and maximum baseline.
+
 !!! note "Switching observatories preserves your imaging passes"
     Switching observatory selects its default configuration, retunes the receiver only if your current frequency falls outside its coverage, and picks an appropriate noise mode. It never overwrites your imaging passes, FoV, pixel count, or WSClean flags — use **Imaging passes → Suggest** if you want to resize the image to the new primary beam and PSF.
 

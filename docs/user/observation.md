@@ -8,6 +8,19 @@ This page covers the **Spectral setup**, **Observation time**, and **Noise & eng
 
 The **Spectral setup** section configures the centre frequency $\nu_{\mathrm{center}}$, total bandwidth $B$, channel count $n$, and channel width $\Delta\nu$.
 
+<figure markdown="span">
+  ![Annotated Spectral setup section showing modes, receiver bands, frequency, and spectral grid controls](../assets/screenshots/annotated/setup-spectral.webp){ .screenshot }
+  <figcaption><strong>Spectral setup</strong> section of the setup panel.</figcaption>
+</figure>
+
+1. **Spectral mode** — switch between **Continuum**, **Zoom**, and **Line** presets.
+2. **Receiver band** — quick-select buttons for the active observatory's official receiver bands.
+3. **Receiver range** — official frequency span of the selected receiver band.
+4. **Centre frequency** — band centre $\nu_{\mathrm{center}}$ in MHz.
+5. **Grid inputs** — chooses which two of `(Bandwidth, Channels, Channel width)` you type in.
+6. **Bandwidth and channel width** — editable fields for the chosen pair of grid quantities.
+7. **Derived summary** — automatically computed third grid quantity and effective bandwidth $B_{\mathrm{eff}}$.
+
 ### Quick modes: Continuum, Zoom, Line
 
 - **Continuum:** displays one-click receiver-band buttons for the active observatory (setting the band's default centre frequency, bandwidth, and `64` channels) along with the official receiver frequency span.
@@ -51,6 +64,31 @@ You can also point the phase centre directly at any loaded model using its **Fix
 
 ## Observation time, dump time & RMS solver
 
+<figure markdown="span">
+  ![Annotated Observation time section showing duration, dump time, and RMS time solver](../assets/screenshots/annotated/setup-time.webp){ .screenshot }
+  <figcaption><strong>Observation time</strong> section with duration slider, correlator dump time, and target-RMS solver.</figcaption>
+</figure>
+
+1. **Observation duration and unit** — numeric duration in `s`, `min`, or `h`.
+2. **Duration slider** — logarithmic scale from `1 min` to `12 h`.
+3. **Correlator dump time $\tau$** — integration interval per visibility dump.
+4. **Dump-time presets** — one-click buttons for `½`, `1`, `2`, `4`, `8`, and `16` s.
+5. **Dumps & time-smearing summary** — total number of OSKAR dumps and PB-edge time-smearing retention.
+6. **Target rms** — desired image sensitivity in µJy/beam for the time solver.
+7. **Target rms mode** — whether the target refers to **Auto**, **Continuum**, or **Per channel**.
+8. **Solve** — computes and applies the observation duration needed to reach the target rms.
+
+Longer tracks rotate baselines further through the $(u, v)$ plane, filling radial and azimuthal gaps and improving PSF sidelobes alongside thermal sensitivity:
+
+<figure markdown="span">
+  ![Comparison of uv coverage for 15 min snapshot, 1 h track, and 8 h track on SKA-MID AA*](../assets/screenshots/annotated/compare-uv-track.webp){ .screenshot }
+  <figcaption>Effect of observation duration on SKA-MID AA* uv coverage at $\delta = -30^\circ$ (centred on transit).</figcaption>
+</figure>
+
+1. **15 min snapshot** (`0.25 h`) — sparse radial arms with higher sidelobes and a slightly more elongated beam.
+2. **1 h track** (`1 h`) — curved Earth-rotation arcs begin filling the inner and mid-$uv$ plane.
+3. **8 h track** (`8 h`) — dense azimuthal synthesis across the full $uv$ disc.
+
 ### Duration
 
 Set **Duration** in **s**, **min**, or **h** (`1 s` to `30 d`), or drag the logarithmic slider (`1 min` to `12 h`).
@@ -87,6 +125,18 @@ To specify an exact UTC start time instead, open the **Beam & track** tab (`4`) 
 ## Noise & engine
 
 The **Noise & engine** section controls both the SKASim thermal-noise configuration and the planner's numerical engine settings:
+
+<figure markdown="span">
+  ![Annotated Noise & engine section showing thermal-noise mode, SEFD file, efficiency, gridding kernel, and dump sampling](../assets/screenshots/annotated/setup-noise.webp){ .screenshot }
+  <figcaption><strong>Noise &amp; engine</strong> section of the setup panel.</figcaption>
+</figure>
+
+1. **Thermal-noise mode** — chooses between SEFD injection, OSKAR visibility noise range, OSKAR telescope-model noise, and noiseless.
+2. **SEFD file** — station SEFD table referenced by SKASim.
+3. **SEFD JSON download** — generates and downloads a SKASim-compatible station SEFD JSON table.
+4. **Correlator efficiency $\eta_c$** — efficiency factor applied in the radiometer equation (default `0.88`).
+5. **Gridding kernel** — selects the preview engine's gridding kernel (**Kaiser-Bessel (AA)** or **Nearest-cell**).
+6. **Dump sampling** — **Exact** grids every physical dump instead of adaptive thinning.
 
 ### Thermal noise modes
 

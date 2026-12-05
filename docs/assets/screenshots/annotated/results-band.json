@@ -1,0 +1,17 @@
+[
+  {
+    "n": 1,
+    "label": "Array and plan summary",
+    "selector": ".results-band .band-plan"
+  },
+  {
+    "n": 2,
+    "label": "Headline continuum rms",
+    "selector": ".results-band .band-item.band-hero"
+  },
+  {
+    "n": 3,
+    "label": "Further results: channel rms, ΔTb, PSF, PB FWHM, LAS, ...",
+    "selector": ".results-band .band-item >> nth=3"
+  }
+]

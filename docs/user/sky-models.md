@@ -54,9 +54,12 @@ In **Target & sky models**, the **Demo field** row lets you (re-)add all three d
 The **Background** row generates a realistic extragalactic radio source catalogue centred on your active phase centre, allowing you to test confusion, CLEAN residuals, calibration scatter, and wide-field sidelobes without preparing an external catalogue.
 
 <figure markdown="span">
-  ![Target and sky models panel showing Demo field and Background controls with 300 synthetic background sources rendered in the Sky preview](../assets/screenshots/12-sky-background-sources.webp){ .screenshot }
-  <figcaption><strong>Target &amp; sky models</strong> expanded with the <strong>Demo field</strong> and <strong>Background</strong> rows, after adding 300 Matthews et al. (2021) synthetic background sources across <code>50% PB</code>.</figcaption>
+  ![Comparison of synthetic background sources without and with extended radio galaxies at 150 MHz on SKA-LOW AA*](../assets/screenshots/annotated/compare-extended-galaxies.webp){ .screenshot }
+  <figcaption>Synthetic background sources at 150 MHz (SKA-LOW AA*, Briggs −0.5, 300 sources, seed 5, zoomed 64×) with <strong>Include extended radio galaxies</strong> off vs on.</figcaption>
 </figure>
+
+1. **Without extended radio galaxies** — every galaxy is rendered as a single elliptical Gaussian from the Matthews et al. (2021) counts and Windhorst et al. (1990) size distribution.
+2. **With extended radio galaxies** — the same host galaxy (`~30 mJy`, `~31″` span) is split into a flat-spectrum core plus steep-spectrum arms while keeping its 1.4 GHz flux and position, leaving neighbouring sources unchanged.
 
 ### Controls
 
@@ -79,6 +82,27 @@ At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a 
 
 ## Managing loaded models
 
+<figure markdown="span">
+  ![Annotated Target & sky models section showing phase centre, dropzone, demo field, background controls, extended radio galaxies toggle, moved badge, and per-model actions](../assets/screenshots/annotated/setup-models.webp){ .screenshot }
+  <figcaption><strong>Target &amp; sky models</strong> section with the HI disc galaxy moved to the phase centre.</figcaption>
+</figure>
+
+1. **Phase centre (RA / Dec)** — target coordinates, offline target alias, or online Sesame lookup.
+2. **Drop zone** — drag and drop or browse FITS images, spectral cubes, CASA folders, or JSON/CSV catalogues.
+3. **Server path** — read a sky model directly from a path on the server disk (localhost only).
+4. **Demo field** — pick a declination (`−80°` to `+80°`) and click **Add demo field**.
+5. **Background field & count** — field diameter as a fraction of primary-beam FWHM and requested galaxy count.
+6. **Seed & Add background sources** — reproducible realization seed (`1`–`5`) and generator button.
+7. **Include extended radio galaxies** — toggles multi-component FR I, FR II, and bent-tail radio galaxies in the synthetic background.
+8. **Footprint colour** — colour swatch matching the model's outline in the Sky viewer and curve in Spectrum.
+9. **Show / hide** — enables or disables the model in previews, detectability, and exports.
+10. **Model name** — click to expand metadata, detectability, and extra actions.
+11. **`moved` badge** — shown when a model has been moved to the phase centre; click to restore its original position.
+12. **Fix centre** — sets the observation's **Phase centre** to this model's centre.
+13. **Fix centre & FoV** — sets both **Phase centre** and the active pass's FoV to frame this model.
+14. **Move model to phase centre** — re-centres the model on the current phase centre in memory without modifying files on disk.
+15. **Remove model** — deletes the model from the current session.
+
 Each model row displays its colour swatch (matching its footprint on the **Sky** tab and curve on the **Spectrum** tab), enable/disable checkbox, name, size/count token, and quick actions:
 
 - **Crosshair (`Fix centre`):** sets the observation's **Phase centre** to the model's centre.
@@ -86,3 +110,11 @@ Each model row displays its colour swatch (matching its footprint on the **Sky**
 - **Move to phase centre (`Move model to phase centre`):** re-centres the model on the current **Phase centre** in memory without modifying your files on disk (component catalogues use an exact North-preserving spherical rotation that preserves angular separations and position angles; FITS/CASA images, cubes, and spectral-index maps update their WCS reference around the model centre pixel). Moved models display a **`moved`** badge showing the original centre in its tooltip — click the badge or **Restore original position** in the expanded details to undo. Exporting a SKASim run bundle writes moved copies (updated FITS WCS and rotated JSON catalogue rows) and never references the original file paths for moved models.
 - **Expand (click model name):** reveals the SKASim type, centre/span (and original centre when moved), detectability summary (**Apparent flux**, **Peak Jy/beam**, **Peak S/N**, count of sources `≥ 5σ`, and **`Larger than LAS`** badge if the source exceeds the array's largest angular scale), plus **Move to phase centre** / **Restore original position**, **Download JSON** (for catalogues), or **Attach α FITS…** / **Attach .tt1 folder…** (for images).
 - **Remove (`✕`):** deletes the model from the current session.
+
+<figure markdown="span">
+  ![Comparison before and after moving the FR II radio galaxy model to the phase centre](../assets/screenshots/annotated/compare-move-to-center.webp){ .screenshot }
+  <figcaption><strong>Move model to phase centre</strong> applied to the demo FR II radio galaxy (SKA-MID AA*, Band 2, zoom 2×).</figcaption>
+</figure>
+
+1. **Before: FR II off-axis at `(+5′, +3′)`** — default demo field with the FR II galaxy offset from the phase centre `(0′, 0′)`.
+2. **After: Move model to phase centre** — the FR II model sits on `(0′, 0′)` where the primary-beam response is 100%, while the field catalogue and HI disc galaxy stay at their original positions.

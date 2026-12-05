@@ -1,0 +1,32 @@
+[
+  {
+    "n": 1,
+    "label": "SKASim rule (exact): value follows SKASim's own rules",
+    "selector": "header.app-header .popover:has-text('Provenance legend') .kv-row:has-text('SKASim rule')"
+  },
+  {
+    "n": 2,
+    "label": "Planner estimate: analytical or Fourier estimate",
+    "selector": "header.app-header .popover:has-text('Provenance legend') .kv-row:has-text('Planner estimate')"
+  },
+  {
+    "n": 3,
+    "label": "Placeholder data: bundled stand-in values",
+    "selector": "header.app-header .popover:has-text('Provenance legend') .kv-row:has-text('Placeholder')"
+  },
+  {
+    "n": 4,
+    "label": "Full simulation needed: only SKASim can answer",
+    "selector": "header.app-header .popover:has-text('Provenance legend') .kv-row:has-text('Full simulation')"
+  },
+  {
+    "n": 5,
+    "label": "Show provenance as text labels instead of dots",
+    "selector": "header.app-header .popover:has-text('Provenance legend') label:has-text('Show provenance as text labels')"
+  },
+  {
+    "n": 6,
+    "label": "Keyboard shortcuts",
+    "selector": "header.app-header .popover:has-text('Provenance legend') code >> nth=0"
+  }
+]

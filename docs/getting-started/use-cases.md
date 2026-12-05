@@ -128,6 +128,15 @@ skasim --config skasim-plan.json
 - The blue **image `"<tag>"`** square marks your active pass's imaged FoV; anything outside it is **uncleaned** during deconvolution.
 - With **CLEAN residuals** enabled, off-field sources inside `1.5×` the image width cast dirty-beam sidelobes directly across your target field; **Checks** lists an `outside_sources` diagnostic reporting how many catalogue sources sit outside the FoV and the apparent flux of the brightest one.
 
+<figure markdown="span">
+  ![Comparison of Sky viewer at 0.25x, 1x, and 8x zoom on the FR II radio galaxy](../assets/screenshots/annotated/compare-zoom.webp){ .screenshot }
+  <figcaption>Zooming across scales in the <strong>Sky</strong> tab: wide off-field context (0.25×), full imaged FoV (1×), and close-up on the FR II radio galaxy (8×).</figcaption>
+</figure>
+
+1. **Zoom `0.25×`** — exposes catalogue sources beyond the imaged FoV box and outside the primary-beam FWHM.
+2. **Zoom `1×`** — frames the full active imaging-pass field of view.
+3. **Zoom `8×`** — centred via **Go to model… → FR II radio galaxy** to inspect resolved lobe and hotspot structure.
+
 ---
 
 ## 8. Primary-beam correction and noise amplification
@@ -144,3 +153,19 @@ skasim --config skasim-plan.json
 - Notice that $\sigma$ contours follow **local** significance $I_{\mathrm{pbcor}} / (\sigma_0 / P_{\mathrm{eff}})$, so noise peaks at the edge do not falsely cross $3\sigma$ contours even though visual noise amplitude grows toward the cutoff ring.
 - If you set `-primary-beam-limit <p>` in **Extra WSClean flags**, the **PB cutoff** selector locks to that value automatically.
 - Watch for the warning *"Cutoff below beam model validity"* if you drop below a beam model's validated power limit (typically `5%`, or `10%` for LOFAR HBA Dutch).
+
+<figure markdown="span">
+  ![Comparison of Apparent vs PB-corrected Sky preview at 0.5x zoom](../assets/screenshots/annotated/compare-pb-correction.webp){ .screenshot }
+  <figcaption>Apparent (uncorrected) vs <strong>PB corrected</strong> view at `0.5×` zoom with a 20% primary-beam cutoff.</figcaption>
+</figure>
+
+1. **Apparent (no PB correction)** — uniform thermal noise across the field while off-axis sources fade with the primary beam.
+2. **PB corrected** (`PB cutoff 20%`) — restores intrinsic fluxes while noise rises as $\sigma_0 / P_{\mathrm{eff}}$ toward the dotted cutoff ring.
+
+<figure markdown="span">
+  ![Comparison of PB cutoff None vs 20 percent on a PB-corrected Sky preview at 0.25x zoom](../assets/screenshots/annotated/compare-pb-cutoff.webp){ .screenshot }
+  <figcaption>Effect of the <strong>PB cutoff</strong> mask on a wide (`0.25×`) PB-corrected view.</figcaption>
+</figure>
+
+1. **PB cutoff: None** — without a cutoff, dividing by small beam responses amplifies edge noise without bound.
+2. **PB cutoff: 20%** — blanks pixels where beam power drops below 20% (limiting noise inflation to `5×`).

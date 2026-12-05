@@ -6,16 +6,18 @@
 
 ## Installation
 
-=== "PyPI (recommended)"
+=== "From GitHub (pip)"
+
+    `skasim-planner` is not published on PyPI yet. Install directly from GitHub with `pip`:
 
     ```bash
-    pip install skasim-planner
+    pip install "git+https://github.com/espsrc/skasim-planner.git"
     ```
 
     Or with [`uv`](https://docs.astral.sh/uv/):
 
     ```bash
-    uv pip install skasim-planner
+    uv pip install "git+https://github.com/espsrc/skasim-planner.git"
     ```
 
 === "From source (editable)"
@@ -99,6 +101,23 @@ skasim-planner estimate plan.json --beam-model skasim --json
 
 See [HTTP API & CLI Reference](../reference/api-cli.md) for the complete list of flags for `validate` and `estimate`.
 
+### Top header bar
+
+<figure markdown="span">
+  ![Annotated header bar of skasim-planner](../assets/screenshots/annotated/header.webp){ .screenshot }
+  <figcaption><strong>Header bar</strong> — navigation tabs, sync status, diagnostic checks, export, provenance legend, theme, and Results-column toggle.</figcaption>
+</figure>
+
+1. **Plan title** — click to edit the name written into summaries and saved sessions.
+2. **Workspace tabs** — switch between **Sky**, **Spectrum**, **Array & PSF**, **Beam & track**, and **Config** (keys `1`–`5`).
+3. **Sync status** — green dot when estimates and sky preview are up to date; animated while computing.
+4. **Checks chip** — live count of warnings and errors; click to inspect diagnostics.
+5. **Reset plan** — restores the default worked example.
+6. **Export menu** — download a SKASim run bundle, config JSON, summary report, or save/open a session.
+7. **Help** — opens the provenance legend and keyboard shortcuts.
+8. **Light / dark theme** — switches between light and dark colour schemes.
+9. **Results column toggle** — shows or hides the right-hand Results column (key `r`).
+
 ---
 
 ## Offline use
@@ -115,6 +134,23 @@ See [HTTP API & CLI Reference](../reference/api-cli.md) for the complete list of
 ## Your first plan in 5 minutes
 
 When you open `skasim-planner`, it boots into a complete worked example: **SKA-MID AA\*** observing the built-in demo field at Band 2 (`1393.24 MHz`), loaded with three demo models (a 160-component field catalogue, an FR II radio galaxy with a spectral-index map, and an HI disc galaxy at $z = 0.0195$).
+
+Use **Quick setup…** at the top of the left setup panel to load one of five ready-made starter plans:
+
+<figure markdown="span">
+  ![Annotated Quick setup menu showing five starter plans and Expand all button](../assets/screenshots/annotated/menu-quick-setup.webp){ .screenshot }
+  <figcaption><strong>Quick setup menu</strong> — starter configurations at the top of the left setup panel.</figcaption>
+</figure>
+
+1. **Quick setup menu** — replaces the current plan with a starter setup.
+2. **Expand / collapse all** — opens or folds every setup section at once.
+3. **MID AA\* HI** — SKA-MID AA\* HI spectral-line setup.
+4. **MID AA2 continuum** — SKA-MID AA2 continuum setup.
+5. **LOW AA\* full band** — SKA-LOW AA\* full-band continuum setup.
+6. **MeerKAT L-band continuum** — MeerKAT L-band continuum setup.
+7. **VLA-A L-band continuum** — VLA A-configuration L-band continuum setup.
+
+<!-- -->
 
 1. **Choose a telescope and band.**
    In the left **Setup** panel, click an observatory pill (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-MERLIN**, **LOFAR**, or pick another from **Other…**), then choose an assembly or configuration. Under **Spectral setup**, click a receiver band button (e.g. Band **2** on SKA-MID) or switch to **Zoom** / **Line** for spectral-line setups.

@@ -30,7 +30,7 @@ Planning a radio interferometry observation — or configuring an end-to-end SKA
 - **Physical & SKASim-parity primary beams:** Cited per-station-type primary beams (including heterogeneous baseline beams for SKA-MID, e-MERLIN, LOFAR ILT, and CARMA, plus elevation foreshortening for planar aperture arrays), alongside an exact **SKASim 0.5 parity** Gaussian mode.
 - **Interactive Fourier sky preview:** GPU-accelerated (WebGL2) **Restored**, **Dirty**, **Model × PB**, and **Model** views from **1/16×** (zoomed out beyond the imaged FoV) to **256×**, with **PB-corrected** views, configurable **PB cutoff**, noise-anchored `asinh`/`sqrt`/`linear` stretches, local $\sigma$ contours, channel scrubbing, and **2-D / 3-D FITS** export.
 - **Experimental physical imaging effects:** Toggle anisotropic bandwidth and time-average smearing, multi-level CLEAN residual sidelobes (from both inside and outside the imaged field), and scalar antenna gain calibration errors with predicted and measured dynamic range.
-- **Bring your own sky models (or generate them):** Drag-and-drop JSON/CSV component catalogues, FITS Stokes-I + spectral-index ($\alpha$) maps, CASA `.model`/`.image`/`.tt0`/`.tt1` folders, and FITS spectral cubes, plus built-in **Demo field** models and synthetic extragalactic **Background** catalogues.
+- **Bring your own sky models (or generate them):** Drag-and-drop JSON/CSV component catalogues, FITS Stokes-I + spectral-index ($\alpha$) maps, CASA `.model`/`.image`/`.tt0`/`.tt1` folders, and FITS spectral cubes, plus built-in **Demo field** models and synthetic extragalactic **Background** catalogues with optional extended radio galaxies (FR I, FR II, bent tails). **Move model to phase centre** re-centres any model in memory without touching your files.
 - **Validated SKASim hand-off & CLI:** Import or edit SKASim JSON configs live, export portable `.zip` run bundles, save/reopen planner sessions, export Markdown/JSON summaries, or script `skasim-planner validate` and `skasim-planner estimate` from the command line.
 
 ---
@@ -57,4 +57,5 @@ Every scientific value in the interface, API responses, and exported summaries c
 - **[Use Cases](getting-started/use-cases.md)** — step-by-step recipes for continuum, HI cubes, SKA-LOW wide fields, e-MERLIN, smearing checks, and SKASim export.
 - **[User Guide](user/telescope-array.md)** — detailed walkthrough of every setup section, tab, and export option.
 - **[Physical & Mathematical Models](physics/models.md)** — complete equations, conventions, and literature references behind every calculation.
+- **[Synthetic Sky Population](physics/sky-population.md)** — the demo field and background source models, adopted numbers, and the surveys behind them.
 - **[Optimisation & Benchmarks](performance/optimisation.md)** — CPU optimisations, thread tuning, caching, and measured speed-up plots.

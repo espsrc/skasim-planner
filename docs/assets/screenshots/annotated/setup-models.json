@@ -1,0 +1,77 @@
+[
+  {
+    "n": 1,
+    "label": "Phase centre (RA / Dec)",
+    "selector": "[aria-label=\"Phase centre (RA / Dec)\"]"
+  },
+  {
+    "n": 2,
+    "label": "Drop zone: upload FITS images, cubes or catalogues",
+    "selector": "section[data-section=\"models\"] .dropzone"
+  },
+  {
+    "n": 3,
+    "label": "Read a model from a path on the server disk",
+    "selector": "section[data-section=\"models\"] button:text-is(\"Add\")"
+  },
+  {
+    "n": 4,
+    "label": "Demo field: declination and Add demo field",
+    "selector": "section[data-section=\"models\"] button:has-text(\"Add demo field\")"
+  },
+  {
+    "n": 5,
+    "label": "Background sources: field diameter and number",
+    "selector": "[aria-label=\"Number of background sources\"]"
+  },
+  {
+    "n": 6,
+    "label": "Seed and Add background sources",
+    "selector": "section[data-section=\"models\"] button:has-text(\"Add background sources\")"
+  },
+  {
+    "n": 7,
+    "label": "Include extended radio galaxies (FR I, FR II, bent tails)",
+    "selector": "section[data-section=\"models\"] label:has-text(\"Include extended radio galaxies\")"
+  },
+  {
+    "n": 8,
+    "label": "Footprint colour in the sky viewer",
+    "selector": "section[data-section=\"models\"] .color-swatch >> nth=2"
+  },
+  {
+    "n": 9,
+    "label": "Show / hide the model",
+    "selector": "section[data-section=\"models\"] .model-row input[type=\"checkbox\"] >> nth=2"
+  },
+  {
+    "n": 10,
+    "label": "Model name: click for details",
+    "selector": "section[data-section=\"models\"] button.model-name >> nth=2"
+  },
+  {
+    "n": 11,
+    "label": "Moved badge: click to restore the original position",
+    "selector": "section[data-section=\"models\"] button.model-moved-tag"
+  },
+  {
+    "n": 12,
+    "label": "Centre the phase centre on this model",
+    "selector": "section[data-section=\"models\"] button[aria-label^=\"Fix phase centre to\"] >> nth=2"
+  },
+  {
+    "n": 13,
+    "label": "Centre on this model and fit the FoV to it",
+    "selector": "section[data-section=\"models\"] button[aria-label^=\"Fix phase centre & FoV\"] >> nth=2"
+  },
+  {
+    "n": 14,
+    "label": "Move model to phase centre (in memory, files untouched)",
+    "selector": "section[data-section=\"models\"] button[aria-label^=\"Move \"] >> nth=2"
+  },
+  {
+    "n": 15,
+    "label": "Remove the model",
+    "selector": "section[data-section=\"models\"] button[title=\"Remove model\"] >> nth=2"
+  }
+]

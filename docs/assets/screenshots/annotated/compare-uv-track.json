@@ -1,0 +1,20 @@
+[
+  {
+    "n": 1,
+    "label": "15 min snapshot",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"uv coverage\"))",
+    "state": "Observation duration 0.25 h"
+  },
+  {
+    "n": 2,
+    "label": "1 h track",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"uv coverage\"))",
+    "state": "Observation duration 1 h"
+  },
+  {
+    "n": 3,
+    "label": "8 h track",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"uv coverage\"))",
+    "state": "Observation duration 8 h"
+  }
+]

@@ -1,0 +1,42 @@
+[
+  {
+    "n": 1,
+    "label": "Observed band, channels and per-channel rms",
+    "selector": ".workspace .toolbar >> text=/channels of/"
+  },
+  {
+    "n": 2,
+    "label": "Show OH maser / RFI line markers",
+    "selector": ".workspace .toolbar label:has-text(\"OH\")"
+  },
+  {
+    "n": 3,
+    "label": "Download either plot as PNG",
+    "selector": ".workspace .toolbar button:has-text(\"PNG (coverage)\")"
+  },
+  {
+    "n": 4,
+    "label": "Receiver coverage: bands, observed band (drag to move) and model spectra",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Receiver coverage\"))"
+  },
+  {
+    "n": 5,
+    "label": "Receivers of the telescope",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Receiver coverage\")) @ (2, 90) px"
+  },
+  {
+    "n": 6,
+    "label": "Observed band",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Receiver coverage\")) @ (2, 135) px"
+  },
+  {
+    "n": 7,
+    "label": "Observed band: channels, spectral lines, velocity axis and the 5σ point-source limit",
+    "selector": ".workspace .plot-card:has(.plot-card-head > span:first-child:text-is(\"Observed band\"))"
+  },
+  {
+    "n": 8,
+    "label": "Hover read-out; click sends the channel to the Sky tab",
+    "selector": ".workspace >> text=/Hover the band/"
+  }
+]

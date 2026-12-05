@@ -15,6 +15,41 @@ On wide screens (`≥ 1440 px`), the **Results** column sits on the right; press
 - **All details:** expandable breakdown grouping Resolution, Sensitivity, and Field/data/sampling (including **Highest sidelobe**, **Natural-weighting rms**, **Weighting factor**, **Shadowed weight**, and **Engine sampling**).
 
 <figure markdown="span">
+  ![Annotated Results column showing pass selector, plan summary, headline rms, KPI tiles, provenance dots, and checks filter](../assets/screenshots/annotated/results-rail.webp){ .screenshot }
+  <figcaption><strong>Results</strong> column on the right side of the workspace.</figcaption>
+</figure>
+
+1. **Imaging pass** — selects which imaging pass the KPIs refer to.
+2. **Plan summary** — active array, frequency, time, target coordinates, and image geometry.
+3. **Headline sensitivity** — weighted image rms for the active pass.
+4. **Natural × weighting** — natural-weight rms multiplied by the weighting noise penalty $F_{\mathrm{wt}}$.
+5. **Result tiles** — key derived quantities (hover any tile for its definition and formula).
+6. **Provenance dot** — colour-coded indicator for SKASim rule, planner estimate, or placeholder.
+7. **Checks filter** — filter diagnostics by **All**, **Errors**, **Warnings**, or **Info**.
+8. **Diagnostic check** — click any row to jump directly to the relevant control.
+
+<figure markdown="span">
+  ![Annotated compact Results band shown when the Results column is collapsed](../assets/screenshots/annotated/results-band.webp){ .screenshot }
+  <figcaption>Compact <strong>Results band</strong> shown above the workspace when the Results column is hidden (key <code>r</code>).</figcaption>
+</figure>
+
+1. **Array and plan summary** — telescope, frequency, and duration at a glance.
+2. **Headline continuum rms** — weighted sensitivity for the active pass.
+3. **Further results** — channel rms, $\Delta T_b$, PSF, PB FWHM, LAS, and remaining KPIs.
+
+<figure markdown="span">
+  ![Annotated Help popover showing provenance legend, text-label toggle, and keyboard shortcuts](../assets/screenshots/annotated/menu-help.webp){ .screenshot }
+  <figcaption><strong>Help</strong> popover (<code>?</code> button in the header): provenance legend and keyboard shortcuts.</figcaption>
+</figure>
+
+1. **SKASim rule (exact)** — value follows SKASim's own configuration or runtime rules.
+2. **Planner estimate** — analytical or Fourier calculation by `skasim-planner`.
+3. **Placeholder data** — bundled stand-in input or any result derived from one.
+4. **Full simulation needed** — quantity that only a full SKASim/OSKAR run can answer.
+5. **Show provenance as text labels** — switches compact coloured dots to full text badges across the UI.
+6. **Keyboard shortcuts** — quick-reference list of single-key workspace shortcuts.
+
+<figure markdown="span">
   ![Dark theme overview of skasim-planner](../assets/screenshots/02-overview-dark.webp){ .screenshot }
   <figcaption>Dark theme toggled from the top-right moon/sun button. All plots, colour bars, and overlays adapt automatically.</figcaption>
 </figure>
@@ -27,6 +62,20 @@ The **Sky** tab renders interactive Fourier-plane sky previews on a GPU-accelera
 
 ### Top toolbar
 
+<figure markdown="span">
+  ![Annotated Sky tab toolbar showing pass selector, image product, PB corrected toggle, continuum/channel switcher, Go to model, and Display button](../assets/screenshots/annotated/sky-toolbar.webp){ .screenshot }
+  <figcaption><strong>Sky</strong> tab top toolbar.</figcaption>
+</figure>
+
+1. **Imaging pass** — selects which imaging pass is rendered.
+2. **Image product** — switches between **Restored**, **Dirty**, **Model × PB**, and **Model**.
+3. **PB corrected** — divides the image and noise by the effective primary beam $P_{\mathrm{eff}}(l, m)$.
+4. **Spectral selection** — switches between continuum (MFS) and a single-channel scrubber.
+5. **Go to model** — centres and zooms directly onto any loaded sky model.
+6. **Display** — opens or closes the Display panel (colour scale, overlays, and export).
+
+<!-- -->
+
 - **Imaging pass switcher** (shown when $> 1$ pass exists): switches active pass and shows Stokes polarisation if non-`I`.
 - **Image product:**
   - **Restored** (`Jy/beam`): apparent sky convolved with the restoring beam (plus thermal noise, optional realistic smearing, CLEAN residuals, and calibration errors).
@@ -38,7 +87,26 @@ The **Sky** tab renders interactive Fourier-plane sky previews on a GPU-accelera
 - **Go to model…:** zooms and recentres cleanly onto any loaded sky model's footprint.
 - **Display:** toggles the **Display** inspector (docked beside the canvas when space permits, floating otherwise).
 
-### Zoom, pan & below-1× exploration
+### Sky viewer, zoom & PB correction
+
+<figure markdown="span">
+  ![Annotated Sky viewer showing image label, PB contour, pixel-averaged badge, compass, beam ellipse, scale bar, zoom controls, colour bar, offset axes, and cursor readout](../assets/screenshots/annotated/sky-viewer.webp){ .screenshot }
+  <figcaption><strong>Sky viewer</strong> canvas, overlays, colour bar, and cursor readout bar.</figcaption>
+</figure>
+
+1. **Image label** — active imaging pass tag and Stokes parameter.
+2. **Primary-beam contour** — dashed `50%` (FWHM) primary-beam ring.
+3. **Pixel-averaged badge** — appears when pixels are coarser than $\theta_{\min}/2$; click to zoom straight to full resolution.
+4. **N / E compass** — sky orientation (north up, east left).
+5. **Synthesised beam** — restoring PSF ellipse at the current zoom scale.
+6. **Scale bar** — angular scale bar matching the displayed view.
+7. **Zoom controls** — zoom out, current zoom level, zoom in, fit (`1×`), and recentre on phase centre.
+8. **Colour bar** — flux density and $\sigma$ ticks; drag vertically to adjust the display maximum, double-click to reset.
+9. **Offset axes** — angular offsets $(\Delta l, \Delta m)$ from the phase centre.
+10. **Cursor read-out** — ICRS RA/Dec, offset, flux, local S/N, and primary-beam response at the pointer.
+11. **Image stats** — display pixel size, displayed noise $\sigma_{\mathrm{disp}}$, full-resolution noise $\sigma_{\mathrm{img}}$, and gridding kernel.
+
+<!-- -->
 
 - **Zoom range:** powers of two from **`1/16×`** (16× wider than the imaged pass FoV) up to **`256×`** via mouse wheel (zooms about the cursor), on-canvas **− / +** HUD buttons, or keyboard `+` / `−` / `0`.
 - **Zooming out below `1×`** reveals off-field sources outside the blue **image `"<tag>"`** FoV box so you can spot contaminating sources inside or beyond the primary beam.
@@ -46,21 +114,77 @@ The **Sky** tab renders interactive Fourier-plane sky previews on a GPU-accelera
 - **Pixel-averaged badge:** when display pixels are coarser than $\theta_{\min}/2$, an amber **`Pixel-averaged · click to zoom`** pill appears at the top of the canvas. Click it to jump straight to the zoom where the synthesised beam is properly sampled (`≥ 2.5 px` across $\theta_{\min}$).
 
 <figure markdown="span">
-  ![Sky preview zoomed into the FR II radio galaxy with the docked Display inspector open](../assets/screenshots/03-sky-frii-zoom.webp){ .screenshot }
-  <figcaption>Zooming into the <strong>FR II radio galaxy</strong> via <strong>Go to model…</strong> with the Results column collapsed and the docked <strong>Display</strong> inspector open.</figcaption>
+  ![Comparison of Sky viewer at 0.25x, 1x, and 8x zoom on the FR II radio galaxy](../assets/screenshots/annotated/compare-zoom.webp){ .screenshot }
+  <figcaption>Multi-scale exploration in the <strong>Sky</strong> tab from `0.25×` (wide off-field context) through `1×` (imaged FoV) to `8×` (FR II radio galaxy).</figcaption>
 </figure>
 
-<figure markdown="span">
-  ![Sky preview zoomed out to 0.5x showing sources outside the imaged FoV box](../assets/screenshots/04-sky-zoom-out.webp){ .screenshot }
-  <figcaption>Zoomed out to <strong>0.5×</strong>, exposing off-field catalogue sources outside the blue imaged-FoV box that contribute uncleaned sidelobes.</figcaption>
-</figure>
+1. **Zoom `0.25×`** — exposes sources outside the blue imaged-FoV box and beyond the primary beam.
+2. **Zoom `1×`** — frames the active imaging pass's field of view.
+3. **Zoom `8×`** — centred via **Go to model… → FR II radio galaxy** to inspect resolved structure.
 
 <figure markdown="span">
-  ![Sky preview in PB-corrected mode at 0.5x with 20% PB cutoff](../assets/screenshots/05-sky-pb-corrected.webp){ .screenshot }
-  <figcaption><strong>PB corrected</strong> view at <strong>0.5×</strong> showing the dashed <strong>PB FWHM · 50%</strong> ring, dotted <strong>PB cutoff · 20%</strong> mask boundary, and growing edge noise.</figcaption>
+  ![Comparison of Apparent vs PB-corrected Sky preview at 0.5x zoom](../assets/screenshots/annotated/compare-pb-correction.webp){ .screenshot }
+  <figcaption>Apparent (no PB correction) vs <strong>PB corrected</strong> view at `0.5×` zoom with a 20% PB cutoff.</figcaption>
 </figure>
+
+1. **Apparent (no PB correction)** — uniform thermal noise across the field while off-axis sources fade with primary-beam attenuation.
+2. **PB corrected** (`PB cutoff 20%`) — restores true intrinsic fluxes while edge noise rises as $\sigma_0 / P_{\mathrm{eff}}$ up to the dotted cutoff ring.
+
+<figure markdown="span">
+  ![Comparison of PB cutoff None vs 20 percent on a PB-corrected Sky preview at 0.25x zoom](../assets/screenshots/annotated/compare-pb-cutoff.webp){ .screenshot }
+  <figcaption><strong>PB cutoff</strong> comparison at `0.25×` zoom in PB-corrected mode.</figcaption>
+</figure>
+
+1. **PB cutoff: None** — without a cutoff, dividing by near-zero off-axis beam values amplifies edge noise without bound.
+2. **PB cutoff: 20%** — blanks pixels where beam power falls below `20%`, capping noise boost at `5×`.
 
 ### Display inspector
+
+<figure markdown="span">
+  ![Annotated Display panel Colour scale section](../assets/screenshots/annotated/sky-display-colour.webp){ .screenshot }
+  <figcaption><strong>Display</strong> inspector — <strong>Colour scale</strong> controls.</figcaption>
+</figure>
+
+1. **Colour map** — `Inferno`, `Viridis`, `Cubehelix`, `Grayscale`, or `Blue–Red`.
+2. **Stretch** — `asinh` (noise-anchored), `sqrt`, or `linear`.
+3. **Scale presets** — `Auto`, `Faint`, percentile clips (`99.5%`, `99%`, `95%`), and `Min–Max`.
+4. **Noise reference $\sigma$** — anchor stretch and contours to full-resolution **Image** noise or **Display** pixel noise.
+5. **Reference $\sigma$ value** — numerical noise scale currently anchoring the stretch.
+6. **Minimum and maximum** — explicit colour-scale bounds.
+7. **Flux unit** — `Jy`, `mJy`, `µJy`, or `nJy`.
+8. **Lock scale** — freezes `[min, max, β]` across zooms, views, and parameter edits.
+
+<figure markdown="span">
+  ![Comparison of Auto asinh, Faint asinh, and Min-Max linear colour-scale presets at 2x zoom](../assets/screenshots/annotated/compare-colour-scale.webp){ .screenshot }
+  <figcaption>Effect of colour-scale presets and stretch functions on the same `2×` view.</figcaption>
+</figure>
+
+1. **Auto · asinh** — noise-anchored default balancing bright peaks and faint emission.
+2. **Faint · asinh** — lower saturation ceiling (`25σ`) emphasising diffuse structure and the noise floor.
+3. **Min–Max · linear** — linear mapping over the full pixel range, highlighting only the brightest peaks.
+
+<figure markdown="span">
+  ![Annotated Display panel Overlays and Preview & export sections](../assets/screenshots/annotated/sky-display-overlays.webp){ .screenshot }
+  <figcaption><strong>Display</strong> inspector — <strong>Overlays</strong> and <strong>Preview &amp; export</strong> controls.</figcaption>
+</figure>
+
+1. **PB** — toggles primary-beam `50%` FWHM and cutoff contours.
+2. **FoV** — toggles the active imaging-pass field-of-view box.
+3. **Footprints** — toggles colour-coded sky-model outlines.
+4. **Beam** — toggles the PSF ellipse, scale bar, and N/E compass.
+5. **$\sigma$ contours** — toggles significance contours.
+6. **PB cutoff** — beam-power blanking threshold for the PB-corrected view.
+7. **Contour levels** — choose an explicit list of $\sigma$ levels or geometric $\sqrt{N}$ steps.
+8. **Negative contours** — toggles dashed negative $-\sigma$ contours.
+9. **Contour level chips** — active $\sigma$ levels (click `×` to remove).
+10. **Add $\sigma$ levels** — append custom significance levels.
+11. **Contour colour** — automatic per-level colours or a fixed colour.
+12. **Preview grid size** — `256 px` (fast) or `512 px` (sharp) preview raster.
+13. **New thermal-noise realization** — draws a new sky-anchored thermal noise seed.
+14. **Download PNG** — saves the rendered canvas and overlays as PNG.
+15. **Download FITS** — exports a 2-D FITS image (or 3-D FITS spectral cube in cube mode).
+
+<!-- -->
 
 - **Colour scale:**
   - **Colour map:** `Inferno` (default), `Viridis`, `Cubehelix`, `Grayscale`, `Blue–Red`.
@@ -87,9 +211,20 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
 ## 2. Spectrum tab (`2`)
 
 <figure markdown="span">
-  ![Spectrum tab showing receiver bands, draggable observed window, and zoomed band with HI line](../assets/screenshots/10-spectrum.webp){ .screenshot }
-  <figcaption><strong>Spectrum</strong> tab: top panel shows receiver bands and log–log apparent spectra across the full observatory range; bottom panel zooms into the observed band with radio velocity and channel selection.</figcaption>
+  ![Annotated Spectrum tab showing receiver coverage, observed band, spectral lines, and 5-sigma sensitivity limit](../assets/screenshots/annotated/tab-spectrum.webp){ .screenshot }
+  <figcaption><strong>Spectrum</strong> tab: receiver bands and log–log apparent spectra (top) paired with the zoomed observed band and velocity axis (bottom).</figcaption>
 </figure>
+
+1. **Observed band summary** — frequency span, channel count, and per-channel thermal rms.
+2. **OH / RFI markers** — toggles OH maser and RFI reference line markers.
+3. **PNG export** — downloads either the receiver-coverage plot or the observed-band plot as PNG.
+4. **Receiver coverage panel** — telescope receiver bands, draggable observed band, and apparent model spectra.
+5. **Telescope receivers** — official receiver bands (click any band to tune to its continuum preset).
+6. **Observed band bar** — drag horizontally to retune $\nu_{\mathrm{center}}$, or drag its handles to resize $B$.
+7. **Observed band panel** — individual channels, spectral lines, radio velocity axis, and the dashed $5\sigma$ point-source limit.
+8. **Hover & click read-out** — displays exact channel values on hover; clicking selects that channel in the **Sky** tab.
+
+<!-- -->
 
 - **Top panel — Receiver coverage & observed band:**
   - Displays all defined receiver bands for the active observatory; **click any band** to tune to its continuum preset.
@@ -101,14 +236,36 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
   - **Click** anywhere in the band to select that channel and inspect it in the **Sky** tab.
   - Export either plot as **PNG (coverage)** or **PNG (band)**.
 
+<figure markdown="span">
+  ![Comparison of SKA-MID AA* and SKA-LOW AA* receiver coverage on the Spectrum tab](../assets/screenshots/annotated/compare-spectrum-telescope.webp){ .screenshot }
+  <figcaption>Receiver coverage compared between multi-band <strong>SKA-MID AA*</strong> and wide-band <strong>SKA-LOW AA*</strong>.</figcaption>
+</figure>
+
+1. **SKA-MID AA\* (worked example)** — Bands 1–5b spanning `0.35–15.4 GHz`, observing `25 MHz` at `1.393 GHz` in Band 2.
+2. **SKA-LOW AA\*** — single `50–350 MHz` aperture-array band, observing `75 MHz` at `150 MHz`.
+
 ---
 
 ## 3. Array & PSF tab (`3`)
 
 <figure markdown="span">
-  ![Array and PSF tab showing station layout, uv coverage, synthesised PSF, and radial weights](../assets/screenshots/08-array-psf.webp){ .screenshot }
-  <figcaption><strong>Array &amp; PSF</strong> tab: four linked diagnostic panels with live Briggs robust and uv-range sliders at the top.</figcaption>
+  ![Annotated Array & PSF tab showing Briggs robust, uv range, PSF chips, station layout, uv coverage, synthesised PSF, and PSF cuts](../assets/screenshots/annotated/tab-array-psf.webp){ .screenshot }
+  <figcaption><strong>Array &amp; PSF</strong> tab: four linked diagnostic panels with live Briggs robust and uv-range controls at the top.</figcaption>
 </figure>
+
+1. **Briggs robust** — live weighting slider for the active imaging pass.
+2. **uv range cut** — dual-handle slider for `-minuv-l` / `-maxuv-l`.
+3. **PSF summary chips** — fitted beam FWHM, PA, highest sidelobe, weighting noise penalty, and LAS.
+4. **Exact** — uses every physical dump instead of adaptive thinning.
+5. **Station layout** — true 1:1 map; click any station marker to flag or unflag it.
+6. **Active stations** — live count of active vs total stations.
+7. **Layout zoom** — switch between the whole array and dense core, or zoom manually.
+8. **uv coverage** — $(u, v)$ and $(-u, -v)$ tracks with $B_{\max}/\lambda$ circle and uv-cut zones.
+9. **uv zoom** — zoom presets and controls for the $uv$ plane.
+10. **Synthesised PSF** — 2-D dirty beam with dashed `50%` contour and green fitted FWHM ellipse.
+11. **PSF stretch** — switch between `asinh`, `dB`, and `linear` display scales.
+12. **PSF cuts & uv weights** — principal-axis beam cuts and natural vs imaging $uv$ weight histograms.
+13. **PNG export** — downloads each diagnostic panel individually as PNG.
 
 The top toolbar provides live **Briggs robust** and **uv range** sliders (synced with **Imaging passes**), summary chips (**PSF**, **PA**, **Sidelobe**, **Penalty**, **LAS**), and the **Exact** dump-sampling checkbox. Below sit four exportable (`PNG`) panels:
 
@@ -122,9 +279,20 @@ The top toolbar provides live **Briggs robust** and **uv range** sliders (synced
 ## 4. Beam & track tab (`4`)
 
 <figure markdown="span">
-  ![Beam and track tab showing primary beam comparison, elevation track, and smearing table](../assets/screenshots/09-beam-track.webp){ .screenshot }
-  <figcaption><strong>Beam &amp; track</strong> tab: Physical vs SKASim 0.5 primary beam comparison, elevation vs hour angle, and bandwidth/time smearing retention table.</figcaption>
+  ![Annotated Beam & track tab showing start time, minimum elevation, primary beam power, elevation curve, and smearing table](../assets/screenshots/annotated/tab-beam-track.webp){ .screenshot }
+  <figcaption><strong>Beam &amp; track</strong> tab: primary beam comparison, elevation vs hour angle, and bandwidth/time smearing retention table.</figcaption>
 </figure>
+
+1. **Start time (UTC)** — explicit UTC track start; leave empty to centre the track on meridian transit.
+2. **Minimum elevation** — horizon elevation limit (default `15°`).
+3. **Site latitude & track timing** — telescope latitude and summary of transit/track timing.
+4. **Primary-beam power** — active beam vs alternative mode (**Physical** vs **SKASim 0.5 parity**) with image-edge markers.
+5. **Provenance badge** — indicates whether the plotted beam curve is a planner estimate (`Est`) or SKASim rule.
+6. **Elevation vs hour angle** — full sidereal day, highlighted observed track, transit peak, and below-limit zone.
+7. **Bandwidth & time smearing table** — peak retention at the PB half-power radius and every imaging-pass edge.
+8. **PNG export** — downloads the primary-beam or elevation plot as PNG.
+
+<!-- -->
 
 - **Top toolbar:** optional **Start time (UTC)** picker (clear to centre on transit) and **Min elevation (°)** threshold (default `15°`), with site latitude and fraction-below-limit badges.
 - **Primary beam power:** compares the active beam (solid) against the alternative mode (**Physical** vs **SKASim 0.5 parity**, dashed amber), marking the 50% HWHM and the active pass's FoV edge.

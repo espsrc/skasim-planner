@@ -87,6 +87,7 @@ nav:
       - Diagnostics & Checks: user/diagnostics.md
   - Physics & Models:
       - Physical & Mathematical Models: physics/models.md
+      - Synthetic Sky Population: physics/sky-population.md
       - Assumptions & Limitations: physics/assumptions.md
   - Performance:
       - Optimisation & Benchmarks: performance/optimisation.md

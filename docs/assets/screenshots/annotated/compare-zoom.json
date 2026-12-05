@@ -1,0 +1,20 @@
+[
+  {
+    "n": 1,
+    "label": "Zoom 0.25×",
+    "selector": ".sky-plot-group",
+    "state": "zoom 0.25"
+  },
+  {
+    "n": 2,
+    "label": "Zoom 1×",
+    "selector": ".sky-plot-group",
+    "state": "zoom 1"
+  },
+  {
+    "n": 3,
+    "label": "Zoom 8×",
+    "selector": ".sky-plot-group",
+    "state": "Go to model: FR II radio galaxy, zoom 8"
+  }
+]

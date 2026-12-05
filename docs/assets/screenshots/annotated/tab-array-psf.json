@@ -1,0 +1,67 @@
+[
+  {
+    "n": 1,
+    "label": "Briggs robust of the active pass",
+    "selector": ".workspace [aria-label=\"Briggs robust\"]"
+  },
+  {
+    "n": 2,
+    "label": "uv range cut",
+    "selector": ".workspace [aria-label=\"Maximum uv distance (-maxuv-l)\"]"
+  },
+  {
+    "n": 3,
+    "label": "PSF fit, sidelobe level, noise penalty, LAS",
+    "selector": ".workspace .stat-chips"
+  },
+  {
+    "n": 4,
+    "label": "Exact: use every dump for the PSF",
+    "selector": ".workspace label:has-text(\"Exact\")"
+  },
+  {
+    "n": 5,
+    "label": "Station layout: click a station to flag it",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Station layout\"))"
+  },
+  {
+    "n": 6,
+    "label": "Active stations (flagged stations are excluded)",
+    "selector": ".workspace .count-badge"
+  },
+  {
+    "n": 7,
+    "label": "Layout zoom: whole array or core",
+    "selector": "[aria-label=\"Layout zoom presets\"]"
+  },
+  {
+    "n": 8,
+    "label": "uv coverage of the track",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"uv coverage\"))"
+  },
+  {
+    "n": 9,
+    "label": "uv zoom",
+    "selector": "[aria-label=\"uv zoom\"]"
+  },
+  {
+    "n": 10,
+    "label": "Synthesised PSF and fitted beam",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Synthesised PSF\"))"
+  },
+  {
+    "n": 11,
+    "label": "PSF stretch: asinh, dB, linear",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Synthesised PSF\")) .seg"
+  },
+  {
+    "n": 12,
+    "label": "PSF cuts and uv weight distribution",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"PSF cuts\"))"
+  },
+  {
+    "n": 13,
+    "label": "Download a panel as PNG",
+    "selector": ".workspace .plot-card:has(.plot-card-head:has-text(\"Station layout\")) button:has-text(\"PNG\")"
+  }
+]

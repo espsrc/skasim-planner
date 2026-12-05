@@ -1,0 +1,57 @@
+[
+  {
+    "n": 1,
+    "label": "Image label: pass and Stokes parameter",
+    "selector": ".sky-overlay-canvas @ (6, 3) px size 150x16"
+  },
+  {
+    "n": 2,
+    "label": "Primary-beam contour (50 % = FWHM)",
+    "selector": ".sky-overlay-canvas @ (25.3833, 25.3833) px"
+  },
+  {
+    "n": 3,
+    "label": "Pixel-averaged badge: click to zoom to full resolution",
+    "selector": ".sky-badge"
+  },
+  {
+    "n": 4,
+    "label": "N / E compass",
+    "selector": ".sky-overlay-canvas @ (-60, 5) px size 42x34"
+  },
+  {
+    "n": 5,
+    "label": "Synthesised beam (PSF ellipse)",
+    "selector": ".sky-overlay-canvas @ (30, -30) px"
+  },
+  {
+    "n": 6,
+    "label": "Scale bar",
+    "selector": ".sky-overlay-canvas @ (52, -26) px size 60x14"
+  },
+  {
+    "n": 7,
+    "label": "Zoom controls: out, level, in, fit, recentre",
+    "selector": "[role=\"group\"][aria-label=\"Zoom\"]"
+  },
+  {
+    "n": 8,
+    "label": "Colour bar in flux and σ units; drag to change the maximum",
+    "selector": ".cbar-wrap"
+  },
+  {
+    "n": 9,
+    "label": "Offset axes from the phase centre",
+    "selector": ".sky-axis-corner"
+  },
+  {
+    "n": 10,
+    "label": "Cursor read-out: position, offset, flux, S/N, PB response",
+    "selector": ".sky-readout-cursor"
+  },
+  {
+    "n": 11,
+    "label": "Cell size and noise of the displayed and full images",
+    "selector": ".sky-readout-stats"
+  }
+]

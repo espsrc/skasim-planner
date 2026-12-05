@@ -46,10 +46,17 @@ The published site will then be live at **`https://espsrc.github.io/skasim-plann
 
 ## Regenerating UI screenshots
 
-Documentation screenshots under `docs/assets/screenshots/` can be regenerated reproducibly using [`scripts/docs_screenshots.py`](https://github.com/espsrc/skasim-planner/blob/main/scripts/docs_screenshots.py) with Playwright and system Google Chrome:
+Overview screenshots under `docs/assets/screenshots/` and annotated region/comparison figures under `docs/assets/screenshots/annotated/` can be regenerated reproducibly with Playwright and system Google Chrome:
 
 ```bash
 .docs-venv/bin/pip install playwright pillow
+
+# Annotated regions and side-by-side comparisons (docs/assets/screenshots/annotated/)
+.docs-venv/bin/python scripts/docs_annotated_screenshots.py \
+  --port 8789 \
+  --server-python .venv/bin/python
+
+# Full-window overview screenshots (01-overview-light.webp, 02-overview-dark.webp)
 .docs-venv/bin/python scripts/docs_screenshots.py \
   --port 8785 \
   --server-python .venv/bin/python

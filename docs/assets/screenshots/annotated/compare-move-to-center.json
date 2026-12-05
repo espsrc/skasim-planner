@@ -1,0 +1,14 @@
+[
+  {
+    "n": 1,
+    "label": "Before: FR II off-axis at (+5′, +3′)",
+    "selector": ".sky-plot-group",
+    "state": "default demo field, zoom 2"
+  },
+  {
+    "n": 2,
+    "label": "After: Move model to phase centre",
+    "selector": ".sky-plot-group",
+    "state": "FR II moved to phase centre, zoom 2"
+  }
+]

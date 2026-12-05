@@ -1,0 +1,77 @@
+[
+  {
+    "n": 1,
+    "label": "PB: primary-beam 50 % and cutoff contours",
+    "selector": "[role=\"group\"][aria-label=\"Sky overlays\"] button:text-is(\"PB\")"
+  },
+  {
+    "n": 2,
+    "label": "FoV: active imaging-pass field",
+    "selector": "[role=\"group\"][aria-label=\"Sky overlays\"] button:text-is(\"FoV\") @ (-12, 0) px size 12x12"
+  },
+  {
+    "n": 3,
+    "label": "Footprints of the sky models",
+    "selector": "[role=\"group\"][aria-label=\"Sky overlays\"] button:text-is(\"Footprints\")"
+  },
+  {
+    "n": 4,
+    "label": "Beam: PSF ellipse, scale bar and compass",
+    "selector": "[role=\"group\"][aria-label=\"Sky overlays\"] button:text-is(\"Beam\")"
+  },
+  {
+    "n": 5,
+    "label": "σ contours",
+    "selector": "[role=\"group\"][aria-label=\"Sky overlays\"] button:has-text(\"contours\")"
+  },
+  {
+    "n": 6,
+    "label": "PB cutoff of the PB-corrected view",
+    "selector": "[aria-label=\"PB cutoff\"]"
+  },
+  {
+    "n": 7,
+    "label": "Contour levels: list of σ levels or √N steps",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Overlays')) [aria-label=\"Contour levels\"] >> nth=0"
+  },
+  {
+    "n": 8,
+    "label": "Negative contours (dashed)",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Overlays')) .switch-row:has-text('Negative')"
+  },
+  {
+    "n": 9,
+    "label": "Contour level chips (click × to remove)",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Overlays')) [aria-label^=\"Remove \"] >> nth=0 >> xpath=.."
+  },
+  {
+    "n": 10,
+    "label": "Add σ levels",
+    "selector": "[aria-label=\"Add contour sigma level\"]"
+  },
+  {
+    "n": 11,
+    "label": "Contour colour",
+    "selector": "[aria-label=\"Contour colour\"]"
+  },
+  {
+    "n": 12,
+    "label": "Preview grid size",
+    "selector": "[aria-label=\"Preview resolution\"] >> xpath=.."
+  },
+  {
+    "n": 13,
+    "label": "New thermal-noise realization",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Preview & export')) button[title^=\"Generate a new\"]"
+  },
+  {
+    "n": 14,
+    "label": "Download the displayed image (PNG)",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Preview & export')) button:has-text(\"PNG\")"
+  },
+  {
+    "n": 15,
+    "label": "Download a FITS image",
+    "selector": ".sky-inspector .insp-section:has(h3:text-is('Preview & export')) button:has-text(\"FITS\")"
+  }
+]

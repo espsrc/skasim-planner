@@ -1,0 +1,32 @@
+[
+  {
+    "n": 1,
+    "label": "Imaging pass shown",
+    "selector": ".sky-toolbar [aria-label=\"Imaging pass\"]"
+  },
+  {
+    "n": 2,
+    "label": "Image product: Restored, Dirty, Model × PB, Model",
+    "selector": ".sky-toolbar [aria-label=\"Image product\"]"
+  },
+  {
+    "n": 3,
+    "label": "PB corrected: divide by the primary beam",
+    "selector": "[aria-label=\"PB-corrected view\"]"
+  },
+  {
+    "n": 4,
+    "label": "Continuum image or a single channel",
+    "selector": ".sky-toolbar [aria-label=\"Spectral selection\"]"
+  },
+  {
+    "n": 5,
+    "label": "Go to model: centre and zoom on a sky model",
+    "selector": "[aria-label=\"Centre on model\"]"
+  },
+  {
+    "n": 6,
+    "label": "Display panel: colour scale, overlays, export",
+    "selector": ".sky-toolbar button:has-text('Display')"
+  }
+]

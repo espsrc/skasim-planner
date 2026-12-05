@@ -6,9 +6,20 @@ The **Imaging effects** section (bottom of the left setup panel) controls the pr
     Settings in **Imaging effects** (primary beam model, realistic smearing, CLEAN residuals, and calibration errors) affect the planner's **Sky** preview, detectability/PB readouts, and FITS exports, and are saved in planner sessions — they are **not** written into exported SKASim JSON configurations.
 
 <figure markdown="span">
-  ![Noise & engine and Imaging effects sections with smearing, CLEAN residuals, and calibration errors active](../assets/screenshots/07-setup-imaging-effects.webp){ .screenshot }
-  <figcaption><strong>Noise &amp; engine</strong> and <strong>Imaging effects</strong> expanded on the left with Realistic smearing, CLEAN residuals, and Calibration errors enabled.</figcaption>
+  ![Annotated Imaging effects section with Realistic smearing, CLEAN residuals, and Calibration errors enabled](../assets/screenshots/annotated/setup-effects.webp){ .screenshot }
+  <figcaption><strong>Imaging effects</strong> section with all three experimental layers enabled.</figcaption>
 </figure>
+
+1. **Scope indicator** — reminds you that these controls affect only the planner's sky preview and FITS exports.
+2. **Primary-beam model** — switch between **Physical (Estimate)** and **SKASim 0.5 parity**.
+3. **Realistic smearing** — toggles 2-D anisotropic bandwidth and time-average smearing.
+4. **CLEAN residuals** — toggles uncleaned sidelobe residuals in the **Restored** view.
+5. **Calibration errors** — toggles per-antenna scalar amplitude and phase gain scatter.
+6. **Calibration quality presets** — **Good**, **Typical**, **Poor**, or **Custom** gain RMS presets.
+7. **Gain rms** — per-antenna amplitude (%) and phase (°) scatter.
+8. **Solution interval** — coherence duration of antenna gains, with **1 dump** and **Full track** shortcuts.
+9. **Calibration seed** — integer seed for reproducible gain realizations.
+10. **Effect summary** — live readout of smearing retention/streak, CLEAN depth/residual RMS, and predicted vs measured dynamic range.
 
 ---
 
@@ -40,6 +51,16 @@ Toggle **CLEAN residuals** to model deconvolution in the **Restored** view (note
 - **How it works:** Estimates the Högbom-like CLEAN stopping depth $T$ from `-threshold`, `-auto-threshold × σ_img` (SKASim default `0.3 σ`), and `clean_iterations` at loop gain `-gain` (default `0.1`). Flux inside the imaged FoV above $T$ is restored with the clean beam; flux inside the FoV below $T$ plus **all sources outside the imaged FoV** (within $1.5\times$ image widths) are convolved with the dirty PSF on a wrap-free multi-level sidelobe ladder.
 - **Readout:** Reports **CLEAN depth** $T$, full-resolution residual **rms** (Jy/beam), count of sources **outside the field** (and any far sources beyond $1.5$ image widths **omitted**), plus a reminder (*"Depth assumes Högbom CLEAN"*) whenever `-multiscale` is active.
 - **Interaction with colour scale:** In **Image** $\sigma$-reference mode, the full-resolution residual RMS combines in quadrature with thermal noise $\sigma_{\mathrm{img}}$ to anchor Auto stretch and $\sigma$ contours.
+
+<figure markdown="span">
+  ![Comparison of Model × PB, Restored, Restored with CLEAN residuals, and Dirty image products on the FR II radio galaxy](../assets/screenshots/annotated/compare-image-products.webp){ .screenshot }
+  <figcaption>Four sky-preview image products zoomed 4× on the demo FR II radio galaxy (SKA-MID AA*, Band 2).</figcaption>
+</figure>
+
+1. **Model × PB** — sky model attenuated by the primary beam before interferometric filtering.
+2. **Restored** — ideal CLEAN restoration: model convolved with the fitted restoring beam plus thermal noise.
+3. **Restored + CLEAN residuals** — **CLEAN residuals** enabled, adding dirty-beam sidelobes from uncleaned flux below the stopping depth and off-field sources.
+4. **Dirty** — full-sky model convolved with the dirty PSF (full sidelobe structure) plus thermal noise.
 
 ---
 

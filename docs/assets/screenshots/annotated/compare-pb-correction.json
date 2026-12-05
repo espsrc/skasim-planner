@@ -1,0 +1,14 @@
+[
+  {
+    "n": 1,
+    "label": "Apparent (no PB correction)",
+    "selector": ".sky-plot-group",
+    "state": "PB corrected off, zoom 0.5"
+  },
+  {
+    "n": 2,
+    "label": "PB corrected",
+    "selector": ".sky-plot-group",
+    "state": "PB corrected on, PB cutoff 0.2, zoom 0.5"
+  }
+]
