@@ -1,7 +1,7 @@
 # skasim-planner
 
 [![CI](https://github.com/espsrc/skasim-planner/actions/workflows/ci.yml/badge.svg)](https://github.com/espsrc/skasim-planner/actions/workflows/ci.yml)
-[![Docs](https://github.com/espsrc/skasim-planner/actions/workflows/docs.yml/badge.svg)](https://github.com/espsrc/skasim-planner/actions/workflows/docs.yml)
+[![Docs](https://github.com/espsrc/skasim-planner/actions/workflows/docs.yml/badge.svg)](https://espsrc.github.io/skasim-planner/)
 
 `skasim-planner` is a local web tool for planning radio-interferometer observations and preparing validated [SKASim](https://github.com/espsrc/skasim) configurations. Choose an array, band and track, load or generate a sky model, and see within seconds the expected noise, synthesised beam, primary beam, smearing and a Fourier-plane preview of the image. When the plan is ready, export a self-contained SKASim run bundle. It runs on a laptop or a shared server with NumPy, Astropy, Pydantic and FastAPI. OSKAR, Karabo, WSClean, CASA and SciPy are not required.
 
