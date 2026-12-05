@@ -22,6 +22,14 @@ from .uv import baseline_vectors
 
 
 def smearing(radius_arcsec, beam_arcsec, channel_width_mhz, freq_mhz, dump_s=DUMP_TIME_S):
+    """Closed-form Bridle & Schwab (1999) bandwidth and circumpolar time smearing rule of thumb.
+
+    The time term is now only the closed-form rule of thumb used for the far-sidelobe blur
+    (:func:`residuals._smearing_sigma_arcsec`). Headline time smearing in
+    :func:`estimate_observation` uses :func:`headline_time_smearing` (the azimuthal mean of
+    :class:`SmearingModel`'s time-only peak retention); headline bandwidth smearing keeps the
+    erf term from this function.
+    """
     ratio = np.asarray(radius_arcsec) / beam_arcsec
     beta = ratio * channel_width_mhz / freq_mhz
     bw = np.divide(
@@ -1344,6 +1352,38 @@ class SmearingModel:
             p_joint += w_k * exact_2d_boxcar_retention(u1x, u1y, u2x, u2y)
         return np.clip(p_joint, 1e-4, 1.0)
 
+    def time_retention_at(
+        self,
+        east_deg,
+        north_deg,
+        beam_arcsec,
+        *,
+        beam_min_arcsec=None,
+        beam_pa_deg: float = 0.0,
+    ) -> np.ndarray:
+        """Time-only peak retention at `(east_deg, north_deg)` (joint retention with BW = 0).
+
+        Whitens each time-smearing branch by the elliptical PSF ``(beam_arcsec,
+        beam_min_arcsec, beam_pa_deg)`` identically to :meth:`retention_at` and evaluates the
+        exact 1-D boxcar retention (algebraically identical to
+        ``exact_2d_boxcar_retention(0, 0, u2x, u2y)``).
+        """
+        e_arr = np.asarray(east_deg, dtype=np.float64)
+        n_arr = np.asarray(north_deg, dtype=np.float64)
+        beam_arr = np.asarray(beam_arcsec, dtype=np.float64)
+        if np.all(beam_arr <= 0) or (
+            beam_min_arcsec is not None
+            and np.all(np.asarray(beam_min_arcsec, dtype=np.float64) <= 0)
+        ):
+            return np.ones(np.broadcast_shapes(e_arr.shape, n_arr.shape), dtype=np.float64)
+        l_rad = np.deg2rad(e_arr)
+        m_rad = np.deg2rad(n_arr)
+        p_t = np.zeros(np.broadcast_shapes(l_rad.shape, m_rad.shape), dtype=np.float64)
+        for w_k, dl_k, dm_k in self.time_segments_rad(l_rad, m_rad):
+            u2x, u2y = self._whiten(dl_k, dm_k, beam_arr, beam_min_arcsec, beam_pa_deg)
+            p_t += w_k * exact_boxcar_retention(np.hypot(u2x, u2y) * _FWHM_TO_SIGMA)
+        return p_t
+
     def view_meta(
         self,
         cl_deg: float,
@@ -1541,6 +1581,79 @@ def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> Sme
             while len(_SMEAR_MODEL_CACHE) > 32:
                 _SMEAR_MODEL_CACHE.popitem(last=False)
     return model
+
+
+HEADLINE_SMEARING_N_PA = 72
+
+
+def azimuthal_time_retention(
+    model: SmearingModel,
+    radius_arcsec: float,
+    beam_maj_arcsec: float,
+    beam_min_arcsec: float,
+    beam_pa_deg: float = 0.0,
+    *,
+    n_pa: int = HEADLINE_SMEARING_N_PA,
+) -> float:
+    """Azimuthal mean of ``model``'s time-only peak retention at ``radius_arcsec``.
+
+    Averages :meth:`SmearingModel.time_retention_at` over ``n_pa`` uniformly spaced
+    position angles around the circle of radius ``radius_arcsec`` using the elliptical PSF
+    ``(beam_maj_arcsec, beam_min_arcsec, beam_pa_deg)``.
+    """
+    r_arcsec = float(radius_arcsec)
+    if r_arcsec <= 0.0 or beam_maj_arcsec <= 0.0 or beam_min_arcsec <= 0.0 or model.d_ha_rad <= 0.0:
+        return 1.0
+    n_angles = max(1, int(n_pa))
+    # Antipodal symmetry: (l, m) and (-l, -m) produce identical streak lengths.
+    if n_angles % 2 == 0:
+        pa = np.linspace(0.0, math.pi, n_angles // 2, endpoint=False)
+    else:
+        pa = np.linspace(0.0, math.tau, n_angles, endpoint=False)
+    r_deg = r_arcsec / 3600.0
+    east_deg = r_deg * np.sin(pa)
+    north_deg = r_deg * np.cos(pa)
+    return float(
+        np.mean(
+            model.time_retention_at(
+                east_deg,
+                north_deg,
+                beam_maj_arcsec,
+                beam_min_arcsec=beam_min_arcsec,
+                beam_pa_deg=beam_pa_deg,
+            )
+        )
+    )
+
+
+def headline_time_smearing(
+    run,
+    weights,
+    radius_arcsec: float,
+    beam_maj_arcsec: float,
+    beam_min_arcsec: float,
+    beam_pa_deg: float = 0.0,
+    *,
+    eff_freq_mhz: float | None = None,
+    n_pa: int = HEADLINE_SMEARING_N_PA,
+) -> float:
+    """Headline time-averaging peak retention: azimuthal mean of :class:`SmearingModel`.
+
+    Builds or reuses the cached :class:`SmearingModel` for ``(run, weights)`` (which uses
+    OSKAR's effective dump interval ``tau_eff = effective_dump_time_s(run)``) and averages
+    its time-only peak retention over ``n_pa`` uniformly spaced position angles at
+    ``radius_arcsec``, whitened by the elliptical PSF ``(beam_maj_arcsec, beam_min_arcsec,
+    beam_pa_deg)``.
+    """
+    model = build_smearing_model(run, weights, eff_freq_mhz=eff_freq_mhz)
+    return azimuthal_time_retention(
+        model,
+        radius_arcsec,
+        beam_maj_arcsec,
+        beam_min_arcsec,
+        beam_pa_deg,
+        n_pa=n_pa,
+    )
 
 
 def _splat_parallelogram_kernel(

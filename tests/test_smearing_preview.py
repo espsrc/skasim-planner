@@ -1076,3 +1076,211 @@ def test_med4_med6_med10_and_cache_splat_regressions():
         assert float(np.sum(weights_q * nodes_q * nodes_q)) == pytest.approx(1.0 / 12.0, abs=1e-6)
     assert _cap_splat_pair(1280, 1) == (1280, 1)
     assert _cap_splat_pair(1000, 1000) == (256, 256)
+
+
+def test_headline_time_smearing_matches_direct_sum_and_exact_2d():
+    """Headline time_peak matches direct visibility sum and exact_2d_boxcar_retention."""
+    from skasim_planner.estimate import estimate_observation
+    from skasim_planner.estimate.smearing import (
+        azimuthal_time_retention,
+        effective_dump_time_s,
+        exact_2d_boxcar_retention,
+        headline_time_smearing,
+    )
+
+    cfg = {
+        "telescope": "VLA",
+        "telescope_version": "a",
+        "center": "10h00m00.00s +30d00m00.0s",
+        "observation": {
+            "frequency_mhz": 1500.0,
+            "bandwidth_mhz": 25.0,
+            "n_channels": 16,
+            "observation_time_s": 3600,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/vla-sefd-Lband.json",
+            "eta_c": 0.88,
+        },
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.5,
+                "pixels": 8192,
+                "robust": 0.0,
+            }
+        ],
+    }
+    run = resolve_run(cfg, dump_time_s=10.0)
+    uv = compute_uv_samples(run)
+    wt = compute_weights(run, uv, "cont")
+    psf = compute_psf(run, uv, wt)
+    est = estimate_observation(run, tag="cont", precomputed=(uv, wt, psf))
+    r_edge = run.geometries["cont"].effective_fov_deg * 1800.0
+
+    # Independent direct visibility sum over all baselines and dumps
+    tau_eff = effective_dump_time_s(run)
+    x_m, y_m, z_m = baseline_vectors(run.array)
+    nat = wt.density.natural
+    sd, cd = math.sin(run.center.dec.rad), math.cos(run.center.dec.rad)
+    nt = run.n_timesteps
+    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
+    h = run.hour_angle_start_rad + (np.arange(nt)[:, None] + 0.5) * (sweep / nt)
+    sh, ch = np.sin(h), np.cos(h)
+    sc = 1500.0e6 / C_M_S
+    u = (sh * x_m + ch * y_m) * sc
+    meridian = (ch * x_m - sh * y_m) * sc
+    v = -sd * meridian + cd * (z_m * sc)
+    w_img = (nat[None, :] * wt.sample_gain(u, v)).ravel()
+    nz = w_img > 0.0
+    w_nz = w_img[nz]
+    u_dot_tau = (OMEGA_E * tau_eff) * meridian.ravel()[nz]
+    v_dot_tau = (OMEGA_E * tau_eff * sd) * u.ravel()[nz]
+    pa = np.linspace(0.0, math.pi, 36, endpoint=False)
+    r_rad = math.radians(r_edge / 3600.0)
+    l_pa = r_rad * np.sin(pa)
+    m_pa = r_rad * np.cos(pa)
+    direct = float(
+        np.mean(
+            (
+                w_nz
+                @ np.sinc(u_dot_tau[:, None] * l_pa[None, :] + v_dot_tau[:, None] * m_pa[None, :])
+            )
+            / np.sum(w_nz)
+        )
+    )
+
+    got = headline_time_smearing(run, wt, r_edge, psf.maj_arcsec, psf.min_arcsec, psf.pa_deg)
+    assert est.smearing["image_edge_cont"][1] == pytest.approx(got, rel=1e-12)
+    # Well-filled VLA-A matches direct visibility sum within 1% (validated ~0.15%)
+    assert got == pytest.approx(direct, rel=0.01)
+
+    # PA convergence: 36 vs 72 full-circle angles agree to < 1e-9
+    model = build_smearing_model(run, wt)
+    r_36 = azimuthal_time_retention(
+        model, r_edge, psf.maj_arcsec, psf.min_arcsec, psf.pa_deg, n_pa=36
+    )
+    r_72 = azimuthal_time_retention(
+        model, r_edge, psf.maj_arcsec, psf.min_arcsec, psf.pa_deg, n_pa=72
+    )
+    assert r_36 == pytest.approx(r_72, abs=1e-9)
+
+    # time_retention_at matches exact_2d_boxcar_retention with bandwidth vector set to zero
+    east_deg = (r_edge / 3600.0) * np.sin(pa)
+    north_deg = (r_edge / 3600.0) * np.cos(pa)
+    got_pa = model.time_retention_at(
+        east_deg, north_deg, psf.maj_arcsec, beam_min_arcsec=psf.min_arcsec, beam_pa_deg=psf.pa_deg
+    )
+    ref_pa = np.zeros_like(got_pa)
+    for w_k, dl_k, dm_k in model.time_segments_rad(np.deg2rad(east_deg), np.deg2rad(north_deg)):
+        u2x, u2y = model._whiten(dl_k, dm_k, psf.maj_arcsec, psf.min_arcsec, psf.pa_deg)
+        ref_pa += w_k * exact_2d_boxcar_retention(0.0, 0.0, u2x, u2y)
+    np.testing.assert_allclose(got_pa, ref_pa, rtol=1e-12, atol=1e-12)
+
+
+def test_headline_time_smearing_positive_where_bridle_schwab_clamps_to_zero():
+    """e-MERLIN 1420 MHz Dec +50 deg 8 s: new time_peak stays positive where old quadratic hit 0."""
+    from skasim_planner.estimate import estimate_observation
+
+    cfg = {
+        "telescope": "e-MERLIN",
+        "center": "12h00m00.00s +50d00m00.0s",
+        "observation": {
+            "frequency_mhz": 1420.0,
+            "bandwidth_mhz": 25.0,
+            "n_channels": 16,
+            "observation_time_s": 14400,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/emerlin-sefd.json",
+            "eta_c": 0.88,
+        },
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.36,
+                "pixels": 16384,
+                "robust": 0.0,
+            }
+        ],
+    }
+    est_ska = estimate_observation(cfg, tag="cont", beam_model="skasim", dump_time_s=8.0)
+    beam = math.sqrt(est_ska.maj_arcsec * est_ska.min_arcsec)
+    r_pb = est_ska.pb_fwhm_deg * 1800.0
+    r_edge = 0.36 * 1800.0
+    _, old_pb = bridle_schwab_smearing(r_pb, beam, 25.0 / 16.0, 1420.0, dump_s=8.0)
+    _, old_edge = bridle_schwab_smearing(r_edge, beam, 25.0 / 16.0, 1420.0, dump_s=8.0)
+    assert float(old_pb) == 0.0
+    assert float(old_edge) == 0.0
+    # New headline model gives ~0.45 at SKASim PB HWHM and ~0.52 at image edge
+    assert 0.35 < est_ska.smearing["primary_beam_half_power"][1] < 0.60
+    assert 0.40 < est_ska.smearing["image_edge_cont"][1] < 0.65
+
+
+def test_headline_time_smearing_circumpolar_small_loss_matches_bridle_schwab():
+    """In the circumpolar small-loss limit, azimuthal_time_retention agrees with Bridle & Schwab."""
+    from skasim_planner.estimate.smearing import (
+        SmearingModel,
+        azimuthal_time_retention,
+        headline_time_smearing,
+    )
+
+    # 1. Exact circumpolar model (|sin dec| = 1, a_uu = 0, a_uv = -1, res2 = 0) with circular PSF
+    theta = 2.0
+    tau_s = 2.0
+    r_arcsec = 300.0
+    circ_model = SmearingModel(
+        frac_bw=0.0,
+        d_ha_rad=OMEGA_E * tau_s,
+        sin_dec=1.0,
+        a_uu=0.0,
+        a_uv=-1.0,
+        channel_width_mhz=0.1,
+        eff_freq_mhz=1400.0,
+        dump_time_s=tau_s,
+    )
+    got_exact = azimuthal_time_retention(circ_model, r_arcsec, theta, theta, 0.0)
+    _, bs_quad = bridle_schwab_smearing(r_arcsec, theta, 0.1, 1400.0, dump_s=tau_s)
+    # 1 - (ln 2 / 3) * OMEGA_E^2 = 1 - 1.2286e-9 vs Bridle & Schwab's rounded 1.22e-9
+    assert got_exact == pytest.approx(float(bs_quad), abs=5e-5)
+    assert (1.0 - got_exact) == pytest.approx(1.0 - float(bs_quad), rel=0.02)
+
+    # 2. Real SKA-MID array pointed at the South Celestial Pole (Dec = -89.95 deg), small loss
+    cfg_scp = {
+        "telescope": "SKA-MID-AA0.5",
+        "center": "00h00m00.00s -89d57m00.0s",
+        "observation": {
+            "frequency_mhz": 1400.0,
+            "bandwidth_mhz": 20.0,
+            "n_channels": 8,
+            "observation_time_s": 3600,
+        },
+        "noise_injection": {"enabled": False},
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.5,
+                "pixels": 1024,
+                "robust": 0.0,
+            }
+        ],
+    }
+    run_scp = resolve_run(cfg_scp, dump_time_s=2.0)
+    uv_scp = compute_uv_samples(run_scp)
+    wt_scp = compute_weights(run_scp, uv_scp, "cont")
+    psf_scp = compute_psf(run_scp, uv_scp, wt_scp)
+    beam_scp = math.sqrt(psf_scp.maj_arcsec * psf_scp.min_arcsec)
+    r_small = 150.0
+    got_scp = headline_time_smearing(
+        run_scp, wt_scp, r_small, psf_scp.maj_arcsec, psf_scp.min_arcsec, psf_scp.pa_deg
+    )
+    _, bs_scp = bridle_schwab_smearing(r_small, beam_scp, 2.5, 1400.0, dump_s=2.0)
+    assert got_scp == pytest.approx(float(bs_scp), abs=5e-4)

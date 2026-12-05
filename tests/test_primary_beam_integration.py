@@ -150,8 +150,9 @@ def test_parity_env_mismatch_skips_with_regenerate_command(require_parity_env, m
 @pytest.mark.parametrize(
     "low, expected",
     [
-        (False, (0.9236, 0.6810, 0.08259, 0.9999, 0.9514, 0.6565)),
-        (True, (2.3427, 1.7116, 0.08461, 0.1223, 0.9892, 0.5704)),
+        # Index 4 is headline time_peak (SmearingModel mean; was 0.9514 / 0.9892 under B&S)
+        (False, (0.9236, 0.6810, 0.08259, 0.9999, 0.9830, 0.6565)),
+        (True, (2.3427, 1.7116, 0.08461, 0.1223, 0.9971, 0.5704)),
     ],
 )
 def test_physical_matches_phase1_reference(low, expected):

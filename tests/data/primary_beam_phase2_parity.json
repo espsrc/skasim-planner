@@ -13,7 +13,7 @@
   "hashes": {
     "low_continuum": {
       "config": "e2938c7b8d62e7ea40b565f2e0526e2d7ee375eb6ea6a2e51cdea857897ccf24",
-      "estimate": "e351f56cf5db8ed649078a066a90bbb3f70ba94d2a44ede8bb48eba974d3675b",
+      "estimate": "3ea39a3c7b91ad753fdd65d6b06a545f9c264f481f07b6de52604821cdd76ca4",
       "fits/dirty/0/0/1/0": "1b983886c6e5dfe5e414e87ab8bbb18ea6c75d264c96a2dd77a2b76cfdf1c885",
       "fits/dirty/0/0/4/0": "f362a3a96ae0b6b81fbce62be0949ae5d35c002cfaa0cb96582a7da529f9a6db",
       "fits/dirty/0/1/1/0": "8722f99477b7bbe76e697c53395acc2c1797b944738e0b6536f8d1647d1214dd",
@@ -81,7 +81,7 @@
     },
     "low_cube": {
       "config": "26d838bdaef4d67349dea3945ae69c4d314020727ee1615afb2fbc148d48ce08",
-      "estimate": "926b52745c4a2a7faddac0b76da54288e7be9db68a39d72f7b0dc68479f63006",
+      "estimate": "265e69bfe345feaaaa87692f6c393263636d8472bb9c9eadf31be9efd5c2b84c",
       "fits/dirty/0/0/1/0": "827da5440f2cc5c646a6f9d83526e660dea6b7d952d6f8b5745770f710faaf9b",
       "fits/dirty/0/0/4/0": "2731225e08ab728e33dd74ff5fa6ef614d95660df190317893c39ed3a397a71b",
       "fits/dirty/0/1/1/0": "7754a1b050ca6bc7cd7d13db76511c6338ce328b1a0fee9b5acca076172d53d4",
@@ -149,7 +149,7 @@
     },
     "mid_continuum": {
       "config": "b1968cc3fd6a78be3004a3e833dd5f5696ba9784cf3b36a689357bb83aff6161",
-      "estimate": "72154c22e4063c73c4bd8ce7c5a35ecb6159fc7ae3d54f39289bd5e2dc860203",
+      "estimate": "49ce642c6f6ed2a19535f3ba2c6f3a2b58a49eacfb4a11eaa6cb280bc2c6fd59",
       "fits/dirty/0/0/1/0": "76f94622d6dc39183326d5cf69c6560a2cad729fd86206c4b8b8941ac39cd99e",
       "fits/dirty/0/0/4/0": "a3610d2e747e0bc716ce4dda5c00775be17d77efb5e08905272a328e658df732",
       "fits/dirty/0/1/1/0": "07bdf5a80fd4a6b7a8d14a595be51ad0b03d261798150d9b21e03a74369b13f8",
@@ -217,7 +217,7 @@
     },
     "mid_cube": {
       "config": "d634ada602f369767a641d0c9e1d67ee2c2697de12c7e85b5e536ce684b60f2f",
-      "estimate": "1397c40e91c280df4965dbf0844d6fbbf055e359da091404a43e95bb0996d997",
+      "estimate": "d13b221157470ae61bb54c30de4ff7b127e730df5f7a632ad149c915ce0e6852",
       "fits/dirty/0/0/1/0": "6f1cd94aa8d8d04f4f77817a08d3c4cc7db418225bf359ecaeb2a10517c3a795",
       "fits/dirty/0/0/4/0": "9a69d47a20668462cffac61c566fe706e494a016819516a841ac06bdf011ca3f",
       "fits/dirty/0/1/1/0": "6ea9b58109f1a3ab5d567ce90f927937e69285696820eb828ce287fb7cb267ae",

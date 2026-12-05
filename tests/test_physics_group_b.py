@@ -597,27 +597,41 @@ def test_f07_explicit_channels_out_in_cube_mode():
 
 def test_f13_oskar_effective_dump_interval_in_smearing():
     """F-13: OSKAR dump interval is T / N_t in headline and realistic smearing."""
-    from skasim_planner.estimate.smearing import build_smearing_model, smearing
+    from dataclasses import replace
+
+    from skasim_planner.estimate.psf import compute_psf
+    from skasim_planner.estimate.smearing import (
+        azimuthal_time_retention,
+        build_smearing_model,
+        headline_time_smearing,
+    )
     from skasim_planner.estimate.uv import compute_uv_samples
     from skasim_planner.estimate.weighting import compute_weights
     from skasim_planner.skasim_adapter import resolve_run
 
     # Case 1: T = 2 s < dump_time_s = 8 s -> N_t = 1 -> effective dump interval is 2 s, not 8 s
     cfg_2s = _mid_config(observation={"observation_time_s": 2})
-    est_2s = estimate_observation(cfg_2s, tag="cont")
-    beam = math.sqrt(est_2s.maj_arcsec * est_2s.min_arcsec)
+    run_2s = resolve_run(cfg_2s)
+    uv_2s = compute_uv_samples(run_2s)
+    wt_2s = compute_weights(run_2s, uv_2s, "cont")
+    psf_2s = compute_psf(run_2s, uv_2s, wt_2s)
+    est_2s = estimate_observation(run_2s, tag="cont", precomputed=(uv_2s, wt_2s, psf_2s))
     r_edge = 0.7 * 1800.0
-    _, exp_2s = smearing(r_edge, beam, 25.0 / 8.0, 1393.24, dump_s=2.0)
-    _, wrong_8s = smearing(r_edge, beam, 25.0 / 8.0, 1393.24, dump_s=8.0)
+    exp_2s = headline_time_smearing(
+        run_2s, wt_2s, r_edge, psf_2s.maj_arcsec, psf_2s.min_arcsec, psf_2s.pa_deg
+    )
+    sm_2s = build_smearing_model(run_2s, wt_2s)
+    assert sm_2s.dump_time_s == pytest.approx(2.0)
+    wrong_8s = azimuthal_time_retention(
+        replace(sm_2s, d_ha_rad=sm_2s.d_ha_rad * 4.0, dump_time_s=8.0),
+        r_edge,
+        psf_2s.maj_arcsec,
+        psf_2s.min_arcsec,
+        psf_2s.pa_deg,
+    )
     got_t = est_2s.smearing["image_edge_cont"][1]
     assert got_t == pytest.approx(exp_2s, rel=1e-9)
     assert abs(1.0 - got_t) < abs(1.0 - wrong_8s) / 10.0
-
-    # Realistic smearing model also uses tau_eff = 2 s
-    run_2s = resolve_run(cfg_2s)
-    wt_2s = compute_weights(run_2s, compute_uv_samples(run_2s), "cont")
-    sm_2s = build_smearing_model(run_2s, wt_2s)
-    assert sm_2s.dump_time_s == pytest.approx(2.0)
 
     # Case 2: non-multiple T = 600 s, dump_time_s = 400 s -> N_t = 1 -> tau_eff = 600 s
     run_600 = resolve_run(_mid_config(observation={"observation_time_s": 600}), dump_time_s=400.0)

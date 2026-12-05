@@ -328,9 +328,10 @@ export function BeamTrackTab({
         <div className="plot-card">
           <div className="plot-card-head">
             <span>
-              Bandwidth &amp; time smearing (Bridle &amp; Schwab 1999){" "}
+              Bandwidth &amp; time smearing{" "}
               <span className="section-summary">
-                Δν {(estimate.grid.channel_width_mhz * 1000).toPrecision(4)} kHz · τ {estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s
+                Δν {(estimate.grid.channel_width_mhz * 1000).toPrecision(4)} kHz · τ {estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s{" "}
+                <ProvenanceBadge provenance="estimate" showText />
               </span>
             </span>
           </div>
@@ -338,8 +339,12 @@ export function BeamTrackTab({
             <thead>
               <tr>
                 <th>Location</th>
-                <th>Bandwidth peak retention</th>
-                <th>Time-averaging peak retention</th>
+                <th title="Closed-form Bridle & Schwab (1999) erf peak retention for a square channel bandpass (Estimate)">
+                  Bandwidth peak retention (Bridle &amp; Schwab)
+                </th>
+                <th title="Azimuthal mean over position angle of the per-sample UV-track model's time-only peak retention, whitened by the elliptical PSF (Estimate)">
+                  Time-averaging peak retention (per-sample model, azimuthal mean)
+                </th>
               </tr>
             </thead>
             <tbody>

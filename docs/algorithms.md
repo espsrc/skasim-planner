@@ -440,23 +440,27 @@ Each level uses a `PAD = 5` view-widths padded grid (`N_pad = 5 · size`) render
 
 ## 8. Smearing
 
-**What it computes.** (1) Headline Bridle & Schwab peak-retention checks at the primary-beam half-power radius and image edges; (2) optional realistic anisotropic bandwidth and Earth-rotation time-average smearing in observed sky previews, CLEAN splits, and FITS exports.
+**What it computes.** (1) Headline peak-retention checks at the primary-beam half-power radius and image edges (Bridle & Schwab erf for bandwidth; azimuthal mean of the per-sample `SmearingModel` for time averaging); (2) optional realistic anisotropic bandwidth and Earth-rotation time-average smearing in observed sky previews, CLEAN splits, and FITS exports.
 
 **Provenance.** `Estimate`.
 
-**Code.** `estimate/smearing.py::effective_dump_time_s`, `smearing`, `exact_boxcar_retention`, `exact_2d_boxcar_retention`, `SmearingModel`, `build_smearing_model`, `smear_plane_batched`, `compact_spectrum_anisotropic`; `estimate/preview.py::_smeared_restored_plane`.
+**Code.** `estimate/smearing.py::effective_dump_time_s`, `smearing`, `exact_boxcar_retention`, `exact_2d_boxcar_retention`, `SmearingModel` (`time_retention_at`, `retention_at`, `view_meta`), `build_smearing_model`, `azimuthal_time_retention`, `headline_time_smearing`, `smear_plane_batched`, `compact_spectrum_anisotropic`; `estimate/preview.py::_smeared_restored_plane`.
 
-### Headline smearing check (`smearing`, `estimate/__init__.py`)
+### Headline smearing check (`headline_time_smearing`, `smearing`, `estimate/__init__.py`)
 
-Evaluated at radius `r` (arcsec) for geometric-mean PSF `θ = √(θ_maj θ_min)` (arcsec), native MS channel width `df` (MHz), frequency `ν` (MHz), and OSKAR effective dump interval `τ_eff = T / N_t` (`effective_dump_time_s(run)` in s, also used in `build_smearing_model` and `residuals._smearing_sigma_arcsec`), following Bridle & Schwab (1999, ASP Conf. Ser. 180, Ch. 18):
+Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and each pass's `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`:
 
-```text
-β = (df / ν) · (r / θ)
-R_bw(β) = min( 1, 1.0645 · erf(0.8326 · β) / β )    (1 for β ≤ 1e-6)
-R_time  = max( 0, 1 − 1.22 × 10⁻⁹ · (r / θ)² · τ_eff² )
-```
-
-`R_time` is the leading-order Taylor expansion of the **circumpolar (`|δ₀| = 90°`), tangential** time-averaging boxcar (`(ln 2 / 3) ω_E² ≈ 1.2286 × 10⁻⁹ s⁻²`), clamped at `0`. Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`. Because `R_time` ignores declination/azimuth foreshortening and clamps to `0` at large loss, use the per-sample anisotropic smearing model in the preview (**Realistic smearing**, `SmearingModel` below) for declination-aware exact-boxcar retention (see [Assumptions and trade-offs](assumptions.md#8-smearing)).
+- **Bandwidth term (`smearing`, Bridle & Schwab 1999, ASP Conf. Ser. 180, Ch. 18).** Evaluated at radius `r` (arcsec) for geometric-mean PSF `θ = √(θ_maj θ_min)` (arcsec), native MS channel width `df` (MHz), and frequency `ν` (MHz):
+  ```text
+  β = (df / ν) · (r / θ)
+  R_bw(β) = min( 1, 1.0645 · erf(0.8326 · β) / β )    (1 for β ≤ 1e-6)
+  ```
+- **Time-averaging term (`headline_time_smearing`, `azimuthal_time_retention`).** Builds or reuses the cached `SmearingModel` for `(run, weights)` (using OSKAR's effective dump interval `τ_eff = T / N_t` from `effective_dump_time_s(run)`) and averages its time-only peak retention (`SmearingModel.time_retention_at`, equivalent to `exact_2d_boxcar_retention` with the bandwidth vector set to zero) over `N_PA = 72` uniformly spaced position angles (`36` antipodal pairs on `[0, π)`), whitened by the elliptical PSF `(θ_maj, θ_min, PA)`:
+  ```text
+  R_time(r) = (1 / N_PA) Σ_{j=0}^{N_PA−1} Σ_k w_k · R_box( ‖u_{2,k}(r sin PA_j, r cos PA_j)‖ / √(8 ln 2) )
+  ```
+  where `(u_{2x}, u_{2y})` are the PSF-whitened time-streak vectors in sigma units (`SmearingModel._whiten`). This captures declination foreshortening, array UV-velocity covariance, and elliptical PSF orientation without clamping to zero at large loss (see [Assumptions and trade-offs](assumptions.md#8-smearing) for validation accuracy and sparse-array limits).
+- **Remaining closed-form rule of thumb (`smearing`).** The circumpolar leading-order quadratic time term `max(0, 1 − 1.22 × 10⁻⁹ · (r / θ)² · τ_eff²)` inside `smearing()` is no longer used for the headline readout; it is retained only for the isotropic far-sidelobe blur `residuals._smearing_sigma_arcsec` (when **Realistic smearing** is off).
 
 ### Realistic anisotropic smearing (`SmearingModel`, `build_smearing_model`)
 

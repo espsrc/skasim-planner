@@ -1335,7 +1335,10 @@ export const SetupPanel = memo(function SetupPanel({
               const setDump = (v: number) =>
                 onChange((prev) => ({ ...prev, dump_time_s: Math.max(0.05, Math.min(3600, v)) }));
               return (
-                <Prop label="Dump τ" title="Correlator integration (dump) time; controls time smearing">
+                <Prop
+                  label="Dump τ"
+                  title="Correlator integration (dump) time; PB edge retention is the per-sample time-smearing model's azimuthal mean (Estimate)"
+                >
                   <div className="inline-fields">
                     <Unit unit="s" width={64}>
                     <BufferedNumberInput
@@ -1366,12 +1369,13 @@ export const SetupPanel = memo(function SetupPanel({
                   <output className="derived-value">
                     {nDumps.toLocaleString()} dumps
                     {pbTimePeak != null && (
-                      <>
-                        {" · PB edge retention "}
+                      <span title="Azimuthal mean over position angle of the per-sample time-smearing model at the primary-beam half-power radius (Estimate)">
+                        {" · PB edge retention (azimuthal mean) "}
+                        <ProvenanceBadge provenance="estimate" />{" "}
                         <strong style={{ color: pbTimePeak < 0.95 ? "var(--amber)" : undefined }}>
                           {(pbTimePeak * 100).toFixed(1)}%
                         </strong>
-                      </>
+                      </span>
                     )}
                     {(dumpS < 7.5 || dumpS > 8.5) && " · SKASim 0.5 pipeline uses ~8 s dumps"}
                   </output>
