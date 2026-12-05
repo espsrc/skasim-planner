@@ -416,8 +416,20 @@ export function SpectrumTab({
       const label = `${fmtFreq(dispFreq)} · ${Number(obsBw.toPrecision(4))} MHz`;
       ctx.font = font(10.5, 700);
       const lw = ctx.measureText(label).width;
-      const lx = x2 + 10 + lw < padL + plotW ? x2 + 10 : x1 - 10 - lw;
+      const trackL = padL + 4;
+      const trackR = padL + plotW - 4;
+      let lx: number;
+      if (x2 + 10 + lw <= trackR) {
+        lx = x2 + 10;
+      } else if (x1 - 10 - lw >= trackL) {
+        lx = x1 - 10 - lw;
+      } else if (x2 - x1 >= lw + 20) {
+        lx = (x1 + x2 - lw) / 2;
+      } else {
+        lx = Math.max(trackL, Math.min(trackR - lw, (x1 + x2 - lw) / 2));
+      }
       ctx.fillStyle = th.amber;
+      ctx.textAlign = "left";
       ctx.textBaseline = "middle";
       ctx.fillText(label, lx, obsTop + obsH / 2);
       // zoom wedge towards the flux panel

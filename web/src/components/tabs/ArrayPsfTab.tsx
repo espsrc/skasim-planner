@@ -696,14 +696,22 @@ export function ArrayPsfTab({
     const H = psfSize.height;
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const box = squareBox(W, H, { l: 56, r: 80, t: 8, b: 42 });
+    const sc = PSF_SCALES[psfScale];
+    ctx.font = font(10);
+    const maxTickW = Math.ceil(Math.max(...sc.ticks.map((tk) => ctx.measureText(tk.label).width)));
+    const cbGap = 12;
+    const cbW = 13;
+    const tickGap = 6;
+    const titleGap = 8;
+    const titleBand = 14;
+    const rightMargin = Math.max(80, cbGap + cbW + tickGap + maxTickW + titleGap + titleBand + 4);
+    const box = squareBox(W, H, { l: 56, r: rightMargin, t: 8, b: 42 });
     const N = psfImg.size;
     const pxScale = box.w / N;
     const c0 = Math.floor(N / 2); // peak sample (fftshift convention)
     const px0 = box.x + (c0 + 0.5) * pxScale;
     const py0 = box.y + (c0 + 0.5) * pxScale;
     const arcsecToPx = pxScale / psfImg.cell;
-    const sc = PSF_SCALES[psfScale];
 
     if (!psfOffCanvasRef.current) psfOffCanvasRef.current = document.createElement("canvas");
     const off = psfOffCanvasRef.current;
@@ -771,8 +779,7 @@ export function ArrayPsfTab({
     ctx.restore();
 
     // vertical colour bar with transfer-exact ticks
-    const cbX = box.x + box.w + 12;
-    const cbW = 13;
+    const cbX = box.x + box.w + cbGap;
     for (let y = 0; y < box.h; y++) {
       const idx = lutIndex(1 - y / Math.max(1, box.h - 1)) * 3;
       ctx.fillStyle = `rgb(${INFERNO_LUT[idx]},${INFERNO_LUT[idx + 1]},${INFERNO_LUT[idx + 2]})`;
@@ -788,13 +795,14 @@ export function ArrayPsfTab({
     for (const tk of sc.ticks) {
       const y = box.y + (1 - sc.t(tk.v)) * box.h;
       line(ctx, cbX + cbW, crisp(y), cbX + cbW + 4, crisp(y));
-      ctx.fillText(tk.label, cbX + cbW + 6, y);
+      ctx.fillText(tk.label, cbX + cbW + tickGap, y);
     }
+    const titleX = cbX + cbW + tickGap + maxTickW + titleGap;
     ctx.save();
-    ctx.translate(W - 6, box.y + box.h / 2);
+    ctx.translate(titleX, box.y + box.h / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = "center";
-    ctx.textBaseline = "bottom";
+    ctx.textBaseline = "top";
     ctx.font = font(11, 600);
     ctx.fillText(psfScale === "db" ? "10·log₁₀|PSF| (dB)" : "PSF / peak", 0, 0);
     ctx.restore();

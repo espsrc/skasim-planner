@@ -94,12 +94,11 @@ const TIME_UNIT_S: Record<TimeUnit, number> = { s: 1, min: 60, h: 3600 };
 const PIXEL_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
 const fmtSig = (digits: number) => (v: number) => String(Number(v.toPrecision(digits)));
 const TIME_TICKS: Array<[number, string]> = [
+  [60, "1m"],
   [300, "5m"],
-  [1800, "30m"],
+  [900, "15m"],
   [3600, "1h"],
-  [2 * 3600, "2h"],
   [4 * 3600, "4h"],
-  [8 * 3600, "8h"],
   [12 * 3600, "12h"],
 ];
 
@@ -1486,9 +1485,20 @@ export const SetupPanel = memo(function SetupPanel({
                       }}
                     />
                     <div className="slider-ticks" aria-hidden>
-                      {TIME_TICKS.map(([s, label]) => (
-                        <span key={label} style={{ left: `calc(${pct(s)}% + ${(0.5 - pct(s) / 100) * 14}px)` }}>{label}</span>
-                      ))}
+                      {TIME_TICKS.map(([s, label]) => {
+                        const p = pct(s);
+                        const style =
+                          p <= 0
+                            ? { left: 0, transform: "none" }
+                            : p >= 100
+                              ? { right: 0, transform: "none" }
+                              : { left: `calc(${p}% + ${(0.5 - p / 100) * 14}px)` };
+                        return (
+                          <span key={label} style={style}>
+                            {label}
+                          </span>
+                        );
+                      })}
                     </div>
                   </div>
                 );
