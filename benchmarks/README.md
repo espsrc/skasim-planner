@@ -44,7 +44,8 @@ Both reference configurations use a **4-hour track** centred on culmination (`10
   - the preview UV grid cache (`uv_grid_cache`);
   - `preview._DIRTY_TRANSFER_CACHE`, `preview._WHITE_RFFT_CACHE`, and `_restoring_transfer_r32`;
   - `residuals._SPLIT_CACHE` and `residuals._LEVEL0_CACHE`;
-  - `smearing._SMEAR_MODEL_CACHE`.
+  - `smearing._SMEAR_MODEL_CACHE`;
+  - `calerrors._TRANSFER_CACHE` and `calerrors._PEAK_CACHE` (when the revision has them).
 - **Warm pan operations** first execute one untimed priming render to populate the UV grid, CLEAN split, level-0 residual spectrum, and smearing model caches, then time panning to a distinct `center_l_deg` per repeat so noise/viewport rendering actually runs.
 - **Repeats & summary statistic**:
   - Full run: `N = 5` repeats for fast operations (`< ~1 s`) and `N = 3` repeats for heavy cold/advanced operations; `--quick` uses `N = 1` on a compact representative subset (~1–2 minutes).

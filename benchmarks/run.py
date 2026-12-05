@@ -294,6 +294,13 @@ def clear_preview_caches(local_uv_cache: dict) -> None:
     _SPLIT_CACHE.clear()
     _LEVEL0_CACHE.clear()
     _SMEAR_MODEL_CACHE.clear()
+    try:  # Calibration-error caches; absent in revisions without the feature.
+        from skasim_planner.estimate.calerrors import _PEAK_CACHE, _TRANSFER_CACHE
+    except ImportError:
+        pass
+    else:
+        _TRANSFER_CACHE.clear()
+        _PEAK_CACHE.clear()
 
 
 def _time_op(
@@ -893,7 +900,10 @@ def _run_workload_ops(
         warm = sp["warm"]
         res_flag = sp["residuals"]
         sm_flag = sp["smearing"]
-        is_heavy = res_flag or (sm_flag and size >= 512)
+        cal_flag = bool(
+            extra_preview_kw.get("calibration") or extra_preview_kw.get("calibration_errors")
+        )
+        is_heavy = res_flag or cal_flag or (sm_flag and size >= 512)
         reps = repeats_heavy if is_heavy else repeats_fast
         group = "preview_advanced" if (res_flag or sm_flag) else "preview_plain"
         tags = []
@@ -901,7 +911,7 @@ def _run_workload_ops(
             tags.append("resid")
         if sm_flag:
             tags.append("smear")
-        if extra_preview_kw.get("calibration") or extra_preview_kw.get("calibration_errors"):
+        if cal_flag:
             tags.append("cal")
         mode_str = "+".join(tags) if tags else "plain"
         cw_str = "warm pan" if warm else "cold"
