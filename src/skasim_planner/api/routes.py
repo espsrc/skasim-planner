@@ -34,7 +34,6 @@ from ..estimate import (
 from ..estimate.calerrors import CalibrationErrors
 from ..estimate.preview import preview_beam_profile, render_sky_preview, render_sky_preview_fits
 from ..estimate.primary_beam import DEFAULT_PB_CUTOFF, resolve_primary_beam
-from ..estimate.projection import off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
 from ..estimate.sensitivity import (
     effective_cube_channels,
@@ -59,6 +58,7 @@ from ..models import (
 )
 from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
+from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
 from ..registry import BANDS, C_M_S, array_configurations, get_array, list_telescopes, station_sefds
 from ..skasim_adapter import (
@@ -2472,6 +2472,8 @@ def build_router() -> APIRouter:
             parsed_raw = json.loads(raw_text)
         except json.JSONDecodeError as exc:
             raise HTTPException(status_code=422, detail=f"Invalid JSON: {exc}") from exc
+        except RecursionError as exc:
+            raise HTTPException(status_code=422, detail="Invalid JSON: nested too deeply.") from exc
 
         sanitized_text = raw_text
         if isinstance(parsed_raw, dict) and isinstance(parsed_raw.get("observation"), dict):

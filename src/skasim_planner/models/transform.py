@@ -11,7 +11,7 @@ from astropy.wcs import WCS
 from astropy.wcs.utils import wcs_to_celestial_frame
 from numpy.typing import NDArray
 
-from ..estimate.projection import (
+from ..projection import (
     _is_standard_icrs_radec,
     lm_to_radec,
     off_deg,

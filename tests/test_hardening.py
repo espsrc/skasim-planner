@@ -1,0 +1,127 @@
+"""Regression tests for the 2026-12 robustness audit (imports, hostile input, uploads, IDs)."""
+
+import copy
+import subprocess
+import sys
+
+import pytest
+from fastapi.testclient import TestClient
+from test_api import _default_payload
+
+from skasim_planner.api import create_app
+from skasim_planner.skasim_adapter import ImgConfig
+
+PUBLIC_MODULES = [
+    "skasim_planner",
+    "skasim_planner.skasim_adapter",
+    "skasim_planner.cli",
+    "skasim_planner.models",
+    "skasim_planner.estimate",
+    "skasim_planner.api.app",
+    "skasim_planner.export",
+]
+
+
+@pytest.fixture
+def client():
+    with TestClient(create_app(allow_local_paths=False)) as client:
+        yield client
+
+
+@pytest.mark.parametrize("module", PUBLIC_MODULES)
+def test_module_imports_in_fresh_interpreter(module):
+    proc = subprocess.run(
+        [sys.executable, "-c", f"import {module}"], capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stderr[-800:]
+
+
+def test_resolve_run_importable_first():
+    proc = subprocess.run(
+        [sys.executable, "-c", "from skasim_planner import resolve_run"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr[-800:]
+
+
+def test_cli_validate_in_fresh_interpreter(tmp_path):
+    cfg = tmp_path / "cfg.json"
+    cfg.write_text(
+        '{"telescope": "SKA-MID-AAstar", "telescope_version": "ska-ost-array-config-2.3.1",'
+        ' "center": "10h00m00s -30d00m00s",'
+        ' "observation": {"frequency_mhz": 1355, "bandwidth_mhz": 810, "n_channels": 64,'
+        ' "observation_time_s": 14400},'
+        ' "imaging": [{"tag": "cont", "imager": "wsclean", "spectral_mode": "continuum",'
+        ' "fov_deg": 0.7, "pixels": 4096, "robust": 0.0, "clean_iterations": 1000}]}'
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "skasim_planner.cli", "validate", str(cfg), "--json"],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout[-400:] + proc.stderr[-400:]
+
+
+DEEP = "[" * 100000 + "]" * 100000
+
+
+@pytest.mark.parametrize("path", ["/api/config/import", "/api/session/import"])
+def test_deeply_nested_json_is_422(client, path):
+    r = client.post(path, json={"raw_json": DEEP})
+    assert r.status_code == 422
+    assert "deeply" in r.json()["detail"]
+
+
+@pytest.mark.parametrize("path", ["/api/config/import", "/api/session/import"])
+def test_oversized_raw_json_is_422(client, path):
+    r = client.post(path, json={"raw_json": " " * (16 * 1024 * 1024 + 1)})
+    assert r.status_code == 422
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), float("-inf")])
+def test_robust_must_be_finite(bad):
+    with pytest.raises(ValueError):
+        ImgConfig(robust=bad)
+    assert ImgConfig(robust=-0.5).robust == -0.5
+
+
+@pytest.mark.parametrize(
+    "path,body",
+    [
+        ("/api/models/demos", {"center_dec_deg": 0}),
+        ("/api/models/background", {"center_dec_deg": -30, "frequency_mhz": 1400}),
+        ("/api/models/x/move", {"session_id": "s", "target_dec_deg": 1}),
+    ],
+)
+@pytest.mark.parametrize("ra", [-1.0, 360.0, 1e300])
+def test_center_ra_bounded(client, path, body, ra):
+    r = client.post(path, json={**body, "center_ra_deg": ra})
+    assert r.status_code == 422
+
+
+def test_content_length_rejected_before_body_read():
+    with TestClient(create_app(max_upload_bytes=100)) as client:
+        r = client.post("/api/models", content=b"x", headers={"Content-Length": str(5_000_000)})
+        assert r.status_code == 413
+        r = client.post(
+            "/api/models/upload-dir", content=b"x", headers={"Content-Length": str(5_000_000)}
+        )
+        assert r.status_code == 413
+
+
+def test_client_chosen_session_id_not_adopted(client):
+    raw = b"ra,dec,I\n150,-30,1\n"
+    r = client.post(
+        "/api/models", files={"file": ("sky.csv", raw)}, data={"session_id": "attacker-chosen"}
+    )
+    assert r.status_code == 200
+    sid = r.json()["session_id"]
+    assert sid != "attacker-chosen"
+    # The server-issued ID keeps working.
+    r2 = client.post("/api/models", files={"file": ("sky.csv", raw)}, data={"session_id": sid})
+    assert r2.json()["session_id"] == sid
+
+
+def test_default_payload_still_valid(client):
+    assert copy.deepcopy(_default_payload(client))["config"]

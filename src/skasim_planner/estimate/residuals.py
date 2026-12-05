@@ -27,6 +27,7 @@ import numpy as np
 
 from ..flags import pass_imaging_flags
 from ..models.schemas import CatalogSource, SkyModelDescriptor
+from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import DiagnosticCheck, Provenance
 from ..skasim_adapter import SKASIM_WSCLEAN_AUTO_MASK, SKASIM_WSCLEAN_AUTO_THRESHOLD
 from .fft import irfft2, irfft2_crop, rfft2
@@ -38,7 +39,6 @@ from .preview import (
     model_plane,
 )
 from .primary_beam import EffectivePrimaryBeam, resolve_primary_beam
-from .projection import off_deg, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities
 from .smearing import (
     _next_smooth_even,

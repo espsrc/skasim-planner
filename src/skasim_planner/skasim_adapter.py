@@ -426,7 +426,7 @@ class ImgConfig(_ConfigModel):
     pixels: int = Field(default=512, ge=MIN_IMAGE_PIXELS, le=MAX_IMAGE_PIXELS)
     fov_deg: float | None = Field(default=None, gt=0, le=180, allow_inf_nan=False)
     cell_size_arcsec: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    robust: float = 0.0
+    robust: float = Field(default=0.0, allow_inf_nan=False)
     imager: Literal["oskar-dirty", "wsclean"] = "oskar-dirty"
     wsclean_command: str = "wsclean"
     wsclean_predict_command: str | None = None

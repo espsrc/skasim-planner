@@ -113,34 +113,39 @@ def test_upload_session_limits(monkeypatch):
     monkeypatch.setattr(UploadFile, "read", measured)
     raw = b"ra,dec,I\n150,-30,1\n"
     with TestClient(create_app(max_upload_bytes=len(raw))) as client:
+        issued = {}
 
         def upload(content):
             return client.post(
-                "/api/models", files={"file": ("sky.csv", content)}, data={"session_id": "field"}
+                "/api/models",
+                files={"file": ("sky.csv", content)},
+                data={"session_id": issued["id"]} if issued else {},
             )
 
         assert upload(raw * 100).status_code == 413
         assert sizes == [len(raw) + 1]
         first = upload(raw)
+        issued["id"] = first.json()["session_id"]
         assert first.status_code == 200
         assert upload(raw).status_code == 200
         assert upload(raw).status_code == 413
         mid = first.json()["model"]["model_id"]
         assert (
-            client.delete("/api/models/" + mid, params={"session_id": "field"}).status_code == 200
+            client.delete("/api/models/" + mid, params={"session_id": issued["id"]}).status_code
+            == 200
         )
         assert upload(raw).status_code == 200
 
 
 def test_expiration_and_lru(tmp_path):
     store = SessionStore(base_dir=tmp_path, max_sessions=2)
-    a, b = (store.get_or_create(sid) for sid in ("a", "b"))
-    store.get("a")
-    store.get_or_create("c")
+    a, b = store.get_or_create(), store.get_or_create()
+    store.get(a.session_id)
+    c = store.get_or_create()
     assert a.root_dir.exists() and not b.root_dir.exists()
     a.last_access -= store.ttl_seconds + 1
-    store.get_or_create("d")
-    assert not a.root_dir.exists() and store.get("c")
+    store.get_or_create()
+    assert not a.root_dir.exists() and store.get(c.session_id)
 
 
 def test_cache_across_routes_and_diagnostics(client, config, monkeypatch):

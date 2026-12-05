@@ -10,6 +10,7 @@ import numpy as np
 from astropy.io import fits
 
 from ..flags import pass_imaging_flags
+from ..projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from ..provenance import Provenance
 from ..registry import station_sefds
 from .fft import irfft2, irfft2_crop, rfft2
@@ -20,7 +21,6 @@ from .primary_beam import (
     pb_noise_map,
     resolve_primary_beam,
 )
-from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import channel_psf_axes, channel_psf_table, grid_visibilities, gridding_response
 from .sensitivity import (
     effective_cube_channels,

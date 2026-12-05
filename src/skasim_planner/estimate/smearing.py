@@ -11,12 +11,12 @@ from math import erf
 import numpy as np
 
 from ..flags import pass_imaging_flags
+from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import DiagnosticCheck
 from ..registry import C_M_S
 from ..skasim_adapter import DUMP_TIME_S, SIDEREAL_DAY_S
 from .fft import irfft2, rfft2
 from .primary_beam import resolve_primary_beam
-from .projection import off_deg, wcs_pixel_to_icrs_deg
 from .sensitivity import output_channel_frequencies_mhz
 from .uv import baseline_vectors
 

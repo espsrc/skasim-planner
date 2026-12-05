@@ -6,6 +6,10 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ## Recent highlights
 
+### Robustness
+
+- **Hardening from the audit:** `import skasim_planner.skasim_adapter` and `skasim-planner validate` work in a fresh interpreter (projection helpers moved to `skasim_planner.projection`). Deeply nested or over-16 MiB import JSON, non-finite `robust`, and out-of-range `center_ra_deg` now return `422`; oversized uploads are refused with `413` from `Content-Length` before the body is read; unknown session IDs are replaced by a server-issued one instead of being adopted.
+
 ### Observation time
 
 - **Minimum elevation excludes low-elevation time:** Track time below **Min elevation** (default `15°`, now also in **Observation time**; API `min_el_deg`, CLI `--min-el`) no longer adds uv coverage, PSF sharpness or sensitivity. The uv plot, weighting, PSF, noise (on-source time), smearing, sky preview, residuals, calibration errors and the aperture-array beam all use only the time above the limit; a 24 h SKA-MID track at Dec −30° now matches an 11.9 h centred track. The Beam & track plot draws the excluded part dashed, **Time for rms** solves for on-source time, and a track entirely below the limit stops with a clear error. SKASim 0.5 still simulates every dump (warning `skasim_low_elevation_dumps`); the exported config is unchanged.

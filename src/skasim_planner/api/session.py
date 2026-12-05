@@ -163,7 +163,8 @@ class SessionStore:
                 bucket = self._sessions[session_id]
                 bucket.last_access = time.monotonic()
                 return bucket
-            sid = session_id if (session_id and _is_safe_id(session_id)) else uuid.uuid4().hex
+            # Only server-issued IDs: an unknown or expired client ID gets a fresh one.
+            sid = uuid.uuid4().hex
             if len(self._sessions) >= self.max_sessions:
                 evictable = [b for b in self._sessions.values() if b.active_ops == 0]
                 if not evictable:
@@ -966,10 +967,6 @@ def _descriptor_bytes(desc):
     if getattr(desc, "tt1_data", None) is not None:
         size += desc.tt1_data.nbytes
     return size
-
-
-def _is_safe_id(value: str) -> bool:
-    return 1 <= len(value) <= 64 and all(c.isalnum() or c in "-_" for c in value)
 
 
 def _is_tt1_name(name: str) -> bool:

@@ -20,6 +20,9 @@ from .session import SessionStore
 
 _DEFAULT_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
+_UPLOAD_PATHS = frozenset({"/api/models", "/api/models/upload-dir"})
+_MULTIPART_SLACK_BYTES = 1024 * 1024  # framing and form fields around the file bytes
+
 
 def create_app(
     *,
@@ -67,6 +70,21 @@ def create_app(
     ) -> JSONResponse:
         safe_errors = _sanitize_json_numbers(jsonable_encoder(exc.errors()))
         return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+    @app.middleware("http")
+    async def _early_upload_limit(request: Request, call_next: Any) -> Any:
+        # Multipart bodies are spooled before route code runs, so refuse oversized
+        # uploads from Content-Length first. The route's streaming check still applies.
+        if request.method == "POST" and request.url.path in _UPLOAD_PATHS:
+            try:
+                declared = int(request.headers.get("content-length", ""))
+            except ValueError:
+                declared = 0
+            if declared > store.max_upload_bytes + _MULTIPART_SLACK_BYTES:
+                return JSONResponse(
+                    status_code=413, content={"detail": "Upload exceeds the file size limit."}
+                )
+        return await call_next(request)
 
     app.state.session_store = store
     app.include_router(build_router())

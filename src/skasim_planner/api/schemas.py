@@ -85,7 +85,7 @@ class InlineBuilderRequest(BaseModel):
 class DemoLoadRequest(BaseModel):
     session_id: str | None = None
     center: str | None = None
-    center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    center_ra_deg: float | None = Field(default=None, ge=0.0, lt=360.0, allow_inf_nan=False)
     center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
     config: dict[str, Any] | None = None
     hi_freq_mhz: float = Field(default=1393.24, gt=0.0, allow_inf_nan=False)
@@ -99,7 +99,7 @@ class BackgroundSourcesRequest(BaseModel):
     n_sources: int | None = Field(default=None, ge=1, le=MAX_BACKGROUND_HOSTS)
     density_per_deg2: float | None = Field(default=None, gt=0.0, le=1e7, allow_inf_nan=False)
     seed: int = Field(default=1, ge=1, le=1_000_000)
-    center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    center_ra_deg: float | None = Field(default=None, ge=0.0, lt=360.0, allow_inf_nan=False)
     center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
     frequency_mhz: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
     pb_fwhm_deg: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
@@ -122,7 +122,7 @@ class ModelMoveRequest(BaseModel):
     target_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
     center: str | None = None
     restore: bool = False
-    center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    center_ra_deg: float | None = Field(default=None, ge=0.0, lt=360.0, allow_inf_nan=False)
     center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
 
 
@@ -149,8 +149,12 @@ class ConfigBundleRequest(ConfigExportRequest):
     folder: str | None = None
 
 
+# Config and session JSON documents are small; uploads have their own byte limit.
+MAX_IMPORT_JSON_CHARS = 16 * 1024 * 1024
+
+
 class ConfigImportRequest(BaseModel):
-    raw_json: str | None = None
+    raw_json: str | None = Field(default=None, max_length=MAX_IMPORT_JSON_CHARS)
     filename: str | None = None
     config_path: str | None = None
     session_id: str | None = None
@@ -167,4 +171,4 @@ class SessionExportRequest(BaseModel):
 
 
 class SessionImportRequest(BaseModel):
-    raw_json: str
+    raw_json: str = Field(max_length=MAX_IMPORT_JSON_CHARS)

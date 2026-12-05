@@ -304,7 +304,10 @@ def serialize_planner_session(state: dict[str, Any]) -> str:
 
 def deserialize_planner_session(raw: str | bytes) -> dict[str, Any]:
     """Validate and unwrap a saved planner session JSON document."""
-    data = json.loads(raw)
+    try:
+        data = json.loads(raw)
+    except RecursionError as exc:
+        raise ValueError("Invalid JSON: nested too deeply.") from exc
     if not isinstance(data, dict) or data.get("format") != "skasim-planner-session":
         raise ValueError("Not a valid skasim-planner session file.")
     version = data.get("format_version")
