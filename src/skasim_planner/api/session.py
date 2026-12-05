@@ -800,6 +800,47 @@ class SessionStore:
             bucket.models[mid] = entry
             return bucket.session_id, entry
 
+    def upsert_background_catalogue(
+        self,
+        session_id: str | None,
+        *,
+        descriptor: SkyModelDescriptor,
+        model_id: str = "synthetic_background",
+    ) -> tuple[str, StoredModel]:
+        with self._lock:
+            bucket = self.get_or_create(session_id)
+            size = _descriptor_bytes(descriptor)
+            replacing = [model_id] if model_id in bucket.models else []
+            self._check_size(bucket, [size], replacing=replacing)
+            existing = bucket.models.get(model_id)
+            if existing is not None:
+                existing.descriptor = descriptor
+                existing.storage_bytes = size
+                existing.enabled = True
+                return bucket.session_id, existing
+            color = bucket.next_color % 6
+            bucket.next_color += 1
+            entry = StoredModel(
+                model_id=model_id,
+                descriptor=descriptor,
+                storage_bytes=size,
+                enabled=True,
+                color_index=color,
+            )
+            bucket.models[model_id] = entry
+            return bucket.session_id, entry
+
+    def clear_background_catalogue(
+        self,
+        session_id: str | None,
+        *,
+        model_id: str = "synthetic_background",
+    ) -> str:
+        with self._lock:
+            bucket = self.get_or_create(session_id)
+            bucket.models.pop(model_id, None)
+            return bucket.session_id
+
     def set_enabled(self, session_id: str, model_id: str, enabled: bool) -> StoredModel:
         bucket = self.get(session_id)
         if bucket is None or model_id not in bucket.models:

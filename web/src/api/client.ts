@@ -117,6 +117,7 @@ export interface StoredModelInfo {
   enabled: boolean;
   color_index: number;
   demo: boolean;
+  description?: string | null;
   size_token: string;
   bunit: string;
   has_alpha: boolean;
@@ -130,6 +131,27 @@ export interface StoredModelInfo {
   footprint_radius_deg: number | null;
   inline_sources: InlineSourceInput[] | null;
   checks: DiagnosticCheck[];
+}
+
+export interface BackgroundSourcesSummary {
+  field_diameter_deg: number;
+  solid_angle_deg2: number;
+  pb_fwhm_deg: number;
+  pb_fraction: number;
+  frequency_mhz: number;
+  n_sources: number;
+  n_requested: number;
+  seed: number;
+  s_min_1400_jy: number;
+  s_floor_1400_jy: number;
+  s_max_1400_jy: number;
+  floor_hit: boolean;
+  expected_at_floor: number;
+  message: string;
+  brightest_obs_jy: number;
+  median_major_arcsec: number;
+  frac_below_0p5_arcsec: number;
+  frac_below_1p0_arcsec: number;
 }
 
 export interface ImagingPassConfig {
@@ -609,6 +631,32 @@ export const api = {
         center_dec_deg: centerDec,
       }),
     }),
+
+  generateBackgroundSources: (body: {
+    session_id: string | null;
+    pb_fraction: number;
+    n_sources: number;
+    seed: number;
+    config?: SimConfigPayload;
+    track_mode?: PlannerState["track_mode"];
+    beam_model?: BeamModel;
+    flagged_stations?: number[];
+    low_model?: PlannerState["low_model"];
+    center_ra_deg?: number;
+    center_dec_deg?: number;
+    frequency_mhz?: number;
+    pb_fwhm_deg?: number;
+  }) =>
+    jsonReq<{
+      session_id: string;
+      model: StoredModelInfo | null;
+      summary: BackgroundSourcesSummary;
+    }>("/api/models/background", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+    ),
 
   uploadModel: async (
     file: File,

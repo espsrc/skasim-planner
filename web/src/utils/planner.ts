@@ -204,6 +204,29 @@ export function findTelescope(
 /** Observatories shown as prominent pills (in this order) when present in /api/telescopes. */
 export const CORE_OBSERVATORIES = ["SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN", "LOFAR"] as const;
 
+/** Allowed demo-field declinations (−80° to +80° in 10° steps). */
+export const DEMO_DEC_OPTIONS = [
+  -80, -70, -60, -50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50, 60, 70, 80,
+] as const;
+
+/** Default demo-field declination for a telescope latitude: nearest multiple of 10°,
+ * clipped to [-80°, +80°] and declinations that reach at least 30° elevation at transit. */
+export function defaultDemoDecDeg(latDeg: number): number {
+  if (!Number.isFinite(latDeg)) return -30;
+  const valid = DEMO_DEC_OPTIONS.filter((d) => 90 - Math.abs(latDeg - d) >= 30);
+  const pool = valid.length > 0 ? valid : DEMO_DEC_OPTIONS;
+  let best: number = pool[0];
+  let bestDist = Math.abs(best - latDeg);
+  for (const d of pool) {
+    const dist = Math.abs(d - latDeg);
+    if (dist < bestDist || (dist === bestDist && Math.abs(d) < Math.abs(best))) {
+      best = d;
+      bestDist = dist;
+    }
+  }
+  return best;
+}
+
 /** Group configurations by observatory: core observatories first, then the rest alphabetically. */
 export function groupByObservatory(telescopes: TelescopeInfo[]): Array<{ observatory: string; arrays: TelescopeInfo[] }> {
   const groups = new Map<string, TelescopeInfo[]>();

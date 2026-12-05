@@ -4,6 +4,13 @@ A local radio interferometry observation planner and Fourier-plane preview tool 
 
 It computes sensitivity, Briggs/tapered weighting, synthesised PSFs, physical and SKASim-parity primary beams, elevation tracks, smearing, interactive Fourier sky previews (including experimental CLEAN residuals, anisotropic smearing, calibration errors, and primary-beam correction), and 2-D/3-D FITS exports using NumPy, Astropy, and Pydantic with no simulator runtime required.
 
+## Built-in sky models
+
+In the **Target & sky models** panel you can upload FITS/CASA images, spectral cubes, and JSON/CSV catalogues, or add built-in models that preview and export to SKASim identically:
+
+- **Demo field:** places the three demo models (FR II radio galaxy, field component catalogue, HI disc cube) at RA 150° and a chosen declination (`−80°` to `+80°` in `10°` steps, defaulting near zenith for the active telescope).
+- **Background sources:** generates a deterministic synthetic extragalactic component catalogue around the current phase centre (10–100% of the primary-beam FWHM; 100, 300, or 1000 sources; seeds 1–5) from Matthews et al. (2021) 1.4 GHz source counts, `α ~ N(−0.7, 0.2)`, and Windhorst et al. (1990) angular sizes with a `1″` faint-end median floor (see [docs/assumptions.md](docs/assumptions.md) for limitations).
+
 ## Quick start (development)
 
 ```bash

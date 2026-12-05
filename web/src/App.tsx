@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties }
 import {
   api,
   DEFAULT_CALIBRATION,
+  type BackgroundSourcesSummary,
   type CalibrationParams,
   type DiagnosticCheck,
   type EstimateResponse,
@@ -1659,6 +1660,47 @@ export function App() {
   }, [showError]);
 
   const handleOpenBuilder = useCallback((m?: StoredModelInfo) => setBuilderTarget(m ?? "new"), []);
+  const handleAddDemoField = useCallback(async (decDeg: number) => {
+    const ra = DEMO_CENTER[0];
+    const res = await api.loadDemos(cbDepsRef.current.sessionId, ra, decDeg);
+    setSessionId(res.session_id);
+    setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
+    setDemoCenter([ra, decDeg]);
+  }, []);
+  const handleAddBackgroundSources = useCallback(
+    async (opts: {
+      pb_fraction: number;
+      n_sources: number;
+      seed: number;
+    }): Promise<BackgroundSourcesSummary | null> => {
+      const { sessionId: sid, state: curState, flaggedStations: flags } = cbDepsRef.current;
+      if (!curState) return null;
+      const res = await api.generateBackgroundSources({
+        session_id: sid,
+        pb_fraction: opts.pb_fraction,
+        n_sources: opts.n_sources,
+        seed: opts.seed,
+        config: curState.config,
+        track_mode: curState.track_mode,
+        beam_model: curState.beam_model ?? "physical",
+        flagged_stations: flags,
+        low_model: curState.low_model,
+      });
+      setSessionId(res.session_id);
+      setModels((prev) => {
+        if (!res.model) {
+          return prev.filter((m) => m.model_id !== "synthetic_background");
+        }
+        const nextModel = res.model;
+        const exists = prev.some((m) => m.model_id === nextModel.model_id);
+        return exists
+          ? prev.map((m) => (m.model_id === nextModel.model_id ? nextModel : m))
+          : [...prev, nextModel];
+      });
+      return res.summary;
+    },
+    [],
+  );
   const handleRecenterSky = useCallback(() => {
     setZoom(1.0);
     setCenterL(0.0);
@@ -1755,6 +1797,8 @@ export function App() {
           onAttachLocalPath={handleAttachLocalPath}
           onToggleModel={handleToggleModel}
           onDeleteModel={handleDeleteModel}
+          onAddDemoField={handleAddDemoField}
+          onAddBackgroundSources={handleAddBackgroundSources}
           onOpenBuilder={handleOpenBuilder}
           onApplyQuickPreset={applyQuickPreset}
           onRecenterSky={handleRecenterSky}

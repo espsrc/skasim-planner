@@ -51,7 +51,7 @@ from ..export import (
     serialize_planner_session,
 )
 from ..flags import extra_from_import, parse_extra, pass_imaging_flags
-from ..models import SkyModelDescriptor, footprint_radius_deg
+from ..models import SkyModelDescriptor, footprint_radius_deg, generate_background_catalogue
 from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
@@ -64,6 +64,7 @@ from ..skasim_adapter import (
     resolve_run,
 )
 from .schemas import (
+    BackgroundSourcesRequest,
     ConfigBundleRequest,
     ConfigExportRequest,
     ConfigImportRequest,
@@ -615,6 +616,7 @@ def _serialize_stored_model(
         "enabled": entry.enabled,
         "color_index": entry.color_index,
         "demo": d.demo,
+        "description": d.description,
         "size_token": size_token,
         "bunit": d.bunit,
         "has_alpha": d.alpha is not None,
@@ -997,6 +999,100 @@ def build_router() -> APIRouter:
                 )
                 for m in models
             ],
+        }
+
+    @router.post("/models/background")
+    def generate_background_model(
+        req: BackgroundSourcesRequest, request: Request
+    ) -> dict[str, Any]:
+        store = _store(request)
+        _verify_mutation_origin(request, store)
+        center_ra = req.center_ra_deg
+        center_dec = req.center_dec_deg
+        freq_mhz = req.frequency_mhz
+        pb_fwhm_deg = req.pb_fwhm_deg
+        if None in (center_ra, center_dec, freq_mhz, pb_fwhm_deg):
+            if req.config is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail=(
+                        "Provide either config or all of center_ra_deg, center_dec_deg, "
+                        "frequency_mhz, and pb_fwhm_deg."
+                    ),
+                )
+            trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
+            stored = [
+                m
+                for m in store.selected_entries(req.session_id, None)
+                if m.model_id != "synthetic_background"
+            ]
+            try:
+                run = resolve_run(
+                    req.config,
+                    track_mode=req.track_mode,
+                    flagged_stations=req.flagged_stations,
+                    low_model=req.low_model,
+                    beam_model=req.beam_model,
+                    models=tuple(m.descriptor for m in stored),
+                    allow_external_paths=trusted_local,
+                )
+            except (ValidationError, ValueError, KeyError) as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if center_ra is None:
+                center_ra = float(run.center.ra.deg)
+            if center_dec is None:
+                center_dec = float(run.center.dec.deg)
+            if freq_mhz is None:
+                freq_mhz = float(run.config.observation.frequency_mhz)
+            if pb_fwhm_deg is None:
+                pb_fwhm_deg = float(resolve_primary_beam(run).fwhm_deg(freq_mhz * 1e6))
+        try:
+            result = generate_background_catalogue(
+                center_ra_deg=float(center_ra),
+                center_dec_deg=float(center_dec),
+                frequency_mhz=float(freq_mhz),
+                pb_fwhm_deg=float(pb_fwhm_deg),
+                pb_fraction=req.pb_fraction,
+                n_sources=req.n_sources,
+                seed=req.seed,
+            )
+            if result.n_sources > 0:
+                sid, entry = store.upsert_background_catalogue(
+                    req.session_id, descriptor=result.descriptor
+                )
+                model_payload: dict[str, Any] | None = _serialize_stored_model(
+                    entry, center_ra_deg=float(center_ra), center_dec_deg=float(center_dec)
+                )
+            else:
+                sid = store.clear_background_catalogue(req.session_id)
+                model_payload = None
+        except SessionLimitError as exc:
+            raise HTTPException(status_code=413, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "session_id": sid,
+            "model": model_payload,
+            "summary": {
+                "field_diameter_deg": result.field_diameter_deg,
+                "solid_angle_deg2": result.solid_angle_deg2,
+                "pb_fwhm_deg": result.pb_fwhm_deg,
+                "pb_fraction": result.pb_fraction,
+                "frequency_mhz": result.frequency_mhz,
+                "n_sources": result.n_sources,
+                "n_requested": result.n_requested,
+                "seed": result.seed,
+                "s_min_1400_jy": result.s_min_1400_jy,
+                "s_floor_1400_jy": result.s_floor_1400_jy,
+                "s_max_1400_jy": result.s_max_1400_jy,
+                "floor_hit": result.floor_hit,
+                "expected_at_floor": result.expected_at_floor,
+                "message": result.message,
+                "brightest_obs_jy": result.brightest_obs_jy,
+                "median_major_arcsec": result.median_major_arcsec,
+                "frac_below_0p5_arcsec": result.frac_below_0p5_arcsec,
+                "frac_below_1p0_arcsec": result.frac_below_1p0_arcsec,
+            },
         }
 
     @router.post("/models")

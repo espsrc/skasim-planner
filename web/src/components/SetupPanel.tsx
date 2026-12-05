@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
 import { api } from "../api/client";
 import type {
+  BackgroundSourcesSummary,
   CalibrationParams,
   EstimateResponse,
   ImagingPassConfig,
@@ -20,9 +21,11 @@ import {
   ALL_MANAGED_KEYS,
   CORE_OBSERVATORIES,
   CUSTOM_CONFIG_ID,
+  DEMO_DEC_OPTIONS,
   combinedModelBounds,
   configurationStats,
   defaultConfigFor,
+  defaultDemoDecDeg,
   defaultSefdFor,
   findTelescope,
   formatReceiverBandName,
@@ -234,6 +237,12 @@ interface Props {
   onAttachLocalPath: (path: string, attachToId?: string) => Promise<boolean>;
   onToggleModel: (modelId: string, enabled: boolean) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
+  onAddDemoField: (decDeg: number) => Promise<void>;
+  onAddBackgroundSources: (opts: {
+    pb_fraction: number;
+    n_sources: number;
+    seed: number;
+  }) => Promise<BackgroundSourcesSummary | null>;
   onOpenBuilder: (editModel?: StoredModelInfo) => void;
   onApplyQuickPreset: (kind: QuickPresetKind) => void;
   /** Reset sky preview zoom/pan to frame the active phase centre and FoV. */
@@ -287,6 +296,8 @@ export const SetupPanel = memo(function SetupPanel({
   onAttachLocalPath,
   onToggleModel,
   onDeleteModel,
+  onAddDemoField,
+  onAddBackgroundSources,
   onOpenBuilder,
   onApplyQuickPreset,
   onRecenterSky,
@@ -350,6 +361,32 @@ export const SetupPanel = memo(function SetupPanel({
   const [dragOver, setDragOver] = useState(false);
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
+  const [demoDecOverride, setDemoDecOverride] = useState<number | null>(null);
+  const [demoBusy, setDemoBusy] = useState(false);
+  const [bgPbFraction, setBgPbFraction] = useState(0.1);
+  const [bgCount, setBgCount] = useState(300);
+  const [bgSeed, setBgSeed] = useState(1);
+  const [bgBusy, setBgBusy] = useState(false);
+  const [bgNotice, setBgNotice] = useState<{
+    text: string;
+    warn: boolean;
+    hasModel: boolean;
+  } | null>(null);
+  const hasBgModel = models.some((m) => m.model_id === "synthetic_background");
+  const prevSessionIdRef = useRef(sessionId);
+
+  useEffect(() => {
+    if (!hasBgModel) {
+      setBgNotice((prev) => (prev?.hasModel ? null : prev));
+    }
+  }, [hasBgModel]);
+
+  useEffect(() => {
+    if (prevSessionIdRef.current !== null && prevSessionIdRef.current !== sessionId) {
+      setBgNotice(null);
+    }
+    prevSessionIdRef.current = sessionId;
+  }, [sessionId]);
 
   // Keep target input box synced when state changes externally (config import, session load, presets).
   useEffect(() => {
@@ -759,6 +796,48 @@ export const SetupPanel = memo(function SetupPanel({
       downloadTextFile(json, `${filename}.json`, "application/json");
     } catch (e) {
       setModelError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const defaultDemoDec = defaultDemoDecDeg(
+    currentTel && currentTel.has_layout !== false ? currentTel.lat_deg : -30,
+  );
+  const demoDecDeg = demoDecOverride ?? defaultDemoDec;
+  const demoDecLabel = demoDecDeg > 0 ? `+${demoDecDeg}°` : demoDecDeg < 0 ? `−${Math.abs(demoDecDeg)}°` : "0°";
+
+  const addDemoField = async () => {
+    setModelError(null);
+    setDemoBusy(true);
+    try {
+      await onAddDemoField(demoDecDeg);
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDemoBusy(false);
+    }
+  };
+
+  const addBackgroundSources = async () => {
+    setModelError(null);
+    setBgNotice(null);
+    setBgBusy(true);
+    try {
+      const summary = await onAddBackgroundSources({
+        pb_fraction: bgPbFraction,
+        n_sources: bgCount,
+        seed: bgSeed,
+      });
+      if (summary?.message) {
+        setBgNotice({
+          text: summary.message,
+          warn: summary.floor_hit,
+          hasModel: summary.n_sources > 0,
+        });
+      }
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBgBusy(false);
     }
   };
 
@@ -1558,6 +1637,98 @@ export const SetupPanel = memo(function SetupPanel({
               </div>
             )}
 
+            <Prop
+              label="Demo field"
+              title="Add the three built-in demo sky models at RA 150° and the selected declination"
+            >
+              <div className="inline-fields">
+                <select
+                  aria-label="Demo field declination"
+                  value={demoDecDeg}
+                  onChange={(e) => setDemoDecOverride(Number(e.target.value))}
+                  title="Declination for the demo field (RA 150°); defaults to near-zenith for the selected telescope (≥ 30° transit elevation)"
+                  style={{ width: 72, flex: "none" }}
+                >
+                  {DEMO_DEC_OPTIONS.map((dec) => (
+                    <option key={dec} value={dec}>
+                      {dec > 0 ? `+${dec}°` : dec < 0 ? `−${Math.abs(dec)}°` : "0°"}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1 }}
+                  disabled={demoBusy}
+                  title={`Add the three demo models at RA 150°, Dec ${demoDecLabel}: FR II radio galaxy, field component catalogue, and HI disc galaxy (z = 0.0195)`}
+                  onClick={() => void addDemoField()}
+                >
+                  {demoBusy ? "Adding…" : "Add demo field"}
+                </button>
+              </div>
+            </Prop>
+
+            <Prop
+              label="Background"
+              title="Generate a synthetic extragalactic radio-source catalogue around the current phase centre (counts: Matthews et al. 2021; sizes: Windhorst et al. 1990 + 1″ median floor)"
+            >
+              <div className="inline-fields">
+                <select
+                  aria-label="Background field diameter (fraction of primary-beam FWHM)"
+                  value={bgPbFraction}
+                  onChange={(e) => setBgPbFraction(Number(e.target.value))}
+                  title="Field diameter as a fraction of the primary-beam FWHM at the observing frequency"
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  <option value={0.1}>10% PB</option>
+                  <option value={0.25}>25% PB</option>
+                  <option value={0.5}>50% PB</option>
+                  <option value={1.0}>100% PB</option>
+                </select>
+                <select
+                  aria-label="Number of background sources"
+                  value={bgCount}
+                  onChange={(e) => setBgCount(Number(e.target.value))}
+                  title="Number of synthetic sources (faint limit S_min adjusts to match expected sky counts)"
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  <option value={100}>100 src</option>
+                  <option value={300}>300 src</option>
+                  <option value={1000}>1000 src</option>
+                </select>
+                <select
+                  aria-label="Background realization seed"
+                  value={bgSeed}
+                  onChange={(e) => setBgSeed(Number(e.target.value))}
+                  title="Realization seed (same inputs and seed produce the identical catalogue)"
+                  style={{ flex: 1, minWidth: 0 }}
+                >
+                  {[1, 2, 3, 4, 5].map((s) => (
+                    <option key={s} value={s}>
+                      Seed {s}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm"
+                disabled={bgBusy}
+                title="Generate a synthetic extragalactic radio-source catalogue around the current phase centre (counts: Matthews et al. 2021; 1 µJy flux floor at 1.4 GHz)"
+                onClick={() => void addBackgroundSources()}
+              >
+                {bgBusy ? "Generating…" : "Add background sources"}
+              </button>
+              {bgNotice && (
+                <div
+                  role="status"
+                  className={bgNotice.warn ? "field-note warn" : "field-note"}
+                >
+                  {bgNotice.text}
+                </div>
+              )}
+            </Prop>
+
             {modelError && <div role="alert" className="badge-err">{modelError}</div>}
             {models.map((m) => {
               const det = estimate?.detectability.find((d) =>
@@ -1578,7 +1749,7 @@ export const SetupPanel = memo(function SetupPanel({
                       className="model-name"
                       onClick={() => setExpandedModel(isExp ? null : m.model_id)}
                       aria-expanded={isExp}
-                      title={m.name}
+                      title={m.description ? `${m.name} — ${m.description}` : m.name}
                     >
                       {m.name}
                     </button>
@@ -1618,7 +1789,10 @@ export const SetupPanel = memo(function SetupPanel({
                     )}
                     <button
                       className="btn btn-sm btn-ghost btn-danger"
-                      onClick={() => void onDeleteModel(m.model_id)}
+                      onClick={() => {
+                        if (m.model_id === "synthetic_background") setBgNotice(null);
+                        void onDeleteModel(m.model_id);
+                      }}
                       title="Remove model"
                     >
                       ✕
@@ -1626,6 +1800,7 @@ export const SetupPanel = memo(function SetupPanel({
                   </div>
                   {isExp && (
                     <div className="model-details">
+                      {m.description && <div>{m.description}</div>}
                       <div>
                         Type: <code>{m.kind}</code>
                         {m.has_alpha ? " (+ α map)" : ""}

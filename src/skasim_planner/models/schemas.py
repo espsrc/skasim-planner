@@ -115,6 +115,7 @@ class SkyModelDescriptor:
     specsys: str | None = None
     checks: tuple[DiagnosticCheck, ...] = ()
     demo: bool = False
+    description: str | None = None
     _source_columns: SourceColumns | None = field(
         default=None, init=False, repr=False, compare=False
     )

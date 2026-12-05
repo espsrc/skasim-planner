@@ -89,6 +89,22 @@ class DemoLoadRequest(BaseModel):
     hi_freq_mhz: float = Field(default=1393.24, gt=0.0, allow_inf_nan=False)
 
 
+class BackgroundSourcesRequest(BaseModel):
+    session_id: str | None = None
+    pb_fraction: float = Field(default=0.1, gt=0.0, le=2.0, allow_inf_nan=False)
+    n_sources: int = Field(default=300, ge=1, le=5000)
+    seed: int = Field(default=1, ge=1, le=1_000_000)
+    center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    frequency_mhz: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    pb_fwhm_deg: float | None = Field(default=None, gt=0.0, allow_inf_nan=False)
+    config: dict[str, Any] | None = None
+    track_mode: Literal["centred", "skasim_culmination_start"] = "centred"
+    beam_model: BeamModel = "physical"
+    flagged_stations: list[int] = Field(default_factory=list)
+    low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
+
+
 class ModelToggleRequest(BaseModel):
     session_id: str
     enabled: bool
