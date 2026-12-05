@@ -140,7 +140,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
 
 **Provenance.** Radiometer equation and weighting penalty: `Estimate` (inherits `Placeholder` when driven by a placeholder SEFD, `SKASim rule` when noise is disabled, `Full simulation needed` when `rms=true`). Bundled SKASim SEFD tables: `SKASim rule`; SKA-LOW `braun2019_anchored` and SKA-MID Bands 3–4: `Placeholder`.
 
-**Code.** `registry.py::station_sefds`, `pick_band`; `estimate/sensitivity.py::sigma_natural_jy`, `weighted_rms`, `range_rms_jy`, `range_channel_rms_jy`, `brightness_temp_k`, `solve_time_for_rms`; `estimate/weighting.py::visibility_natural_weights`, `compute_density_grid`, `compute_weights`; `estimate/__init__.py::_sensitivity`.
+**Code.** `registry.py::station_sefds`, `pick_band`; `estimate/sensitivity.py::sigma_natural_jy`, `weighted_rms`, `effective_cube_channels`, `output_channel_frequencies_mhz`, `range_rms_jy`, `range_channel_rms_jy`, `range_slab_rms_jy`, `brightness_temp_k`, `solve_time_for_rms`; `estimate/weighting.py::visibility_natural_weights`, `compute_density_grid`, `compute_weights`; `estimate/__init__.py::_sensitivity`.
 
 ### Thermal noise and SEFD models
 
@@ -149,18 +149,18 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   σ_nat = 1 / ( 2 · η_c · sqrt( T · B_Hz · Σ_{i < j} 1 / (SEFD_i · SEFD_j) ) )
   ```
   where `η_c` is the correlator efficiency (default `0.88` for SKASim parity), `T` is integration time (s), `B_Hz = B · 10⁶` Hz, and `SEFD_i` is station `i`'s system equivalent flux density (Jy).
-- **Weighted continuum and channel RMS (`weighted_rms`, `_sensitivity`).**
+- **Weighted continuum and channel RMS (`weighted_rms`, `effective_cube_channels`, `output_channel_frequencies_mhz`, `_sensitivity`).**
   ```text
   σ_cont = σ_nat · F_wt
-  σ_chan = σ_cont · sqrt(n)
+  σ_chan = σ_cont · sqrt(n_out)
   ```
-  where `F_wt` is the weighting penalty below. For SKA-LOW with `low_model="braun2019_anchored"` (the only model with `sefd.formula` populated; `registry.py::station_sefds`), `σ_chan` is recomputed at `ν_center` (or at `f_channel` when `channel` is given) using that channel's own SEFD and width `df · 10⁶` Hz (`estimate/__init__.py::_sensitivity`). Both `skasim_flat` and `poc_v21` scale `σ_chan = σ_cont · sqrt(n)` from the band-centre SEFD.
-- **OSKAR noise ramp (`range_rms_jy`, `range_channel_rms_jy`).** Matching OSKAR's discrete channel ramp `r_j = a + j · (b − a) / n` (`0 ≤ j < n`, where `a = noise_rms_start`, `b = noise_rms_end` in Jy per visibility):
+  where `F_wt` is the weighting penalty below and `n_out = clamp(channels_out, 1, n)` for WSClean `cube` passes with explicit `channels_out < n` (otherwise `n_out = n`). When `n_out < n`, WSClean bins MS channels `k · n // n_out .. (k + 1) · n // n_out − 1` into `n_out` output slabs of width `df_out = B / n_out` centred at `ν̄ + ((k + 1/2) / n_out − 1/2) · B`; `n_out` and `df_out` are used consistently across channel RMS, solve-time, cube `model_detectability`, 2-D channel previews (including CLEAN residuals and calibration errors), 3-D FITS cubes, API metadata (`n_output_channels`, `output_channel_width_mhz`), and UI channel selectors, while bandwidth smearing retains the native MS channel width `df`. For SKA-LOW with `low_model="braun2019_anchored"` (the only model with `sefd.formula` populated; `registry.py::station_sefds`), `σ_chan` is recomputed at `ν_center` (or at slab centre `f_k` when `channel` is given) using that slab's SEFD and width `df_out · 10⁶` Hz (`estimate/__init__.py::_sensitivity`). Both `skasim_flat` and `poc_v21` scale `σ_chan = σ_cont · sqrt(n_out)` from the band-centre SEFD.
+- **OSKAR noise ramp (`range_rms_jy`, `range_channel_rms_jy`, `range_slab_rms_jy`).** Matching OSKAR's discrete channel ramp `r_j = a + j · (b − a) / n` (`0 ≤ j < n`, where `a = noise_rms_start`, `b = noise_rms_end` in Jy per visibility):
   ```text
   σ_nat,j = r_j / sqrt( 2 · N_b · N_t )
   σ_nat   = sqrt( (1 / n) · Σ_{j=0}^{n−1} r_j² / (2 · N_b · N_t · n) )
   ```
-  Single-channel estimates (`_sensitivity(..., channel=j)`) and 3-D FITS cube exports use `σ_nat,j` directly; channel RMS without a selected channel reports the RMS-mean `σ_cont · √n`.
+  Single-channel estimates (`_sensitivity(..., channel=k)`) and 3-D FITS cube exports average `r_j²` in quadrature across the MS channels in output slab `k` (`range_slab_rms_jy`, reducing to `σ_nat,j` when `n_out = n`); channel RMS without a selected channel reports the RMS-mean `σ_cont · √n_out`.
 - **Brightness temperature (`brightness_temp_k`) and time solver (`solve_time_for_rms`).**
   ```text
   Ω_b = π · θ_maj · θ_min / (4 ln 2)   [rad²]
@@ -364,7 +364,7 @@ I_pbcor(l, m) = I(l, m) / P_eff(l, m)       where P_eff(l, m) ≥ cutoff, else N
 
 At display `size` and `zoom` (`zoom > 0`), the pixel scale is `cs = effective_fov_deg / (size · zoom)`. The view centre `(center_l_deg, center_m_deg)` snaps to the nearest multiple of `cs`: `cl = floor(center_l_deg / cs + 0.5) · cs`. Observed views (`restored`, `dirty`) evaluate convolutions on a padded grid (`N_pad = 2 · size` for plain restored, or `5 · size` on the sidelobe ladder) and crop the central `size × size`.
 
-- **Frequencies (`spec_freqs`).** Single-channel view evaluates `f_ch` with weight `1`. Continuum MFS picks `n_p = min(9, n)` channel centres across the band (`idx = floor((k + 0.5) · n / n_p)`), assigning each the imaging-weight share `subband_shares` of its nearest UV sub-band divided equally among the preview frequencies mapped to that sub-band.
+- **Frequencies (`spec_freqs`).** Single-channel view evaluates output channel/slab centre `f_k` (width `df_out = B / n_out` for cube passes with explicit `channels_out < n`) with weight `1`. Continuum MFS picks `n_p = min(9, n)` channel centres across the band (`idx = floor((k + 0.5) · n / n_p)`), assigning each the imaging-weight share `subband_shares` of its nearest UV sub-band divided equally among the preview frequencies mapped to that sub-band.
 - **Model plane (`model_plane`, Jy/pixel).**
   - *Catalogue components* (within 30 pixels of the padded grid): evaluate Stokes `I, Q, U, V` (including Faraday rotation `2 · RM · (λ² − λ_ref²)` for `Q, U`), power-law spectrum `(ν / ν_ref)^α`, and `P_eff(l, m, ν)` (except in `model` view). Compact components (`θ_maj < 1.2` px) are bilinearly splatted; wider Gaussians are drawn analytically and normalised to conserve flux.
   - *Image and cube models* (Stokes I only): `continuum_i_alpha` uses `I · (ν / ν_ref)^α`; `casa_taylor_terms` uses `tt0 + tt1 · (ν − ν_ref) / ν_ref`; `static_stokes_maps` is frequency-independent; `spectral_cube` integrates native channels weighted by `overlap / width_hz` (for MFS continuum, integrated over one slab per UV sub-band).
@@ -389,7 +389,7 @@ At display `size` and `zoom` (`zoom > 0`), the pixel scale is `cs = effective_fo
 ### FITS export (`render_sky_preview_fits`)
 
 - **2-D FITS** (continuum passes or single-channel cubes): exports the exact displayed `float32` image (`RA---SIN`, `DEC--SIN`, `LONPOLE = 180.0`, `RADESYS = 'ICRS'`, `SPECSYS = 'TOPOCENT'`), including enabled CLEAN residuals, realistic smearing, calibration errors, and PB correction. Headers include `PBMODEL`, `PBCOR`, `PBCUTOFF`, and (when calibrated) `CALAMP`, `CALPHASE`, `CALINT`, `CALSEED`; uncorrected, uncalibrated `"skasim"` exports keep the legacy FITS header bytes.
-- **3-D FITS cubes** (`spectral_mode == "cube"` and `n > 1`, capped at `6.4 × 10⁷` voxels / 256 MB): renders per channel on the `2 × size` padded grid (with per-channel `BEAMS` binary table unless `-beam-size` is fixed), applying realistic smearing and PB correction per channel when enabled, and omitting CLEAN residuals and calibration errors (recorded in `HISTORY`).
+- **3-D FITS cubes** (`spectral_mode == "cube"` and `n_out > 1`, capped at `6.4 × 10⁷` voxels / 256 MB): renders `n_out` output channels/slabs (`width = B / n_out`) on the `2 × size` padded grid (with per-channel `BEAMS` binary table unless `-beam-size` is fixed), applying realistic smearing (at native MS width `df`) and PB correction per output channel when enabled, and omitting CLEAN residuals and calibration errors (recorded in `HISTORY`).
 
 ---
 
@@ -433,7 +433,7 @@ Each level uses a `PAD = 5` view-widths padded grid (`N_pad = 5 · size`) render
 - **Compact sources.** Up to `EXACT_SOURCES = 4,000` brightest components with `θ_maj < 3 · cs` per level are evaluated analytically in Fourier space. With realistic smearing off, each uses a circular Gaussian combining its geometric-mean size with an isotropic Bridle–Schwab blur `σ_smear = θ_psf · √(1/p − 1) / √(8 ln 2)` (`p = clip(p_bw · p_t, 1e-3, 1)`). With realistic smearing on, every component and image model uses the anisotropic smearing kernel below.
 - **Full-resolution RMS (`_dirty_rms_factor`, `_dirty_rms_factor_bw`).** Restores pixel-averaging and UV-clipping attenuation relative to native imaging Nyquist `1 / (2 Δ_img)` via `Var_full = Var_disp + Σ_k (f_k² − 1) Var(img_k)`:
   - On the finest level when uncleaned emission lies inside the viewport (main lobe dominates): undecorrelated `f = max(1, √(Σ W_img² / Σ (B² W_img²)))`, where `W_img = density.grid · gain` and `B(k_x, k_y) = sinc(k_x cs) sinc(k_y cs) · 1_{|k| < 1/(2 cs_k)}`.
-  - On strictly off-view levels: weights 64 radial `|u|` bins of `W_img²` and `B² W_img²` by MFS bandwidth decorrelation `K_bw(a) = (1/2π) ∫_0^{2π} sinc²(a cos θ) dθ` (tabulated for `a ≤ 50`, asymptotic `1/(π a)` for `a > 50`), averaged over 16 `(S² / r²)`-weighted radius quantiles from an `8 × 8` viewport mesh against the top 32 sources in `zone_k \ zone_{k−1}`.
+  - On strictly off-view levels: weights 64 radial `|u|` bins of `W_img²` and `B² W_img²` by MFS bandwidth decorrelation `K_bw(a) = (1/2π) ∫_0^{2π} sinc²(a cos θ) dθ` (tabulated for `a ≤ 50`, asymptotic `1/(π a)` for `a > 50`, using `B_eff = df_out` on single-channel/binned-cube previews and `B` on continuum MFS), averaged over 16 `(S² / r²)`-weighted radius quantiles from an `8 × 8` viewport mesh against the top 32 sources in `zone_k \ zone_{k−1}`.
 - **Outside-source diagnostic (`outside_source_check`).** Counts catalogue components outside the pass's imaged field and reports the brightest after `P_eff` (warning at `≥ 1000 σ`, info otherwise).
 
 ---
@@ -526,7 +526,7 @@ Default presets: **Good** (`1% / 1°`), **Typical** (`2% / 5°`, initial default
   K_orth(a_bw, a_t) = (1 / 2π) ∫_0^{2π} sinc²(a_bw cos θ) · sinc²(a_t sin θ) dθ
   a_bw = (B_eff / ν̄) · |u| · r,   a_t = ΔH_sol · ρ(|u|) · |u| · r
   ```
-  where `B_eff` is `B` (continuum) or `df` (single channel). Evaluated with 128 midpoint angles on `[0, π/2]` for `max(a_bw, a_t) ≤ 40` and 48-node endpoint-clustered tangent-mapped quadrature with phase-step tail averaging above `40`, averaged over 16 `S²`-weighted radius quantiles (from an `8 × 8` viewport mesh against the top 32 sources in level `k`'s zone):
+  where `B_eff` is `B` (continuum) or `df_out` (`ctx.chan_width_mhz`, i.e., `B / n_out` on binned cube views and `df` on unbinned single-channel views). Evaluated with 128 midpoint angles on `[0, π/2]` for `max(a_bw, a_t) ≤ 40` and 48-node endpoint-clustered tangent-mapped quadrature with phase-step tail averaging above `40`, averaged over 16 `S²`-weighted radius quantiles (from an `8 × 8` viewport mesh against the top 32 sources in level `k`'s zone):
   ```text
   f_k = max( 1, sqrt( (Σ_b H_full,b · K̄_orth,b) / (Σ_b H_disp,k,b · K̄_orth,b) ) )
   Var_full = Var_disp + Σ_k (f_k² − 1) · Var(img_k)

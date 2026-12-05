@@ -392,6 +392,7 @@ class SplitContext:
     grid_cache: object = None
     smearing: bool = False
     effective_beam: EffectivePrimaryBeam | None = None
+    chan_width_mhz: float | None = None
 
     @property
     def primary_beam(self) -> EffectivePrimaryBeam:
@@ -417,6 +418,7 @@ class SplitContext:
             None if self.channel_freq_mhz is None else _q(self.channel_freq_mhz, 12),
             _q(self.half_fov_deg, 12),
             bool(self.smearing),
+            None if self.chan_width_mhz is None else _q(self.chan_width_mhz, 12),
         )
 
 
@@ -641,6 +643,7 @@ def _image_brightness(ctx: SplitContext, m) -> _ImageBrightness | None:
         True,
         stokes="I",
         effective_beam=ctx.primary_beam,
+        chan_width_mhz=ctx.chan_width_mhz,
     )
     psf_img, transfer = _split_psf(ctx, level)
     plane = plane.astype(np.float32)
@@ -1026,7 +1029,18 @@ def generated_singleton(run, stokes: str):
 
 
 def cleaned_plane(
-    run, split, freqs, shares, n, cs, cl, cm, stokes, *, effective_beam=None
+    run,
+    split,
+    freqs,
+    shares,
+    n,
+    cs,
+    cl,
+    cm,
+    stokes,
+    *,
+    effective_beam=None,
+    chan_width_mhz: float | None = None,
 ) -> np.ndarray:
     """Jy/pixel plane of what CLEAN removes (the restored view's component model)."""
     models = split.component_models(1.0 - split.fraction) + split.cleaned_images
@@ -1044,6 +1058,7 @@ def cleaned_plane(
         True,
         stokes=stokes,
         effective_beam=effective_beam,
+        chan_width_mhz=chan_width_mhz,
     ).copy()
 
 
@@ -1203,7 +1218,18 @@ def _grid_lm(n, cs, cl, cm):
 
 
 def _image_plane(
-    run, models, freqs, shares, n, cs, cl, cm, zone, *, effective_beam=None
+    run,
+    models,
+    freqs,
+    shares,
+    n,
+    cs,
+    cl,
+    cm,
+    zone,
+    *,
+    effective_beam=None,
+    chan_width_mhz: float | None = None,
 ) -> np.ndarray:
     """Jy/pixel plane of the image models inside `zone` on an n-grid (Stokes I).
 
@@ -1235,14 +1261,34 @@ def _image_plane(
         if ns >= n:
             east, north = _grid_lm(n, cs, cl, cm)
             out += model_plane(
-                run, (m,), freqs, shares, n, cs, cl, cm, True, effective_beam=effective_beam
+                run,
+                (m,),
+                freqs,
+                shares,
+                n,
+                cs,
+                cl,
+                cm,
+                True,
+                effective_beam=effective_beam,
+                chan_width_mhz=chan_width_mhz,
             ) * zone.contains(east, north)
             continue
         # Sub-grid pixel (i, j) is main-grid pixel (r0 + i, c0 + j).
         scl = cl - (c0 + ns // 2 - n // 2) * cs
         scm = cm - (r0 + ns // 2 - n // 2) * cs
         sub = model_plane(
-            run, (m,), freqs, shares, ns, cs, scl, scm, True, effective_beam=effective_beam
+            run,
+            (m,),
+            freqs,
+            shares,
+            ns,
+            cs,
+            scl,
+            scm,
+            True,
+            effective_beam=effective_beam,
+            chan_width_mhz=chan_width_mhz,
         )
         east, north = _grid_lm(ns, cs, scl, scm)
         sub = sub * zone.contains(east, north)
@@ -1311,6 +1357,7 @@ def _level_spectrum(
             cm,
             zone,
             effective_beam=ctx.primary_beam,
+            chan_width_mhz=ctx.chan_width_mhz,
         )
     smear_mod = None
     if ctx.smearing:
@@ -1646,8 +1693,13 @@ def _dirty_rms_factor_bw(
 ) -> float:
     """Bandwidth-decorrelation-weighted full-res / display rms factor for off-view sidelobes."""
     lv = contrib.level
+    chan_w = (
+        float(ctx.chan_width_mhz)
+        if ctx.chan_width_mhz is not None
+        else float(ctx.run.grid.channel_width_mhz)
+    )
     bw_frac = (
-        float(ctx.run.grid.channel_width_mhz) / float(ctx.channel_freq_mhz)
+        chan_w / float(ctx.channel_freq_mhz)
         if ctx.channel_freq_mhz is not None
         else float(ctx.run.grid.bandwidth_mhz) / float(ctx.run.channel_frequencies_mhz.mean())
     )

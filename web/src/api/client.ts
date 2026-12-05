@@ -225,6 +225,8 @@ export interface EstimateResponse {
     bandwidth_mhz: number;
     n_channels: number;
     channel_width_mhz: number;
+    n_output_channels?: number;
+    output_channel_width_mhz?: number;
     band_edges_mhz: [number, number];
     mean_freq_mhz: number;
   };
@@ -421,6 +423,7 @@ export interface PreviewMeta {
   gridding: GriddingMode;
   channel: number | null;
   channel_freq_mhz?: number | null;
+  n_output_channels?: number;
   vmin: number;
   vmax: number;
   footprints: PreviewFootprint[];

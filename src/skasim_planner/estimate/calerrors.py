@@ -596,7 +596,12 @@ def _apparent_peak(ctx, split, dropped, zones):
             repr(run.beam),
             ctx.primary_beam.cache_key,
             # model_plane integrates spectral cubes over the channel width or band edges.
-            _q(run.grid.channel_width_mhz, 12),
+            _q(
+                ctx.chan_width_mhz
+                if ctx.chan_width_mhz is not None
+                else run.grid.channel_width_mhz,
+                12,
+            ),
             tuple(_q(b, 12) for b in run.band_edges_mhz),
             tuple(_q(f, 12) for f in ctx.freqs),
             tuple(_q(s, 12) for s in ctx.shares),
@@ -644,6 +649,7 @@ def _apparent_peak(ctx, split, dropped, zones):
                     cm_m,
                     True,
                     effective_beam=ctx.primary_beam,
+                    chan_width_mhz=ctx.chan_width_mhz,
                 )
                 if not fully_inside:
                     east, north = _grid_lm(n, cs, cl_m, cm_m)
@@ -766,8 +772,13 @@ def calibration_layer(ctx, split, sky, params, *, size, cs, cl, cm):
     _, pred_dr, hist = transfers[cs]
     run = ctx.run
     interval = _interval(run, params)
+    chan_w = (
+        float(ctx.chan_width_mhz)
+        if ctx.chan_width_mhz is not None
+        else float(run.grid.channel_width_mhz)
+    )
     bw_frac = (
-        float(run.grid.channel_width_mhz) / float(ctx.channel_freq_mhz)
+        chan_w / float(ctx.channel_freq_mhz)
         if ctx.channel_freq_mhz is not None
         else float(run.grid.bandwidth_mhz) / float(run.channel_frequencies_mhz.mean())
     )

@@ -22,7 +22,12 @@ from .primary_beam import (
 )
 from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities, gridding_response
-from .sensitivity import range_channel_rms_jy, sigma_natural_jy
+from .sensitivity import (
+    effective_cube_channels,
+    output_channel_frequencies_mhz,
+    range_slab_rms_jy,
+    sigma_natural_jy,
+)
 from .smearing import (
     _block_reduce,
     _cap_splat_pair,
@@ -128,12 +133,13 @@ def white_noise(size, cell_deg, fov_deg, east_deg, north_deg, seed):
     return vals[::-1, ::-1] * 4096
 
 
-def spec_freqs(run, weights, channel=None):
-    f = run.channel_frequencies_mhz
+def spec_freqs(run, weights, channel=None, *, tag=None):
     if channel is not None:
+        f, _ = output_channel_frequencies_mhz(run, tag)
         if not 0 <= channel < len(f):
             raise ValueError("Channel outside the observed band")
         return f[channel : channel + 1], np.ones(1)
+    f = run.channel_frequencies_mhz
     n = min(9, len(f))
     freq = f[np.floor((np.arange(n) + 0.5) * len(f) / n).astype(int)]
     groups = abs(freq[:, None] - weights.frequencies_mhz).argmin(axis=1)
@@ -405,7 +411,19 @@ def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
 
 
 def model_plane(
-    run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I", *, effective_beam=None
+    run,
+    models,
+    freqs,
+    shares,
+    n,
+    cs,
+    cl,
+    cm,
+    pb,
+    stokes: str = "I",
+    *,
+    effective_beam=None,
+    chan_width_mhz: float | None = None,
 ):
     beam = (effective_beam or resolve_primary_beam(run)) if pb else None
     out = np.zeros((n, n))
@@ -507,7 +525,7 @@ def model_plane(
         axis_scales = np.hypot(psm[0, :], psm[1, :])
         sx, sy = float(axis_scales[0]), float(axis_scales[1])
         min_scale, max_scale = min(sx, sy), max(sx, sy)
-        width = run.grid.channel_width_mhz * 1e6
+        width = (run.grid.channel_width_mhz if chan_width_mhz is None else chan_width_mhz) * 1e6
         if m.kind == "spectral_cube" and len(freqs) > 1:
             sub_f = uv_subband_freqs(run)
             n_sub = len(sub_f)
@@ -932,6 +950,7 @@ def _smeared_restored_plane(
     smear_mod,
     *,
     effective_beam=None,
+    chan_width_mhz: float | None = None,
 ) -> np.ndarray:
     """Build a strictly non-negative Jy/pixel plane with per-source & tiled parallelogram smearing.
 
@@ -1065,6 +1084,7 @@ def _smeared_restored_plane(
             True,
             stokes=stokes,
             effective_beam=beam,
+            chan_width_mhz=chan_width_mhz,
         )
         if img_plane.any():
             cat_plane += smear_plane_batched(img_plane, smear_mod, cs, cl, cm)
@@ -1167,7 +1187,9 @@ def render_sky_preview(
     ef = run.geometries[tag].effective_fov_deg
     cs = ef / (size * zoom)
     cl, cm = (np.floor(c / cs + 0.5) * cs for c in (center_l_deg, center_m_deg))
-    freqs, shares = spec_freqs(run, weights, channel)
+    freqs, shares = spec_freqs(run, weights, channel, tag=tag)
+    n_out = effective_cube_channels(run, tag)
+    df_out_mhz = float(run.grid.bandwidth_mhz) / n_out if channel is not None else None
     beam_scale = run.channel_frequencies_mhz.mean() / freqs[0] if channel is not None else 1.0
     if view == "restored" and pflags.beam_size > 0:
         eff_maj = eff_min = float(pflags.beam_size)
@@ -1194,7 +1216,7 @@ def render_sky_preview(
         sim_noise = run.config.noise_injection.enabled or run.config.noise_rms_start is not None
         rms_sim = 0.0
         if sim_noise and continuum_rms_jy is not None:
-            per_channel = np.sqrt(run.grid.n_channels) if channel is not None else 1
+            per_channel = np.sqrt(n_out) if channel is not None else 1
             rms_sim = continuum_rms_jy * per_channel
             if channel is not None and channel_rms_jy is not None:
                 rms_sim = channel_rms_jy
@@ -1217,6 +1239,7 @@ def render_sky_preview(
             grid_cache=uv_grid_cache,
             smearing=bool(smearing),
             effective_beam=beam,
+            chan_width_mhz=df_out_mhz,
         )
         if do_split:
             split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
@@ -1269,12 +1292,23 @@ def render_sky_preview(
             stokes,
             smear_mod,
             effective_beam=beam,
+            chan_width_mhz=df_out_mhz,
         )
     elif split is not None and view == "restored":
         from .residuals import cleaned_plane
 
         plane = cleaned_plane(
-            run, split, freqs, shares, plane_n, plane_cs, cl, cm, stokes, effective_beam=beam
+            run,
+            split,
+            freqs,
+            shares,
+            plane_n,
+            plane_cs,
+            cl,
+            cm,
+            stokes,
+            effective_beam=beam,
+            chan_width_mhz=df_out_mhz,
         )
     elif split is not None:
         plane = None  # the dirty view is drawn entirely by the residual layer
@@ -1291,6 +1325,7 @@ def render_sky_preview(
             view != "model",
             stokes=stokes,
             effective_beam=beam,
+            chan_width_mhz=df_out_mhz,
         )
         if singleton_flux:
             # A generated singleton is represented at the resolved phase centre.
@@ -1374,7 +1409,7 @@ def render_sky_preview(
             else:
                 cal_meta = zero_meta(run, calibration)
         if noise:
-            rms = continuum_rms_jy * (np.sqrt(run.grid.n_channels) if channel is not None else 1)
+            rms = continuum_rms_jy * (np.sqrt(n_out) if channel is not None else 1)
             if channel is not None and channel_rms_jy is not None:
                 rms = channel_rms_jy
             pol_seed = seed + _STOKES_SEED_OFFSET.get(stokes, 0)
@@ -1394,7 +1429,7 @@ def render_sky_preview(
         plane = pb_correct(plane, pb_map, cutoff=pb_cutoff)
         nominal_rms = channel_rms_jy if channel is not None else continuum_rms_jy
         if nominal_rms is None and channel is not None and continuum_rms_jy is not None:
-            nominal_rms = continuum_rms_jy * np.sqrt(run.grid.n_channels)
+            nominal_rms = continuum_rms_jy * np.sqrt(n_out)
         if nominal_rms is not None:
             corrected_noise = pb_noise_map(nominal_rms, pb_map, cutoff=pb_cutoff)
     return SkyPreview(
@@ -1472,7 +1507,8 @@ def render_sky_preview_fits(
     observed = view in ("restored", "dirty")
     if pb_corrected and not observed:
         raise ValueError("Primary-beam correction requires a restored or dirty view")
-    is_cube = run.spectral_modes.get(tag) == "cube" and run.grid.n_channels > 1
+    n_cube_chan = effective_cube_channels(run, tag)
+    is_cube = run.spectral_modes.get(tag) == "cube" and n_cube_chan > 1
     pflags = pass_imaging_flags(run, tag)
     stokes = pflags.pol
     ra0 = float(run.center.ra.deg)
@@ -1521,7 +1557,7 @@ def render_sky_preview_fits(
         eff_pa = prev.beam_pa_deg
         n_out_chan = 1
     else:
-        n_chan = int(run.grid.n_channels)
+        n_chan = n_cube_chan
         if n_chan * size * size > MAX_FITS_CUBE_VOXELS:
             mb = (n_chan * size * size * 4) / (1024**2)
             raise ValueError(
@@ -1536,8 +1572,8 @@ def render_sky_preview_fits(
         cl, cm = (float(np.floor(c / cs + 0.5) * cs) for c in (center_l_deg, center_m_deg))
         n = size * 2 if observed else size
         crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
-        all_freqs = run.channel_frequencies_mhz
-        mean_freq = float(all_freqs.mean())
+        mean_freq = float(run.channel_frequencies_mhz.mean())
+        all_freqs, df_out_mhz = output_channel_frequencies_mhz(run, tag)
         narrow = run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz
 
         if noise is None:
@@ -1570,14 +1606,13 @@ def render_sky_preview_fits(
             and run.config.noise_rms_start is None
         ):
             obs_cfg = run.config.observation
-            df_mhz = run.grid.channel_width_mhz
             chan_rms_arr = np.array(
                 [
                     weights.penalty
                     * sigma_natural_jy(
-                        station_sefds(run.array, float(fc), df_mhz, run.low_model),
+                        station_sefds(run.array, float(fc), df_out_mhz, run.low_model),
                         obs_cfg.observation_time_s,
-                        df_mhz * 1e6,
+                        df_out_mhz * 1e6,
                         run.config.noise_injection.eta_c,
                     )
                     for fc in all_freqs
@@ -1591,7 +1626,9 @@ def render_sky_preview_fits(
             chan_rms_arr = np.array(
                 [
                     weights.penalty
-                    * range_channel_rms_jy(start, end, nb, run.n_timesteps, n_chan, ch_i)
+                    * range_slab_rms_jy(
+                        start, end, nb, run.n_timesteps, run.grid.n_channels, n_chan, ch_i
+                    )
                     for ch_i in range(n_chan)
                 ],
                 dtype=np.float64,
@@ -1690,6 +1727,7 @@ def render_sky_preview_fits(
                     stokes,
                     smear_ch,
                     effective_beam=beam,
+                    chan_width_mhz=df_out_mhz,
                 )
             else:
                 plane = model_plane(
@@ -1704,6 +1742,7 @@ def render_sky_preview_fits(
                     view != "model",
                     stokes=stokes,
                     effective_beam=beam,
+                    chan_width_mhz=df_out_mhz,
                 )
                 if singleton_val:
                     _splat(plane, ch_n // 2 + cl / ch_cs, ch_n // 2 + cm / ch_cs, singleton_val)
@@ -1830,7 +1869,7 @@ def render_sky_preview_fits(
     hdr["RADESYS"] = "ICRS"
     hdr["SPECSYS"] = ("TOPOCENT", "Topocentric correlator frequency frame")
     if is_cube:
-        df_hz = float(run.grid.channel_width_mhz) * 1e6
+        df_hz = float(df_out_mhz) * 1e6
         hdr["CTYPE3"] = ("FREQ", "Observed frequency")
         hdr["CUNIT3"] = "Hz"
         hdr["CRPIX3"] = 1.0

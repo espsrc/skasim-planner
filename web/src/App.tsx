@@ -34,6 +34,7 @@ import { useUvRange } from "./utils/uvRange";
 import {
   ALL_MANAGED_KEYS,
   editableConfig,
+  effectiveOutputChannels,
   findTelescope,
   displayBandsFor,
   generatedSefdName,
@@ -445,7 +446,7 @@ export function App() {
     return valid.length === flagState.stations.length ? flagState.stations : valid;
   }, [flagState, telescopeName, nStationsTel]);
 
-  const nChannels = state ? spectralGrid(state.config.observation).channels : 1;
+  const nChannels = state ? effectiveOutputChannels(state) : 1;
   const activeChannel = channel == null ? null : Math.min(channel, nChannels - 1);
   // Everything except the channel index (and the title, which only the summary export
   // uses): its identity changes only when a physics-relevant input changes, so effects
@@ -1869,7 +1870,8 @@ export function App() {
                 onDownloadFits={() => void handleDownloadPreviewFits()}
                 fitsBusy={fitsBusy}
                 isCubePass={
-                  state.config.imaging.find((p) => p.tag === state.active_tag)?.spectral_mode === "cube"
+                  state.config.imaging.find((p) => p.tag === state.active_tag)?.spectral_mode === "cube" &&
+                  nChannels > 1
                 }
                 display={skyDisplay}
                 onDisplayChange={setSkyDisplay}

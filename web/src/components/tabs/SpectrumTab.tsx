@@ -708,8 +708,8 @@ export function SpectrumTab({
     const box: Box = { x: 78, y: 62, w: zoomW - 78 - 22, h: ZOOM_H - 62 - 48 };
     const xOf = (f: number) => box.x + ((f - lo) / (hi - lo)) * box.w;
     const fOf = (x: number) => lo + ((x - box.x) / box.w) * (hi - lo);
-    const n = estimate.grid.n_channels;
-    const chw = estimate.grid.channel_width_mhz;
+    const n = estimate.grid.n_output_channels ?? estimate.grid.n_channels;
+    const chw = estimate.grid.output_channel_width_mhz ?? estimate.grid.channel_width_mhz;
     const chanOf = (f: number) => Math.max(0, Math.min(n - 1, Math.floor((f - lo) / chw)));
     const chanCentre = (k: number) => lo + (k + 0.5) * chw;
     // sampled model fluxes across the band
@@ -914,7 +914,9 @@ export function SpectrumTab({
   })();
 
   const g = estimate?.grid;
-  const chanVel = g ? (C_KMS * g.channel_width_mhz) / g.mean_freq_mhz : 0;
+  const nOut = g ? (g.n_output_channels ?? g.n_channels) : 0;
+  const outChw = g ? (g.output_channel_width_mhz ?? g.channel_width_mhz) : 0;
+  const chanVel = g ? (C_KMS * outChw) / g.mean_freq_mhz : 0;
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
@@ -925,7 +927,8 @@ export function SpectrumTab({
               <b style={{ color: "var(--ink)" }}>
                 {g.band_edges_mhz[0].toFixed(3)}–{g.band_edges_mhz[1].toFixed(3)} MHz
               </b>{" "}
-              · {g.n_channels} channels of {Number((g.channel_width_mhz * 1000).toPrecision(4))} kHz ({chanVel.toPrecision(3)} km/s)
+              · {nOut} {nOut !== g.n_channels ? "output " : ""}channels of {Number((outChw * 1000).toPrecision(4))} kHz ({chanVel.toPrecision(3)} km/s)
+              {nOut !== g.n_channels ? ` (from ${g.n_channels} MS ch)` : ""}
               · per-channel rms {fmtJy(chanRms, "/beam")}
             </>
           ) : "Computing spectral grid…"}
@@ -983,7 +986,7 @@ export function SpectrumTab({
           <span>Observed band</span>
           {estimate && (
             <span className="section-summary">
-              {estimate.grid.n_channels} channels · {activeChannel != null ? `Sky ch ${activeChannel + 1}` : "Sky: continuum"}
+              {nOut} {g && nOut !== g.n_channels ? "output " : ""}channels · {activeChannel != null ? `Sky ch ${activeChannel + 1}` : "Sky: continuum"}
             </span>
           )}
         </div>

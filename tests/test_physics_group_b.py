@@ -537,3 +537,59 @@ def test_f05_resolve_sefds_honours_bundled_sefd_file():
     assert run_low.sefd is not None
     assert float(run_low.sefd.value[0]) == pytest.approx(5790.88, rel=1e-3)
     assert "low_flat_noise" in [c.code for c in run_low.checks]
+
+
+def test_f07_explicit_channels_out_in_cube_mode():
+    """F-07: explicit channels_out < n_channels in cube mode scales channel_rms and FITS cube."""
+    import io
+
+    from astropy.io import fits
+
+    from skasim_planner.estimate import _details, _sensitivity
+    from skasim_planner.estimate.preview import render_sky_preview_fits
+
+    cfg = _mid_config(
+        imaging=[
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "channels_out": 2,
+                "fov_deg": 0.7,
+                "pixels": 1024,
+                "robust": 5.0,
+            }
+        ]
+    )
+    est = estimate_observation(cfg, tag="cube")
+    assert est.channel_rms_jy == pytest.approx(est.continuum_rms_jy * math.sqrt(2.0), rel=1e-6)
+
+    # Also via -channels-out in extra_flags
+    cfg_ef = _mid_config(
+        imaging=[
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "fov_deg": 0.7,
+                "pixels": 1024,
+                "robust": 5.0,
+            }
+        ]
+    )
+    est_ef = estimate_observation(cfg_ef, tag="cube", extra_flags={"cube": "-channels-out 2"})
+    assert est_ef.channel_rms_jy == pytest.approx(est.channel_rms_jy, rel=1e-6)
+
+    # 3-D FITS export has 2 planes, CDELT3 = 12.5 MHz, and BEAMS with NCHAN = 2
+    run, tag, wt, psf = _details(cfg, "cube", "nearest", False, {})
+    _, cont_rms, chan_rms = _sensitivity(run, wt, tag=tag)
+    raw, is_cube, n_out = render_sky_preview_fits(
+        run, tag, psf, wt, cont_rms, channel_rms_jy=chan_rms, size=64, view="restored", seed=1
+    )
+    assert is_cube is True
+    assert n_out == 2
+    with fits.open(io.BytesIO(raw)) as hdul:
+        assert hdul[0].data.shape == (2, 64, 64)
+        assert hdul[0].header["CDELT3"] == pytest.approx(12.5e6, rel=1e-6)
+        assert hdul["BEAMS"].header["NCHAN"] == 2
+        assert len(hdul["BEAMS"].data) == 2

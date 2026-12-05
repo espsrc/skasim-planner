@@ -17,6 +17,7 @@ from ..skasim_adapter import DUMP_TIME_S, SIDEREAL_DAY_S
 from .fft import irfft2, rfft2
 from .primary_beam import resolve_primary_beam
 from .projection import off_deg, wcs_pixel_to_icrs_deg
+from .sensitivity import output_channel_frequencies_mhz
 from .uv import baseline_vectors
 
 
@@ -230,12 +231,14 @@ def _block_reduce(arr, stride, ufunc):
     return out
 
 
-def _apparent_cube_batches(model, run, frequencies, east, north, *, data=None, effective_beam=None):
+def _apparent_cube_batches(
+    model, run, frequencies, east, north, *, data=None, effective_beam=None, width_hz=None
+):
     """Average overlapping native planes, then apply the beam at each output frequency."""
     cube_data = model.data if data is None else data
     edges = model.frequency_edges_hz
     lo, hi = np.minimum(edges[:-1], edges[1:]), np.maximum(edges[:-1], edges[1:])
-    width = run.grid.channel_width_mhz * 1e6
+    width = run.grid.channel_width_mhz * 1e6 if width_hz is None else float(width_hz)
     beam = effective_beam or resolve_primary_beam(run)
     batch_size = max(1, min(64, 1_000_000 // east.size))
     for start in range(0, len(frequencies), batch_size):
@@ -707,9 +710,14 @@ def model_detectability(
         if inside_fov.any():
             if model.kind == "spectral_cube":
                 rms = channel_rms
+                if run.spectral_modes[tag] == "cube":
+                    slab_freqs_mhz, slab_width_mhz = output_channel_frequencies_mhz(run, tag)
+                    width = slab_width_mhz * 1e6
+                    channels = slab_freqs_mhz * 1e6
+                else:
+                    width = run.grid.channel_width_mhz * 1e6
+                    channels = run.channel_frequencies_mhz * 1e6
                 lo, hi = model.frequency_range_hz
-                width = run.grid.channel_width_mhz * 1e6
-                channels = run.channel_frequencies_mhz * 1e6
                 freqs = channels[(channels + width / 2 > lo) & (channels - width / 2 < hi)]
                 if len(freqs):
                     nb_y = (ny_full + stride - 1) // stride
@@ -734,7 +742,14 @@ def model_detectability(
                     chan_sums: list[float] = []
                     f_offset = 0
                     for batch in _apparent_cube_batches(
-                        model, run, freqs, east, north, data=reduced_sum, effective_beam=beam
+                        model,
+                        run,
+                        freqs,
+                        east,
+                        north,
+                        data=reduced_sum,
+                        effective_beam=beam,
+                        width_hz=width,
                     ):
                         batch_fov = batch * inside_fov
                         chan_sums.extend(float(v) for v in batch.sum(axis=(1, 2)))
@@ -808,6 +823,7 @@ def model_detectability(
                                 np_,
                                 data=sub_cube,
                                 effective_beam=beam,
+                                width_hz=width,
                             ):
                                 fine_peak = max(
                                     fine_peak,
@@ -822,10 +838,7 @@ def model_detectability(
                                 )
                         if fine_peak > 0:
                             peak = fine_peak
-                    if run.spectral_modes[tag] == "cube":
-                        apparent_flux_override = max(chan_sums, default=0.0)
-                    else:
-                        apparent_flux_override = float(np.sum(chan_sums) / run.grid.n_channels)
+                    apparent_flux_override = max(chan_sums, default=0.0)
                 else:
                     apparent_flux_override = 0.0
             else:

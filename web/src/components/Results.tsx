@@ -68,7 +68,7 @@ function resultItems(estimate: EstimateResponse | null, siteLabel?: string): Res
       provenance: k?.channel_rms_jy.provenance,
       formula: k?.channel_rms_jy.formula,
       hint: estimate
-        ? `Per-channel image rms (Δν = ${Number((estimate.grid.channel_width_mhz * 1000).toPrecision(4))} kHz)`
+        ? `Per-channel image rms (Δν = ${Number(((estimate.grid.output_channel_width_mhz ?? estimate.grid.channel_width_mhz) * 1000).toPrecision(4))} kHz)`
         : "Per-channel image rms",
     },
     {

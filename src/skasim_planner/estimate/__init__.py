@@ -22,8 +22,10 @@ from .psf import Gridding, PSFDetail, compute_psf
 from .residuals import outside_source_check
 from .sensitivity import (
     brightness_temp_k,
-    range_channel_rms_jy,
+    effective_cube_channels,
+    output_channel_frequencies_mhz,
     range_rms_jy,
+    range_slab_rms_jy,
     sigma_natural_jy,
     weighted_rms,
 )
@@ -92,9 +94,10 @@ def _details(config, tag, gridding, exact, options, precomputed=None):
     return run, tag, weights, psf
 
 
-def _sensitivity(run, weights, channel=None):
+def _sensitivity(run, weights, channel=None, tag=None):
     cfg = run.config
-    if channel is not None and not 0 <= channel < run.grid.n_channels:
+    n_out = effective_cube_channels(run, tag)
+    if channel is not None and not 0 <= channel < n_out:
         raise ValueError("Channel outside the observed band")
     if not cfg.noise_injection.enabled and cfg.noise_rms_start is None:
         if cfg.rms:
@@ -116,15 +119,16 @@ def _sensitivity(run, weights, channel=None):
             run.grid.bandwidth_mhz * 1e6,
             cfg.noise_injection.eta_c,
         )
-    continuum, channel_rms = weighted_rms(natural, weights.penalty, run.grid.n_channels)
+    continuum, channel_rms = weighted_rms(natural, weights.penalty, n_out)
     if cfg.noise_rms_start is not None and channel is not None:
         end = cfg.noise_rms_end if cfg.noise_rms_end is not None else cfg.noise_rms_start
-        channel_rms = weights.penalty * range_channel_rms_jy(
+        channel_rms = weights.penalty * range_slab_rms_jy(
             cfg.noise_rms_start,
             end,
             len(weights.density.natural),
             run.n_timesteps,
             run.grid.n_channels,
+            n_out,
             channel,
         )
     if (
@@ -134,16 +138,15 @@ def _sensitivity(run, weights, channel=None):
         and cfg.noise_rms_start is None
     ):
         # The registry's inverse-square band mean applies only to the continuum.
+        out_freqs_mhz, df_out_mhz = output_channel_frequencies_mhz(run, tag)
         frequency = (
-            cfg.observation.frequency_mhz
-            if channel is None
-            else run.channel_frequencies_mhz[channel]
+            cfg.observation.frequency_mhz if channel is None else float(out_freqs_mhz[channel])
         )
-        sefd = station_sefds(run.array, frequency, run.grid.channel_width_mhz, run.low_model)
+        sefd = station_sefds(run.array, frequency, df_out_mhz, run.low_model)
         channel_rms = weights.penalty * sigma_natural_jy(
             sefd,
             cfg.observation.observation_time_s,
-            run.grid.channel_width_mhz * 1e6,
+            df_out_mhz * 1e6,
             cfg.noise_injection.eta_c,
         )
     return natural, continuum, channel_rms
@@ -180,7 +183,7 @@ def estimate_observation(
 ) -> ObservationEstimate:
     """Estimate the selected imaging pass (the first pass by default)."""
     run, tag, wt, psf = _details(config, tag, gridding, exact, resolve_options, precomputed)
-    nat, cont, chan = _sensitivity(run, wt, channel)
+    nat, cont, chan = _sensitivity(run, wt, channel, tag=tag)
     obs = run.config.observation
     f = obs.frequency_mhz
     primary = effective_beam or resolve_primary_beam(run, weights=wt)
@@ -350,7 +353,7 @@ def render_preview(
         )
     )
     run, tag, wt, psf = _details(config, tag, gridding, exact, options)
-    _, rms, channel_rms = _sensitivity(run, wt, view_options.get("channel"))
+    _, rms, channel_rms = _sensitivity(run, wt, view_options.get("channel"), tag=tag)
     return render_sky_preview(
         run,
         tag,

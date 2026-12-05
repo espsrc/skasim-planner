@@ -36,7 +36,11 @@ from ..estimate.preview import preview_beam_profile, render_sky_preview, render_
 from ..estimate.primary_beam import resolve_primary_beam
 from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
-from ..estimate.sensitivity import solve_time_for_rms
+from ..estimate.sensitivity import (
+    effective_cube_channels,
+    output_channel_frequencies_mhz,
+    solve_time_for_rms,
+)
 from ..estimate.smearing import apparent_spectrum
 from ..estimate.uv import UVSamples, compute_uv_samples
 from ..estimate.weighting import Weights, _weighting_flags, compute_weights
@@ -257,6 +261,7 @@ def _image_sigma_jy(
     channel: int | None,
     cont_rms: float | None,
     chan_rms: float | None,
+    tag: str | None = None,
 ) -> float:
     """Thermal rms of the full-resolution image the preview stands for, Jy/beam.
 
@@ -269,7 +274,8 @@ def _image_sigma_jy(
     if view not in ("restored", "dirty") or not cont_rms:
         return 0.0
     if channel is not None:
-        rms = chan_rms if chan_rms is not None else cont_rms * np.sqrt(run.grid.n_channels)
+        n_out = effective_cube_channels(run, tag)
+        rms = chan_rms if chan_rms is not None else cont_rms * np.sqrt(n_out)
     else:
         rms = cont_rms
     rms = float(rms)
@@ -1215,6 +1221,7 @@ def build_router() -> APIRouter:
                     "effective_cell_size_arcsec": g.effective_cell_size_arcsec,
                     "pixels_per_beam": g.pixels_per_beam,
                     "spectral_mode": run.spectral_modes[tag],
+                    "n_output_channels": effective_cube_channels(run, tag),
                     "provenance": Provenance.SKASIM_RULE.value,
                 }
                 for tag, g in run.geometries.items()
@@ -1335,6 +1342,8 @@ def build_router() -> APIRouter:
                     }
                 )
 
+        n_out = effective_cube_channels(run, est.tag)
+        _, out_width_mhz = output_channel_frequencies_mhz(run, est.tag)
         return {
             "active_tag": est.tag,
             "beam_model": run.beam_model,
@@ -1355,6 +1364,8 @@ def build_router() -> APIRouter:
                 "bandwidth_mhz": run.grid.bandwidth_mhz,
                 "n_channels": run.grid.n_channels,
                 "channel_width_mhz": run.grid.channel_width_mhz,
+                "n_output_channels": n_out,
+                "output_channel_width_mhz": out_width_mhz,
                 "band_edges_mhz": list(run.band_edges_mhz),
                 "mean_freq_mhz": float(run.channel_frequencies_mhz.mean()),
             },
@@ -1378,7 +1389,11 @@ def build_router() -> APIRouter:
                     "unit": "Jy/beam",
                     "provenance": est.sensitivity_provenance.value,
                     "formula": (
-                        "sigma_nat * sqrt(n_channels) * weighting_factor (per-channel SEFD on LOW)"
+                        f"sigma_nat * sqrt(n_output_channels={n_out}) * weighting_factor "
+                        "(per-channel SEFD on LOW)"
+                        if n_out < run.grid.n_channels
+                        else "sigma_nat * sqrt(n_channels) * weighting_factor "
+                        "(per-channel SEFD on LOW)"
                     ),
                 },
                 "natural_rms_jy": {
@@ -1700,7 +1715,7 @@ def build_router() -> APIRouter:
         try:
             gkey = _geometry_key(run, tag, req.gridding, req.exact)
             _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact, key=gkey)
-            _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
+            _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel, tag=tag)
             primary = resolve_primary_beam(run, weights=weights)
             prev = render_sky_preview(
                 run,
@@ -1780,7 +1795,7 @@ def build_router() -> APIRouter:
             "sigma_jy": _f(prev.sigma_jy),
             "expected_sigma_jy": _f(prev.expected_sigma_jy),
             # Full-resolution image noise (zoom-independent), whether or not it is drawn.
-            "image_sigma_jy": _image_sigma_jy(run, req.view, req.channel, cont_rms, chan_rms),
+            "image_sigma_jy": _image_sigma_jy(run, req.view, req.channel, cont_rms, chan_rms, tag),
             "noise_drawn": bool(noise_drawn),
             "pixel_averaged": bool(prev.pixel_averaged),
             "cell_arcsec": _f(prev.cell_arcsec),
@@ -1812,6 +1827,7 @@ def build_router() -> APIRouter:
             "gridding": prev.gridding,
             "channel": prev.channel,
             "channel_freq_mhz": _f(chan_freq) if chan_freq is not None else None,
+            "n_output_channels": effective_cube_channels(run, tag),
             "vmin": float(np.min(finite)) if finite.size else 0.0,
             "vmax": float(np.max(finite)) if finite.size else 0.0,
             "footprints": footprints,
@@ -1848,7 +1864,7 @@ def build_router() -> APIRouter:
         try:
             gkey = _geometry_key(run, tag, req.gridding, req.exact)
             _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact, key=gkey)
-            _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
+            _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel, tag=tag)
             fits_bytes, is_cube, n_chan = render_sky_preview_fits(
                 run,
                 tag,

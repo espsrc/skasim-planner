@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+import io
+import json
+
 import numpy as np
 import pytest
+from astropy.io import fits
+from astropy.wcs import WCS
+from fastapi.testclient import TestClient
 
+from skasim_planner.api import create_app
 from skasim_planner.estimate import _details, _sensitivity, estimate_observation
-from skasim_planner.estimate.preview import render_sky_preview
+from skasim_planner.estimate.preview import render_sky_preview, render_sky_preview_fits, spec_freqs
 from skasim_planner.models.schemas import SkyModelDescriptor
 from skasim_planner.skasim_adapter import resolve_run
 
@@ -309,3 +316,265 @@ def test_f05_followup_matching_band_preserves_per_dish_sefd_note():
     assert run_mis.sefd is not None
     assert float(run_mis.sefd.value.min()) == pytest.approx(538.2269, rel=1e-4)
     assert "bundled SKASim table" in run_mis.sefd.note
+
+
+def test_f07_followup_cube_slabs_everywhere():
+    """F-07 follow-up: channels_out=K < n_channels uses K slabs in detectability, preview & API."""
+    cfg_k2 = _mid_config()
+    cfg_k8 = _mid_config(
+        imaging=[
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "channels_out": 8,
+                "fov_deg": 0.7,
+                "pixels": 1024,
+                "robust": 5.0,
+            }
+        ]
+    )
+    run_base = resolve_run(cfg_k2)
+    wcs_f = WCS(naxis=2)
+    wcs_f.wcs.crval = [150.0, -30.0]
+    wcs_f.wcs.crpix = [33.0, 33.0]
+    wcs_f.wcs.cdelt = [-0.1 / 3600.0, 0.1 / 3600.0]
+    wcs_f.wcs.ctype = ["RA---SIN", "DEC--SIN"]
+    f_ms = run_base.channel_frequencies_mhz * 1e6
+    df_ms = float(f_ms[1] - f_ms[0])
+    edges_ms = np.r_[f_ms - df_ms / 2.0, f_ms[-1] + df_ms / 2.0]
+    # 1 Jy line in MS channel 1 (one of the 4 MS channels inside output slab 0)
+    data_ch1 = np.zeros((8, 65, 65), dtype=np.float32)
+    data_ch1[1, 32, 32] = 1.0
+    line_mod = SkyModelDescriptor(
+        "spectral_cube",
+        "line_ms1",
+        data=data_ch1,
+        wcs=wcs_f,
+        bunit="Jy/pixel",
+        frequencies_hz=f_ms,
+        frequency_edges_hz=edges_ms,
+    )
+
+    run_k2 = resolve_run(cfg_k2, models=(line_mod,))
+    run_k8 = resolve_run(cfg_k8, models=(line_mod,))
+    est_k2 = estimate_observation(run_k2, tag="cube")
+    est_k8 = estimate_observation(run_k8, tag="cube")
+
+    # 1. model_detectability: 1 Jy in 1 of 4 MS channels -> 0.25 Jy/b and half the unbinned S/N
+    det_k2 = est_k2.detectability[0]
+    det_k8 = est_k8.detectability[0]
+    assert det_k2.peak_jy_per_beam == pytest.approx(0.25 * det_k8.peak_jy_per_beam, rel=1e-2)
+    assert det_k2.peak_jy_per_beam == pytest.approx(0.25, rel=1e-2)
+    assert det_k2.apparent_flux_jy == pytest.approx(0.25, rel=1e-2)
+    assert det_k2.peak_snr == pytest.approx(0.5 * det_k8.peak_snr, rel=1e-2)
+
+    # 2. Bandwidth smearing still uses native MS channel width (unchanged between K=2 and K=8)
+    assert est_k2.smearing == est_k8.smearing
+
+    # 3. 2-D single-channel preview & spec_freqs use output slab k (matches 3-D FITS plane k)
+    _, _, wt, psf = _details(run_k2, "cube", "nearest", False, {})
+    _, cont_rms, ch0_rms = _sensitivity(run_k2, wt, channel=0, tag="cube")
+    f_slab0, sh_slab0 = spec_freqs(run_k2, wt, channel=0, tag="cube")
+    expected_slab0_mhz = float(run_k2.channel_frequencies_mhz.mean()) - 0.25 * 25.0
+    assert float(f_slab0[0]) == pytest.approx(expected_slab0_mhz, abs=1e-6)
+    assert float(sh_slab0[0]) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="Channel outside"):
+        spec_freqs(run_k2, wt, channel=2, tag="cube")
+
+    prev_2d = render_sky_preview(
+        run_k2,
+        "cube",
+        psf,
+        wt,
+        cont_rms,
+        channel_rms_jy=ch0_rms,
+        size=64,
+        zoom=16.0,
+        view="restored",
+        channel=0,
+        noise=True,
+        seed=1,
+    )
+    raw_3d, is_cube, n_out = render_sky_preview_fits(
+        run_k2,
+        "cube",
+        psf,
+        wt,
+        cont_rms,
+        channel_rms_jy=ch0_rms,
+        size=64,
+        zoom=16.0,
+        view="restored",
+        noise=True,
+        seed=1,
+    )
+    assert is_cube is True
+    assert n_out == 2
+    with fits.open(io.BytesIO(raw_3d)) as hdul:
+        plane0 = hdul[0].data[0][::-1, :]
+        crval3_mhz = float(hdul[0].header["CRVAL3"]) / 1e6
+    assert float(prev_2d.frequencies_mhz[0]) == pytest.approx(crval3_mhz, abs=1e-6)
+    assert float(prev_2d.image.max()) > 0.20
+    np.testing.assert_allclose(prev_2d.image, plane0, rtol=1e-5, atol=1e-6)
+
+    # Dirty 2-D channel preview also uses slab width via SplitContext
+    prev_dirty = render_sky_preview(
+        run_k2,
+        "cube",
+        psf,
+        wt,
+        cont_rms,
+        channel_rms_jy=ch0_rms,
+        size=64,
+        zoom=16.0,
+        view="dirty",
+        channel=0,
+        noise=False,
+    )
+    assert float(prev_dirty.image.max()) > 0.20
+
+    # 4. API /api/estimate & /api/preview report K output channels and slab centre frequency
+    with TestClient(create_app(allow_local_paths=False)) as client:
+        r_est = client.post("/api/estimate", json={"config": cfg_k2, "active_tag": "cube"})
+        assert r_est.status_code == 200
+        body = r_est.json()
+        grid = body["grid"]
+        assert grid["n_channels"] == 8
+        assert grid["n_output_channels"] == 2
+        assert grid["output_channel_width_mhz"] == pytest.approx(12.5, rel=1e-6)
+        assert "n_output_channels=2" in body["kpis"]["channel_rms_jy"]["formula"]
+
+        r_est8 = client.post("/api/estimate", json={"config": cfg_k8, "active_tag": "cube"})
+        assert r_est8.status_code == 200
+        assert "sqrt(n_channels)" in r_est8.json()["kpis"]["channel_rms_jy"]["formula"]
+
+        r_p0 = client.post(
+            "/api/preview",
+            json={"config": cfg_k2, "active_tag": "cube", "channel": 0, "size": 64, "noise": False},
+        )
+        assert r_p0.status_code == 200
+        meta0 = json.loads(r_p0.headers["X-Preview-Meta"])
+        assert meta0["channel_freq_mhz"] == pytest.approx(expected_slab0_mhz, abs=1e-4)
+        assert meta0["n_output_channels"] == 2
+
+        r_p2 = client.post(
+            "/api/preview",
+            json={"config": cfg_k2, "active_tag": "cube", "channel": 2, "size": 64, "noise": False},
+        )
+        assert r_p2.status_code == 422
+
+
+def test_f07_nit3_binned_cube_slab_bw_frac_in_off_view_rms():
+    """NIT-3: off-view variance extrapolation bw_frac uses ctx.chan_width_mhz on binned cubes."""
+    from dataclasses import replace
+
+    from skasim_planner.estimate.calerrors import CalibrationErrors, calibration_layer
+    from skasim_planner.estimate.projection import lm_to_radec
+    from skasim_planner.estimate.residuals import (
+        SplitContext,
+        _dirty_rms_factor_bw,
+        prepare_split,
+        render_sidelobe_image,
+    )
+    from skasim_planner.models.schemas import InlineSourceInput, build_inline_catalogue
+    from skasim_planner.registry import filter_array
+
+    cfg = {
+        "telescope": "SKA-LOW-AAstar",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {
+            "frequency_mhz": 200.0,
+            "bandwidth_mhz": 200.0,
+            "n_channels": 200,
+            "observation_time_s": 300,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
+        },
+        "imaging": [
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "channels_out": 2,
+                "fov_deg": 4.0,
+                "pixels": 4096,
+                "robust": 0.0,
+            }
+        ],
+    }
+    ra_s, dec_s = lm_to_radec(2.0, 0.3, 150.0, -30.0)
+    sky = [
+        build_inline_catalogue(
+            [
+                InlineSourceInput(
+                    ra_deg=float(ra_s),
+                    dec_deg=float(dec_s),
+                    flux_jy=5.0,
+                    reference_frequency_hz=200e6,
+                    spectral_index=0.0,
+                )
+            ],
+            150.0,
+            -30.0,
+            "offview",
+        )
+    ]
+    run_full = resolve_run(cfg, models=sky)
+    keep = np.sort(np.random.default_rng(7).choice(run_full.array.n_stations, 24, replace=False))
+    flagged = tuple(np.setdiff1d(np.arange(run_full.array.n_stations), keep))
+    arr = filter_array(run_full.array, flagged)
+    sefd = run_full.sefd.model_copy(update={"value": np.asarray(run_full.sefd.value)[keep]})
+    run = replace(run_full, array=arr, sefd=sefd)
+    _, _, wt, psf = _details(run, "cube", "kaiser_bessel", False, {})
+    freqs, shares = spec_freqs(run, wt, channel=0, tag="cube")
+    size = 64
+    zoom = 4.0
+    cs = run.geometries["cube"].effective_fov_deg / (size * zoom)
+    base_kw = dict(
+        run=run,
+        tag="cube",
+        weights=wt,
+        freqs=freqs,
+        shares=shares,
+        stokes="I",
+        beam=(psf.maj_arcsec, psf.min_arcsec, psf.pa_deg),
+        psf_beam=(psf.maj_arcsec, psf.min_arcsec, psf.pa_deg),
+        gridding="kaiser_bessel",
+        exact=False,
+        channel_freq_mhz=float(freqs[0]),
+    )
+    # Slab width = 100 MHz (channels_out=2) vs native MS width = 1 MHz (channels_out=200)
+    ctx_slab = SplitContext(**base_kw, chan_width_mhz=100.0)
+    ctx_native = SplitContext(**base_kw, chan_width_mhz=1.0)
+    split_slab = prepare_split(ctx_slab, sky, 1e-5, dirty=True)
+    split_native = prepare_split(ctx_native, sky, 1e-5, dirty=True)
+
+    _, _, _, contribs_slab = render_sidelobe_image(
+        ctx_slab, split_slab, size=size, cs=cs, cl=0.0, cm=0.0, return_level_vars=True
+    )
+    _, _, _, contribs_native = render_sidelobe_image(
+        ctx_native, split_native, size=size, cs=cs, cl=0.0, cm=0.0, return_level_vars=True
+    )
+    # Pick the coarse off-view level (contains the 0.8 deg off-axis source outside the zoom=4 view)
+    off_slab = next(c for c in contribs_slab if c.excluded is not None)
+    off_native = next(c for c in contribs_native if c.excluded is not None)
+    f_res_slab = _dirty_rms_factor_bw(
+        ctx_slab, split_slab, off_slab, size=size, cs=cs, cl=0.0, cm=0.0
+    )
+    f_res_native = _dirty_rms_factor_bw(
+        ctx_native, split_native, off_native, size=size, cs=cs, cl=0.0, cm=0.0
+    )
+    # Wider 100 MHz slab decorrelates off-view sidelobes much more strongly -> smaller f_k
+    assert 1.0 <= f_res_slab < f_res_native
+
+    cal = CalibrationErrors(2.0, 5.0, 60.0, 1)
+    _, meta_slab = calibration_layer(
+        ctx_slab, split_slab, sky, cal, size=size, cs=cs, cl=0.0, cm=0.0
+    )
+    _, meta_native = calibration_layer(
+        ctx_native, split_native, sky, cal, size=size, cs=cs, cl=0.0, cm=0.0
+    )
+    assert meta_slab.layer_rms_jy < meta_native.layer_rms_jy

@@ -29,6 +29,33 @@ export function spectralGrid(obs: Observation) {
   return { bandwidth: channels * channelWidth, channels, channelWidth };
 }
 
+/** Effective output channel count for the active imaging pass, matching backend `effective_cube_channels`. */
+export function effectiveOutputChannels(state: PlannerState): number {
+  const nCh = spectralGrid(state.config.observation).channels;
+  const pass =
+    state.config.imaging.find((p) => p.tag === state.active_tag) ?? state.config.imaging[0];
+  if (!pass || pass.spectral_mode !== "cube" || (pass.imager ?? "oskar-dirty") !== "wsclean") {
+    return nCh;
+  }
+  const combined = `${pass.wsclean_command ?? ""} ${state.extra_flags?.[pass.tag] ?? ""}`.trim();
+  let flagChOut: number | null = null;
+  if (combined) {
+    const tokens = tokenizeFlags(combined);
+    for (let i = 0; i < tokens.length; i++) {
+      const low = tokens[i].toLowerCase();
+      if ((low === "-channels-out" || low === "--channels-out") && i + 1 < tokens.length) {
+        const parsed = Number(tokens[i + 1]);
+        if (Number.isInteger(parsed) && parsed >= 1) {
+          flagChOut = parsed;
+        }
+      }
+    }
+  }
+  const chOut = flagChOut ?? pass.channels_out ?? null;
+  if (chOut == null) return nCh;
+  return Math.max(1, Math.min(Math.trunc(chOut), nCh));
+}
+
 // The import endpoint preserves omitted fields. Fill in the scalar SKASim defaults
 // the form needs while keeping optional grid and geometry fields absent.
 export function editableConfig(config: ImportedSimConfig): SimConfigPayload {
