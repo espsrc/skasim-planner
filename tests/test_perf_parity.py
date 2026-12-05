@@ -36,7 +36,10 @@ def _make_test_run(
     telescope: str = "SKA-MID-AAstar",
     freq_mhz: float = 1393.0,
     bw_mhz: float = 250.0,
+    n_channels: int = 16,
     fov_deg: float = 0.8,
+    pixels: int = 2048,
+    noise_enabled: bool = True,
     extra_flags: str = "",
     with_models: bool = True,
 ):
@@ -48,11 +51,11 @@ def _make_test_run(
             "observation": {
                 "frequency_mhz": freq_mhz,
                 "bandwidth_mhz": bw_mhz,
-                "n_channels": 16,
+                "n_channels": n_channels,
                 "observation_time_s": 3600.0,
             },
             "noise_injection": {
-                "enabled": True,
+                "enabled": noise_enabled,
                 "sefd_file": "data/sefd/mid-sefd.json",
                 "eta_c": 0.88,
             },
@@ -62,7 +65,7 @@ def _make_test_run(
                     "imager": "wsclean",
                     "spectral_mode": "continuum",
                     "fov_deg": fov_deg,
-                    "pixels": 2048,
+                    "pixels": pixels,
                     "robust": 0.0,
                     "clean_iterations": 5000,
                 }
@@ -81,7 +84,10 @@ def _make_test_run(
 # --------------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("shape", [(256, 256), (512, 512), (1024, 1024), (1280, 1280)])
+@pytest.mark.parametrize(
+    "shape",
+    [(255, 257), (256, 256), (512, 512), (1024, 1024), (1025, 1027), (1280, 1280)],
+)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_threaded_fft_2d_parity(shape, dtype, monkeypatch):
     monkeypatch.setenv("SKASIM_FFT_THREADS", "4")
@@ -110,16 +116,20 @@ def test_threaded_fft_padded_batched_and_crop_parity(monkeypatch):
     monkeypatch.setenv("SKASIM_FFT_THREADS", "4")
     rng = np.random.default_rng(7)
 
-    # Zero-padded 2D rfft2 / irfft2
-    small = rng.standard_normal((600, 700)).astype(np.float32)
-    pad = (1024, 1024)
-    ref_pad = np.fft.rfft2(small, s=pad)
-    got_pad = fft_mod.rfft2(small, s=pad)
-    assert got_pad.dtype == ref_pad.dtype
-    assert _rel_err(got_pad, ref_pad) <= 1e-6
+    # Zero-padded 2D rfft2 / irfft2 (even and odd shapes)
+    for src_shape, pad in (((600, 700), (1024, 1024)), ((601, 703), (1025, 1027))):
+        small = rng.standard_normal(src_shape).astype(np.float32)
+        ref_pad = np.fft.rfft2(small, s=pad)
+        got_pad = fft_mod.rfft2(small, s=pad)
+        assert got_pad.dtype == ref_pad.dtype
+        assert _rel_err(got_pad, ref_pad) <= 1e-6
 
-    # irfft2_crop on 1024^2 and 1280^2
-    for n, crop in ((1024, slice(256, 768)), (1280, slice(512, 768))):
+    # irfft2_crop on even and odd sizes above threaded threshold
+    for n, crop in (
+        (1024, slice(256, 768)),
+        (1025, slice(256, 768)),
+        (1280, slice(512, 768)),
+    ):
         plane = rng.standard_normal((n, n)).astype(np.float32)
         spec = fft_mod.rfft2(plane)
         ref_crop = np.fft.irfft2(spec, s=(n, n))[crop, crop]
@@ -127,6 +137,18 @@ def test_threaded_fft_padded_batched_and_crop_parity(monkeypatch):
         assert got_crop.dtype == ref_crop.dtype
         assert got_crop.shape == ref_crop.shape
         assert _rel_err(got_crop, ref_crop) <= 1e-6
+
+    # Real float64 inputs to irfft2 / irfft2_crop preserve float64 precision (N3)
+    for n in (32, 1024):
+        real_spec = rng.standard_normal((n, n // 2 + 1)).astype(np.float64)
+        ref_f64 = np.fft.irfft2(real_spec, s=(n, n))
+        got_f64 = fft_mod.irfft2(real_spec, s=(n, n))
+        assert got_f64.dtype == np.float64
+        assert _rel_err(got_f64, ref_f64) <= 1e-12
+        crop = slice(4, 20)
+        got_crop_f64 = fft_mod.irfft2_crop(real_spec, n, crop)
+        assert got_crop_f64.dtype == np.float64
+        assert _rel_err(got_crop_f64, ref_f64[crop, crop]) <= 1e-12
 
     # Batched 3D rfft2 / irfft2
     batch = rng.standard_normal((4, 512, 512)).astype(np.float32)
@@ -157,9 +179,9 @@ def _ref_density_cells(d: DensityGrid, u: np.ndarray, v: np.ndarray):
     return y * n + x, keep, inside
 
 
-def _ref_compute_density_grid(run, uv, tag):
+def _ref_compute_density_grid(run, uv, tag, *, exact=False):
     geo = run.geometries[tag]
-    d_opt = compute_density_grid(run, uv, tag)
+    d_opt = compute_density_grid(run, uv, tag, exact=exact)
     n = len(d_opt.grid)
     nt = d_opt.n_timesteps
     grid = np.zeros((n, n), dtype=np.float64)
@@ -191,11 +213,36 @@ def _ref_compute_density_grid(run, uv, tag):
     return ref_d, d_opt
 
 
-@pytest.mark.parametrize("extra_flags", ["", "-minuv-l 200 -maxuv-l 12000"])
-def test_density_grid_and_cells_parity(extra_flags):
-    run = _make_test_run(extra_flags=extra_flags, with_models=False)
+@pytest.mark.parametrize(
+    "extra_flags,noise_enabled,bw_mhz,n_channels,exact,expect_nf1,expect_large_n",
+    [
+        ("", True, 250.0, 16, False, False, False),
+        ("-minuv-l 200 -maxuv-l 12000", True, 250.0, 16, False, False, False),
+        # unit_weights=True (noise_enabled=False) and nf == 1 (narrowband), bincount path (n <= 512)
+        ("", False, 1.0, 1, False, True, False),
+        ("-minuv-l 200 -maxuv-l 12000", False, 1.0, 1, False, True, False),
+        # unit_weights=True and nf == 1 on the n > 512 add.at path
+        ("", False, 1.0, 1, True, True, True),
+    ],
+)
+def test_density_grid_and_cells_parity(
+    extra_flags, noise_enabled, bw_mhz, n_channels, exact, expect_nf1, expect_large_n
+):
+    run = _make_test_run(
+        extra_flags=extra_flags,
+        noise_enabled=noise_enabled,
+        bw_mhz=bw_mhz,
+        n_channels=n_channels,
+        with_models=False,
+    )
+    if expect_nf1:
+        assert len(uv_subband_freqs(run)) == 1
     uv = compute_uv_samples(run)
-    ref_d, opt_d = _ref_compute_density_grid(run, uv, "cont")
+    ref_d, opt_d = _ref_compute_density_grid(run, uv, "cont", exact=exact)
+    if not noise_enabled:
+        assert np.all(opt_d.natural == 1.0)
+    if expect_large_n:
+        assert len(opt_d.grid) > 512
 
     # DensityGrid.cells bit-identical on float32 uv samples and float64 uv chunks
     for u_in, v_in in ((uv.u, uv.v), (uv.u.astype(np.float64), uv.v.astype(np.float64))):
@@ -212,6 +259,21 @@ def test_density_grid_and_cells_parity(extra_flags):
         abs(opt_d.total_inside_weight - ref_d.total_inside_weight) / ref_d.total_inside_weight
         <= 1e-9
     )
+
+
+def test_density_grid_cells_xy_scaled_zero_uv_scale():
+    """uv_scale == 0 must not raise ZeroDivisionError when minuv/maxuv are active (N4)."""
+    um = np.array([[0.0, 100.0], [-50.0, 250.0]], dtype=np.float64)
+    vm = np.array([[10.0, -20.0], [30.0, 0.0]], dtype=np.float64)
+    zeros = np.zeros_like(um)
+
+    for minuv, maxuv in ((100.0, 0.0), (0.0, 5000.0), (100.0, 5000.0)):
+        dg = DensityGrid(np.zeros((16, 16)), 10.0, np.ones(4), minuv, maxuv, 1, 0.0, 1.0, [])
+        x, y, keep, inside = dg._cells_xy_scaled(um, vm, 0.0)
+        idx_ref, keep_ref, in_ref = dg.cells(zeros, zeros)
+        assert np.array_equal(inside, in_ref)
+        assert np.array_equal(keep, keep_ref)
+        assert np.array_equal(y * 16 + x, idx_ref)
 
 
 # --------------------------------------------------------------------------------------------
@@ -271,21 +333,25 @@ def _ref_grid_visibilities(
 
 
 @pytest.mark.parametrize(
-    "gridding,clip,imaging,noise,rescale_gain,n_freqs",
+    "n,gridding,clip,imaging,noise,rescale_gain,n_freqs",
     [
-        ("kaiser_bessel", True, True, False, True, 9),
-        ("kaiser_bessel", True, True, True, True, 1),
-        ("kaiser_bessel", False, True, False, False, 5),
-        ("nearest", True, True, True, True, 9),
-        ("kaiser_bessel", True, False, True, True, 5),
+        (256, "kaiser_bessel", True, True, False, True, 9),
+        (256, "kaiser_bessel", True, True, True, True, 1),
+        (256, "kaiser_bessel", False, True, False, False, 5),
+        (256, "nearest", True, True, True, True, 9),
+        (256, "kaiser_bessel", True, False, True, True, 5),
+        # Odd and non-power-of-two grid sizes exercising modulo wrap & odd clipping bounds
+        (255, "kaiser_bessel", False, True, True, True, 5),
+        (255, "nearest", True, True, True, True, 5),
+        (300, "kaiser_bessel", False, True, False, False, 5),
+        (300, "kaiser_bessel", True, True, True, True, 5),
     ],
 )
-def test_grid_visibilities_parity(gridding, clip, imaging, noise, rescale_gain, n_freqs):
+def test_grid_visibilities_parity(n, gridding, clip, imaging, noise, rescale_gain, n_freqs):
     run = _make_test_run(with_models=False)
     uv = compute_uv_samples(run)
     weights = compute_weights(run, uv, "cont")
 
-    n = 256
     cell_rad = np.deg2rad(0.8 / 128.0)
     freqs = np.linspace(1280.0, 1500.0, n_freqs) if n_freqs > 1 else (1393.0,)
     nt = 24
@@ -330,6 +396,41 @@ def test_grid_visibilities_parity(gridding, clip, imaging, noise, rescale_gain, 
         assert _rel_err(n_opt, n_ref) <= 1e-6
     else:
         assert n_opt is None
+
+
+def test_grid_visibilities_degenerate_ndumps_zero_and_n_one():
+    """S3: n_dumps=0 raises the intended ValueError; ng=1 clipped _add_scaled never overflows."""
+    run = _make_test_run(with_models=False)
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    cell_rad = np.deg2rad(0.8 / 128.0)
+
+    with pytest.raises(ValueError, match="No weighted visibilities"):
+        grid_visibilities(run, weights, 64, cell_rad, "kaiser_bessel", False, n_dumps=0)
+
+    # Direct 1-ULP clip boundary on ng=1 (um * scale_factor == +0.5)
+    vg = VisibilityGrid(1, "nearest")
+    buf = np.empty(4, dtype=np.float64)
+    u = np.array([0.5, -0.5, 0.0, 0.5], dtype=np.float64)
+    v = np.array([0.5, 0.5, -0.5, 0.0], dtype=np.float64)
+    w = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float32)
+    vg._add_scaled(u, v, 1.0, w, buf, clipped=True)
+    assert vg.data.shape == (1, 1)
+    assert float(vg.data[0, 0]) == pytest.approx(10.0, rel=1e-6)
+
+    # End-to-end n=1 nearest clip=True with noise=True
+    g_opt, sw_opt, n_opt, sn_opt, _ = grid_visibilities(
+        run, weights, 1, cell_rad, "nearest", False, clip=True, noise=True, n_dumps=4
+    )
+    g_ref, sw_ref, n_ref, sn_ref, _ = _ref_grid_visibilities(
+        run, weights, 1, cell_rad, "nearest", False, clip=True, noise=True, n_dumps=4
+    )
+    assert g_opt.shape == (1, 1)
+    assert n_opt.shape == (1, 1)
+    assert abs(sw_opt - sw_ref) / sw_ref <= 1e-6
+    assert abs(sn_opt - sn_ref) / sn_ref <= 1e-6
+    assert _rel_err(g_opt, g_ref) <= 1e-4
+    assert _rel_err(n_opt, n_ref) <= 1e-4
 
 
 def test_dirty_transfer_and_psf_beam_parity(monkeypatch):
@@ -439,3 +540,135 @@ def test_preview_end_to_end_parity(view, residuals, smearing, monkeypatch):
         / max(prev_ref.expected_sigma_jy, 1e-30)
         <= 1e-6
     )
+
+
+def test_preview_end_to_end_parity_threaded_size_256(monkeypatch):
+    """S4: size=256 with residuals=True uses n=1280 (> 1024^2), exercising threaded FFTs."""
+    run = _make_test_run(with_models=True)
+    uv = compute_uv_samples(run)
+    weights = compute_weights(run, uv, "cont")
+    psf = compute_psf(run, uv, weights)
+
+    def _small_sidelobe(r, n, channel_freq_mhz=None):
+        nt, freqs = sidelobe_sampling(r, n, channel_freq_mhz=channel_freq_mhz)
+        return min(nt, 8), freqs[:2]
+
+    monkeypatch.setattr("skasim_planner.estimate.residuals.sidelobe_sampling", _small_sidelobe)
+
+    # Track calls to fft_mod._parallel_map with n == 1280 or 641 (rfft half-width)
+    parallel_ns: list[int] = []
+    orig_parallel_map = fft_mod._parallel_map
+
+    def _spy_parallel_map(fn, n: int, n_threads: int) -> None:
+        parallel_ns.append(n)
+        return orig_parallel_map(fn, n, n_threads)
+
+    monkeypatch.setattr(fft_mod, "_parallel_map", _spy_parallel_map)
+
+    _SPLIT_CACHE.clear()
+    _LEVEL0_CACHE.clear()
+    monkeypatch.setenv("SKASIM_FFT_THREADS", "4")
+    prev_opt = render_sky_preview(
+        run,
+        "cont",
+        psf,
+        weights,
+        1e-5,
+        size=256,
+        zoom=2.0,
+        center_l_deg=0.02,
+        view="dirty",
+        noise=True,
+        seed=7,
+        residuals=True,
+        smearing=False,
+    )
+    assert any(n in (1280, 641) for n in parallel_ns), (
+        f"Expected threaded 1280^2 preview/residual FFTs, saw _parallel_map sizes: {parallel_ns}"
+    )
+
+    _SPLIT_CACHE.clear()
+    _LEVEL0_CACHE.clear()
+    monkeypatch.setenv("SKASIM_FFT_THREADS", "1")
+    monkeypatch.setattr("skasim_planner.estimate.psf.grid_visibilities", _ref_grid_visibilities)
+    monkeypatch.setattr("skasim_planner.estimate.preview.grid_visibilities", _ref_grid_visibilities)
+    monkeypatch.setattr(
+        "skasim_planner.estimate.residuals.grid_visibilities", _ref_grid_visibilities
+    )
+    prev_ref = render_sky_preview(
+        run,
+        "cont",
+        psf,
+        weights,
+        1e-5,
+        size=256,
+        zoom=2.0,
+        center_l_deg=0.02,
+        view="dirty",
+        noise=True,
+        seed=7,
+        residuals=True,
+        smearing=False,
+    )
+
+    assert _rel_err(prev_opt.image, prev_ref.image) <= 1e-6
+    assert abs(prev_opt.sigma_jy - prev_ref.sigma_jy) / max(prev_ref.sigma_jy, 1e-30) <= 1e-6
+    assert (
+        abs(prev_opt.expected_sigma_jy - prev_ref.expected_sigma_jy)
+        / max(prev_ref.expected_sigma_jy, 1e-30)
+        <= 1e-6
+    )
+
+
+def test_benchmark_metadata_git_archive_and_override(tmp_path, monkeypatch):
+    """S1: benchmarks/run.py does not stamp REPO_ROOT git info on external archive trees."""
+    import importlib.util
+    from pathlib import Path
+
+    import skasim_planner
+
+    bench_path = Path(__file__).resolve().parent.parent / "benchmarks" / "run.py"
+    spec = importlib.util.spec_from_file_location("skasim_bench_run_test", bench_path)
+    assert spec is not None and spec.loader is not None
+    bench = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bench)
+
+    # Simulate skasim_planner imported from a git-archive directory outside REPO_ROOT
+    fake_pkg = tmp_path / "archive_src" / "skasim_planner" / "__init__.py"
+    fake_pkg.parent.mkdir(parents=True)
+    fake_pkg.write_text("", encoding="utf-8")
+    monkeypatch.setattr(skasim_planner, "__file__", str(fake_pkg))
+    monkeypatch.delenv("SKASIM_BENCH_COMMIT", raising=False)
+
+    meta_none = bench._collect_metadata(
+        label=None, quick=True, modes=["ops"], calibration_errors=False
+    )
+    assert meta_none["git_commit"] is None
+    assert meta_none["git_commit_short"] is None
+    assert meta_none["git_dirty"] is None
+
+    # Explicit --git-commit override
+    meta_flag = bench._collect_metadata(
+        label=None,
+        quick=True,
+        modes=["ops"],
+        calibration_errors=False,
+        git_commit_override="deadbeef1234567890",
+    )
+    assert meta_flag["git_commit"] == "deadbeef1234567890"
+    assert meta_flag["git_commit_short"] == "deadbee"
+    assert meta_flag["git_dirty"] is None
+    assert meta_flag["label"] == "deadbee"
+
+    # SKASIM_BENCH_COMMIT env var override
+    monkeypatch.setenv("SKASIM_BENCH_COMMIT", "cafebabe9876543210")
+    meta_env = bench._collect_metadata(
+        label=None, quick=True, modes=["ops"], calibration_errors=False
+    )
+    assert meta_env["git_commit"] == "cafebabe9876543210"
+    assert meta_env["git_commit_short"] == "cafebab"
+    assert meta_env["git_dirty"] is None
+
+    # Parser accepts --git-commit
+    parsed = bench._parse_args(["--quick", "--git-commit", "1234567abcdef"])
+    assert parsed.git_commit == "1234567abcdef"

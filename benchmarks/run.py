@@ -163,6 +163,7 @@ def _collect_metadata(
     quick: bool,
     modes: list[str],
     calibration_errors: bool,
+    git_commit_override: str | None = None,
 ) -> dict[str, Any]:
     import numpy as np
 
@@ -170,9 +171,20 @@ def _collect_metadata(
     from skasim_planner.estimate.preview import render_sky_preview
 
     pkg_path = Path(skasim_planner.__file__).resolve()
-    git_commit, git_short, git_dirty = _git_info(pkg_path.parent)
-    if git_commit is None:
-        git_commit, git_short, git_dirty = _git_info(REPO_ROOT)
+    override = (
+        git_commit_override
+        if git_commit_override is not None
+        else os.environ.get("SKASIM_BENCH_COMMIT")
+    )
+    override = override.strip() if override else None
+    if override is not None:
+        git_commit = override
+        git_short = override[:7]
+        git_dirty = None
+    else:
+        git_commit, git_short, git_dirty = _git_info(pkg_path.parent)
+        if git_commit is None and pkg_path.is_relative_to(REPO_ROOT):
+            git_commit, git_short, git_dirty = _git_info(REPO_ROOT)
 
     cal_supported = "calibration_errors" in inspect.signature(render_sky_preview).parameters
     return {
@@ -1325,6 +1337,14 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable calibration-errors preview hook if supported by the tested revision.",
     )
     p.add_argument("--label", default=None, help="Human-readable label for plots (e.g. 'base').")
+    p.add_argument(
+        "--git-commit",
+        default=None,
+        help=(
+            "Override recorded git commit SHA (useful for git archive runs; "
+            "also read from SKASIM_BENCH_COMMIT)."
+        ),
+    )
     p.add_argument("--output", type=Path, default=None, help="Path to write JSON results.")
     p.add_argument(
         "--latest",
@@ -1388,6 +1408,7 @@ def main(argv: list[str] | None = None) -> int:
         quick=args.quick,
         modes=modes,
         calibration_errors=args.calibration_errors,
+        git_commit_override=args.git_commit,
     )
     print(
         f"skasim-planner benchmark | label={meta['label']} | quick={args.quick} | "

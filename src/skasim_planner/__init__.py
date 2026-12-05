@@ -62,3 +62,7 @@ def __getattr__(name: str):
     value = getattr(import_module(module_name, __name__), attr_name)
     globals()[name] = value
     return value
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *_LAZY_EXPORTS})

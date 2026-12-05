@@ -100,71 +100,149 @@ def test_cli_checks_once_and_track_mode_choices(tmp_path, capsys):
         assert exc.value.code == 2
 
 
+def test_import_skasim_planner_is_lazy_and_pure():
+    """Importing skasim_planner avoids numpy/os.environ side effects and exposes __dir__."""
+    import os
+
+    clean_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in (
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "SKASIM_FFT_THREADS",
+        )
+    }
+    code = (
+        "import os, sys; "
+        "before = dict(os.environ); "
+        "import skasim_planner; "
+        "assert 'numpy' not in sys.modules, 'numpy eagerly imported'; "
+        "assert dict(os.environ) == before, 'os.environ mutated on import'; "
+        "names = dir(skasim_planner); "
+        "missing = [x for x in skasim_planner.__all__ if x not in names]; "
+        "assert not missing, f'missing from __dir__: {missing}'; "
+        "assert 'numpy' not in sys.modules, 'dir(skasim_planner) imported numpy'"
+    )
+    subprocess.run(
+        [sys.executable, "-c", code],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+
+
 def test_cli_serve_thread_cap_before_numpy_import():
-    """Verify serve caps OPENBLAS_NUM_THREADS before numpy imports and respects env/--threads."""
+    """Verify cli.main(['serve', ...]) configures BLAS/FFT threads before numpy imports."""
     import os
 
     base_env = {
         k: v
         for k, v in os.environ.items()
-        if k not in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+        if k
+        not in (
+            "OPENBLAS_NUM_THREADS",
+            "OMP_NUM_THREADS",
+            "MKL_NUM_THREADS",
+            "SKASIM_FFT_THREADS",
+        )
     }
     expected_cap = str(max(1, min(8, os.cpu_count() or 1)))
 
-    # 1. Default cap when no BLAS thread env var is set, before numpy is imported.
-    code_default = (
-        "import os, sys; "
-        "import skasim_planner.cli as cli; "
-        "assert 'numpy' not in sys.modules, 'numpy imported before serve thread setup'; "
-        "cli._configure_serve_threads(None); "
-        "assert 'numpy' not in sys.modules; "
-        "print(os.environ.get('OPENBLAS_NUM_THREADS', ''))"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code_default],
-        env=base_env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert proc.stdout.strip() == expected_cap
+    def _run_serve_subproc(argv: list[str], extra_env: dict[str, str] | None = None) -> dict:
+        import textwrap
 
-    # 2. Existing OPENBLAS_NUM_THREADS or OMP_NUM_THREADS is preserved when --threads is omitted.
-    env_preset = {**base_env, "OMP_NUM_THREADS": "3"}
-    code_preserve = (
-        "import os; "
-        "import skasim_planner.cli as cli; "
-        "cli._configure_serve_threads(None); "
-        "print(os.environ.get('OPENBLAS_NUM_THREADS', ''), os.environ.get('OMP_NUM_THREADS', ''))"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code_preserve],
-        env=env_preset,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert proc.stdout.strip() == "3"
+        env = {**base_env, **(extra_env or {})}
+        code = textwrap.dedent(
+            f"""\
+            import json, os, sys, types
+            import skasim_planner.cli as cli
 
-    # 3. Explicit --threads overrides existing env vars before numpy is imported.
-    code_override = (
-        "import os, sys; "
-        "import skasim_planner.cli as cli; "
-        "parser = cli.build_parser(); "
-        "args = parser.parse_args(['serve', '--threads', '2']); "
-        "assert 'numpy' not in sys.modules; "
-        "cli._configure_serve_threads(args.threads); "
-        "print(os.environ['OPENBLAS_NUM_THREADS'], os.environ['OMP_NUM_THREADS'], "
-        "os.environ['MKL_NUM_THREADS'])"
+            assert "numpy" not in sys.modules, "numpy imported on cli import"
+            orig_cfg = cli._configure_serve_threads
+            state = {{"numpy_before_cfg": None, "uvicorn_calls": []}}
+
+            def wrapped_cfg(t):
+                state["numpy_before_cfg"] = "numpy" in sys.modules
+                return orig_cfg(t)
+
+            cli._configure_serve_threads = wrapped_cfg
+            uv_mod = types.ModuleType("uvicorn")
+            uv_mod.run = lambda app, **kw: state["uvicorn_calls"].append(kw)
+            sys.modules["uvicorn"] = uv_mod
+            rc = cli.main({argv!r})
+            from skasim_planner.estimate.fft import fft_num_threads
+            print(json.dumps({{
+                "rc": rc,
+                "numpy_before_cfg": state["numpy_before_cfg"],
+                "uvicorn_calls": len(state["uvicorn_calls"]),
+                "OPENBLAS_NUM_THREADS": os.environ.get("OPENBLAS_NUM_THREADS"),
+                "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS"),
+                "MKL_NUM_THREADS": os.environ.get("MKL_NUM_THREADS"),
+                "SKASIM_FFT_THREADS": os.environ.get("SKASIM_FFT_THREADS"),
+                "fft_threads": fft_num_threads(),
+            }}))
+            """
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, (
+            f"subprocess failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+        for line in reversed(proc.stdout.splitlines()):
+            if line.strip().startswith("{"):
+                return json.loads(line)
+        raise AssertionError(f"No JSON output from subprocess:\n{proc.stdout}\n{proc.stderr}")
+
+    # 1. Default cap when no thread env var is set.
+    res = _run_serve_subproc(["serve", "--no-browser"])
+    assert res["rc"] == 0
+    assert res["numpy_before_cfg"] is False
+    assert res["uvicorn_calls"] == 1
+    assert res["OPENBLAS_NUM_THREADS"] == expected_cap
+    assert res["fft_threads"] == int(expected_cap)
+
+    # 2. Existing OMP_NUM_THREADS or MKL_NUM_THREADS is preserved and honoured by fft_num_threads().
+    for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS"):
+        res = _run_serve_subproc(["serve", "--no-browser"], extra_env={var: "3"})
+        assert res["rc"] == 0
+        assert res["numpy_before_cfg"] is False
+        assert res["uvicorn_calls"] == 1
+        assert res["OPENBLAS_NUM_THREADS"] is None
+        assert res[var] == "3"
+        assert res["fft_threads"] == 3
+
+    # 3. Explicit --threads overrides BLAS vars and SKASIM_FFT_THREADS (including > 8).
+    res = _run_serve_subproc(["--no-browser", "--threads", "12"])
+    assert res["rc"] == 0
+    assert res["numpy_before_cfg"] is False
+    assert res["uvicorn_calls"] == 1
+    assert res["OPENBLAS_NUM_THREADS"] == "12"
+    assert res["OMP_NUM_THREADS"] == "12"
+    assert res["MKL_NUM_THREADS"] == "12"
+    assert res["SKASIM_FFT_THREADS"] == "12"
+    assert res["fft_threads"] == 12
+
+    # 4. Explicit --threads overrides pre-existing SKASIM_FFT_THREADS and OMP_NUM_THREADS.
+    res = _run_serve_subproc(
+        ["serve", "--no-browser", "--threads", "2"],
+        extra_env={"OMP_NUM_THREADS": "5", "SKASIM_FFT_THREADS": "6"},
     )
-    proc = subprocess.run(
-        [sys.executable, "-c", code_override],
-        env=env_preset,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert proc.stdout.strip() == "2 2 2"
+    assert res["rc"] == 0
+    assert res["numpy_before_cfg"] is False
+    assert res["OPENBLAS_NUM_THREADS"] == "2"
+    assert res["OMP_NUM_THREADS"] == "2"
+    assert res["MKL_NUM_THREADS"] == "2"
+    assert res["SKASIM_FFT_THREADS"] == "2"
+    assert res["fft_threads"] == 2
 
 
 def test_cli_serve_threads_rejects_nonpositive():

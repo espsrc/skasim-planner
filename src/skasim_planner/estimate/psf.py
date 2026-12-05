@@ -79,6 +79,9 @@ class VisibilityGrid:
         if m_sz == 0:
             return
         ng = len(self.data)
+        if ng == 1:
+            self.data[0, 0] += float(np.asarray(weights).sum(dtype=np.float64))
+            return
         ng32 = np.int32(ng)
         tmp = buf[:m_sz]
         if clipped:
@@ -213,8 +216,8 @@ def grid_visibilities(
     # When clipping, walk frequencies from lowest to highest so the in-bounds subset only shrinks.
     f_order = np.argsort(f_scales) if (clip and nf > 1) else np.arange(nf)
 
-    block_t = min(nt, 512)
-    block_b = max(1, min(nb, 65536 // max(1, block_t)))
+    block_t = max(1, min(nt, 512))
+    block_b = max(1, min(nb, 65536 // block_t))
     buf_f = np.empty(block_b * block_t, dtype=np.float64)
 
     for t0 in range(0, nt, block_t):

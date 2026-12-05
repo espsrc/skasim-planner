@@ -60,11 +60,14 @@ class DensityGrid:
         inside = (x > 0) & (x < n) & (y > 0) & (y < n)
         keep = inside
         if self.minuv or self.maxuv:
-            r2_m = um * um + vm * vm
-            inv_s2 = 1.0 / (uv_scale * uv_scale)
-            keep = inside & (r2_m >= (self.minuv**2) * inv_s2)
-            if self.maxuv:
-                keep &= r2_m <= (self.maxuv**2) * inv_s2
+            if uv_scale == 0.0:
+                keep = inside if not self.minuv else np.zeros_like(inside)
+            else:
+                r2_m = um * um + vm * vm
+                inv_s2 = 1.0 / (uv_scale * uv_scale)
+                keep = inside & (r2_m >= (self.minuv**2) * inv_s2)
+                if self.maxuv:
+                    keep &= r2_m <= (self.maxuv**2) * inv_s2
         return x, y, keep, inside
 
 
@@ -105,8 +108,8 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
     nb = len(bx)
-    block_t = min(nt, 512)
-    block_b = max(1, min(nb, 65536 // max(1, block_t)))
+    block_t = max(1, min(nt, 512))
+    block_b = max(1, min(nb, 65536 // block_t))
 
     if nf == 1:
         targets = [grid.ravel()]

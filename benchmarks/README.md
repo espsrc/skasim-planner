@@ -52,7 +52,9 @@ Both reference configurations use a **4-hour track** centred on culmination (`10
 
 ## 3. Thread settings
 
-`skasim-planner serve` caps `OPENBLAS_NUM_THREADS` at `min(8, os.cpu_count())` before NumPy is imported whenever `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and `MKL_NUM_THREADS` are unset (override via `skasim-planner serve --threads N`).
+`skasim-planner serve` resolves BLAS/FFT threads in one consistent precedence: (1) explicit `--threads N` (sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` before NumPy imports), (2) existing user environment variables (`OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `SKASIM_FFT_THREADS`), (3) default `min(8, os.cpu_count())` when no BLAS thread variable is set.
+
+Note that OpenBLAS and the threaded FFT helper maintain separate process-wide pools of up to `T` threads each: under concurrent FastAPI requests (e.g. multi-user or channel prefetch), overlapping BLAS and FFT work can use up to `2 × T` active threads. On `<= 8`-core machines under concurrent load, pass `--threads 4` (or lower) to avoid oversubscription.
 
 For repeatable benchmarks, `benchmarks/run.py` records all thread environment variables in JSON metadata and defaults the main `ops` phase to `OPENBLAS_NUM_THREADS=4` (or whatever you pass via `--threads N` / existing env vars). Always compare two commits with identical thread settings.
 
@@ -80,8 +82,10 @@ TMPBASE=$(mktemp -d)
 git archive HEAD | tar -x -C "$TMPBASE"
 
 # 2. Run the suite against the base commit
+#    Pass --git-commit (or set SKASIM_BENCH_COMMIT) because `git archive` strips `.git`.
 PYTHONPATH="$TMPBASE/src" .venv/bin/python benchmarks/run.py \
-  --threads 4 --label "base ($(git rev-parse --short HEAD))" \
+  --threads 4 --git-commit "$(git rev-parse HEAD)" \
+  --label "base ($(git rev-parse --short HEAD))" \
   --output benchmarks/results/base.json
 
 # 3. Run the suite against the working tree
@@ -89,8 +93,9 @@ PYTHONPATH=src .venv/bin/python benchmarks/run.py \
   --threads 4 --label "current" \
   --output benchmarks/results/latest/results.json
 
-# 4. Generate all standard plots (requires matplotlib; optional [bench] extra)
-python3 benchmarks/plot.py \
+# 4. Generate all standard plots (install optional [bench] extra once for matplotlib)
+uv pip install --python .venv/bin/python -e ".[bench]"
+.venv/bin/python benchmarks/plot.py \
   benchmarks/results/base.json benchmarks/results/latest/results.json \
   --out-dir benchmarks/results/latest
 

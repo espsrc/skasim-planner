@@ -16,6 +16,7 @@ from pathlib import Path
 from . import __version__
 
 _THREAD_ENV_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+_EXPLICIT_THREAD_ENV_VARS = (*_THREAD_ENV_VARS, "SKASIM_FFT_THREADS")
 
 
 def _positive_int(value: str) -> int:
@@ -33,18 +34,21 @@ def _default_serve_threads() -> int:
 
 
 def _configure_serve_threads(threads: int | None) -> int | None:
-    """Configure BLAS thread limits before numpy is imported.
+    """Configure BLAS and FFT thread limits before numpy is imported.
 
-    When `--threads N` is given, explicitly set OPENBLAS_NUM_THREADS (along with
-    OMP_NUM_THREADS and MKL_NUM_THREADS). Otherwise, if none of those variables
-    is already set in the environment, cap OPENBLAS_NUM_THREADS at
-    ``min(8, os.cpu_count())`` to avoid oversubscription on many-core hosts.
+    Precedence:
+    1. Explicit ``--threads N``: sets ``OPENBLAS_NUM_THREADS``, ``OMP_NUM_THREADS``,
+       ``MKL_NUM_THREADS``, and ``SKASIM_FFT_THREADS`` to ``N``.
+    2. Existing user environment variables (``OPENBLAS_NUM_THREADS``, ``OMP_NUM_THREADS``,
+       ``MKL_NUM_THREADS``, and ``SKASIM_FFT_THREADS``): preserved untouched.
+    3. Default: when none of the three BLAS variables is set, caps ``OPENBLAS_NUM_THREADS``
+       at ``min(8, os.cpu_count())`` to avoid oversubscription on many-core hosts.
     """
     if threads is not None:
         if threads < 1:
             raise ValueError("--threads must be >= 1")
         val = str(int(threads))
-        for var in _THREAD_ENV_VARS:
+        for var in _EXPLICIT_THREAD_ENV_VARS:
             os.environ[var] = val
         return int(threads)
     if not any(os.environ.get(var) for var in _THREAD_ENV_VARS):
@@ -231,9 +235,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_positive_int,
         default=None,
         help=(
-            "BLAS/FFT worker thread limit (sets OPENBLAS_NUM_THREADS before numpy imports; "
-            "defaults to min(8, os.cpu_count()) when OPENBLAS_NUM_THREADS, OMP_NUM_THREADS "
-            "and MKL_NUM_THREADS are unset)."
+            "BLAS/FFT worker thread limit. Precedence: (1) explicit --threads N "
+            "(sets OPENBLAS_NUM_THREADS, OMP_NUM_THREADS, MKL_NUM_THREADS and "
+            "SKASIM_FFT_THREADS before numpy imports), (2) user env vars "
+            "(OPENBLAS_NUM_THREADS, OMP_NUM_THREADS, MKL_NUM_THREADS, SKASIM_FFT_THREADS), "
+            "(3) default min(8, os.cpu_count())."
         ),
     )
     p_serve.set_defaults(func=_cmd_serve)

@@ -26,9 +26,11 @@ _POOL_THREADS: int = 0
 def fft_num_threads() -> int:
     """Return the active worker count for threaded FFTs.
 
-    Respects ``SKASIM_FFT_THREADS`` if set; otherwise follows ``OPENBLAS_NUM_THREADS`` or
-    ``OMP_NUM_THREADS`` (capped at 8 to avoid oversubscription on 1024^2 grids), or defaults
-    to ``min(8, os.cpu_count())``.
+    Precedence:
+    1. ``SKASIM_FFT_THREADS`` (set by the user or via ``skasim-planner serve --threads``).
+    2. ``OPENBLAS_NUM_THREADS``, ``OMP_NUM_THREADS``, or ``MKL_NUM_THREADS`` (capped at 8 to
+       avoid oversubscription on 1024^2 grids).
+    3. Default ``min(8, os.cpu_count())``.
     """
     explicit = os.environ.get("SKASIM_FFT_THREADS")
     if explicit:
@@ -36,7 +38,7 @@ def fft_num_threads() -> int:
             return max(1, int(explicit))
         except ValueError:
             pass
-    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS"):
+    for var in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS"):
         val = os.environ.get(var)
         if val:
             try:
@@ -75,7 +77,7 @@ def _rfft2_2d(a: np.ndarray, s: tuple[int, int] | None, n_threads: int) -> np.nd
         return np.fft.rfft2(a, s=s)
     cdtype = np.complex64 if a.dtype == np.float32 else np.complex128
     hx = sx // 2 + 1
-    out = np.zeros((sy, hx), dtype=cdtype)
+    out = np.empty((sy, hx), dtype=cdtype) if sy <= ny else np.zeros((sy, hx), dtype=cdtype)
     ny_copy = min(ny, sy)
 
     def rows(sl: slice) -> None:
@@ -137,11 +139,18 @@ def rfft2(a: np.ndarray, *, s: tuple[int, int] | None = None) -> np.ndarray:
     return np.fft.rfft2(arr, s=s)
 
 
+def _as_complex_spec(spec: np.ndarray) -> np.ndarray:
+    arr = np.asarray(spec)
+    if arr.dtype in (np.complex64, np.complex128):
+        return arr
+    if arr.dtype in (np.float32, np.float16):
+        return arr.astype(np.complex64, copy=False)
+    return arr.astype(np.complex128, copy=False)
+
+
 def irfft2(spec: np.ndarray, *, s: tuple[int, int] | None = None) -> np.ndarray:
     """Drop-in threaded replacement for ``np.fft.irfft2`` on 2D or batched 3D spectra."""
-    arr = np.asarray(spec)
-    if arr.dtype not in (np.complex64, np.complex128):
-        arr = arr.astype(np.complex64, copy=False)
+    arr = _as_complex_spec(spec)
     n_threads = fft_num_threads()
     if arr.ndim == 2:
         return _irfft2_2d(arr, s, n_threads)
@@ -165,9 +174,7 @@ def irfft2(spec: np.ndarray, *, s: tuple[int, int] | None = None) -> np.ndarray:
 
 def irfft2_crop(spec: np.ndarray, n: int, crop: slice) -> np.ndarray:
     """Compute ``np.fft.irfft2(spec, s=(n, n))[crop, crop]``, transforming only kept rows."""
-    arr = np.asarray(spec)
-    if arr.dtype not in (np.complex64, np.complex128):
-        arr = arr.astype(np.complex64, copy=False)
+    arr = _as_complex_spec(spec)
     n_threads = fft_num_threads()
     if n_threads <= 1 or n * n < THREADED_FFT_MIN_PIXELS:
         return np.fft.irfft2(arr, s=(n, n))[crop, crop]

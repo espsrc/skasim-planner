@@ -21,7 +21,13 @@ uv pip install --python .venv/bin/python -e . --no-deps
 
 ## Threading
 
-When launched with `skasim-planner serve`, if none of `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, or `MKL_NUM_THREADS` is set in the environment, `OPENBLAS_NUM_THREADS` is capped at `min(8, os.cpu_count())` before NumPy is imported (on many-core hosts, uncapped OpenBLAS contention slows small `512²` PSF transforms while larger `cgemm` operations plateau around 8 threads). Pass `--threads N` to `serve` to override the cap explicitly, or set any of the standard BLAS environment variables.
+`skasim-planner serve` applies BLAS and FFT worker thread limits before NumPy is imported using one consistent precedence:
+
+1. **Explicit flag (`--threads N`)**: sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` to `N`.
+2. **User environment variables**: if `--threads` is omitted, any existing `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, or `SKASIM_FFT_THREADS` setting is preserved (`fft_num_threads()` follows `SKASIM_FFT_THREADS`, else the BLAS variables capped at 8).
+3. **Default**: when neither `--threads` nor any of `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` is set, `OPENBLAS_NUM_THREADS` (and the FFT pool) defaults to `min(8, os.cpu_count())` — on many-core hosts, uncapped OpenBLAS contention slows small `512²` PSF transforms while larger `cgemm` operations plateau around 8 threads.
+
+OpenBLAS and the threaded FFT helper use separate process-wide pools of up to `T` threads each, so under concurrent FastAPI requests (multi-user or channel prefetch) overlapping BLAS and FFT work can reach up to `2 × T` active threads. On machines with 8 or fewer cores under concurrent load, pass `--threads 4` (or lower) to avoid oversubscription.
 
 ## Development checks
 
