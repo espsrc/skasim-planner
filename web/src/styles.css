@@ -3314,8 +3314,22 @@ input.switch:focus-visible {
   font-size: 12px;
   color: var(--ink);
 }
-.robust-ctl input[type="range"] {
+.robust-ctl .robust-slider {
+  flex: none;
   width: 110px;
+}
+.robust-slider:has(input:disabled) .slider-scale {
+  opacity: 0.55;
+}
+.robust-slider {
+  --thumb: 16px;
+  flex: 1;
+  min-width: 0;
+}
+.robust-slider input[type="range"] {
+  display: block;
+  width: 100%;
+  margin-inline: 0;
 }
 .array-grid {
   gap: 12px;
@@ -3551,17 +3565,34 @@ input.switch:focus-visible {
 .uv-range-input:focus-visible::-moz-range-thumb {
   box-shadow: 0 0 0 4px var(--accent-soft);
 }
-.uv-range-ticks {
+.slider-scale {
+  display: block;
   position: relative;
   height: 12px;
   margin: 0 calc(var(--thumb) / 2);
   font-size: 9.5px;
   color: var(--ink-faint);
+  pointer-events: none;
 }
-.uv-range-ticks span {
+.slider-scale > span {
   position: absolute;
   transform: translateX(-50%);
   white-space: nowrap;
+}
+.robust-slider .slider-scale {
+  height: 16px;
+}
+.robust-slider .slider-scale > span {
+  padding-top: 4px;
+}
+.robust-slider .slider-scale > span::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  left: 50%;
+  width: 1px;
+  height: 3px;
+  background: currentColor;
 }
 .uv-range.is-disabled {
   opacity: 0.5;

@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { fmtLambda, fmtLength } from "../utils/format";
+import { SliderTicks } from "./SliderTicks";
 
 /** Log-scale track resolution (positions 0..STEPS). */
 const STEPS = 1000;
@@ -173,11 +174,7 @@ export function UvRangeSlider({ lo, hi, min, max, lambdaM, disabledReason = null
           onBlur={commitNow}
         />
       </div>
-      <div className="uv-range-ticks" aria-hidden>
-        {ticks.map((t) => (
-          <span key={t.label} style={{ left: `${t.pct}%` }}>{t.label}</span>
-        ))}
-      </div>
+      <SliderTicks ticks={ticks} />
     </div>
   );
 }

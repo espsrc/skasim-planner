@@ -6,6 +6,7 @@ import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { fmtAngleArcsec, fmtFreq, fmtLambda, fmtLength } from "../../utils/format";
 import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun, type UvCut } from "../../utils/planner";
 import { UvRangeSlider } from "../UvRangeSlider";
+import { RobustSliderScale } from "../SliderTicks";
 import type { UvRange } from "../../utils/uvRange";
 import {
   crisp,
@@ -974,23 +975,25 @@ export function ArrayPsfTab({
           <label className="robust-ctl" title="Briggs robust parameter of the active imaging pass">
             <span className="toolbar-label">Briggs robust</span>
             <strong className="mono">{shownRobust.toFixed(1)}</strong>
-            <input
-              type="range"
-              min={-2}
-              max={2}
-              step={0.1}
-              value={shownRobust}
-              aria-label="Briggs robust"
-              onChange={(e) => {
-                const val = Number(e.target.value);
-                setRobustDraft(val);
-                window.clearTimeout(robustTimerRef.current);
-                robustTimerRef.current = window.setTimeout(() => onRobustChange(val), 120);
-              }}
-              onPointerUp={commitRobustNow}
-              onKeyUp={commitRobustNow}
-              onBlur={commitRobustNow}
-            />
+            <RobustSliderScale>
+              <input
+                type="range"
+                min={-2}
+                max={2}
+                step={0.1}
+                value={shownRobust}
+                aria-label="Briggs robust"
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  setRobustDraft(val);
+                  window.clearTimeout(robustTimerRef.current);
+                  robustTimerRef.current = window.setTimeout(() => onRobustChange(val), 120);
+                }}
+                onPointerUp={commitRobustNow}
+                onKeyUp={commitRobustNow}
+                onBlur={commitRobustNow}
+              />
+            </RobustSliderScale>
           </label>
           <span className="toolbar-sep" />
           {uvRange ? (

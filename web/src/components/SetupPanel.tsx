@@ -58,6 +58,7 @@ import { Icon, type IconName } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 import { Switch } from "./Switch";
 import { UvRangeSlider } from "./UvRangeSlider";
+import { RobustSliderScale } from "./SliderTicks";
 
 export type SetupSection =
   | "telescope"
@@ -2341,18 +2342,19 @@ export const SetupPanel = memo(function SetupPanel({
             )}
             <Prop label="Briggs robust" title={activePass.imager === "oskar-dirty" ? "The OSKAR dirty imager uses natural weighting" : "-2 ≈ uniform · 0 · +2 ≈ natural"}>
               <div className="inline-fields">
-                <input
-                  type="range"
-                  min={-2}
-                  max={2}
-                  step={0.1}
-                  aria-label="Briggs robust"
-                  style={{ flex: 1, minWidth: 0 }}
-                  disabled={activePass.imager === "oskar-dirty"}
-                  value={activePass.robust ?? 0}
-                  data-field="robust"
-                  onChange={(e) => updatePass({ robust: Number(e.target.value) })}
-                />
+                <RobustSliderScale>
+                  <input
+                    type="range"
+                    min={-2}
+                    max={2}
+                    step={0.1}
+                    aria-label="Briggs robust"
+                    disabled={activePass.imager === "oskar-dirty"}
+                    value={activePass.robust ?? 0}
+                    data-field="robust"
+                    onChange={(e) => updatePass({ robust: Number(e.target.value) })}
+                  />
+                </RobustSliderScale>
                 <span className="range-readout">{(activePass.robust ?? 0).toFixed(1)}</span>
               </div>
             </Prop>
