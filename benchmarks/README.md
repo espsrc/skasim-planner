@@ -29,7 +29,7 @@ Both reference configurations use a **4-hour track** centred on culmination (`10
    - Zooms: `1`, `4`, and `16`.
    - Modes: plain, `residuals=True`, `smearing=True`, and `residuals=True + smearing=True`.
    - Cold vs warm pan latency (see Section 2).
-   - Forward-compatible `--calibration-errors` hook: probes `render_sky_preview` for a `calibration_errors` keyword argument and passes `calibration_errors=True` if present (currently a no-op because `render_sky_preview` takes `calibration: CalibrationErrors | None`).
+   - `--calibration-errors` adds the calibration-error layer to the preview operations (`calibration=CalibrationErrors()`: 2% amplitude, 5° phase, 60 s solution interval). The script probes the tested revision's `render_sky_preview` signature, so it also runs on revisions without the feature (it prints a note and skips the layer).
 3. **Thread scaling** (`--modes threads`):
    - Isolated subprocesses with `OPENBLAS_NUM_THREADS=OMP_NUM_THREADS=MKL_NUM_THREADS=T` for `T in (1, 2, 4, 8, 16, 24)` (filtered to host core count).
    - Measures `compute_psf` (512²), `fft_2560` (`rfft2 + irfft2`), `cgemm_2560` (`compact_spectrum_anisotropic`), and `grid_visibilities_1280`.

@@ -1240,9 +1240,14 @@ def resolve_run(
             "Planner",
             "lofar_lba_aperture",
             "observation.frequency_mhz",
-            "LOFAR LBA (<90 MHz): layout uses the 30.75 m inner-station aperture "
-            "(~LBA_INNER); LBA_SPARSE (~65 m) and LBA_OUTER (~87 m) have narrower "
-            "primary beams (~4.9° and ~3.7° at 54 MHz).",
+            (
+                "LOFAR below 100 MHz: station positions come from the HBA layout. The physical "
+                "primary beam uses the LBA apertures (LBA_OUTER 81.34 m for Dutch stations, "
+                "LBA_INTL 65 m for international stations)."
+                if beam_model == "physical"
+                else "LOFAR below 100 MHz: SKASim 0.5 parity uses the 30.75 m HBA aperture from "
+                "the layout; real LBA stations (65-81 m) have much narrower primary beams."
+            ),
         )
 
     geometries = {}

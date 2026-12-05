@@ -157,6 +157,15 @@ def _blas_summary() -> dict[str, Any]:
         return {"blas_name": "unknown"}
 
 
+def _calibration_kwarg(render_sky_preview) -> str | None:
+    """Name of the calibration-errors keyword of the tested revision, if it has one."""
+    params = inspect.signature(render_sky_preview).parameters
+    for name in ("calibration", "calibration_errors"):
+        if name in params:
+            return name
+    return None
+
+
 def _collect_metadata(
     *,
     label: str | None,
@@ -186,7 +195,7 @@ def _collect_metadata(
         if git_commit is None and pkg_path.is_relative_to(REPO_ROOT):
             git_commit, git_short, git_dirty = _git_info(REPO_ROOT)
 
-    cal_supported = "calibration_errors" in inspect.signature(render_sky_preview).parameters
+    cal_supported = _calibration_kwarg(render_sky_preview) is not None
     return {
         "schema_version": 1,
         "label": label or (f"{git_short}{'-dirty' if git_dirty else ''}" if git_short else "run"),
@@ -892,7 +901,7 @@ def _run_workload_ops(
             tags.append("resid")
         if sm_flag:
             tags.append("smear")
-        if extra_preview_kw.get("calibration_errors"):
+        if extra_preview_kw.get("calibration") or extra_preview_kw.get("calibration_errors"):
             tags.append("cal")
         mode_str = "+".join(tags) if tags else "plain"
         cw_str = "warm pan" if warm else "cold"
@@ -976,15 +985,20 @@ def run_ops_mode(
 ) -> list[dict[str, Any]]:
     from skasim_planner.estimate.preview import render_sky_preview
 
-    cal_supported = "calibration_errors" in inspect.signature(render_sky_preview).parameters
+    cal_kwarg = _calibration_kwarg(render_sky_preview)
     extra_preview_kw: dict[str, Any] = {}
     if calibration_errors:
-        if cal_supported:
+        if cal_kwarg == "calibration":
+            from skasim_planner.estimate.calerrors import CalibrationErrors
+
+            # Default gain errors: 2% amplitude, 5 deg phase, 60 s solution interval.
+            extra_preview_kw["calibration"] = CalibrationErrors()
+        elif cal_kwarg == "calibration_errors":
             extra_preview_kw["calibration_errors"] = True
         else:
             print(
-                "Note: --calibration-errors requested, but render_sky_preview does not yet "
-                "expose a calibration_errors parameter; running without it.",
+                "Note: --calibration-errors requested, but render_sky_preview in this revision "
+                "has no calibration-errors parameter; running without it.",
                 flush=True,
             )
 
