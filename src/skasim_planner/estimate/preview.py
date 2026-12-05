@@ -12,6 +12,7 @@ from astropy.io import fits
 from ..flags import pass_imaging_flags
 from ..provenance import Provenance
 from ..registry import station_sefds
+from .fft import irfft2, irfft2_crop, rfft2
 from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities, gridding_response
 from .sensitivity import sigma_natural_jy
@@ -690,7 +691,7 @@ def _restoring_kernel(n, a, b, pa):
 
 @lru_cache(maxsize=32)
 def _restoring_transfer_r32(n: int, a_q: float, b_q: float, pa_q: float) -> np.ndarray:
-    return np.fft.rfft2(_restoring_kernel(n, a_q, b_q, pa_q)).real.astype(np.float32)
+    return rfft2(_restoring_kernel(n, a_q, b_q, pa_q)).real.astype(np.float32)
 
 
 def _wide_restoring_params(size: int, a: float, b: float) -> tuple[int, int, int] | None:
@@ -801,10 +802,8 @@ def _cached_dirty_transfer_r32(
         transfer_r32 = np.ascontiguousarray(g[:, : n // 2 + 1] * scale * box_r32, dtype=np.float32)
     else:
         # Deapodize the impulse response in float32 via rfft2/irfft2.
-        imp = np.fft.irfft2((g[:, : n // 2 + 1] * scale).astype(np.complex64), s=(n, n))
-        transfer_r32 = np.ascontiguousarray(
-            np.fft.rfft2(imp * inv_resp32) * box_r32, dtype=np.complex64
-        )
+        imp = irfft2((g[:, : n // 2 + 1] * scale).astype(np.complex64), s=(n, n))
+        transfer_r32 = np.ascontiguousarray(rfft2(imp * inv_resp32) * box_r32, dtype=np.complex64)
     if cache:
         # Store `g` alongside `transfer_r32` so CPython/NumPy can never recycle `id(g)`
         # while this cache entry is live.
@@ -833,7 +832,7 @@ def _cached_white_rfft_c64(
             _WHITE_RFFT_CACHE.move_to_end(key)
             return hit
     w_f32 = white_noise(size, cs, ef, cl, cm, seed).astype(np.float32, copy=False)
-    w_rfft = np.fft.rfft2(w_f32).astype(np.complex64, copy=False)
+    w_rfft = rfft2(w_f32).astype(np.complex64, copy=False)
     with _WHITE_RFFT_LOCK:
         _WHITE_RFFT_CACHE[key] = w_rfft
         _WHITE_RFFT_CACHE.move_to_end(key)
@@ -1212,8 +1211,8 @@ def render_sky_preview(
                     float(f"{float(b_rest):.10g}"),
                     round(pa_rest, 9),
                 )
-                plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
-                plane = np.fft.irfft2(plane_rfft * transfer_r, s=(n, n))[crop, crop]
+                plane_rfft = rfft2(plane.astype(np.float32, copy=False))
+                plane = irfft2_crop(plane_rfft * transfer_r, n, crop)
         if split is not None:
             from .residuals import residual_layer
 
@@ -1230,9 +1229,7 @@ def render_sky_preview(
             tn_r32 = (np.sqrt(g2[:, :half]) * box_r32 * (n / (cs / (ef / 256)))).astype(
                 np.float32, copy=False
             )
-            residual = np.fft.irfft2(white_rfft * tn_r32, s=(n, n))[crop, crop] * np.float32(
-                rms / np.sqrt(sn)
-            )
+            residual = irfft2_crop(white_rfft * tn_r32, n, crop) * np.float32(rms / np.sqrt(sn))
             expected_sigma = float(rms * np.sqrt(np.sum(g2 * box_sq32, dtype=np.float64) / sn))
             sigma = float(residual.std(dtype=np.float64))
             plane = plane + residual
@@ -1556,7 +1553,7 @@ def render_sky_preview_fits(
                     else:
                         scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
                         transfer_r = _get_restoring(scale_f)
-                    plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
+                    plane_rfft = rfft2(plane.astype(np.float32, copy=False))
                     spec_c64 = plane_rfft * transfer_r
                     if use_noise:
                         tn_base = local_tn.get(f_grid)
@@ -1572,10 +1569,10 @@ def render_sky_preview_fits(
                         white_f32 = white_noise(size, cs, ef, cl, cm, pol_seed + 1000 + ch).astype(
                             np.float32, copy=False
                         )
-                        spec_c64 = spec_c64 + np.fft.rfft2(white_f32) * (
+                        spec_c64 = spec_c64 + rfft2(white_f32) * (
                             tn_base * np.float32(chan_rms_arr[ch])
                         )
-                    plane = np.fft.irfft2(spec_c64, s=(n, n))[crop, crop]
+                    plane = irfft2_crop(spec_c64, n, crop)
             cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
 
         if observed and not fixed_beam:

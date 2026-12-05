@@ -7,7 +7,8 @@ from typing import Literal
 import numpy as np
 
 from ..provenance import Provenance
-from .uv import ARCSEC, dump_count, uv_chunks, uv_subband_freqs
+from ..registry import C_M_S
+from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_subband_freqs
 
 Gridding = Literal["kaiser_bessel", "nearest"]
 # Tabulate fractional cell offsets on an eightfold grid. Accumulate each visibility
@@ -43,17 +44,75 @@ class VisibilityGrid:
 
     def add(self, x, y, weights):
         n = len(self.data)
+        n32 = np.int32(n)
         a = np.floor(x * self.scale + 0.5).astype(np.int32)
         b = np.floor(y * self.scale + 0.5).astype(np.int32)
         if n & (n - 1):
-            a %= n
-            b %= n
+            a %= n32
+            b %= n32
         else:
             mask = np.int32(n - 1)
             a &= mask
             b &= mask
+        b *= n32
+        b += a
         w32 = np.asarray(weights, dtype=np.float32).ravel()
-        np.add.at(self.data.ravel(), (b * np.int32(n) + a).ravel(), w32)
+        np.add.at(self.data.ravel(), b.ravel(), w32)
+
+    def _add_scaled(
+        self,
+        u: np.ndarray,
+        v: np.ndarray,
+        scale_factor: float,
+        weights: np.ndarray,
+        buf: np.ndarray,
+        *,
+        clipped: bool,
+    ) -> None:
+        """Accumulate weights at ``(u * scale_factor / self.scale, v * scale_factor / self.scale)``.
+
+        When ``clipped`` is True, coordinates lie strictly inside ``[-n/2, n/2)`` so shifting by
+        ``ng + 0.5`` keeps all values positive (``astype(int32)`` matches ``floor``) and a single
+        conditional subtraction replaces integer modulo.
+        """
+        m_sz = u.size
+        if m_sz == 0:
+            return
+        ng = len(self.data)
+        ng32 = np.int32(ng)
+        tmp = buf[:m_sz]
+        if clipped:
+            off_pos = ng + 0.5
+            np.multiply(u, scale_factor, out=tmp)
+            tmp += off_pos
+            a = tmp.astype(np.int32)
+            np.subtract(a, ng32, out=a, where=(a >= ng32))
+
+            np.multiply(v, scale_factor, out=tmp)
+            tmp += off_pos
+            b = tmp.astype(np.int32)
+            np.subtract(b, ng32, out=b, where=(b >= ng32))
+        else:
+            np.multiply(u, scale_factor, out=tmp)
+            tmp += 0.5
+            np.floor(tmp, out=tmp)
+            a = tmp.astype(np.int32)
+
+            np.multiply(v, scale_factor, out=tmp)
+            tmp += 0.5
+            np.floor(tmp, out=tmp)
+            b = tmp.astype(np.int32)
+
+            if ng & (ng - 1):
+                a %= ng32
+                b %= ng32
+            else:
+                mask = np.int32(ng - 1)
+                a &= mask
+                b &= mask
+        b *= ng32
+        b += a
+        np.add.at(self.data.ravel(), b, weights)
 
     def finish(self):
         grid = self.data
@@ -127,51 +186,166 @@ def grid_visibilities(
     sw = sn = 0.0
     nt = dump_count(run, exact, 3_000_000) if n_dumps is None else int(n_dumps)
     freqs = uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
-    ratio = np.ones(len(freqs))
+    f_arr = np.asarray(freqs, dtype=np.float64)
+    nf = len(f_arr)
+    f_scales = f_arr * (1e6 / C_M_S)
+
+    ratio = np.ones(nf, dtype=np.float64)
     sub_idx = None
-    if rescale_gain:
+    ref_scales = None
+    if rescale_gain and nf:
         ref = np.asarray(uv_subband_freqs(run), dtype=np.float64)
-        f = np.asarray(freqs, dtype=np.float64)
-        sub_idx = np.abs(f[:, None] - ref[None, :]).argmin(axis=1)
-        ratio = ref[sub_idx] / f
-    reuse_band = sub_idx is not None and len(freqs) > len(ref)
-    band_cache: dict[int, tuple] = {}
-    for k, u, v in uv_chunks(run, nt, freqs):
-        if k == 0 and band_cache:
-            band_cache.clear()
-        b_key = int(sub_idx[k]) if reuse_band else -1
-        cached = band_cache.get(b_key) if b_key >= 0 else None
-        if cached is not None:
-            wt, sw_inc, power, sn_inc = cached
-        else:
-            gain = (
-                weights.sample_gain(u, v)
-                if ratio[k] == 1
-                else weights.sample_gain(u * ratio[k], v * ratio[k])
-            )
-            wt = weights.density.natural * gain
-            sw_inc = float(2 * wt.sum())
-            if noise:
-                power = wt * gain
-                sn_inc = float(2 * power.sum())
+        sub_idx = np.abs(f_arr[:, None] - ref[None, :]).argmin(axis=1)
+        ratio = ref[sub_idx] / f_arr
+        ref_scales = ref * (1e6 / C_M_S)
+    reuse_band = sub_idx is not None and nf > len(ref_scales)
+    used_bands = np.unique(sub_idx) if reuse_band else ()
+
+    bx, by, bz, perm = baseline_vectors_ordered(run.array)
+    nat32 = np.ascontiguousarray(weights.density.natural[perm], dtype=np.float32)
+    nb = len(bx)
+    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
+    sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
+
+    c_cell = n * cell_rad
+    c_img = c_cell * grid.scale if imaging else 0.0
+    lim = ((n - 1) // 2) + 0.5
+    # When clipping, walk frequencies from lowest to highest so the in-bounds subset only shrinks.
+    f_order = np.argsort(f_scales) if (clip and nf > 1) else np.arange(nf)
+
+    block_t = min(nt, 512)
+    block_b = max(1, min(nb, 65536 // max(1, block_t)))
+    buf_f = np.empty(block_b * block_t, dtype=np.float64)
+
+    for t0 in range(0, nt, block_t):
+        t1 = min(nt, t0 + block_t)
+        h = run.hour_angle_start_rad + (np.arange(t0, t1) + 0.5) * sweep / nt
+        sh = np.sin(h)
+        ch = np.cos(h)
+        for b0 in range(0, nb, block_b):
+            b1 = min(nb, b0 + block_b)
+            bxb = bx[b0:b1, None]
+            byb = by[b0:b1, None]
+            bzb = bz[b0:b1, None]
+            natb = nat32[b0:b1, None]
+            um = bxb * sh + byb * ch
+            vm = (-sd) * (bxb * ch - byb * sh) + cd * bzb
+
+            band_wt: dict[int, tuple] = {}
+            if reuse_band:
+                for b_key_raw in used_bands:
+                    b_key = int(b_key_raw)
+                    gain = weights._sample_gain_scaled(um, vm, float(ref_scales[b_key]))
+                    wt = (natb * gain).astype(np.float32, copy=False)
+                    sw_inc = float(2.0 * wt.sum(dtype=np.float64))
+                    if noise:
+                        power = (wt * gain).astype(np.float32, copy=False)
+                        sn_inc = float(2.0 * power.sum(dtype=np.float64))
+                    else:
+                        power = None
+                        sn_inc = 0.0
+                    band_wt[b_key] = (wt, sw_inc, power, sn_inc)
+
+            if clip:
+                um_cur = um.ravel()
+                vm_cur = vm.ravel()
+                if reuse_band:
+                    wt_cur = {bk: entry[0].ravel() for bk, entry in band_wt.items()}
+                    pw_cur = (
+                        {bk: entry[2].ravel() for bk, entry in band_wt.items()} if noise else {}
+                    )
+                else:
+                    tile_idx: np.ndarray | None = None
+
+                for k in f_order:
+                    f_sc = float(f_scales[k])
+                    if reuse_band:
+                        b_key = int(sub_idx[k])
+                        _, sw_inc, _, sn_inc = band_wt[b_key]
+                        sw += sw_inc
+                        if noise:
+                            sn += sn_inc
+                    else:
+                        gain = weights._sample_gain_scaled(um, vm, f_sc * float(ratio[k]))
+                        wt_full = (natb * gain).astype(np.float32, copy=False)
+                        sw += float(2.0 * wt_full.sum(dtype=np.float64))
+                        if noise:
+                            pw_full = (wt_full * gain).astype(np.float32, copy=False)
+                            sn += float(2.0 * pw_full.sum(dtype=np.float64))
+                        else:
+                            pw_full = None
+
+                    if um_cur.size == 0:
+                        continue
+                    lim_m = lim / (f_sc * c_cell) if f_sc > 0.0 else np.inf
+                    mk = (
+                        (um_cur >= -lim_m)
+                        & (um_cur < lim_m)
+                        & (vm_cur >= -lim_m)
+                        & (vm_cur < lim_m)
+                    )
+                    if not mk.all():
+                        if not mk.any():
+                            um_cur = um_cur[:0]
+                            continue
+                        um_cur = um_cur[mk]
+                        vm_cur = vm_cur[mk]
+                        if reuse_band:
+                            wt_cur = {bk: arr[mk] for bk, arr in wt_cur.items()}
+                            if noise:
+                                pw_cur = {bk: arr[mk] for bk, arr in pw_cur.items()}
+                        else:
+                            tile_idx = np.flatnonzero(mk) if tile_idx is None else tile_idx[mk]
+
+                    if imaging:
+                        w_use = (
+                            wt_cur[int(sub_idx[k])]
+                            if reuse_band
+                            else (
+                                wt_full.ravel() if tile_idx is None else wt_full.ravel()[tile_idx]
+                            )
+                        )
+                        grid._add_scaled(um_cur, vm_cur, f_sc * c_img, w_use, buf_f, clipped=True)
+                    if noise:
+                        p_use = (
+                            pw_cur[int(sub_idx[k])]
+                            if reuse_band
+                            else (
+                                pw_full.ravel() if tile_idx is None else pw_full.ravel()[tile_idx]
+                            )
+                        )
+                        noise_grid._add_scaled(
+                            um_cur, vm_cur, f_sc * c_cell, p_use, buf_f, clipped=True
+                        )
             else:
-                power = None
-                sn_inc = 0.0
-            if b_key >= 0:
-                band_cache[b_key] = (wt, sw_inc, power, sn_inc)
-        sw += sw_inc
-        x, y = u * (n * cell_rad), v * (n * cell_rad)
-        keep = (
-            (abs(np.floor(x + 0.5)) < n / 2) & (abs(np.floor(y + 0.5)) < n / 2)
-            if clip
-            else slice(None)
-        )
-        x, y = x[keep], y[keep]
-        if imaging:
-            grid.add(x, y, wt[keep])
-        if noise:
-            sn += sn_inc
-            noise_grid.add(x, y, power[keep])
+                um_r = um.ravel()
+                vm_r = vm.ravel()
+                for k in range(nf):
+                    f_sc = float(f_scales[k])
+                    if reuse_band:
+                        b_key = int(sub_idx[k])
+                        wt_tile, sw_inc, pw_tile, sn_inc = band_wt[b_key]
+                        sw += sw_inc
+                        if noise:
+                            sn += sn_inc
+                    else:
+                        gain = weights._sample_gain_scaled(um, vm, f_sc * float(ratio[k]))
+                        wt_tile = (natb * gain).astype(np.float32, copy=False)
+                        sw += float(2.0 * wt_tile.sum(dtype=np.float64))
+                        if noise:
+                            pw_tile = (wt_tile * gain).astype(np.float32, copy=False)
+                            sn += float(2.0 * pw_tile.sum(dtype=np.float64))
+                        else:
+                            pw_tile = None
+                    if imaging:
+                        grid._add_scaled(
+                            um_r, vm_r, f_sc * c_img, wt_tile.ravel(), buf_f, clipped=False
+                        )
+                    if noise:
+                        noise_grid._add_scaled(
+                            um_r, vm_r, f_sc * c_cell, pw_tile.ravel(), buf_f, clipped=False
+                        )
+
     if not sw:
         raise ValueError("No weighted visibilities on the PSF track")
     return grid.finish() if imaging else None, sw, noise_grid.finish() if noise else None, sn, nt

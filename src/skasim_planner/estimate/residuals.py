@@ -16,12 +16,10 @@ from __future__ import annotations
 
 import hashlib
 import math
-import os
 import re
 import threading
 import weakref
 from collections import OrderedDict
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
@@ -31,6 +29,7 @@ from ..flags import pass_imaging_flags
 from ..models.schemas import CatalogSource, SkyModelDescriptor
 from ..provenance import DiagnosticCheck, Provenance
 from ..skasim_adapter import SKASIM_WSCLEAN_AUTO_MASK, SKASIM_WSCLEAN_AUTO_THRESHOLD
+from .fft import irfft2, irfft2_crop, rfft2
 from .preview import (
     FWHM_TO_SIGMA,
     _cached_dirty_transfer_r32,
@@ -483,7 +482,7 @@ def _psf_base(ctx: SplitContext, n: int, cs: float) -> np.ndarray:
             frequencies_mhz=freqs, rescale_gain=True,
         )[:2]  # fmt: skip
         transfer = _cached_dirty_transfer_r32(g, float(sw), ctx.gridding, cache=False)
-        return np.fft.fftshift(np.fft.irfft2(transfer, s=(n, n))).astype(np.float32)
+        return np.fft.fftshift(irfft2(transfer, s=(n, n))).astype(np.float32)
 
     key = ("clean-split-psf", n, round(float(cs), 12), freqs)
     return build() if ctx.grid_cache is None else ctx.grid_cache(key, build)
@@ -511,7 +510,7 @@ def _split_psf(ctx: SplitContext, level: int):
                 big = 0.5 * big + 0.25 * (np.roll(big, 1, axis) + np.roll(big, -1, axis))
             img_l = big[::2, ::2]
         img_l = np.ascontiguousarray(img_l, dtype=np.float32)
-        tr_l = np.fft.rfft2(np.fft.ifftshift(img_l)).astype(np.complex64)
+        tr_l = rfft2(np.fft.ifftshift(img_l)).astype(np.complex64, copy=False)
         return img_l, tr_l
 
     key = ("clean-split-psf-level", level, n, round(float(base_cs), 12), freqs)
@@ -631,7 +630,7 @@ def _image_brightness(ctx: SplitContext, m) -> _ImageBrightness | None:
         f_mid = float(np.dot(ctx.freqs, ctx.shares))
         smear_mod = build_smearing_model(run, ctx.weights, eff_freq_mhz=f_mid)
         plane = smear_plane_batched(plane, smear_mod, cs, cl, cm)
-    dirty = np.abs(np.fft.irfft2(np.fft.rfft2(plane) * transfer, s=(n, n)))
+    dirty = np.abs(irfft2(rfft2(plane) * transfer, s=(n, n)))
     offs = (np.arange(n) - n // 2) * cs
     east, north = cl - offs[None, :], cm - offs[:, None]
     inside = np.maximum(np.abs(east), np.abs(north)) <= ctx.half_fov_deg
@@ -751,15 +750,13 @@ def _image_split(entry: _ImageBrightness, depth: float):
             psf_sub[np.ix_(lag_y % fy, lag_x % fx)] = entry.psf_img[
                 c - (hr - 1) : c + hr, c - (wr - 1) : c + wr
             ]
-            tr_sub = np.fft.rfft2(psf_sub)
+            tr_sub = rfft2(psf_sub)
             pl_sub = entry.plane[y0:y1, x0:x1]
             in_sub = entry.inside[y0:y1, x0:x1]
             fr_sub = frac[y0:y1, x0:x1]
             for _ in range(SPLIT_REFINE):
                 resid = np.abs(
-                    np.fft.irfft2(np.fft.rfft2(pl_sub * fr_sub, s=(fy, fx)) * tr_sub, s=(fy, fx))[
-                        :hr, :wr
-                    ]
+                    irfft2(rfft2(pl_sub * fr_sub, s=(fy, fx)) * tr_sub, s=(fy, fx))[:hr, :wr]
                 )
                 over = in_sub & (resid > 1.02 * depth)
                 if not over.any():
@@ -767,9 +764,7 @@ def _image_split(entry: _ImageBrightness, depth: float):
                 fr_sub[over] *= (depth / resid[over]).astype(np.float32)
     if not used_sub:
         for _ in range(SPLIT_REFINE):
-            resid = np.abs(
-                np.fft.irfft2(np.fft.rfft2(entry.plane * frac) * entry.transfer, s=(n, n))
-            )
+            resid = np.abs(irfft2(rfft2(entry.plane * frac) * entry.transfer, s=(n, n)))
             over = entry.inside & (resid > 1.02 * depth)
             if not over.any():
                 break
@@ -1023,63 +1018,15 @@ def cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes) -> np.ndarra
 
 TIME_OVERSAMPLE = 2  # dumps per anti-grating step, for accurate far sidelobes (when affordable)
 
-_FFT_THREADS = max(1, min(8, os.cpu_count() or 1))
-_FFT_POOL: ThreadPoolExecutor | None = None
-_FFT_POOL_LOCK = threading.Lock()
-
-
-def _fft_slices(n: int):
-    edges = np.linspace(0, n, _FFT_THREADS + 1).astype(int)
-    return [slice(a, b) for a, b in zip(edges[:-1], edges[1:], strict=True) if b > a]
-
-
-def _fft_map(fn, n: int) -> None:
-    """Run `fn(slice)` over row or column blocks of an n-long axis (numpy's FFT drops the GIL)."""
-    global _FFT_POOL
-    with _FFT_POOL_LOCK:
-        if _FFT_POOL is None:
-            _FFT_POOL = ThreadPoolExecutor(_FFT_THREADS, thread_name_prefix="skasim-fft")
-    list(_FFT_POOL.map(fn, _fft_slices(n)))
-
 
 def _rfft2(a) -> np.ndarray:
-    """`np.fft.rfft2` of a float32 plane (complex64), split over threads on large grids."""
-    a = np.asarray(a, dtype=np.float32)
-    ny, nx = a.shape
-    if _FFT_THREADS == 1 or ny * nx < 1 << 20:
-        return np.fft.rfft2(a)
-    out = np.empty((ny, nx // 2 + 1), dtype=np.complex64)
-
-    def rows(sl):
-        out[sl] = np.fft.rfft(a[sl], axis=1)
-
-    def cols(sl):
-        out[:, sl] = np.fft.fft(out[:, sl], axis=0)
-
-    _fft_map(rows, ny)
-    _fft_map(cols, nx // 2 + 1)
-    return out
+    """`np.fft.rfft2` of a float32 plane (complex64), via the shared threaded FFT helper."""
+    return rfft2(np.asarray(a, dtype=np.float32))
 
 
 def _irfft2_crop(spec, n: int, crop: slice) -> np.ndarray:
-    """`np.fft.irfft2(spec, s=(n, n))[crop, crop]`, transforming only the kept rows."""
-    spec = np.asarray(spec, dtype=np.complex64)
-    if _FFT_THREADS == 1 or n * n < 1 << 20:
-        return np.fft.irfft2(spec, s=(n, n))[crop, crop]
-    tmp = np.empty_like(spec)
-
-    def cols(sl):
-        tmp[:, sl] = np.fft.ifft(spec[:, sl], axis=0)
-
-    _fft_map(cols, spec.shape[1])
-    kept = tmp[crop]
-    out = np.empty((kept.shape[0], n), dtype=np.float32)
-
-    def rows(sl):
-        out[sl] = np.fft.irfft(kept[sl], n=n, axis=1)
-
-    _fft_map(rows, kept.shape[0])
-    return out[:, crop]
+    """`np.fft.irfft2(spec, s=(n, n))[crop, crop]`, via the shared threaded FFT helper."""
+    return irfft2_crop(np.asarray(spec, dtype=np.complex64), n, crop)
 
 
 def sidelobe_sampling(run, n, channel_freq_mhz=None):

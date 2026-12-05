@@ -20,3 +20,7 @@ web/.vite/
 .DS_Store
 *.swp
 *.log
+
+# Benchmark runs (track only benchmarks/results/latest/)
+benchmarks/results/*
+!benchmarks/results/latest/

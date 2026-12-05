@@ -14,6 +14,7 @@ from ..flags import pass_imaging_flags
 from ..provenance import DiagnosticCheck
 from ..registry import C_M_S
 from ..skasim_adapter import DUMP_TIME_S, SIDEREAL_DAY_S
+from .fft import irfft2, rfft2
 from .projection import off_deg, wcs_pixel_to_icrs_deg
 from .uv import baseline_vectors
 
@@ -448,7 +449,7 @@ def _beam_kernel_rfft(
                 patch += (wx * wy) * np.exp(-0.5 * (major**2 + minor**2))
     kern = np.zeros((py, px), dtype=np.float32)
     kern[np.ix_((oy.astype(np.intp)) % py, (ox.astype(np.intp)) % px)] = patch.astype(np.float32)
-    return np.fft.rfft2(kern)
+    return rfft2(kern)
 
 
 def _convolved_map_and_peak(
@@ -502,11 +503,7 @@ def _convolved_map_and_peak(
     chunk_k = max(1, min(arr.shape[0], 4_000_000 // max(py * px, 1)))
     for k0 in range(0, arr.shape[0], chunk_k):
         f32 = np.asarray(arr[k0 : k0 + chunk_k], dtype=np.float32)
-        conv = np.fft.irfft2(
-            np.fft.rfft2(f32, s=(py, px), axes=(-2, -1)) * kern_rfft,
-            s=(py, px),
-            axes=(-2, -1),
-        )[:, :ny, :nx]
+        conv = irfft2(rfft2(f32, s=(py, px)) * kern_rfft, s=(py, px))[:, :ny, :nx]
         peak_val = max(peak_val, float(np.max(conv)))
         if conv_env is not None:
             np.maximum(conv_env, np.max(conv, axis=0), out=conv_env)
@@ -1131,7 +1128,7 @@ def _nufft1_2d_rfft(n: int, xp: np.ndarray, yp: np.ndarray, wp: np.ndarray) -> n
             (ky_w[:, :, None] * kx_w[:, None, :]).ravel(),
         )
 
-    spec_m = np.fft.rfft2(grid.reshape(m, m))
+    spec_m = rfft2(grid.reshape(m, m))
     h = n // 2
     out = np.empty((n, h + 1), dtype=np.complex64)
     out[:h, :] = spec_m[:h, : h + 1]
@@ -1557,7 +1554,7 @@ def smear_plane_batched(
             return
         batch = np.stack(patches, axis=0)
         k_batch = np.stack(kernels, axis=0)
-        smeared_batch = np.fft.irfft2(np.fft.rfft2(batch) * np.fft.rfft2(k_batch), s=(fft_n, fft_n))
+        smeared_batch = irfft2(rfft2(batch) * rfft2(k_batch), s=(fft_n, fft_n))
         for k_idx, (sy0_b, sx0_b, py_b, px_b) in enumerate(meta):
             dy0 = sy0_b - py_b
             dx0 = sx0_b - px_b

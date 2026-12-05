@@ -13,14 +13,45 @@ import webbrowser
 from collections.abc import Sequence
 from pathlib import Path
 
-import uvicorn
-
 from . import __version__
-from .api import create_app
-from .estimate import estimate_observation
-from .export import build_summary_dict, render_summary_markdown
-from .registry import _arrays
-from .skasim_adapter import import_skasim_config, resolve_run
+
+_THREAD_ENV_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+
+
+def _positive_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid positive integer: {value!r}") from exc
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("--threads must be >= 1")
+    return parsed
+
+
+def _default_serve_threads() -> int:
+    return max(1, min(8, os.cpu_count() or 1))
+
+
+def _configure_serve_threads(threads: int | None) -> int | None:
+    """Configure BLAS thread limits before numpy is imported.
+
+    When `--threads N` is given, explicitly set OPENBLAS_NUM_THREADS (along with
+    OMP_NUM_THREADS and MKL_NUM_THREADS). Otherwise, if none of those variables
+    is already set in the environment, cap OPENBLAS_NUM_THREADS at
+    ``min(8, os.cpu_count())`` to avoid oversubscription on many-core hosts.
+    """
+    if threads is not None:
+        if threads < 1:
+            raise ValueError("--threads must be >= 1")
+        val = str(int(threads))
+        for var in _THREAD_ENV_VARS:
+            os.environ[var] = val
+        return int(threads)
+    if not any(os.environ.get(var) for var in _THREAD_ENV_VARS):
+        cap = _default_serve_threads()
+        os.environ["OPENBLAS_NUM_THREADS"] = str(cap)
+        return cap
+    return None
 
 
 def _is_loopback_host(host: str) -> bool:
@@ -39,6 +70,10 @@ def _pick_free_port(host: str) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
+    import uvicorn
+
+    from .api import create_app
+
     host = args.host
     port = args.port if args.port > 0 else _pick_free_port(host)
     allow_local = _is_loopback_host(host) and not args.disable_local_paths
@@ -57,6 +92,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
+    from .skasim_adapter import import_skasim_config, resolve_run
+
     path = Path(args.config)
     if not path.is_file():
         print(f"Error: config file not found: {path}", file=sys.stderr)
@@ -111,6 +148,10 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_estimate(args: argparse.Namespace) -> int:
+    from .estimate import estimate_observation
+    from .export import build_summary_dict, render_summary_markdown
+    from .skasim_adapter import import_skasim_config, resolve_run
+
     path = Path(args.config)
     if not path.is_file():
         print(f"Error: config file not found: {path}", file=sys.stderr)
@@ -185,6 +226,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_serve.add_argument("--max-upload-mb", type=float, default=256.0)
     p_serve.add_argument("--session-ttl", type=float, default=3600.0)
     p_serve.add_argument("--log-level", default="warning")
+    p_serve.add_argument(
+        "--threads",
+        type=_positive_int,
+        default=None,
+        help=(
+            "BLAS/FFT worker thread limit (sets OPENBLAS_NUM_THREADS before numpy imports; "
+            "defaults to min(8, os.cpu_count()) when OPENBLAS_NUM_THREADS, OMP_NUM_THREADS "
+            "and MKL_NUM_THREADS are unset)."
+        ),
+    )
     p_serve.set_defaults(func=_cmd_serve)
 
     p_val = sub.add_parser("validate", help="Validate a SKASim JSON configuration.")
@@ -244,8 +295,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     ):
         raw_argv = ["serve", *raw_argv]
     args = parser.parse_args(raw_argv)
+    if args.command == "serve":
+        _configure_serve_threads(args.threads)
     if args.tm_dir is not None:
         os.environ["SKASIM_TM_DIR"] = args.tm_dir
+        from .registry import _arrays
+
         _arrays.cache_clear()
     return int(args.func(args))
 

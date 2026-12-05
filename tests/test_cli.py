@@ -98,3 +98,82 @@ def test_cli_checks_once_and_track_mode_choices(tmp_path, capsys):
         with pytest.raises(SystemExit) as exc:
             main([cmd, str(path), "--track-mode", "explicit_start"])
         assert exc.value.code == 2
+
+
+def test_cli_serve_thread_cap_before_numpy_import():
+    """Verify serve caps OPENBLAS_NUM_THREADS before numpy imports and respects env/--threads."""
+    import os
+
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+    }
+    expected_cap = str(max(1, min(8, os.cpu_count() or 1)))
+
+    # 1. Default cap when no BLAS thread env var is set, before numpy is imported.
+    code_default = (
+        "import os, sys; "
+        "import skasim_planner.cli as cli; "
+        "assert 'numpy' not in sys.modules, 'numpy imported before serve thread setup'; "
+        "cli._configure_serve_threads(None); "
+        "assert 'numpy' not in sys.modules; "
+        "print(os.environ.get('OPENBLAS_NUM_THREADS', ''))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code_default],
+        env=base_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == expected_cap
+
+    # 2. Existing OPENBLAS_NUM_THREADS or OMP_NUM_THREADS is preserved when --threads is omitted.
+    env_preset = {**base_env, "OMP_NUM_THREADS": "3"}
+    code_preserve = (
+        "import os; "
+        "import skasim_planner.cli as cli; "
+        "cli._configure_serve_threads(None); "
+        "print(os.environ.get('OPENBLAS_NUM_THREADS', ''), os.environ.get('OMP_NUM_THREADS', ''))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code_preserve],
+        env=env_preset,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "3"
+
+    # 3. Explicit --threads overrides existing env vars before numpy is imported.
+    code_override = (
+        "import os, sys; "
+        "import skasim_planner.cli as cli; "
+        "parser = cli.build_parser(); "
+        "args = parser.parse_args(['serve', '--threads', '2']); "
+        "assert 'numpy' not in sys.modules; "
+        "cli._configure_serve_threads(args.threads); "
+        "print(os.environ['OPENBLAS_NUM_THREADS'], os.environ['OMP_NUM_THREADS'], "
+        "os.environ['MKL_NUM_THREADS'])"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code_override],
+        env=env_preset,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == "2 2 2"
+
+
+def test_cli_serve_threads_rejects_nonpositive():
+    import pytest
+
+    from skasim_planner.cli import build_parser
+
+    parser = build_parser()
+    for bad in ("0", "-4"):
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args(["serve", "--threads", bad])
+        assert exc.value.code == 2

@@ -50,8 +50,74 @@ def baseline_vectors(array):
     )
 
 
+def _morton_order_3d(x: np.ndarray, y: np.ndarray, z: np.ndarray) -> np.ndarray:
+    """Order 3D baseline vectors along a 10-bit Morton Z-curve for UV gridding cache locality."""
+    if len(x) <= 1:
+        return np.arange(len(x), dtype=np.intp)
+
+    def _norm10(a: np.ndarray) -> np.ndarray:
+        lo, hi = float(a.min()), float(a.max())
+        span = hi - lo
+        if span <= 0.0:
+            return np.zeros(len(a), dtype=np.uint32)
+        return np.clip(((a - lo) * (1023.0 / span)).astype(np.uint32), 0, 1023)
+
+    def _part1by2(n: np.ndarray) -> np.ndarray:
+        n = (n ^ (n << np.uint32(16))) & np.uint32(0x030000FF)
+        n = (n ^ (n << np.uint32(8))) & np.uint32(0x0300F00F)
+        n = (n ^ (n << np.uint32(4))) & np.uint32(0x030C30C3)
+        n = (n ^ (n << np.uint32(2))) & np.uint32(0x09249249)
+        return n
+
+    code = (
+        _part1by2(_norm10(x))
+        | (_part1by2(_norm10(y)) << np.uint32(1))
+        | (_part1by2(_norm10(z)) << np.uint32(2))
+    )
+    return np.argsort(code, kind="mergesort")
+
+
+@lru_cache(maxsize=24)
+def _baseline_vectors_ordered_cached(
+    key: str,
+    lat_deg: float,
+    n_stations: int,
+    e_bytes: bytes,
+    n_bytes: bytes,
+    u_bytes: bytes,
+):
+    x, y, z = _baseline_vectors_cached(key, lat_deg, n_stations, e_bytes, n_bytes, u_bytes)
+    perm = _morton_order_3d(x, y, z)
+    return (
+        np.ascontiguousarray(x[perm]),
+        np.ascontiguousarray(y[perm]),
+        np.ascontiguousarray(z[perm]),
+        perm,
+    )
+
+
+def baseline_vectors_ordered(array):
+    """Return Morton-ordered ``(bx, by, bz, perm)`` for cache-friendly UV gridding."""
+    e = np.ascontiguousarray(array.e, dtype=np.float64)
+    n = np.ascontiguousarray(array.n, dtype=np.float64)
+    u = np.ascontiguousarray(array.u, dtype=np.float64)
+    return _baseline_vectors_ordered_cached(
+        getattr(array, "key", ""),
+        float(array.lat_deg),
+        int(array.n_stations),
+        e.tobytes(),
+        n.tobytes(),
+        u.tobytes(),
+    )
+
+
+def _clear_baseline_caches() -> None:
+    _baseline_vectors_cached.cache_clear()
+    _baseline_vectors_ordered_cached.cache_clear()
+
+
 baseline_vectors.cache_info = _baseline_vectors_cached.cache_info  # type: ignore[attr-defined]
-baseline_vectors.cache_clear = _baseline_vectors_cached.cache_clear  # type: ignore[attr-defined]
+baseline_vectors.cache_clear = _clear_baseline_caches  # type: ignore[attr-defined]
 
 
 def uv_subband_freqs(resolved_grid: ResolvedRun, legacy_half_channel_offset=False):

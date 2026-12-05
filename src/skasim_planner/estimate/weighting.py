@@ -6,7 +6,7 @@ import numpy as np
 
 from ..flags import extra_from_import, parse_extra
 from ..registry import C_M_S
-from .uv import ARCSEC, dump_count, uv_chunks, uv_subband_freqs
+from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_subband_freqs
 
 
 def visibility_natural_weights(array, sefds, noise_mode):
@@ -34,8 +34,10 @@ class DensityGrid:
 
     def cells(self, u, v):
         n = len(self.grid)
-        x = (u / self.du + (n // 2 + 0.5)).astype(np.intp)
-        y = (v / self.du + (n // 2 + 0.5)).astype(np.intp)
+        idx_dtype = np.int32 if n <= 32768 else np.intp
+        off = n // 2 + 0.5
+        x = (u / self.du + off).astype(idx_dtype)
+        y = (v / self.du + off).astype(idx_dtype)
         inside = (x > 0) & (x < n) & (y > 0) & (y < n)
         keep = inside
         if self.minuv or self.maxuv:
@@ -43,7 +45,27 @@ class DensityGrid:
             keep = inside & (r2 >= self.minuv**2)
             if self.maxuv:
                 keep &= r2 <= self.maxuv**2
-        return y * n + x, keep, inside
+        y *= idx_dtype(n)
+        y += x
+        return y, keep, inside
+
+    def _cells_xy_scaled(self, um, vm, uv_scale: float):
+        """Compute ``(x, y, keep, inside)`` directly from baseline-meter arrays `(um, vm)`."""
+        n = len(self.grid)
+        idx_dtype = np.int32 if n <= 32768 else np.intp
+        s = uv_scale / self.du
+        off = n // 2 + 0.5
+        x = (um * s + off).astype(idx_dtype)
+        y = (vm * s + off).astype(idx_dtype)
+        inside = (x > 0) & (x < n) & (y > 0) & (y < n)
+        keep = inside
+        if self.minuv or self.maxuv:
+            r2_m = um * um + vm * vm
+            inv_s2 = 1.0 / (uv_scale * uv_scale)
+            keep = inside & (r2_m >= (self.minuv**2) * inv_s2)
+            if self.maxuv:
+                keep &= r2_m <= (self.maxuv**2) * inv_s2
+        return x, y, keep, inside
 
 
 def _weighting_flags(run, block):
@@ -71,28 +93,76 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     )
     drop = 0.0
     fr = uv_subband_freqs(run)
-    # Stream Earth-rotation baseline projection once across all sub-bands simultaneously.
-    if len(fr) == 1:
-        for _, u, v in uv_chunks(run, nt, fr):
-            idx, keep, inside = d.cells(u, v)
-            w = np.broadcast_to(natural, u.shape)
-            if keep.all():
-                np.add.at(grid.ravel(), idx.ravel(), w.ravel())
-            else:
-                drop += w[~inside].sum()
-                np.add.at(grid.ravel(), idx[keep], w[keep])
+    nf = len(fr)
+    f_scales = np.asarray(fr, dtype=np.float64) * (1e6 / C_M_S)
+    bx, by, bz, perm = baseline_vectors_ordered(run.array)
+    nat_ordered = natural[perm]
+    unit_weights = bool(np.all(nat_ordered == 1.0))
+    use_bincount = n <= 512
+    n_cells = n * n
+    n_idx = np.int32(n) if n <= 32768 else np.intp(n)
+
+    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
+    sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
+    nb = len(bx)
+    block_t = min(nt, 512)
+    block_b = max(1, min(nb, 65536 // max(1, block_t)))
+
+    if nf == 1:
+        targets = [grid.ravel()]
     else:
-        bands = np.zeros((len(fr), n, n), dtype=np.float64)
-        for k, u, v in uv_chunks(run, nt, fr):
-            idx, keep, inside = d.cells(u, v)
-            w = np.broadcast_to(natural, u.shape)
-            target = bands[k].ravel()
-            if keep.all():
-                np.add.at(target, idx.ravel(), w.ravel())
-            else:
-                drop += w[~inside].sum()
-                np.add.at(target, idx[keep], w[keep])
-        for k in range(len(fr)):
+        bands = np.zeros((nf, n, n), dtype=np.float64)
+        targets = [bands[k].ravel() for k in range(nf)]
+
+    for t0 in range(0, nt, block_t):
+        t1 = min(nt, t0 + block_t)
+        h = run.hour_angle_start_rad + (np.arange(t0, t1) + 0.5) * sweep / nt
+        sh = np.sin(h)
+        ch = np.cos(h)
+        for b0 in range(0, nb, block_b):
+            b1 = min(nb, b0 + block_b)
+            bxb = bx[b0:b1, None]
+            byb = by[b0:b1, None]
+            bzb = bz[b0:b1, None]
+            um = bxb * sh + byb * ch
+            vm = (-sd) * (bxb * ch - byb * sh) + cd * bzb
+            w_tile = None if unit_weights else np.broadcast_to(nat_ordered[b0:b1, None], um.shape)
+            for k in range(nf):
+                x, y, keep, inside = d._cells_xy_scaled(um, vm, float(f_scales[k]))
+                target = targets[k]
+                if keep.all():
+                    y *= n_idx
+                    y += x
+                    flat = y.ravel()
+                    if use_bincount:
+                        if unit_weights:
+                            target += np.bincount(flat, minlength=n_cells)
+                        else:
+                            target += np.bincount(flat, weights=w_tile.ravel(), minlength=n_cells)
+                    elif unit_weights:
+                        np.add.at(target, flat, 1.0)
+                    else:
+                        np.add.at(target, flat, w_tile.ravel())
+                else:
+                    if not inside.all():
+                        if unit_weights:
+                            drop += float(inside.size - int(np.count_nonzero(inside)))
+                        else:
+                            drop += float(w_tile[~inside].sum())
+                    if keep.any():
+                        flat = y[keep] * n_idx + x[keep]
+                        if use_bincount:
+                            if unit_weights:
+                                target += np.bincount(flat, minlength=n_cells)
+                            else:
+                                target += np.bincount(flat, weights=w_tile[keep], minlength=n_cells)
+                        elif unit_weights:
+                            np.add.at(target, flat, 1.0)
+                        else:
+                            np.add.at(target, flat, w_tile[keep])
+
+    if nf > 1:
+        for k in range(nf):
             band_flat = bands[k].ravel()
             occupied = np.flatnonzero(band_flat)
             d.subband_cells.append((occupied, band_flat[occupied]))
@@ -123,8 +193,24 @@ class Weights:
         idx, keep, _ = self.density.cells(u, v)
         if keep.all():
             return self.gain.ravel()[idx]
-        out = np.zeros(u.shape)
-        out[keep] = self.gain.ravel()[idx[keep]]
+        out = np.zeros(u.shape, dtype=self.gain.dtype)
+        if keep.any():
+            out[keep] = self.gain.ravel()[idx[keep]]
+        return out
+
+    def _sample_gain_scaled(self, um, vm, uv_scale: float):
+        """Sample robust/taper gain directly from baseline-meter coordinates `(um, vm)`."""
+        n = len(self.density.grid)
+        n_idx = np.int32(n) if n <= 32768 else np.intp(n)
+        x, y, keep, _ = self.density._cells_xy_scaled(um, vm, uv_scale)
+        gain_flat = self.gain.ravel()
+        if keep.all():
+            y *= n_idx
+            y += x
+            return gain_flat[y]
+        out = np.zeros(um.shape, dtype=self.gain.dtype)
+        if keep.any():
+            out[keep] = gain_flat[y[keep] * n_idx + x[keep]]
         return out
 
 
