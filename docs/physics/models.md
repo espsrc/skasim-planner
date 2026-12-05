@@ -394,10 +394,10 @@ $$
 
 When $d_{\mathrm{req}} > 76{,}702\,\mathrm{deg}^{-2}$, $S_{\min}$ is clamped at $S_{\mathrm{floor}} = 1\,\mu\mathrm{Jy}$. When the total count hits the hard cap $N_{\max} = 30{,}000$ (keeping catalogue generation and $512^2$ previews responsive), $S_{\min}$ is raised to solve $N(>S_{\min}, <1\,\mathrm{Jy}) = N_{\max} / \Omega$. Legacy API requests passing `n_sources` instead of `density_per_deg2` solve $N(>S_{\min}, <1\,\mathrm{Jy}) \cdot \Omega = N_{\mathrm{req}}$ clamped at $S_{\mathrm{floor}}$.
 
-Star-forming galaxies and most compact AGN draw $\alpha \sim \mathcal{N}(-0.7, 0.2)$ with $S(\nu_{\mathrm{obs}}) = S_{1.4} (\nu_{\mathrm{obs}} / 1.4\,\mathrm{GHz})^\alpha$. Major-axis FWHMs combine **Windhorst, Mathis & Neuschaefer (1990)** in quadrature with a $1.0''$ faint-end median floor (Muxlow et al. 2005; Owen & Morrison 2008), perturbed afterwards by log-normal scatter $\sigma_{\ln} = 0.45$ clipped to $[0.05'', 120'']$ (so individual faint sources can be smaller than $1.0''$):
+Star-forming galaxies and compact steep-spectrum AGN draw $\alpha \sim \mathcal{N}(-0.7, 0.2)$ with $S(\nu_{\mathrm{obs}}) = S_{1.4} (\nu_{\mathrm{obs}} / 1.4\,\mathrm{GHz})^\alpha$. Star-forming galaxies (and all hosts when `extended_agn=False`) draw elliptical Gaussian major-axis FWHMs around a sub-arcsecond faint-end floor combined in quadrature with mild flux scaling (Bondi et al. 2018; Cotton et al. 2018; Lindroos et al. 2018; Jiménez-Andrade et al. 2019; Muxlow et al. 2020), perturbed by log-normal scatter $\sigma_{\ln} = 0.50$ clipped to $[0.05'', 120'']$:
 
 $$
-\theta_{\mathrm{med}}(S_{1.4}) = \sqrt{(1.0'')^2 + \left(2.0'' \left(\frac{S_{1.4}}{1\,\mathrm{mJy}}\right)^{0.30}\right)^2}, \qquad
+\theta_{\mathrm{med,SFG}}(S_{1.4}) = \sqrt{(0.45'')^2 + \left(0.85'' \left(\frac{S_{1.4}}{1\,\mathrm{mJy}}\right)^{0.25}\right)^2}, \qquad
 q \sim \mathcal{U}(0.3, 1.0), \quad \mathrm{PA} \sim \mathcal{U}(0^\circ, 180^\circ)
 $$
 
@@ -411,7 +411,7 @@ The count integral applies to whole galaxies. For each draw, the AGN probability
 
 These are planning priors. SDC1 (Bonaldi et al. 2021, §2.1) derives its mixture from the evolving T-RECS luminosity functions (Bonaldi et al. 2019, §3), with radio-loud AGN dominant above roughly 1 mJy. In VLA-COSMOS (Smolčić et al. 2017, §8), about 60% of faint 3 GHz sources were classified as clean SFGs. The classification includes multiwavelength information and depends on selection frequency.
 
-Of the AGN, 76% retain the ordinary single Gaussian. Another 10% have a flat index drawn uniformly between −0.3 and 0, and a median major-axis FWHM of 0.25″ (log-normal scatter 0.45 in natural log, clipped to 0.05–1″). The remaining 14% have a point core and two arms. The size contrast follows the compact AGN and resolved discs seen by e-MERGE (Muxlow et al. 2020, §3.4) and in VLA 5.5 GHz imaging of GOODS-N (Guidetti et al. 2017).
+Of the AGN, 76% are compact steep-spectrum single Gaussians split between 35% mas-scale core-dominated AGN (median major-axis FWHM $0.004''$, $\sigma_{\ln} = 0.60$, clipped to $[0.001'', 0.05'']$; reproducing the $\sim 20\text{--}30\%$ VLBI detection fractions of mJIVE-20, Deller & Middelberg 2014; VLBA-COSMOS, Herrera Ruiz et al. 2017; EVN GOODS-N, Radcliffe et al. 2018) and 65% sub-arcsecond compact AGN (median $0.25''$, $\sigma_{\ln} = 0.55$, clipped to $[0.03'', 1.5'']$; matching Bondi et al. 2018 radio-excess AGN and Guidetti et al. 2017 AGN). Another 10% have a flat index drawn uniformly between −0.3 and 0 and mas-scale synchrotron self-absorbed cores (median major-axis FWHM $0.003''$, $\sigma_{\ln} = 0.60$, clipped to $[0.001'', 0.03'']$). The remaining 14% have a point (mas-scale) core and two arms.
 
 For extended hosts, the axial scale in arcseconds is
 
@@ -439,20 +439,26 @@ For component $j$ with fraction $w_j$, the catalogue stores $S_j(\nu)=w_j S_{1.4
 
 - **Bonaldi, A. et al. (2019)**, *The Tiered Radio Extragalactic Continuum Simulation (T-RECS)*, MNRAS 482, 2.
 - **Bonaldi, A. et al. (2021)**, *Square Kilometre Array Science Data Challenge 1: analysis and results*, MNRAS 500, 3821.
+- **Bondi, M. et al. (2018)**, *Linear radio size evolution of µJy populations*, A&A 618, L8.
 - **Braun, R., Bonaldi, A., Bourke, T., Keane, E. & Wagg, J. (2019)**, *Anticipated Performance of the Square Kilometre Array — Phase 1 (SKA1)*, arXiv:1912.12699.
 - **Bridle, A. H. & Schwab, F. R. (1999)**, *Bandwidth and Time-Average Smearing*, in *Synthesis Imaging in Radio Astronomy II*, ASP Conf. Ser. 180, Ch. 18.
 - **Briggs, D. S. (1995)**, *High Fidelity Deconvolution of Moderately Resolved Sources*, PhD thesis, New Mexico Tech.
+- **Cotton, W. D. et al. (2018)**, *The Angular Size Distribution of µJy Radio Sources*, ApJ 856, 67.
+- **Deller, A. T. & Middelberg, E. (2014)**, *mJIVE-20: a survey for compact mJy radio objects with the Very Long Baseline Array*, AJ 147, 14.
 - **Guidetti, D. et al. (2017)**, *The eMERGE Survey I: Very Large Array 5.5 GHz observations of the GOODS-North Field*, MNRAS 471, 210.
 - **Hardcastle, M. J. et al. (2019)**, *Radio-loud AGN in the first LoTSS data release*, A&A 622, A12.
+- **Herrera Ruiz, N. et al. (2017)**, *The faint radio sky: VLBA observations of the COSMOS field*, A&A 607, A132.
 - **Jackson, J. I., Meyer, C. H., Nishimura, D. G. & Macovski, A. (1991)**, *Selection of a Convolution Function for Fourier Inversion Using Gridding*, IEEE TMI 10, 473.
+- **Jiménez-Andrade, E. F. et al. (2019)**, *Radio continuum size evolution of star-forming galaxies over $0.35 < z < 2.25$*, A&A 625, A114.
+- **Lindroos, L. et al. (2018)**, *Measuring size evolution of distant, faint galaxies in the radio regime*, MNRAS 476, 3544.
 - **Matthews, A. M., Condon, J. J., Cotton, W. D. & Mauch, T. (2021)**, *Source Counts Spanning Eight Decades of Flux Density at 1.4 GHz*, ApJ 909, 193.
 - **Mauch, T. et al. (2020)**, *The 1.28 GHz MeerKAT DEEP2 Image*, ApJ 888, 61.
 - **Mingo, B. et al. (2019)**, *Revisiting the Fanaroff–Riley dichotomy and radio-galaxy morphology with the LOFAR Two-Metre Sky Survey (LoTSS)*, MNRAS 488, 2701.
 - **Muxlow, T. W. B. et al. (2005)**, *High-resolution studies of radio sources in the Hubble Deep and Flanking Fields*, MNRAS 358, 1159.
 - **Muxlow, T. W. B. et al. (2020)**, *The e-MERGE Survey (e-MERLIN Galaxy Evolution Survey): overview and survey description*, MNRAS 495, 1188.
-- **Owen, F. N. & Morrison, G. E. (2008)**, *The Deep SWIRE Field I*, AJ 136, 1889.
+- **Owen, F. N. (2018)**, *Deep JVLA Imaging of GOODS-N at 20 cm*, ApJS 235, 34.
 - **Perley, R. (2016)**, *VLA Primary Beam Measurements*, EVLA Memo 195.
+- **Radcliffe, J. F. et al. (2018)**, *Nowhere to Hide: Radio-faint AGN in the GOODS-N field. I.*, A&A 619, A48.
 - **Smolčić, V. et al. (2017)**, *The VLA-COSMOS 3 GHz Large Project: Multiwavelength counterparts and the composition of the faint radio population*, A&A 602, A2.
 - **Thompson, A. R., Moran, J. M. & Swenson, G. W. (2017)**, *Interferometry and Synthesis in Radio Astronomy* (3rd ed.), Springer.
 - **van Haarlem, M. P. et al. (2013)**, *LOFAR: The LOw-Frequency ARray*, A&A 556, A2.
-- **Windhorst, R., Mathis, D. & Neuschaefer, L. (1990)**, *The Evolution of Weak Radio Galaxies*, ASP Conf. Ser. 10, 389.

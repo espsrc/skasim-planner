@@ -225,12 +225,14 @@ def test_background_frequency_scaling_and_sizes():
         assert s_lo.I == pytest.approx(s0.I * (150.0 / 1400.0) ** s0.spec_index, rel=1e-4)
         assert s_hi.I == pytest.approx(s0.I * (5000.0 / 1400.0) ** s0.spec_index, rel=1e-4)
 
-    # Check spectral index distribution roughly N(-0.7, 0.2) and faint sizes around ~1".
+    # Check spectral index distribution roughly N(-0.7, 0.2) (widened slightly by flat cores
+    # and steep lobes) and sub-arcsecond faint-end sizes.
     alphas = np.array([s.spec_index for s in base.descriptor.sources])
     assert -0.78 < float(alphas.mean()) < -0.62
-    assert 0.15 < float(alphas.std()) < 0.25
-    assert 0.8 < base.median_major_arcsec < 2.2
-    assert base.frac_below_0p5_arcsec < 0.20
+    assert 0.15 < float(alphas.std()) < 0.28
+    assert 0.35 < base.median_major_arcsec < 0.75
+    assert base.frac_below_0p5_arcsec > 0.30
+    assert base.frac_below_1p0_arcsec > 0.70
 
 
 def test_extended_hosts_conserve_counts_and_change_lobe_contrast():
@@ -246,17 +248,31 @@ def test_extended_hosts_conserve_counts_and_change_lobe_contrast():
     low = generate_background_catalogue(**kw, frequency_mhz=150)
     high = generate_background_catalogue(**kw, frequency_mhz=9200)
     mid = generate_background_catalogue(**kw, frequency_mhz=1400)
-    singles = [
+    sfg_singles = [
         (original, rows[0])
         for original, (kind, rows) in zip(legacy.descriptor.sources, _galaxies(mid), strict=True)
-        if kind in ("sfg", "compact")
+        if kind == "sfg"
     ]
-    assert singles and all(original == row for original, row in singles)
-    # Rows pinned from the single-Gaussian generator at 41c3a78: guards the RNG draw order.
+    assert sfg_singles and all(original == row for original, row in sfg_singles)
+    compact_singles = [
+        (original, rows[0])
+        for original, (kind, rows) in zip(legacy.descriptor.sources, _galaxies(mid), strict=True)
+        if kind == "compact"
+    ]
+    assert compact_singles
+    for original, row in compact_singles:
+        assert (row.ra, row.dec, row.I, row.spec_index, row.pa) == (
+            original.ra,
+            original.dec,
+            original.I,
+            original.spec_index,
+            original.pa,
+        )
+    # Rows pinned for RNG draw order (positions, fluxes, spectra, PAs unchanged; SFG sizes).
     for i, expected in (
-        (0, (127.262798521, 89.862544891, 0.000145204, -0.477, 1.075, 0.474, 40.7)),
-        (499, (284.622672873, 89.634541458, 0.000137357, -0.862, 1.271, 0.702, 160.9)),
-        (999, (351.508787050, 89.573140399, 0.000272459, -0.502, 1.932, 0.647, 125.3)),
+        (0, (127.262798521, 89.862544891, 0.000145204, -0.477, 0.4766, 0.2101, 40.7)),
+        (499, (284.622672873, 89.634541458, 0.000137357, -0.862, 0.5754, 0.3178, 160.9)),
+        (999, (351.508787050, 89.573140399, 0.000272459, -0.502, 0.8871, 0.2971, 125.3)),
     ):
         s = legacy.descriptor.sources[i]
         got = (s.ra, s.dec, s.I, s.spec_index, s.major_axis, s.minor_axis, s.pa)

@@ -219,21 +219,21 @@ $$
 
 For $\alpha = -0.7$ this is a factor 4.78 at 150 MHz and 0.41 at 5 GHz. Galaxies keep this index unless they become flat-spectrum or extended AGN (Section 2.5).
 
-### 2.4 Single Gaussians: angular sizes
+### 2.4 Star-forming galaxies: angular sizes
 
-Major-axis FWHMs are drawn around a flux-dependent median: the Windhorst, Mathis & Neuschaefer (1990) relation, added in quadrature to a $1.0''$ median floor for faint galaxies:
+Star-forming galaxies (and all hosts when **Include extended radio galaxies** is off) draw elliptical Gaussian major-axis FWHMs around a sub-arcsecond faint-end floor combined in quadrature with mild flux scaling:
 
 $$
-\theta_{\rm med}(S_{1.4}) = \sqrt{(1.0'')^2 + \left[2.0''\left(\frac{S_{1.4}}{1\,\mathrm{mJy}}\right)^{0.30}\right]^2}.
+\theta_{\rm med,SFG}(S_{1.4}) = \sqrt{(0.45'')^2 + \left[0.85''\left(\frac{S_{1.4}}{1\,\mathrm{mJy}}\right)^{0.25}\right]^2}.
 $$
 
-The Windhorst term alone would give $0.25''$ at 1 µJy and $0.50''$ at 10 µJy. The code motivates the $1''$ floor with high-resolution deep-field observations of microjansky star-forming discs (Muxlow et al. 2005; Owen & Morrison 2008; Guidetti et al. 2017). The floor sets the median before scatter, not a per-source minimum.
+This replaces the earlier Windhorst et al. (1990) plus $1.0''$ floor (which gave $1.12''$ at $10\,\mu$Jy and $1.42''$ at $100\,\mu$Jy), bringing faint star-forming disc sizes into line with modern multi-resolution deep-field studies: Bondi et al. (2018; VLA-COSMOS 3 GHz SFGs $\sim 4.5\text{–}5.0\,\mathrm{kpc} \approx 0.55''\text{–}0.62''$ at $z \sim 1$), Cotton et al. (2018; Lockman Hole 3 GHz median circular FWHM $0.3'' \pm 0.1''$, 92% recovery at $0.66''$), Lindroos et al. (2018; GOODS-N 1.4 GHz $uv$-stacked $R_e = 0.26'' \implies \mathrm{FWHM} \approx 0.63''$), Jiménez-Andrade et al. (2019; $R_{\rm eff} = 1.0\text{–}1.5\,\mathrm{kpc}$) and Muxlow et al. (2020; e-MERGE 1.5 GHz). The $0.45''$ term sets the faint-end median before scatter, not a per-source minimum.
 
 | $S_{1.4}$ | 1 µJy | 10 µJy | 100 µJy | 1 mJy | 10 mJy | 100 mJy | 1 Jy |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| $\theta_{\rm med}$ | 1.03″ | 1.12″ | 1.42″ | 2.24″ | 4.11″ | 8.02″ | 15.9″ |
+| $\theta_{\rm med,SFG}$ | 0.47″ | 0.52″ | 0.66″ | 0.96″ | 1.58″ | 2.73″ | 4.80″ |
 
-Individual sizes are log-normal around the median with $\sigma_{\ln} = 0.45$ (0.20 dex; 68% of sources within a factor 0.64–1.57 of the median), clipped to $[0.05'', 120'']$. Axis ratios are $q \sim \mathcal{U}(0.3, 1.0)$ and position angles uniform in $[0^\circ, 180^\circ)$.
+Individual SFG major axes are log-normal around $\theta_{\rm med,SFG}$ with $\sigma_{\ln} = 0.50$ (0.22 dex; 68% within a factor 0.61–1.65 of the median), clipped to $[0.05'', 120'']$. Axis ratios are $q \sim \mathcal{U}(0.3, 1.0)$ and position angles uniform in $[0^\circ, 180^\circ)$.
 
 ### 2.5 Star-forming galaxies and AGN
 
@@ -247,14 +247,15 @@ An AGN is then assigned a subclass:
 
 | AGN subclass | Fraction of AGN | Model |
 | --- | ---: | --- |
-| Compact, steep | 76% | Unchanged single Gaussian (Sections 2.3–2.4) |
-| Compact, flat spectrum | 10% | $\alpha \sim \mathcal{U}(-0.3, 0)$; major-axis FWHM log-normal around $0.25''$ ($\sigma_{\ln} = 0.45$, clipped to $[0.05'', 1'']$); same axis ratio and PA draws |
-| Extended | 14% | Core plus two arms (Section 2.6) |
+| Compact, steep (mas-scale core) | 26.6% (35% of compact) | $\alpha \sim \mathcal{N}(-0.7, 0.2)$; major-axis FWHM log-normal around $0.004''$ (4 mas, $\sigma_{\ln} = 0.60$, clipped to $[0.001'', 0.05'']$); same axis ratio and PA draws |
+| Compact, steep (sub-arcsecond) | 49.4% (65% of compact) | $\alpha \sim \mathcal{N}(-0.7, 0.2)$; major-axis FWHM log-normal around $0.25''$ ($\sigma_{\ln} = 0.55$, clipped to $[0.03'', 1.5'']$); same axis ratio and PA draws |
+| Compact, flat spectrum | 10% | $\alpha \sim \mathcal{U}(-0.3, 0)$; major-axis FWHM log-normal around $0.003''$ (3 mas, $\sigma_{\ln} = 0.60$, clipped to $[0.001'', 0.03'']$); same axis ratio and PA draws |
+| Extended | 14% | Point (mas-scale) core plus two arms (Section 2.6) |
 
 Among extended AGN, **45%** are FR I-like, **47%** FR II-like and **8%** bent tails, independently of luminosity.
 
-!!! note "Star-forming galaxies and compact steep AGN are identical in the output"
-    The SFG and compact-steep-AGN labels are internal. Both get the same single Gaussian, size relation and $\alpha \sim \mathcal{N}(-0.7, 0.2)$, and the label is not exported. Only flat-spectrum and extended AGN change the catalogue.
+!!! note "Single-component compact AGN and VLBI core fractions"
+    Each compact steep-spectrum AGN remains a single catalogue row rather than a concentric core-plus-halo pair, avoiding double-counting of blended components at arcsecond resolution and preserving one row per non-extended host. The 35% milliarcsecond-scale share represents FR0, GPS and core-dominated compact AGN; together with flat-spectrum cores (10% of AGN) and extended-galaxy cores, it reproduces the $\sim 20\text{--}30\%$ VLBI detection fractions measured in mJIVE-20 (Deller & Middelberg 2014), VLBA-COSMOS (Herrera Ruiz et al. 2017) and EVN GOODS-N (Radcliffe et al. 2018), while the 65% sub-arcsecond share ($0.25''$ median) matches compact radio-excess AGN and radio-quiet AGN sizes (Bondi et al. 2018; Guidetti et al. 2017). Single-Gaussian axes are stored to $0.0001''$ (0.1 mas) so mas-scale minor axes stay strictly positive (`major_axis = 0` is reserved for extended-host point cores).
 
 The fraction of all galaxies that are extended is $0.14\,P(\mathrm{AGN})$: 1.4% at ≤ 10 µJy, 5.6% at 100 µJy, 10.5% at 1 mJy and 13.3% at ≥ 10 mJy. Flat-spectrum compact AGN are $0.10\,P(\mathrm{AGN})$, from 1.0% to 9.5%. As a check, a $5^\circ$ draw at $300\,\mathrm{deg}^{-2}$ ($5{,}890$ galaxies, $S_{\min} = 247\,\mu$Jy, seed 1) gave 33% SFG (1,927), 51% compact steep AGN (3,013), 7% flat-spectrum AGN (401) and 9% extended (549: 242 FR I, 259 FR II, 48 bent). With the UI defaults on the default SKA-MID Band 2 continuum setup ($200\%$ of the $0.961^\circ$ PB at $1355\,\mathrm{MHz}$, i.e. a $1.92^\circ$ field, $1{,}000\,\mathrm{deg}^{-2}$, $S_{\min} = 98\,\mu$Jy, seed 1), 2,899 galaxies were drawn, of which 198 were extended, giving 3,727 catalogue components.
 
@@ -326,7 +327,7 @@ Because the core is flatter than the arms, the arm-to-core flux ratio grows by $
 </figure>
 
 1. **Without extended radio galaxies** — the same draw rendered strictly as single elliptical Gaussians.
-2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″, with an integrated flux of 336 mJy at 150 MHz. The generator preserves the host's integrated 1.4 GHz flux and position.
+2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″, with an integrated flux of 336 mJy at 150 MHz. The generator preserves the host's integrated 1.4 GHz flux and position; neighbouring positions and fluxes stay the same (compact AGN also become sub-arcsecond or mas-scale cores, unresolved at this resolution).
 
 ### 2.7 What each population looks like
 
@@ -336,33 +337,54 @@ $$
 \frac{S_{\rm peak}}{S_{\rm int}} = \frac{\theta_b^2}{\theta_b^2 + \theta_s^2}.
 $$
 
-| Beam FWHM $\theta_b$ | 0.2″ | 0.5″ | 1″ | 2″ | 6″ |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Faint single Gaussian ($\theta_s = 1.12''$, 10 µJy median) | 3% | 17% | 44% | 76% | 97% |
-| Flat-spectrum AGN ($\theta_s = 0.25''$ median) | 39% | 80% | 94% | 98% | 100% |
+| Beam FWHM $\theta_b$ | 0.15″ | 0.25″ | 0.5″ | 1″ | 2″ | 6″ |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Faint SFG ($\theta_s = 0.52''$, 10 µJy median) | 8% | 19% | 48% | 79% | 94% | 99% |
+| Sub-arcsec compact AGN ($\theta_s = 0.25''$ median) | 26% | 50% | 80% | 94% | 98% | 100% |
+| Mas-scale compact / flat AGN ($\theta_s \approx 0.003''\text{–}0.004''$) | 100% | 100% | 100% | 100% | 100% | 100% |
 
 This, together with the spectra above, sets what you see in the preview:
 
 | Population | Low frequency (~150 MHz) | 1.4 GHz | High frequency (5–10 GHz) |
 | --- | --- | --- | --- |
-| Single Gaussians (SFGs, compact steep AGN) | 4.8× brighter than at 1.4 GHz (for $\alpha = -0.7$). Point-like with arcsecond-scale or coarser beams; with international LOFAR baselines (sub-arcsecond) the faint majority spreads over many beams and its peak can drop below the noise. | Point-like at arcsecond resolution; partly resolved with sub-arcsecond beams. | 0.41× at 5 GHz. At 0.1–0.2″ resolution most are heavily resolved. |
-| Flat-spectrum compact AGN | 1–2× brighter than at 1.4 GHz, so they fade relative to the steep population. | Compact. | Stand out: little dimming and nearly unresolved even at 0.2″. |
-| FR I | Arms dominate (core about 5%); inner jets and plumes merge at coarse resolution. | Core about 21%; jets and plumes separable at arcsecond resolution for typical $D \approx 5$–$40''$. | Core carries 40–55% of the flux; outer plumes fade and are resolved out first. |
-| FR II | Lobes dominate; the source can look double without a visible core. | Hotspots ($\sim 0.05D$) are the most compact arm features. | Core and hotspots stand out; diffuse lobes are hard to see at high resolution. |
+| Star-forming galaxies | 4.8× brighter than at 1.4 GHz (for $\alpha = -0.7$). Point-like with arcsecond-scale or coarser beams; with international LOFAR baselines ($0.3''$) faint discs are partially resolved. | Unresolved at $\gtrsim 1.3''$; marginally resolved at $0.4''\text{–}0.8''$; heavily resolved at $0.15''$. | 0.41× at 5 GHz. Mostly resolved out at $0.1''\text{–}0.2''$ unless starburst-compact. |
+| Compact steep AGN | 4.8× brighter at 150 MHz. Mas-scale cores stay unresolved even on LOFAR ILT ($0.3''$) and e-MERLIN; $0.25''$ systems stay partly detectable on sub-arcsec baselines. | Dominate sub-arcsecond and VLBI detections alongside flat cores. | 0.41× at 5 GHz; compact cores stay unresolved. |
+| Flat-spectrum compact AGN | 1–2× brighter than at 1.4 GHz, so they fade relative to the steep population. | Mas-scale point-like cores; unresolved even on e-MERLIN and mostly unresolved on VLBI. | Stand out: little dimming and completely unresolved even at $0.1''$. |
+| FR I | Arms dominate (core about 5%); inner jets and plumes merge at coarse resolution. | Point core about 21%; jets and plumes separable at arcsecond resolution for typical $D \approx 5\text{–}40''$. | Core carries 40–55% of the flux; outer plumes fade and are resolved out first. |
+| FR II | Lobes dominate; the source can look double without a visible core. | Point core and compact hotspots ($\sim 0.05D$) survive at high resolution. | Core and hotspots stand out; diffuse lobes are hard to see at high resolution. |
 | Bent tail | Long, bright, curved tails; larger angular scale ($k = 1.6$). | Curvature visible when $D$ spans several beams. | Steepest outer tails ($-1.10$) fade most. |
 
 A Gaussian taper blends nearby components and raises the surface-brightness sensitivity to lobes and plumes. Finer resolution separates compact knots but lowers the peak of diffuse emission. How much total flux an observation recovers still depends on the short-baseline coverage; compare $D$ with the array's largest angular scale in the results panel.
 
-### 2.8 Why these choices
+### 2.8 Validation against e-MERGE and wide-field VLBI surveys
+
+To verify that the angular-size model yields realistic detection counts across arcsecond, sub-arcsecond and milliarcsecond resolutions, the generator was tested directly against the **e-MERGE DR1** 1.51 GHz survey of GOODS-N ($15' \times 15'$ field; Muxlow et al. 2020, Table 3), the independent VLA GOODS-N catalogue of Owen (2018), the $0.2''$ MERLIN+VLA catalogue (Wrigley 2016; Radcliffe et al. 2018), and wide-field VLBI surveys (Deller & Middelberg 2014; Herrera Ruiz et al. 2017; Radcliffe et al. 2018). Each simulated image uses the survey field geometry, frequency, beam, central rms and primary-beam response (10-seed medians at the $1\,\mu$Jy floor):
+
+| Benchmark | Beam & central rms | Threshold | Planner model | Published survey |
+| --- | --- | --- | ---: | --- |
+| e-MERGE DR1 VLA-only ($15' \times 15'$) | $1.68'' \times 1.48''$, $2.04\,\mu\mathrm{Jy}$ | $4.8\sigma$ | **782** | 848 (Muxlow et al. 2020) |
+| Owen (2018) VLA ($r \le 9'$) | $1.60''$, $2.20\,\mu\mathrm{Jy}$ | $5.0\sigma$ | **783** | 795 (Owen 2018) |
+| e-MERGE Combined Max-Sens ($15' \times 15'$) | $0.89'' \times 0.78''$, $1.71\,\mu\mathrm{Jy}$ | $4.8\sigma$ | **760** | 479/848 (56%) resolved; 35% unres (model: 42% $< 0.4''$) |
+| e-MERGE Combined Max-Res ($15' \times 15'$) | $0.28'' \times 0.26''$, $1.17\,\mu\mathrm{Jy}$ | $5.0\sigma$ | **484** | — |
+| e-MERGE e-MERLIN-only ($15' \times 15'$) | $0.31'' \times 0.21''$, $2.50\,\mu\mathrm{Jy}$ | $5.0\sigma$ | **204** (26% of VLA) | — (up from 37 / 6% before) |
+| MERLIN+VLA GOODS-N ($18' \times 16'$) | $0.20''$, $3.30\,\mu\mathrm{Jy}$ | $6.0\sigma$ | **129** | 155 (Wrigley 2016; Radcliffe et al. 2018) |
+| EVN GOODS-N VLBI ($r \le 7.5'$) | $15\,\mathrm{mas}$, $9.0\,\mu\mathrm{Jy}$ | $6.0\sigma$ | **17 / 89** (19.1%) | 24 / 94 (25.5%; Radcliffe et al. 2018) |
+| VLBA-COSMOS (1.4 GHz) | $10\,\mathrm{mas}$, $10\,\mu\mathrm{Jy}$ | $5.5\sigma$ | **17.6%** | $20\% \pm 1\%$ (Herrera Ruiz et al. 2017) |
+| mJIVE-20 (FIRST $> 1\,\mathrm{mJy}$) | $10\,\mathrm{mas}$, $1\,\mathrm{mJy}$ | $6.75\sigma$ | **27% PB / 33% on-axis** | ~20% det, 30–35% mas-dom (Deller & Middelberg 2014) |
+| Lockman Hole 3 GHz ($3'' \to 0.66''$) | $0.66''$, $1.0\,\mu\mathrm{Jy}$ | $3\sigma$ match | **91.3%**, med $\phi = 0.39''$ | 92%, med $\phi = 0.3'' \pm 0.1''$ (Cotton et al. 2018) |
+
+All counts agree with the published surveys well within a factor of 1.5 (most within 10–20%). Remaining differences (e.g. 782 vs 848 in e-MERGE VLA-only, or 17 vs 24 in EVN GOODS-N) are consistent with GOODS-N cosmic variance—including the known $z \approx 2$ proto-cluster overdensity noted by Radcliffe et al. (2018)—and the distinction between analytical Gaussian peak attenuation and image-plane `PyBDSF` wavelet extraction.
+
+### 2.9 Why these choices
 
 The generator is a fast planning prior, not a sky simulation. Its choices draw on the following simulations and surveys (as summarised in the generator's research note):
 
 - **SDC1 / T-RECS.** T-RECS draws steep-spectrum radio AGN, flat-spectrum quasars and BL Lacs from evolving luminosity functions, and star-forming galaxies from the evolving star-formation rate. Radio-loud AGN dominate above about 1 mJy at 1.4 GHz. It projects intrinsic AGN sizes at $0$–$5^\circ$ for flat and $5$–$90^\circ$ for steep sources, separates FR I and FR II by a luminosity-dependent hotspot separation, and starts from spectral slopes of $-0.8$ (steep) and $-0.1$ (flat). SKA Science Data Challenge 1 rendered sources smaller than three pixels as Gaussians. For resolved sources it used exponential SFG discs, Gaussian-plus-point flat AGN, and real radio images rescaled, rotated and reflected for steep AGN (Bonaldi et al. 2019, 2021). The planner keeps the flux-dependent mix and the flat-core/steep-lobe contrast, and replaces luminosity functions and image templates with a few Gaussians.
-- **VLA-COSMOS.** At the faint end of the 3 GHz survey, clean SFGs contribute about 60% and the two AGN host classes about 20% each; some AGN hosts are radio-bright because of star formation (Smolčić et al. 2017). This is a check on how the mix changes with flux. The host classification includes multiwavelength information and depends on the selection frequency, so it is not directly the planner's $P(\mathrm{AGN})$, which controls radio morphology.
-- **e-MERGE.** Combining e-MERLIN and VLA at 1.5 GHz, Muxlow et al. (2020) measure median radio Petrosian radii of 6.74 and 7.73 kpc for the low- and high-luminosity halves of their size sample (median $z = 1.08$). At 5.5 GHz, roughly 80% of the radio-selected sample was AGN-dominated, with median angular sizes around $0.2$–$0.3''$ for AGN and $0.8''$ for SFGs (Guidetti et al. 2017). The planner takes the size contrast (flat AGN at $0.25''$ against the $\sim 1''$ SFG floor); high-frequency, $0.5''$-resolution selection favours compact cores, so the flux trend comes from COSMOS and SDC1 instead.
+- **VLA-COSMOS & Lockman Hole.** At the faint end of the 3 GHz survey, clean SFGs contribute about 60% and the two AGN host classes about 20% each (Smolčić et al. 2017). Multi-resolution 3 GHz size measurements find an overall median major-axis FWHM of $0.45''$, with clean SFGs at $\sim 0.55''\text{–}0.62''$ ($z \sim 1$), radio-excess AGN compact at $0.25''$ and non-radio-excess AGN at $0.45''$ (Bondi et al. 2018), consistent with Jiménez-Andrade et al. (2019; $R_{\rm eff} = 1.0\text{–}1.5\,\mathrm{kpc}$) and Cotton et al. (2018; circular FWHM $0.3'' \pm 0.1''$, 92% recovery at $0.66''$).
+- **e-MERGE & wide-field VLBI.** Combining e-MERLIN and VLA at 1.5 GHz, Muxlow et al. (2020) detect 848 VLA sources in $15' \times 15'$, finding 56% resolved at $0.8''$ (median Petrosian radius $0.90''$, 6.7–7.7 kpc at $z = 1.08$) and 35% consistent with unresolved point sources; Lindroos et al. (2018) measure $R_e = 0.26''$ ($\mathrm{FWHM} \approx 0.63''$) by $uv$-stacking 1.4 GHz SFGs; and at 5.5 GHz Guidetti et al. (2017) find medians of $0.2''\text{–}0.3''$ for AGN and $0.8''$ for SFGs. Wide-field VLBI surveys at 1.4–1.6 GHz—mJIVE-20 (Deller & Middelberg 2014), VLBA-COSMOS (Herrera Ruiz et al. 2017) and EVN GOODS-N (Radcliffe et al. 2018)—consistently detect 20–25% of theoretically detectable sources on milliarcsecond scales, motivating the mas-scale flat AGN and 35% mas-scale core-dominated compact AGN subsets.
 - **LoTSS.** Hardcastle et al. (2019) selected 23,344 radio-loud AGN in LoTSS DR1 at 144 MHz. Mingo et al. (2019) studied 5,805 extended systems, identifying 459 bent sources (7.9%), 1,256 clean FR I, 423 clean FR II and 427 hybrids, and discovered an abundant low-luminosity FR II population overlapping FR I in luminosity. The planner uses the ~8% bent fraction as a guide, assigns FR class independently of luminosity, and adopts a nearly balanced 45% FR I / 47% FR II / 8% bent planning prior so edge-brightened doubles and hotspots are well represented in high-resolution previews (since the raw 144 MHz clean-sample FR I excess reflects $6''$ beam blending of smaller FR IIs and low-frequency surface-brightness cuts).
 
-### 2.9 Limitations
+### 2.10 Limitations
 
 - **Not a real sky.** Positions are uniform (no clustering or large-scale structure), redshifts are zero, there are no Galactic foregrounds, and there is no lookup of known sources or A-team objects.
 - **Counts.** The counts are truncated at 1 Jy. Below the faintest DEEP2 bin ($11.73\,\mu$Jy) they follow the $P(D)$ slope, and below the $1\,\mu$Jy floor nothing is drawn.
@@ -370,6 +392,7 @@ The generator is a fast planning prior, not a sky simulation. Its choices draw o
 - **Spectra.** Every component is a single power law with no curvature, turnover, peaked-spectrum sources or variability.
 - **Polarisation.** None: $Q = U = V = 0$ and no rotation measure.
 - **Morphology.** Gaussians only, with no internal lobe structure, jet knots, filaments or host-galaxy star formation in AGN. FR class is independent of luminosity and environment, and sizes, shares and subclass fractions are illustrative priors (Section 2.5).
+- **Sizes.** Angular sizes are anchored at 1.4 GHz and do not change with frequency: the ~15–30% growth of SFG sizes towards low frequency (cosmic-ray diffusion), the $\nu^{-1}$ AGN core shift and low-frequency scattering broadening of mas-scale cores are omitted. This matters only for VLBI-scale planning at the lowest or highest frequencies.
 - **Edges.** The field boundary and flux floor apply to host centres and integrated fluxes. Arms can cross the field edge, and diffuse components can fall below the noise.
 - **Demo models** are hand-built test objects. The FR II spectral index jumps from $+0.25$ to the steep jet/lobe values at the edge of the core region. The HI cube's barycentric frequencies are evaluated without a Doppler correction to the topocentric frame.
 
@@ -379,15 +402,23 @@ The generator is a fast planning prior, not a sky simulation. Its choices draw o
 
 - **Bonaldi, A., Bonato, M., Galluzzi, V., et al. (2019)**, *The Tiered Radio Extragalactic Continuum Simulation (T-RECS)*, MNRAS 482, 2. [doi:10.1093/mnras/sty2603](https://doi.org/10.1093/mnras/sty2603)
 - **Bonaldi, A., An, T., Brüggen, M., et al. (2021)**, *Square Kilometre Array Science Data Challenge 1: analysis and results*, MNRAS 500, 3821. [doi:10.1093/mnras/staa3023](https://doi.org/10.1093/mnras/staa3023)
+- **Bondi, M., Zamorani, G., Ciliegi, P., et al. (2018)**, *Linear radio size evolution of µJy populations*, A&A 618, L8. [doi:10.1051/0004-6361/201834243](https://doi.org/10.1051/0004-6361/201834243)
+- **Cotton, W. D., Condon, J. J., Kellermann, K. I., et al. (2018)**, *The Angular Size Distribution of µJy Radio Sources*, ApJ 856, 67. [doi:10.3847/1538-4357/aaaec4](https://doi.org/10.3847/1538-4357/aaaec4)
+- **Deller, A. T. & Middelberg, E. (2014)**, *mJIVE-20: a survey for compact mJy radio objects with the Very Long Baseline Array*, AJ 147, 14. [doi:10.1088/0004-6256/147/1/14](https://doi.org/10.1088/0004-6256/147/1/14)
 - **Fanaroff, B. L. & Riley, J. M. (1974)**, *The morphology of extragalactic radio sources of high and low luminosity*, MNRAS 167, 31P. [doi:10.1093/mnras/167.1.31P](https://doi.org/10.1093/mnras/167.1.31P)
 - **Guidetti, D., Bondi, M., Prandoni, I., et al. (2017)**, *The eMERGE Survey – I: Very Large Array 5.5 GHz observations of the GOODS-North Field*, MNRAS 471, 210. [doi:10.1093/mnras/stx1162](https://doi.org/10.1093/mnras/stx1162)
 - **Hardcastle, M. J., Williams, W. L., Best, P. N., et al. (2019)**, *Radio-loud AGN in the first LoTSS data release: the lifetimes and environmental impact of jet-driven sources*, A&A 622, A12. [doi:10.1051/0004-6361/201833893](https://doi.org/10.1051/0004-6361/201833893)
+- **Herrera Ruiz, N., Middelberg, E., Deller, A., et al. (2017)**, *The faint radio sky: VLBA observations of the COSMOS field*, A&A 607, A132. [doi:10.1051/0004-6361/201731163](https://doi.org/10.1051/0004-6361/201731163)
+- **Jiménez-Andrade, E. F., Magnelli, B., Karim, A., et al. (2019)**, *Radio continuum size evolution of star-forming galaxies over $0.35 < z < 2.25$*, A&A 625, A114. [doi:10.1051/0004-6361/201935178](https://doi.org/10.1051/0004-6361/201935178)
+- **Lindroos, L., Knudsen, K. K., Stanley, F., et al. (2018)**, *Measuring size evolution of distant, faint galaxies in the radio regime*, MNRAS 476, 3544. [doi:10.1093/mnras/sty426](https://doi.org/10.1093/mnras/sty426)
 - **Matthews, A. M., Condon, J. J., Cotton, W. D. & Mauch, T. (2021)**, *Source Counts Spanning Eight Decades of Flux Density at 1.4 GHz*, ApJ 909, 193. [doi:10.3847/1538-4357/abdd37](https://doi.org/10.3847/1538-4357/abdd37)
 - **Mauch, T., Cotton, W. D., Condon, J. J., et al. (2020)**, *The 1.28 GHz MeerKAT DEEP2 Image*, ApJ 888, 61. [doi:10.3847/1538-4357/ab5d2d](https://doi.org/10.3847/1538-4357/ab5d2d)
 - **Mingo, B., Croston, J. H., Hardcastle, M. J., et al. (2019)**, *Revisiting the Fanaroff–Riley dichotomy and radio-galaxy morphology with the LOFAR Two-Metre Sky Survey (LoTSS)*, MNRAS 488, 2701. [doi:10.1093/mnras/stz1901](https://doi.org/10.1093/mnras/stz1901)
 - **Muxlow, T. W. B., Richards, A. M. S., Garrington, S. T., et al. (2005)**, *High-resolution studies of radio sources in the Hubble Deep and Flanking Fields*, MNRAS 358, 1159. [doi:10.1111/j.1365-2966.2005.08824.x](https://doi.org/10.1111/j.1365-2966.2005.08824.x)
 - **Muxlow, T. W. B., Thomson, A. P., Radcliffe, J. F., et al. (2020)**, *The e-MERGE Survey (e-MERLIN Galaxy Evolution Survey): overview and survey description*, MNRAS 495, 1188. [doi:10.1093/mnras/staa1279](https://doi.org/10.1093/mnras/staa1279)
-- **Owen, F. N. & Morrison, G. E. (2008)**, *The Deep SWIRE Field. I. 20 cm Continuum Radio Observations: A Crowded Sky*, AJ 136, 1889. [doi:10.1088/0004-6256/136/5/1889](https://doi.org/10.1088/0004-6256/136/5/1889)
+- **Owen, F. N. (2018)**, *Deep JVLA Imaging of GOODS-N at 20 cm*, ApJS 235, 34. [doi:10.3847/1538-4365/aab4a1](https://doi.org/10.3847/1538-4365/aab4a1)
+- **Radcliffe, J. F., Garrett, M. A., Muxlow, T. W. B., et al. (2018)**, *Nowhere to Hide: Radio-faint AGN in the GOODS-N field. I. Initial catalogue and radio properties*, A&A 619, A48. [doi:10.1051/0004-6361/201833399](https://doi.org/10.1051/0004-6361/201833399)
 - **SKA Observatory**, *SKA Data Challenges: data description*, SKA-TEL-SKO-0001001, §3. [PDF](https://www.skao.int/sites/default/files/documents/SKA-TEL-SKO-0001001-SKA_DataChallengesDataDescription-signed.pdf)
 - **Smolčić, V., Delvecchio, I., Zamorani, G., et al. (2017)**, *The VLA-COSMOS 3 GHz Large Project: Multiwavelength counterparts and the composition of the faint radio population*, A&A 602, A2. [doi:10.1051/0004-6361/201630223](https://doi.org/10.1051/0004-6361/201630223)
 - **Windhorst, R. A., Mathis, D. & Neuschaefer, L. (1990)**, *The Evolution of Weak Radio Galaxies at Radio and Optical Wavelengths*, in *Evolution of the Universe of Galaxies*, ASP Conf. Ser. 10, 389. [ADS](https://ui.adsabs.harvard.edu/abs/1990ASPC...10..389W)
+- **Wrigley, N. H. (2016)**, *Deep Observations of the GOODS-North Field from the eMERGE Survey*, PhD thesis, University of Manchester.

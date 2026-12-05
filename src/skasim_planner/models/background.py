@@ -32,21 +32,31 @@ from 1.4 GHz to the observing frequency: ``S(nu) = S_1.4 * (nu / 1.4 GHz)^alpha`
 Extended radio galaxies split their 1.4 GHz flux among a flat core and steep
 lobes, jets or tails. Each component scales independently.
 
-Single-Gaussian angular sizes
------------------------------
-Elliptical Gaussians with median major-axis FWHM following Windhorst, Mathis &
-Neuschaefer (1990, ASP Conf. Ser. 10, 389),
-``theta_W(S_1.4) = 2.0" * (S_1.4 / 1 mJy)^0.30``, combined in quadrature with a
-``1.0"`` faint-end median floor motivated by high-resolution deep-field observations
-of microjansky star-forming galaxy discs (Muxlow et al. 2005, MNRAS 358, 1159;
-Owen & Morrison 2008, AJ 136, 1889; Guidetti et al. 2017, MNRAS 471, 210):
+Angular sizes
+-------------
+Star-forming galaxies (and all hosts when ``extended_agn=False``) are single
+elliptical Gaussians with median major-axis FWHM
 
-    theta_med(S_1.4) = sqrt(1.0"^2 + (2.0" * (S_1.4 / 1 mJy)^0.30)^2)
+    theta_med(S_1.4) = sqrt(0.45"^2 + (0.85" * (S_1.4 / 1 mJy)^0.25)^2)
 
-Major axes are drawn from a log-normal distribution around ``theta_med`` with
-``sigma_ln = 0.45`` (~0.20 dex), clipped to ``[0.05", 120"]`` (so the ``1.0"``
-term is a median floor before scatter, not a hard per-source minimum); axis
-ratios are uniform in ``[0.3, 1.0]`` and position angles uniform in ``[0, 180) deg``.
+giving ~0.52" at 10 uJy, ~0.66" at 100 uJy and ~0.96" at 1 mJy, consistent with
+multi-resolution deep-field measurements (Bondi et al. 2018, A&A 618, L8;
+Cotton et al. 2018, ApJ 856, 67; Lindroos et al. 2018, MNRAS 476, 3544;
+Jimenez-Andrade et al. 2019, A&A 625, A114; Muxlow et al. 2020, MNRAS 495, 1188).
+Major axes have log-normal scatter ``sigma_ln = 0.50`` clipped to ``[0.05", 120"]``;
+axis ratios are uniform in ``[0.3, 1.0]`` and position angles uniform in ``[0, 180) deg``.
+
+With ``extended_agn=True``:
+- Flat-spectrum AGN (10% of AGN) are mas-scale self-absorbed cores (median ``0.003"``,
+  ``sigma_ln = 0.60``, clipped to ``[0.001", 0.03"]``).
+- Compact steep-spectrum AGN (76% of AGN) split into 35% mas-scale core-dominated
+  sources (median ``0.004"``, ``sigma_ln = 0.60``, clipped to ``[0.001", 0.05"]``;
+  reproducing ~20-30% VLBI detection fractions in mJIVE-20 Deller & Middelberg 2014,
+  VLBA-COSMOS Herrera Ruiz et al. 2017 and EVN GOODS-N Radcliffe et al. 2018) and
+  65% sub-arcsecond compact sources (median ``0.25"``, ``sigma_ln = 0.55``, clipped
+  to ``[0.03", 1.5"]``; Bondi et al. 2018 RX-AGN, Guidetti et al. 2017 AGN).
+- Extended AGN (14% of AGN) place a point (mas-scale) core (``major = minor = 0``)
+  at the host centre plus steep-spectrum lobes, jets or bent tails.
 """
 
 from __future__ import annotations
@@ -63,7 +73,7 @@ DEG2_PER_SR = (180.0 / math.pi) ** 2
 
 COUNTS_REFERENCE = "Matthews et al. (2021), ApJ 909, 193"
 COUNTS_SHORT_REF = "Matthews+2021"
-SIZE_REFERENCE = "Windhorst et al. (1990) + 1″ median floor"
+SIZE_REFERENCE = "Bondi+2018 / Cotton+2018 / Muxlow+2020 SFG + compact/mas AGN"
 
 REF_FREQ_HZ = 1.4e9
 # Extrapolates the faintest Matthews+2021 power-law segment (~12 uJy -> 1 uJy,
@@ -80,13 +90,26 @@ EXTENDED_MORPHOLOGY_PROBS: tuple[float, float, float] = (0.45, 0.47, 0.08)
 ALPHA_MEAN = -0.7
 ALPHA_STD = 0.2
 
-SIZE_FLOOR_ARCSEC = 1.0  # faint-end median floor before log-normal scatter
-SIZE_NORM_ARCSEC = 2.0
-SIZE_SLOPE = 0.30
-SIZE_LOGNORMAL_SIGMA = 0.45
+SIZE_FLOOR_ARCSEC = 0.45  # faint-end SFG median floor before log-normal scatter
+SIZE_NORM_ARCSEC = 0.85
+SIZE_SLOPE = 0.25
+SIZE_LOGNORMAL_SIGMA = 0.50
 SIZE_MIN_ARCSEC = 0.05
 SIZE_MAX_ARCSEC = 120.0
 AXIS_RATIO_MIN = 0.3
+
+# Compact AGN angular-size parameters (arcsec): mas-scale cores vs sub-arcsec compact AGN.
+COMPACT_AGN_MAS_FRAC = 0.35
+COMPACT_AGN_MAS_MED_ARCSEC = 0.004
+COMPACT_AGN_MAS_SIGMA = 0.60
+COMPACT_AGN_MAS_RANGE: tuple[float, float] = (0.001, 0.05)
+COMPACT_AGN_SUB_MED_ARCSEC = 0.25
+COMPACT_AGN_SUB_SIGMA = 0.55
+COMPACT_AGN_SUB_RANGE: tuple[float, float] = (0.03, 1.5)
+
+FLAT_AGN_MED_ARCSEC = 0.003
+FLAT_AGN_SIGMA = 0.60
+FLAT_AGN_RANGE: tuple[float, float] = (0.001, 0.03)
 
 # Matthews et al. (2021) ApJ 909, 193, Table 5: DEEP2 1.266 GHz direct counts.
 # Pairs of (log10(S_1.266 / Jy), log10(S^2 n(S) / [Jy sr^-1])).
@@ -258,16 +281,18 @@ def flux_limit_for_density_deg2(density_per_deg2: float, s_max_jy: float = S_MAX
 
 
 def median_angular_size_arcsec(s_14_jy: NDArray[np.float64] | float) -> NDArray[np.float64]:
-    """Median major-axis FWHM (arcsec) vs 1.4 GHz flux density (Jy).
+    """Median SFG major-axis FWHM (arcsec) vs 1.4 GHz flux density (Jy).
 
-    Windhorst et al. (1990) ``2.0" * (S_1.4 / mJy)^0.30`` added in quadrature
-    with a ``1.0"`` faint-end disc median floor (Muxlow et al. 2005; Owen &
-    Morrison 2008). Applied to the median before log-normal scatter
-    (``sigma_ln = 0.45``), not as a hard per-source minimum.
+    Combines a ``0.45"`` faint-end median floor in quadrature with
+    ``0.85" * (S_1.4 / mJy)^0.25``, giving ~0.52" at 10 uJy, ~0.66" at 100 uJy
+    and ~0.96" at 1 mJy (Bondi et al. 2018; Cotton et al. 2018; Lindroos et al.
+    2018; Jimenez-Andrade et al. 2019; Muxlow et al. 2020). Applied to the
+    median before log-normal scatter (``sigma_ln = 0.50``), not as a hard
+    per-source minimum.
     """
     s_mjy = np.asarray(s_14_jy, dtype=np.float64) * 1e3
-    windhorst = SIZE_NORM_ARCSEC * (np.maximum(s_mjy, 1e-12) ** SIZE_SLOPE)
-    return np.hypot(SIZE_FLOOR_ARCSEC, windhorst)
+    scaled = SIZE_NORM_ARCSEC * (np.maximum(s_mjy, 1e-12) ** SIZE_SLOPE)
+    return np.hypot(SIZE_FLOOR_ARCSEC, scaled)
 
 
 def _spherical_offset_deg(
@@ -629,7 +654,7 @@ def generate_background_catalogue(
         alpha = np.round(rng.normal(ALPHA_MEAN, ALPHA_STD, actual_n), 3)
         s_obs_jy = s_14_jy * ((obs_freq_hz / REF_FREQ_HZ) ** alpha)
 
-        # 4. Elliptical Gaussian sizes: Windhorst (1990) + 1" median floor, then log-normal scatter.
+        # 4. Elliptical Gaussian SFG baseline sizes: 0.45" floor + flux scaling, log-normal scatter.
         theta_med = median_angular_size_arcsec(s_14_jy)
         major_arcsec = np.clip(
             theta_med * np.exp(rng.normal(0.0, SIZE_LOGNORMAL_SIGMA, actual_n)),
@@ -644,10 +669,35 @@ def generate_background_catalogue(
             populations = _draw_populations(s_14_jy, rng)
             galaxy_types = tuple(populations.tolist())
             flat = populations == "flat"
-            alpha[flat] = np.round(rng.uniform(-0.3, 0.0, flat.sum()), 3)
+            n_flat = int(flat.sum())
+            alpha[flat] = np.round(rng.uniform(-0.3, 0.0, n_flat), 3)
             s_obs_jy[flat] = s_14_jy[flat] * (obs_freq_hz / REF_FREQ_HZ) ** alpha[flat]
-            major_arcsec[flat] = np.clip(rng.lognormal(math.log(0.25), 0.45, flat.sum()), 0.05, 1)
+            major_arcsec[flat] = np.clip(
+                rng.lognormal(math.log(FLAT_AGN_MED_ARCSEC), FLAT_AGN_SIGMA, n_flat),
+                FLAT_AGN_RANGE[0],
+                FLAT_AGN_RANGE[1],
+            )
             minor_arcsec[flat] = major_arcsec[flat] * axis_ratio[flat]
+
+            compact = populations == "compact"
+            n_compact = int(compact.sum())
+            is_mas = rng.random(n_compact) < COMPACT_AGN_MAS_FRAC
+            mas_maj = np.clip(
+                rng.lognormal(
+                    math.log(COMPACT_AGN_MAS_MED_ARCSEC), COMPACT_AGN_MAS_SIGMA, n_compact
+                ),
+                COMPACT_AGN_MAS_RANGE[0],
+                COMPACT_AGN_MAS_RANGE[1],
+            )
+            sub_maj = np.clip(
+                rng.lognormal(
+                    math.log(COMPACT_AGN_SUB_MED_ARCSEC), COMPACT_AGN_SUB_SIGMA, n_compact
+                ),
+                COMPACT_AGN_SUB_RANGE[0],
+                COMPACT_AGN_SUB_RANGE[1],
+            )
+            major_arcsec[compact] = np.where(is_mas, mas_maj, sub_maj)
+            minor_arcsec[compact] = major_arcsec[compact] * axis_ratio[compact]
         else:
             galaxy_types = ("single",) * actual_n
 
@@ -663,8 +713,8 @@ def generate_background_catalogue(
                 ref_freq=float(obs_freq_hz),
                 spec_index=float(alpha[i]),
                 rot_meas=0.0,
-                major_axis=round(float(major_arcsec[i]), 3),
-                minor_axis=round(float(minor_arcsec[i]), 3),
+                major_axis=round(float(major_arcsec[i]), 4),
+                minor_axis=round(float(minor_arcsec[i]), 4),
                 pa=round(float(pa_deg[i]), 1),
                 true_redshift=0.0,
                 obs_redshift=0.0,

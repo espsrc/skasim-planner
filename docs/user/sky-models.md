@@ -57,8 +57,8 @@ The **Background** row generates a realistic extragalactic radio source catalogu
   <figcaption>Synthetic background at 150 MHz on SKA-LOW AA* with Briggs −0.5, a field diameter of 25% PB, a density of 1,000 deg⁻², and seed 2. Both panels show 64× zoom.</figcaption>
 </figure>
 
-1. **Without extended radio galaxies** — every galaxy is rendered as a single elliptical Gaussian from the Matthews et al. (2021) counts and Windhorst et al. (1990) size distribution.
-2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″. The generator preserves the host's integrated 1.4 GHz flux and position.
+1. **Without extended radio galaxies** — every galaxy is rendered as a single elliptical Gaussian from the Matthews et al. (2021) counts and the sub-arcsecond SFG size distribution.
+2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″. The generator preserves the host's integrated 1.4 GHz flux and position; neighbouring positions and fluxes are unchanged (compact AGN also become sub-arcsecond or mas-scale cores, unresolved at this resolution).
 
 ### Controls
 
@@ -73,9 +73,9 @@ The **Background** row generates a realistic extragalactic radio source catalogu
 - **Source counts:** 1.4 GHz piecewise power-law differential counts $n(S)$ from **Matthews, Condon, Cotton & Mauch (2021)** (MeerKAT DEEP2 Table 5 + NVSS Table 6, bright cap $S_{\max} = 1\,\mathrm{Jy}$), with exact inverse-CDF sampling.
 - **Density, $1\,\mu\mathrm{Jy}$ floor & 30,000-host cap:** A chosen surface density $d$ sets the 1.4 GHz flux limit $S_{\min}$ via $N(S_{\min} < S < 1\,\mathrm{Jy}) = d$, and the generator draws Poisson-free $N = \mathrm{round}(d\,\Omega_{\mathrm{cap}})$ hosts. Densities above the **$1\,\mu\mathrm{Jy}$ flux floor** ($N(>1\,\mu\mathrm{Jy}) = 76{,}702\,\mathrm{deg}^{-2}$, ~1 decade below the faintest direct DEEP2 bin at $11.73\,\mu\mathrm{Jy}$) are capped at $1\,\mu\mathrm{Jy}$ with an amber notice. To keep generation and $512^2$ previews responsive, total host count is capped at **30,000 hosts**: when $d\,\Omega_{\mathrm{cap}} > 30{,}000$, the generator emits 30,000 hosts, raises $S_{\min}$ to match $30{,}000 / \Omega_{\mathrm{cap}}$, and shows an amber notice beneath the controls (e.g. *`Capped at 30,000 sources: S_min(1.4 GHz) = …`*).
 
-Most galaxies are single elliptical Gaussians with a faint-end median size near 1″. A small population has two lobes, bright inner jets, or bent tails. The status beneath the generator gives the number of hosts, effective $S_{\min}(1.4\,\mathrm{GHz})$, extended systems, and catalogue components. An extended galaxy counts once toward the host count and contributes five or seven rows to the SKASim export.
+Most galaxies are single elliptical Gaussians: star-forming galaxies have a faint-end median size near 0.5″–0.7″, compact steep-spectrum AGN are sub-arcsecond (0.25″ median) or milliarcsecond-scale cores, and flat-spectrum AGN are milliarcsecond-scale cores. A small population has a point core plus two lobes, bright inner jets, or bent tails. The status beneath the generator gives the number of hosts, effective $S_{\min}(1.4\,\mathrm{GHz})$, extended systems, and catalogue components. An extended galaxy counts once toward the host count and contributes five or seven rows to the SKASim export.
 
-At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a bright source with LOFAR international baselines to separate compact knots. A taper blends nearby components and increases sensitivity per beam to diffuse emission. At subarcsecond resolution many ordinary galaxies spread over several beams and can fall below the noise. [Population and spectral model](../physics/models.md#extended-radio-galaxies)
+At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a bright source with LOFAR international baselines or e-MERLIN to separate compact cores and knots: compact AGN remain detectable at sub-arcsecond resolution while diffuse star-forming discs and lobes are resolved. A taper blends nearby components and increases sensitivity per beam to diffuse emission. [Population and spectral model](../physics/models.md#extended-radio-galaxies)
 
 ---
 
