@@ -61,20 +61,22 @@ class VisibilityGrid:
         if s > 1:
             shifts, tap_mat = _kb_polyphase(s)
             n_out = self.n
+            n_taps = len(shifts)
+            wrap_k = [(-shift) % n_out for shift in shifts]
             for _ in range(2):
                 rows = grid.shape[0]
-                phases = grid.reshape(rows, n_out, s)
                 out = np.zeros((rows, n_out), dtype=np.float32)
-                # One tap at a time: the transient stays one output grid, not len(shifts).
-                for col, shift in enumerate(shifts):
-                    part = phases @ tap_mat[:, col]
-                    k = (-shift) % n_out
-                    if k == 0:
-                        out += part
-                    else:
-                        out[:, k:] += part[:, :-k]
-                        out[:, :k] += part[:, -k:]
-                    del part
+                for r0 in range(0, rows, 32):
+                    r1 = min(rows, r0 + 32)
+                    br = r1 - r0
+                    prod = (grid[r0:r1].reshape(-1, s) @ tap_mat).reshape(br, n_out, n_taps)
+                    sub = out[r0:r1]
+                    for col, k in enumerate(wrap_k):
+                        if k == 0:
+                            sub += prod[:, :, col]
+                        else:
+                            sub[:, k:] += prod[:, :-k, col]
+                            sub[:, :k] += prod[:, -k:, col]
                 grid = np.ascontiguousarray(out.T)
                 del out
         out_herm = grid.copy()
@@ -126,18 +128,38 @@ def grid_visibilities(
     nt = dump_count(run, exact, 3_000_000) if n_dumps is None else int(n_dumps)
     freqs = uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
     ratio = np.ones(len(freqs))
+    sub_idx = None
     if rescale_gain:
         ref = np.asarray(uv_subband_freqs(run), dtype=np.float64)
         f = np.asarray(freqs, dtype=np.float64)
-        ratio = ref[np.abs(f[:, None] - ref[None, :]).argmin(axis=1)] / f
+        sub_idx = np.abs(f[:, None] - ref[None, :]).argmin(axis=1)
+        ratio = ref[sub_idx] / f
+    reuse_band = sub_idx is not None and len(freqs) > len(ref)
+    band_cache: dict[int, tuple] = {}
     for k, u, v in uv_chunks(run, nt, freqs):
-        gain = (
-            weights.sample_gain(u, v)
-            if ratio[k] == 1
-            else weights.sample_gain(u * ratio[k], v * ratio[k])
-        )
-        wt = weights.density.natural * gain
-        sw += 2 * wt.sum()
+        if k == 0 and band_cache:
+            band_cache.clear()
+        b_key = int(sub_idx[k]) if reuse_band else -1
+        cached = band_cache.get(b_key) if b_key >= 0 else None
+        if cached is not None:
+            wt, sw_inc, power, sn_inc = cached
+        else:
+            gain = (
+                weights.sample_gain(u, v)
+                if ratio[k] == 1
+                else weights.sample_gain(u * ratio[k], v * ratio[k])
+            )
+            wt = weights.density.natural * gain
+            sw_inc = float(2 * wt.sum())
+            if noise:
+                power = wt * gain
+                sn_inc = float(2 * power.sum())
+            else:
+                power = None
+                sn_inc = 0.0
+            if b_key >= 0:
+                band_cache[b_key] = (wt, sw_inc, power, sn_inc)
+        sw += sw_inc
         x, y = u * (n * cell_rad), v * (n * cell_rad)
         keep = (
             (abs(np.floor(x + 0.5)) < n / 2) & (abs(np.floor(y + 0.5)) < n / 2)
@@ -148,8 +170,7 @@ def grid_visibilities(
         if imaging:
             grid.add(x, y, wt[keep])
         if noise:
-            power = wt * gain
-            sn += 2 * power.sum()
+            sn += sn_inc
             noise_grid.add(x, y, power[keep])
     if not sw:
         raise ValueError("No weighted visibilities on the PSF track")
@@ -240,9 +261,16 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
     coords = np.arange(-h, h)
     response = gridding_response(coords / n, gridding)
     img = np.fft.fftshift(np.fft.fft2(grid).real) / sw / np.outer(response, response)
-    y, x = np.nonzero(grid)
-    mass = np.asarray(grid[y, x], dtype=np.float64) / sw
-    u, v = (np.fft.fftfreq(n)[a] * 2 * np.pi for a in (x, y))
+    # Fold Hermitian-symmetric `grid` onto the `rfft` half-plane (cuts cosine count in half).
+    half_g = grid[:, : h + 1].copy()
+    half_g[:, 1:h] *= 2.0
+    y, x = np.nonzero(half_g)
+    mass = np.asarray(half_g[y, x], dtype=np.float64) / sw
+    mass32 = mass.astype(np.float32)
+    u = np.fft.rfftfreq(n)[x] * (2.0 * np.pi)
+    v = np.fft.fftfreq(n)[y] * (2.0 * np.pi)
+    u32 = u.astype(np.float32)
+    v32 = v.astype(np.float32)
 
     def profile(phi, radii):
         dx, dy = np.sin(phi), np.cos(phi)
@@ -258,7 +286,7 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
 
     def direct(phi):
         dx, dy = np.sin(phi), np.cos(phi)
-        phase = dx * u + dy * v
+        phase32 = (np.float32(dx) * u32 + np.float32(dy) * v32).astype(np.float32, copy=False)
 
         def value(r_val):
             r_arr = np.asarray(r_val, dtype=np.float64)
@@ -266,8 +294,10 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
                 r_arr * dy / n, gridding
             )
             if r_arr.ndim == 0:
-                return float(np.dot(np.cos(phase * float(r_arr)), mass) / correction)
-            return (np.cos(np.outer(r_arr, phase)) @ mass) / correction
+                val = float(np.dot(np.cos(phase32 * np.float32(r_arr)), mass32))
+                return val / correction
+            r32 = r_arr.astype(np.float32)[:, None]
+            return (np.cos(r32 * phase32[None, :]) @ mass32).astype(np.float64) / correction
 
         return value
 
@@ -295,9 +325,50 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
                 hi = mid
         return (lo + hi) / 2
 
-    radii = [half_power_radius(phi) for phi in angles]
-    if None in radii:
+    # Fast vectorized 12-angle bracket + bisection (falls back per-angle only if walk-out needed).
+    sin_a = np.sin(angles)
+    cos_a = np.cos(angles)
+    xp_all = np.clip(h - scan[None, :] * sin_a[:, None], 0, n - 1.001)
+    yp_all = np.clip(h - scan[None, :] * cos_a[:, None], 0, n - 1.001)
+    ia, ja = xp_all.astype(int), yp_all.astype(int)
+    fa, fb = xp_all - ia, yp_all - ja
+    prof_all = (
+        (1 - fa) * (1 - fb) * img[ja, ia]
+        + fa * (1 - fb) * img[ja, ia + 1]
+        + (1 - fa) * fb * img[ja + 1, ia]
+        + fa * fb * img[ja + 1, ia + 1]
+    )
+    le_half = prof_all <= 0.5
+    if not np.all(np.any(le_half, axis=1)):
         return None
+    r_init = scan[np.argmax(le_half, axis=1)]
+    lo_v = np.maximum(0.0, r_init - 2.0)
+    hi_v = np.minimum(float(rmax), r_init + 2.0)
+    phases12 = (
+        sin_a.astype(np.float32)[:, None] * u32[None, :]
+        + cos_a.astype(np.float32)[:, None] * v32[None, :]
+    )
+
+    def _eval12(rv: np.ndarray) -> np.ndarray:
+        corr = gridding_response(rv * sin_a / n, gridding) * gridding_response(
+            rv * cos_a / n, gridding
+        )
+        return (np.cos(phases12 * rv.astype(np.float32)[:, None]) @ mass32).astype(
+            np.float64
+        ) / corr
+
+    lo_v = np.where(_eval12(lo_v) < 0.5, 0.0, lo_v)
+    if np.any(_eval12(hi_v) > 0.5):
+        radii = [half_power_radius(phi) for phi in angles]
+        if None in radii:
+            return None
+    else:
+        for _ in range(9):
+            mid_v = 0.5 * (lo_v + hi_v)
+            gt_h = _eval12(mid_v) > 0.5
+            lo_v = np.where(gt_h, mid_v, lo_v)
+            hi_v = np.where(gt_h, hi_v, mid_v)
+        radii = 0.5 * (lo_v + hi_v)
     inv = 1 / np.square(radii)
     a, b, c = (
         inv.mean(),

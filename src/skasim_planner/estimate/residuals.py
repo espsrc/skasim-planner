@@ -39,7 +39,14 @@ from .preview import (
 )
 from .projection import off_deg, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities
-from .smearing import smearing, stokes_flux_columns
+from .smearing import (
+    _next_smooth_even,
+    build_smearing_model,
+    compact_spectrum_anisotropic,
+    smear_plane_batched,
+    smearing,
+    stokes_flux_columns,
+)
 
 PAD = 5  # padded grid width in view widths
 ZONE = 1.5  # sources within ZONE view widths of the view centre are rendered on the padded grid
@@ -331,6 +338,7 @@ class SplitContext:
     exact: bool = False
     channel_freq_mhz: float | None = None
     grid_cache: object = None
+    smearing: bool = False
 
     @property
     def half_fov_deg(self) -> float:
@@ -350,6 +358,7 @@ class SplitContext:
             bool(self.exact),
             None if self.channel_freq_mhz is None else _q(self.channel_freq_mhz, 12),
             _q(self.half_fov_deg, 12),
+            bool(self.smearing),
         )
 
 
@@ -434,16 +443,26 @@ def _split_psf(ctx: SplitContext, level: int):
     0) or decimated after a [1/4, 1/2, 1/4] smoothing that keeps the peak centred (level 1).
     """
     n = SPLIT_GRID
-    big = _psf_base(ctx, 2 * n, _split_cell(ctx) * 2 ** max(0, level - 1))
-    if level == 0:
-        img = big[n // 2 : n // 2 + n, n // 2 : n // 2 + n]
-    else:
-        for axis in (0, 1):
-            big = 0.5 * big + 0.25 * (np.roll(big, 1, axis) + np.roll(big, -1, axis))
-        img = big[::2, ::2]
-    img = np.ascontiguousarray(img, dtype=np.float32)
-    transfer = np.fft.rfft2(np.fft.ifftshift(img)).astype(np.complex64)
-    return img, transfer
+    base_cs = _split_cell(ctx) * 2 ** max(0, level - 1)
+    freqs = None
+    if ctx.channel_freq_mhz is not None:
+        mean_f = float(ctx.run.channel_frequencies_mhz.mean())
+        freqs = (_dirty_channel_grid_freq(ctx.channel_freq_mhz, mean_f),)
+
+    def build_level():
+        big = _psf_base(ctx, 2 * n, base_cs)
+        if level == 0:
+            img_l = big[n // 2 : n // 2 + n, n // 2 : n // 2 + n]
+        else:
+            for axis in (0, 1):
+                big = 0.5 * big + 0.25 * (np.roll(big, 1, axis) + np.roll(big, -1, axis))
+            img_l = big[::2, ::2]
+        img_l = np.ascontiguousarray(img_l, dtype=np.float32)
+        tr_l = np.fft.rfft2(np.fft.ifftshift(img_l)).astype(np.complex64)
+        return img_l, tr_l
+
+    key = ("clean-split-psf-level", level, n, round(float(base_cs), 12), freqs)
+    return build_level() if ctx.grid_cache is None else ctx.grid_cache(key, build_level)
 
 
 def component_peaks(comps: Components, beam: tuple[float, float, float]) -> np.ndarray:
@@ -506,16 +525,27 @@ class _ImageBrightness:
     cl: float
     cm: float
     plane: np.ndarray  # apparent model (Jy/pixel), float32
+    psf_img: np.ndarray  # centred dirty PSF (unit peak), float32
     transfer: np.ndarray  # dirty transfer function of the grid (rfft layout)
     dirty: np.ndarray  # |model ⊛ dirty PSF| (Jy/dirty beam), float32
     inside: np.ndarray  # grid pixels inside the imaged field
     gx: np.ndarray  # native pixel centres in split-grid pixels (float32)
     gy: np.ndarray
+    native_outside: np.ndarray  # native pixels outside the imaged field (bool)
     splits: dict = field(default_factory=dict)  # threshold -> (cleaned, uncleaned) descriptors
 
     @property
     def nbytes(self) -> int:
-        arrays = (self.plane, self.transfer, self.dirty, self.inside, self.gx, self.gy)
+        arrays = (
+            self.plane,
+            self.psf_img,
+            self.transfer,
+            self.dirty,
+            self.inside,
+            self.gx,
+            self.gy,
+            self.native_outside,
+        )
         return sum(a.nbytes for a in arrays)
 
 
@@ -542,18 +572,41 @@ def _image_brightness(ctx: SplitContext, m) -> _ImageBrightness | None:
     cl = round((e0 + e1) / 2 / cs) * cs
     cm = round((n0_ + n1) / 2 / cs) * cs
     plane = model_plane(run, (m,), ctx.freqs, ctx.shares, n, cs, cl, cm, True, stokes="I")
-    _, transfer = _split_psf(ctx, level)
+    psf_img, transfer = _split_psf(ctx, level)
     plane = plane.astype(np.float32)
+    if ctx.smearing:
+        f_mid = float(np.dot(ctx.freqs, ctx.shares))
+        smear_mod = build_smearing_model(run, ctx.weights, eff_freq_mhz=f_mid)
+        plane = smear_plane_batched(plane, smear_mod, cs, cl, cm)
     dirty = np.abs(np.fft.irfft2(np.fft.rfft2(plane) * transfer, s=(n, n)))
     offs = (np.arange(n) - n // 2) * cs
     east, north = cl - offs[None, :], cm - offs[:, None]
     inside = np.maximum(np.abs(east), np.abs(north)) <= ctx.half_fov_deg
     ny, nx = m.spatial_shape
     pe, pn = _subgrid_offsets(m.wcs, 0, nx, 0, ny, 1, 0.0, 0.0, ra0, dec0)
-    gx = (n // 2 - (np.asarray(pe) - cl) / cs).astype(np.float32)
-    gy = (n // 2 - (np.asarray(pn) - cm) / cs).astype(np.float32)
+    pe_arr = np.asarray(pe)
+    pn_arr = np.asarray(pn)
+    native_outside = (
+        ~np.isfinite(pe_arr)
+        | ~np.isfinite(pn_arr)
+        | (np.maximum(np.abs(pe_arr), np.abs(pn_arr)) > ctx.half_fov_deg)
+    )
+    gx = (n // 2 - (pe_arr - cl) / cs).astype(np.float32)
+    gy = (n // 2 - (pn_arr - cm) / cs).astype(np.float32)
     return _ImageBrightness(
-        m, n, cs, cl, cm, plane, transfer, dirty.astype(np.float32), inside, gx, gy
+        m,
+        n,
+        cs,
+        cl,
+        cm,
+        plane,
+        psf_img,
+        transfer,
+        dirty.astype(np.float32),
+        inside,
+        gx,
+        gy,
+        native_outside,
     )
 
 
@@ -620,13 +673,56 @@ def _image_split(entry: _ImageBrightness, depth: float):
         frac = np.where(entry.dirty > depth, depth / entry.dirty, 1.0).astype(np.float32)
     frac[~entry.inside] = 1.0
     n = entry.n
-    for _ in range(SPLIT_REFINE):
-        resid = np.abs(np.fft.irfft2(np.fft.rfft2(entry.plane * frac) * entry.transfer, s=(n, n)))
-        over = entry.inside & (resid > 1.02 * depth)
-        if not over.any():
-            break
-        frac[over] *= (depth / resid[over]).astype(np.float32)
+    peak_pl = float(np.max(np.abs(entry.plane)))
+    occ = np.abs(entry.plane) > (1e-9 * peak_pl if peak_pl > 0 else 0.0)
+    used_sub = False
+    if occ.any():
+        oy, ox = np.nonzero(occ)
+        ok_g = (entry.gx >= 0) & (entry.gy >= 0) & (entry.gx + 1 < n) & (entry.gy + 1 < n)
+        if ok_g.any():
+            y0 = min(int(oy.min()), max(0, int(np.floor(entry.gy[ok_g].min()))))
+            y1 = max(int(oy.max()) + 1, min(n, int(np.floor(entry.gy[ok_g].max())) + 2))
+            x0 = min(int(ox.min()), max(0, int(np.floor(entry.gx[ok_g].min()))))
+            x1 = max(int(ox.max()) + 1, min(n, int(np.floor(entry.gx[ok_g].max())) + 2))
+        else:
+            y0, y1, x0, x1 = int(oy.min()), int(oy.max()) + 1, int(ox.min()), int(ox.max()) + 1
+        hr, wr = y1 - y0, x1 - x0
+        if hr <= n // 2 and wr <= n // 2:
+            used_sub = True
+            fy = _next_smooth_even(2 * hr)
+            fx = _next_smooth_even(2 * wr)
+            c = n // 2
+            lag_y = np.arange(-(hr - 1), hr, dtype=np.intp)
+            lag_x = np.arange(-(wr - 1), wr, dtype=np.intp)
+            psf_sub = np.zeros((fy, fx), dtype=np.float32)
+            psf_sub[np.ix_(lag_y % fy, lag_x % fx)] = entry.psf_img[
+                c - (hr - 1) : c + hr, c - (wr - 1) : c + wr
+            ]
+            tr_sub = np.fft.rfft2(psf_sub)
+            pl_sub = entry.plane[y0:y1, x0:x1]
+            in_sub = entry.inside[y0:y1, x0:x1]
+            fr_sub = frac[y0:y1, x0:x1]
+            for _ in range(SPLIT_REFINE):
+                resid = np.abs(
+                    np.fft.irfft2(np.fft.rfft2(pl_sub * fr_sub, s=(fy, fx)) * tr_sub, s=(fy, fx))[
+                        :hr, :wr
+                    ]
+                )
+                over = in_sub & (resid > 1.02 * depth)
+                if not over.any():
+                    break
+                fr_sub[over] *= (depth / resid[over]).astype(np.float32)
+    if not used_sub:
+        for _ in range(SPLIT_REFINE):
+            resid = np.abs(
+                np.fft.irfft2(np.fft.rfft2(entry.plane * frac) * entry.transfer, s=(n, n))
+            )
+            over = entry.inside & (resid > 1.02 * depth)
+            if not over.any():
+                break
+            frac[over] *= (depth / resid[over]).astype(np.float32)
     unclean = _bilinear(frac, entry.gx, entry.gy, 1.0)
+    unclean[entry.native_outside] = 1.0
     m = entry.model
     inside_flux = float(np.abs(entry.plane[entry.inside]).sum())
     uncleaned_flux = float(np.abs(entry.plane * frac)[entry.inside].sum())
@@ -660,6 +756,14 @@ def _cached_split_inputs(ctx: SplitContext, catalogues, images):
     if comps.size and np.any(comps.major > 0):
         psf, _ = _split_psf(ctx, 0)
         ratio = dirty_peak_ratio(psf, cs * 3600, comps.major, comps.minor, comps.pa)
+    if comps.size and ctx.smearing:
+        f_mid = float(np.dot(ctx.freqs, ctx.shares))
+        smear_mod = build_smearing_model(ctx.run, ctx.weights, eff_freq_mhz=f_mid)
+        eff_beam = np.hypot(
+            math.sqrt(ctx.psf_beam[0] * ctx.psf_beam[1]),
+            np.sqrt(comps.major * comps.minor),
+        )
+        ratio = ratio * smear_mod.retention_at(comps.east, comps.north, eff_beam)
     bright = []
     if ctx.stokes == "I":  # image and cube models carry Stokes I only
         bright = [b for m in images if (b := _image_brightness(ctx, m)) is not None]
@@ -938,8 +1042,12 @@ def sidelobe_sampling(run, n, channel_freq_mhz=None):
     if nt * nf * nb > MAX_SAMPLES:
         nt = max(nt_min, MAX_SAMPLES // (nf * nb))
     if nt * nf * nb > MAX_SAMPLES:
-        scale = math.sqrt(MAX_SAMPLES / (nt * nf * nb))
-        nt, nf = max(1, int(nt * scale)), max(1, int(nf * scale))
+        if nf == 1:
+            nt = max(1, MAX_SAMPLES // max(1, nb))
+        else:
+            scale = math.sqrt(MAX_SAMPLES / (nt * nf * nb))
+            nf = max(1, int(nf * scale))
+            nt = max(1, min(int(nt * scale), MAX_SAMPLES // max(1, nf * nb)))
     freqs = f0 + ((np.arange(nf) + 0.5) / nf - 0.5) * bw
     return nt, tuple(round(float(f), 9) for f in freqs)
 
@@ -960,7 +1068,8 @@ def _sidelobe_transfer(ctx: SplitContext, n, cs):
     if ctx.exact:
         # Exact mode grids every dump, within the same sample budget as the adaptive sampling.
         nb = len(run.array.e) * (len(run.array.e) - 1) // 2
-        nt = min(run.n_timesteps, max(nt, MAX_SAMPLES // max(1, len(freqs) * nb)))
+        cap = max(1, MAX_SAMPLES // max(1, len(freqs) * nb))
+        nt = min(run.n_timesteps, cap)
 
     def build():
         g, sw, _, _, _ = grid_visibilities(
@@ -1092,19 +1201,34 @@ def _image_plane(run, models, freqs, shares, n, cs, cl, cm, zone) -> np.ndarray:
     return out
 
 
-def _level_spectrum(ctx: SplitContext, split: Split, n, cs, cl, cm, zone):
+def _level_spectrum(
+    ctx: SplitContext,
+    split: Split,
+    n,
+    cs,
+    cl,
+    cm,
+    zone,
+    *,
+    exact_mask_override: np.ndarray | None = None,
+    return_exact_mask: bool = False,
+):
     """Spectrum (rfft2) of the uncleaned sky in `zone` on one grid."""
     run, freqs, shares, stokes = ctx.run, ctx.freqs, ctx.shares, ctx.stokes
     comps = split.comps
     keep = zone.contains(comps.east, comps.north) & (split.fraction != 0)
     weight = split.fraction * keep
     size_px = np.sqrt(comps.major * comps.minor) / (cs * 3600)
-    compact = keep & (comps.major < 3 * cs * 3600)
-    order = np.flatnonzero(compact)
-    order = order[np.argsort(-np.abs(comps.flux[order] * weight[order]))]
-    exact_idx = order[:EXACT_SOURCES]
-    exact_mask = np.zeros(comps.size, bool)
-    exact_mask[exact_idx] = True
+    if exact_mask_override is not None:
+        exact_mask = exact_mask_override & keep
+        exact_idx = np.flatnonzero(exact_mask)
+    else:
+        compact = keep & (comps.major < 3 * cs * 3600)
+        order = np.flatnonzero(compact)
+        order = order[np.argsort(-np.abs(comps.flux[order] * weight[order]))]
+        exact_idx = order[:EXACT_SOURCES]
+        exact_mask = np.zeros(comps.size, bool)
+        exact_mask[exact_idx] = True
 
     # Extended components and compact ones beyond the exact budget: the preview's splat.
     splat_models = split.component_models(weight, keep & ~exact_mask)
@@ -1115,18 +1239,45 @@ def _level_spectrum(ctx: SplitContext, split: Split, n, cs, cl, cm, zone):
     )
     if split.uncleaned_images and stokes == "I":
         plane += _image_plane(run, split.uncleaned_images, freqs, shares, n, cs, cl, cm, zone)
+    smear_mod = None
+    if ctx.smearing:
+        f_mid = float(np.dot(freqs, shares))
+        smear_mod = build_smearing_model(run, ctx.weights, eff_freq_mhz=f_mid)
+        if plane.any():
+            plane = smear_plane_batched(plane, smear_mod, cs, cl, cm)
     spec = _rfft2(plane)
     if len(exact_idx):
         e, nn = comps.east[exact_idx], comps.north[exact_idx]
         x = n // 2 - (e - cl) / cs
         y = n // 2 - (nn - cm) / cs
-        r = np.hypot(e, nn) * 3600
-        f_mid = float(np.dot(freqs, shares))
-        psf_beam = math.sqrt(ctx.psf_beam[0] * ctx.psf_beam[1])
-        sig_smear = _smearing_sigma_arcsec(run, r, f_mid, psf_beam) / (cs * 3600)
-        sig = np.hypot(size_px[exact_idx] * FWHM_TO_SIGMA, sig_smear)
-        spec += _compact_spectrum(n, x, y, comps.flux[exact_idx] * weight[exact_idx], sig)
+        fl = comps.flux[exact_idx] * weight[exact_idx]
+        if smear_mod is not None:
+            (xbw, ybw), (xt, yt) = smear_mod.vectors_px(e, nn, cs)
+            t_segs = smear_mod.time_segments_px(e, nn, cs)
+            spec += compact_spectrum_anisotropic(
+                n,
+                x,
+                y,
+                fl,
+                comps.major[exact_idx] / (cs * 3600),
+                comps.minor[exact_idx] / (cs * 3600),
+                comps.pa[exact_idx],
+                xbw,
+                ybw,
+                xt,
+                yt,
+                time_segments=t_segs,
+            )
+        else:
+            r = np.hypot(e, nn) * 3600
+            f_mid = float(np.dot(freqs, shares))
+            psf_beam = math.sqrt(ctx.psf_beam[0] * ctx.psf_beam[1])
+            sig_smear = _smearing_sigma_arcsec(run, r, f_mid, psf_beam) / (cs * 3600)
+            sig = np.hypot(size_px[exact_idx] * FWHM_TO_SIGMA, sig_smear)
+            spec += _compact_spectrum(n, x, y, fl, sig)
     dropped = ~zone.contains(comps.east, comps.north) & (split.fraction != 0)
+    if return_exact_mask:
+        return spec, dropped, exact_mask
     return spec, dropped
 
 
@@ -1195,23 +1346,38 @@ def residual_layer(ctx: SplitContext, split: Split, *, size, cs, cl, cm) -> Resi
         key = ("level0", ctx.key(), split.key, n0, round(cs0, 12))
         hit = _LEVEL0_CACHE.get(key, ctx.weights)
         if hit is None:
-            spec0, dropped0 = _level_spectrum(ctx, split, n0, cs0, 0.0, 0.0, zone0)
-            hit = ((spec0 * t0).astype(np.complex64), dropped0)
-            _LEVEL0_CACHE.put(key, ctx.weights, hit, hit[0].nbytes + hit[1].nbytes)
-        full0, dropped0 = hit
+            spec0, dropped0, exact_mask0 = _level_spectrum(
+                ctx, split, n0, cs0, 0.0, 0.0, zone0, return_exact_mask=True
+            )
+            hit = ((spec0 * t0).astype(np.complex64), dropped0, exact_mask0)
+            _LEVEL0_CACHE.put(key, ctx.weights, hit, hit[0].nbytes + hit[1].nbytes + hit[2].nbytes)
+        full0, dropped0, exact_mask0 = hit
         # Remove the level-0 rendering of the sources level 1 already drew at full resolution.
-        spec_in, _ = _level_spectrum(ctx, split, n0, cs0, 0.0, 0.0, _Intersect(zone0, zone1))
-        far = full0 - spec_in * t0
-        # The level-0 transfer averages over its own (larger) pixels: average over the view's
-        # (a separable weight, applied inside the evaluation).
-        ky = np.fft.fftfreq(n0)
-        kx = np.fft.rfftfreq(n0)
-        r = cs / cs0
-        wy, wx = (np.sinc(k * r) / np.sinc(k) for k in (ky, kx))
-        offs = (np.arange(size) - size // 2) * cs
-        x0 = n0 // 2 - (cl - offs) / cs0
-        y0 = n0 // 2 - (cm - offs) / cs0
-        image = image + _eval_rfft(far, n0, x0, y0, wx, wy)
+        inter = _Intersect(zone0, zone1)
+        ib = inter.bounds
+        has_images = bool(split.uncleaned_images and ctx.stokes == "I")
+        in0 = zone0.contains(split.comps.east, split.comps.north) & (split.fraction != 0)
+        in_both = in0 & zone1.contains(split.comps.east, split.comps.north)
+        if ib[1] < ib[0] or ib[3] < ib[2] or (not has_images and not np.any(in_both)):
+            far = full0
+        elif not has_images and np.array_equal(in0, in_both):
+            far = None
+        else:
+            spec_in, _ = _level_spectrum(
+                ctx, split, n0, cs0, 0.0, 0.0, inter, exact_mask_override=exact_mask0
+            )
+            far = full0 - spec_in * t0
+        if far is not None:
+            # The level-0 transfer averages over its own (larger) pixels: average over the view's
+            # (a separable weight, applied inside the evaluation).
+            ky = np.fft.fftfreq(n0)
+            kx = np.fft.rfftfreq(n0)
+            r = cs / cs0
+            wy, wx = (np.sinc(k * r) / np.sinc(k) for k in (ky, kx))
+            offs = (np.arange(size) - size // 2) * cs
+            x0 = n0 // 2 - (cl - offs) / cs0
+            y0 = n0 // 2 - (cm - offs) / cs0
+            image = image + _eval_rfft(far, n0, x0, y0, wx, wy)
         dropped = dropped0 & dropped1
     comps = split.comps
     outside = ~split.inside(comps.east, comps.north) & (comps.flux != 0)
@@ -1254,7 +1420,7 @@ def outside_source_check(run, tag, rms_jy) -> list[DiagnosticCheck]:
             f'the "{tag}" image; the brightest has {s_max * 1e3:.3g} mJy after the primary beam'
             + (f" ({snr:,.0f}σ)" if snr else "")
             + f", {r_arcmin:.1f}′ from the centre. CLEAN does not remove them, so their "
-            "sidelobes stay in the image. Turn on CLEAN residuals in the Sky display panel to "
-            "see them.",
+            "sidelobes stay in the image. Turn on CLEAN residuals under Imaging effects in "
+            "the Setup panel to see them.",
         )
     ]

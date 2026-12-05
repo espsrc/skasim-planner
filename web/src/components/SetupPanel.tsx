@@ -5,6 +5,8 @@ import type {
   ImagingPassConfig,
   PlannerState,
   PresetsResponse,
+  PreviewResult,
+  PreviewView,
   ReceiverBand,
   SimConfigPayload,
   SolveMode,
@@ -44,9 +46,17 @@ import type { UvRange } from "../utils/uvRange";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
 import { BufferedNumberInput } from "./BufferedNumberInput";
 import { Icon, type IconName } from "./Icons";
+import { Switch } from "./Switch";
 import { UvRangeSlider } from "./UvRangeSlider";
 
-export type SetupSection = "telescope" | "observation" | "time" | "models" | "imaging" | "noise";
+export type SetupSection =
+  | "telescope"
+  | "observation"
+  | "time"
+  | "models"
+  | "imaging"
+  | "noise"
+  | "effects";
 export type QuickPresetKind = "mid_hi" | "mid_cont" | "low_full" | "meerkat_l" | "vla_a";
 type GeometryPair = "fov-pixels" | "fov-cell" | "pixels-cell";
 type Observation = SimConfigPayload["observation"];
@@ -70,6 +80,7 @@ const DEFAULT_OPEN: Record<SetupSection, boolean> = {
   models: false,
   imaging: false,
   noise: false,
+  effects: false,
 };
 const TIME_UNIT_S: Record<TimeUnit, number> = { s: 1, min: 60, h: 3600 };
 const PIXEL_CHOICES = [64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384];
@@ -231,6 +242,14 @@ interface Props {
   uvLambdaM: number;
   onUvCutChange: (minUvLambda: number | null, maxUvLambda: number | null) => void;
   uvCutDisabledReason?: string | null;
+  /** Optional physical imaging effects rendered in the Sky preview and 2D/3D FITS exports. */
+  smearing: boolean;
+  onSmearingChange: (on: boolean) => void;
+  residuals: boolean;
+  onResidualsChange: (on: boolean) => void;
+  previewMeta: PreviewResult["meta"] | null;
+  previewView: PreviewView;
+  busyPreview: boolean;
 }
 
 export const SetupPanel = memo(function SetupPanel({
@@ -264,6 +283,13 @@ export const SetupPanel = memo(function SetupPanel({
   uvLambdaM,
   onUvCutChange,
   uvCutDisabledReason = null,
+  smearing,
+  onSmearingChange,
+  residuals,
+  onResidualsChange,
+  previewMeta,
+  previewView,
+  busyPreview,
 }: Props) {
   const [open, setOpen] = useState<Record<SetupSection, boolean>>(DEFAULT_OPEN);
   const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("continuum");
@@ -2300,12 +2326,77 @@ export const SetupPanel = memo(function SetupPanel({
           </div>
         )}
       </section>
+
+      {/* 7. Imaging effects (advanced / experimental preview realism) */}
+      <section
+        data-section="effects"
+        className={`card-section ${open.effects ? "is-open" : ""} ${focusedSection === "effects" ? "focused" : ""}`}
+      >
+        <SectionHead
+          title="Imaging effects"
+          badge={
+            <span
+              className="insp-experimental"
+              title="Experimental: optional physical smearing and CLEAN residual models (extra rendering cost)"
+            >
+              exp
+            </span>
+          }
+          icon="sliders"
+          open={open.effects}
+          onToggle={() => toggle("effects")}
+          summary={
+            smearing || residuals
+              ? [smearing ? "Smearing" : null, residuals ? "Residuals" : null].filter(Boolean).join(" · ")
+              : "Off"
+          }
+          summaryTitle={
+            smearing || residuals
+              ? `Active imaging effects: ${[smearing ? "Realistic smearing" : null, residuals ? "CLEAN residuals" : null].filter(Boolean).join(", ")}`
+              : "Optional preview & FITS imaging effects (currently off)"
+          }
+        />
+        {open.effects && (
+          <div className="section-body">
+            <span className="field-note">
+              Optional physical &amp; deconvolution effects in the Sky preview and FITS exports (adds rendering overhead when enabled).
+            </span>
+            <Switch
+              on={smearing}
+              onChange={() => onSmearingChange(!smearing)}
+              label="Realistic smearing"
+              hint="Δν + τ"
+              title={
+                "Applies anisotropic radial bandwidth smearing (over one channel width Δν) and " +
+                "Earth-rotation uv-track time-average smearing (over one dump τ) to Restored, Dirty, " +
+                "CLEAN residuals, and FITS exports. Flux is conserved while off-axis peaks drop and elongate."
+              }
+            />
+            {smearing && <SmearingSummary meta={previewMeta} view={previewView} busy={busyPreview} />}
+            <Switch
+              on={residuals}
+              onChange={() => onResidualsChange(!residuals)}
+              label="CLEAN residuals"
+              hint="estimate"
+              title={
+                "Affects the restored view only: it restores just the flux CLEAN removes and adds what " +
+                "CLEAN leaves behind, convolved with the dirty beam: sources outside the imaged field " +
+                "(pixels × cell, not the zoomed view) and inside flux below the CLEAN depth. " +
+                "The dirty view always includes every source, whatever this switch. " +
+                "Slower: the first render takes a few seconds."
+              }
+            />
+            {residuals && <ResidualSummary meta={previewMeta} view={previewView} busy={busyPreview} />}
+          </div>
+        )}
+      </section>
     </aside>
   );
 });
 
 interface SectionHeadProps {
   title: string;
+  badge?: ReactNode;
   icon: IconName;
   open: boolean;
   onToggle: () => void;
@@ -2316,19 +2407,134 @@ interface SectionHeadProps {
 }
 
 /** Collapsible section header: icon · title · one-line summary (amber when it carries a warning) · chevron. */
-function SectionHead({ title, icon, open, onToggle, summary, summaryTitle, warn = false }: SectionHeadProps) {
+function SectionHead({ title, badge, icon, open, onToggle, summary, summaryTitle, warn = false }: SectionHeadProps) {
   return (
     <button type="button" className="section-head" onClick={onToggle} aria-expanded={open}>
       <span className="section-icon" aria-hidden>
         <Icon name={icon} size={15} />
       </span>
-      <span className="section-title">{title}</span>
+      <span className="section-title">
+        {title}
+        {badge ? <> {badge}</> : null}
+      </span>
       <span className={`section-pill ${warn ? "warn" : ""}`} title={summaryTitle ?? summary}>
         {warn && <i className="warn-dot" aria-label="Warning" />}
         <span className="section-pill-text">{summary}</span>
       </span>
       <Icon name="chev" size={14} className={`section-chevron ${open ? "" : "rot-90"}`} />
     </button>
+  );
+}
+
+/** A fraction as a percentage with two significant digits (0.0034 → "0.34%"). */
+function fmtPercent(fraction: number): string {
+  const pct = fraction * 100;
+  if (pct >= 99.95) return "100%";
+  if (pct < 0.001) return "<0.001%";
+  return `${pct >= 10 ? pct.toFixed(0) : pct.toPrecision(2)}%`;
+}
+
+/** Bandwidth and time-average smearing numbers for the displayed view. */
+function SmearingSummary({
+  meta,
+  view,
+  busy,
+}: {
+  meta: PreviewResult["meta"] | null | undefined;
+  view: PreviewView;
+  busy: boolean;
+}) {
+  if (view !== "restored" && view !== "dirty") {
+    return <p className="insp-note">Applies to Restored and Dirty views.</p>;
+  }
+  const s = meta?.smearing;
+  if (!s) {
+    return <p className="insp-note">{busy || meta ? "Computing…" : "No preview yet."}</p>;
+  }
+  const dfStr =
+    s.channel_width_mhz >= 1
+      ? `${Number(s.channel_width_mhz.toPrecision(4))} MHz`
+      : `${Number((s.channel_width_mhz * 1000).toPrecision(4))} kHz`;
+  return (
+    <div className="insp-note">
+      <p>
+        Min peak retention in view: <b>{fmtPercent(s.min_retention)}</b> (BW {fmtPercent(s.bw_min_retention)} · time{" "}
+        {fmtPercent(s.time_min_retention)}).
+      </p>
+      <p>
+        Δν {dfStr} · τ {Number(s.dump_time_s.toPrecision(4))} s · max streak {fmtAngleArcsec(s.max_smear_arcsec)}.
+      </p>
+    </div>
+  );
+}
+
+/** CLEAN depth and outside-source numbers behind the residual layer. */
+function ResidualSummary({
+  meta,
+  view,
+  busy,
+}: {
+  meta: PreviewResult["meta"] | null | undefined;
+  view: PreviewView;
+  busy: boolean;
+}) {
+  if (view !== "restored" && view !== "dirty") {
+    return <p className="insp-note">Applies to the Restored view.</p>;
+  }
+  const r = meta?.residuals;
+  if (!r) {
+    // With the switch on, every restored or dirty preview carries a residual layer (an empty
+    // sky too). A preview without one is from before the switch was turned on: its residuals
+    // request is pending (possibly still in the debounce window, before `busy` is set).
+    return <p className="insp-note">{busy || meta ? "Computing…" : "No preview yet."}</p>;
+  }
+  const sigma = r.sigma_jy && r.sigma_jy > 0 ? r.sigma_jy : null;
+  const depth =
+    r.limited_by === "dirty view"
+      ? "Dirty view: nothing is deconvolved and every source is drawn, whatever this switch."
+      : r.limited_by === "imager"
+        ? "This imager does not deconvolve."
+        : r.threshold_jy == null
+          ? "No CLEAN iterations (niter 0)."
+          : `CLEAN to ${fmtJy(r.threshold_jy, "/b")}${sigma ? ` (${(r.threshold_jy / sigma).toFixed(1)}σ)` : ""}, ` +
+            (r.limited_by === "niter"
+              ? `where ${r.niter.toLocaleString()} iterations run out`
+              : r.limited_by === "auto-threshold"
+                ? "the auto-threshold"
+                : "the -threshold flag");
+  return (
+    <div className="insp-note">
+      <p>{depth}</p>
+      <p>
+        {r.outside_count > 0
+          ? `${r.outside_count.toLocaleString()} ${r.outside_count === 1 ? "source" : "sources"} outside the image, brightest ${fmtJy(r.brightest_outside_jy ?? 0)} after the primary beam.`
+          : "No catalogue sources outside the image."}
+      </p>
+      {r.dropped_count > 0 && (
+        <p>
+          {r.dropped_count.toLocaleString()} beyond 1.5 image widths are not drawn ({fmtJy(r.dropped_flux_jy ?? 0)} in total).
+        </p>
+      )}
+      {r.threshold_jy != null && r.uncleaned_fraction != null && (
+        <p>
+          {r.uncleaned_fraction > 0
+            ? `${fmtPercent(r.uncleaned_fraction)} of the flux inside the image stays uncleaned.`
+            : "No flux inside the image to clean."}
+        </p>
+      )}
+      {r.limited_by !== "dirty view" && r.multiscale && (
+        <p>
+          WSClean is set to multiscale CLEAN, while this estimate assumes Högbom-like CLEAN: the
+          residual of extended emission is a conservative upper bound.
+        </p>
+      )}
+      {r.layer_rms_jy != null && (
+        <p>
+          Residual layer here: rms {fmtJy(r.layer_rms_jy, "/b")}, peak {fmtJy(r.layer_peak_jy ?? 0, "/b")}
+          {sigma ? ` (${((r.layer_peak_jy ?? 0) / sigma).toFixed(1)}σ)` : ""}.
+        </p>
+      )}
+    </div>
   );
 }
 

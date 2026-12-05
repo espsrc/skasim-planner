@@ -1,5 +1,9 @@
 """Off-axis attenuation, apparent model spectra and image detectability."""
 
+import math
+import threading
+import weakref
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from math import erf
@@ -9,8 +13,9 @@ import numpy as np
 from ..flags import pass_imaging_flags
 from ..provenance import DiagnosticCheck
 from ..registry import C_M_S
-from ..skasim_adapter import DUMP_TIME_S
+from ..skasim_adapter import DUMP_TIME_S, SIDEREAL_DAY_S
 from .projection import off_deg, wcs_pixel_to_icrs_deg
+from .uv import baseline_vectors
 
 
 def smearing(radius_arcsec, beam_arcsec, channel_width_mhz, freq_mhz, dump_s=DUMP_TIME_S):
@@ -108,9 +113,11 @@ def _stokes_flux_scalar(source, f_hz: float, stokes: str = "I") -> float:
     if stokes == "V":
         return float(source.V)
     q0, u0 = float(source.Q), float(source.U)
-    if source.rot_meas and f_hz > 0:
+    ref = float(source.ref_freq)
+    if source.rot_meas and f_hz > 0 and ref > 0:
         lam2 = (C_M_S / f_hz) ** 2
-        ang = 2.0 * float(source.rot_meas) * lam2
+        lam_ref2 = (C_M_S / ref) ** 2
+        ang = 2.0 * float(source.rot_meas) * (lam2 - lam_ref2)
         c, s = float(np.cos(ang)), float(np.sin(ang))
         return q0 * c - u0 * s if stokes == "Q" else q0 * s + u0 * c
     return q0 if stokes == "Q" else u0
@@ -125,9 +132,13 @@ def stokes_flux_columns(cols, keep, f_hz: np.ndarray, stokes: str = "I") -> np.n
     q0 = cols.flux_q[keep][None, :]
     u0 = cols.flux_u[keep][None, :]
     rm = cols.rot_meas[keep]
-    if np.any(rm != 0):
+    ref = cols.ref_freq[keep]
+    active = (rm != 0) & (ref > 0)
+    if np.any(active):
         lam2 = (C_M_S / np.maximum(f_hz, 1.0)) ** 2
-        ang = 2.0 * lam2[:, None] * rm[None, :]
+        safe_ref = np.where(ref > 0, ref, 1.0)
+        d_lam2 = np.where(active[None, :], lam2[:, None] - (C_M_S / safe_ref)[None, :] ** 2, 0.0)
+        ang = 2.0 * d_lam2 * rm[None, :]
         c, s = np.cos(ang), np.sin(ang)
         return q0 * c - u0 * s if stokes == "Q" else q0 * s + u0 * c
     return q0 if stokes == "Q" else u0
@@ -912,3 +923,798 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
         count,
         extent > las_arcsec,
     )
+
+
+# --------------------------------------------------------------------------------------------
+# Anisotropic Fourier smearing kernel (shared by plain sky preview and CLEAN residuals)
+# --------------------------------------------------------------------------------------------
+
+OMEGA_E = math.tau / SIDEREAL_DAY_S
+_FWHM_TO_SIGMA = 1.0 / math.sqrt(8.0 * math.log(2.0))
+_SMEAR_MODEL_LOCK = threading.Lock()
+_SMEAR_MODEL_CACHE: OrderedDict[tuple, tuple[weakref.ref[object], "SmearingModel"]] = OrderedDict()
+
+
+def exact_boxcar_retention(beta):
+    """Exact peak retention of a circular Gaussian (FWHM theta) convolved with L = beta * theta."""
+    b = np.asarray(beta, dtype=np.float64)
+    c_erf = math.sqrt(math.log(2.0))
+    c_pre = 0.5 * math.sqrt(math.pi / math.log(2.0))
+    vec_erf = np.vectorize(erf, otypes=[float])
+    out = np.divide(c_pre * vec_erf(c_erf * b), b, out=np.ones_like(b), where=b > 1e-7)
+    return np.minimum(out, 1.0)
+
+
+def _sinc32(x: np.ndarray) -> np.ndarray:
+    """Pure float32 normalized sinc(x) = sin(pi x) / (pi x) without float64 promotion."""
+    ax = np.abs(x)
+    px = (np.float32(math.pi) * x).astype(np.float32, copy=False)
+    safe = np.where(ax > np.float32(1e-3), px, np.float32(1.0))
+    return np.where(
+        ax > np.float32(1e-3),
+        np.sin(safe) / safe,
+        np.float32(1.0) - px * px * np.float32(1.0 / 6.0),
+    )
+
+
+@lru_cache(maxsize=256)
+def _gl_unit_box(q: int) -> tuple[np.ndarray, np.ndarray]:
+    """Gauss-Legendre nodes & weights on `[-0.5, +0.5]` (`float32`)."""
+    if q <= 1:
+        return np.zeros(1, dtype=np.float32), np.ones(1, dtype=np.float32)
+    nodes, weights = np.polynomial.legendre.leggauss(q)
+    return (0.5 * nodes).astype(np.float32), (0.5 * weights).astype(np.float32)
+
+
+def _splat_axis_count(length):
+    """Sub-sample count along one smearing axis (uses GL for `0.05 < l <= 2 px`)."""
+    arr = np.asarray(length, dtype=np.float64)
+    m = np.where(
+        arr <= 0.05,
+        1,
+        np.maximum(2, np.ceil(np.minimum(arr, 1e7) / 0.4).astype(np.int64)),
+    )
+    return int(m) if np.ndim(length) == 0 else m
+
+
+def _cap_splat_pair(m1, m2, max_nodes: int = 65536):
+    """Cap the product `m1 * m2 <= max_nodes` proportionally rather than each axis independently."""
+    is_scalar = np.ndim(m1) == 0 and np.ndim(m2) == 0
+    a = np.asarray(m1, dtype=np.int64).copy()
+    b = np.asarray(m2, dtype=np.int64).copy()
+    prod = a * b
+    over = prod > max_nodes
+    if np.any(over):
+        sc = np.sqrt(max_nodes / np.maximum(prod, 1))
+        a_le_b = a <= b
+        a_min_floor = np.where(a >= 2, 2, 1)
+        b_min_floor = np.where(b >= 2, 2, 1)
+        a_scaled = np.minimum(a, np.maximum(a_min_floor, np.floor(a * sc).astype(np.int64)))
+        b_scaled = np.minimum(b, np.maximum(b_min_floor, np.floor(b * sc).astype(np.int64)))
+        new_a = np.where(a_le_b, a_scaled, np.minimum(a, np.maximum(1, max_nodes // b_scaled)))
+        new_b = np.where(a_le_b, np.minimum(b, np.maximum(1, max_nodes // a_scaled)), b_scaled)
+        a = np.where(over, new_a, a)
+        b = np.where(over, new_b, b)
+    if is_scalar:
+        return int(a), int(b)
+    return a, b
+
+
+def _splat_box_rule(m: int) -> tuple[np.ndarray, np.ndarray]:
+    """Positive quadrature rule on `[-0.5, +0.5]`: GL for `2 <= m <= 5`, midpoint for `m > 5`."""
+    if m <= 1:
+        return np.zeros(1, dtype=np.float64), np.ones(1, dtype=np.float64)
+    if m <= 5:
+        nodes, weights = _gl_unit_box(m)
+        return nodes.astype(np.float64), weights.astype(np.float64)
+    return (
+        (np.arange(m, dtype=np.float64) + 0.5) / m - 0.5,
+        np.full(m, 1.0 / m, dtype=np.float64),
+    )
+
+
+@lru_cache(maxsize=64)
+def _gh_std_normal(q: int) -> tuple[np.ndarray, np.ndarray]:
+    """Gauss-Hermite nodes & weights for standard normal `z ~ N(0, 1)` (`float32`)."""
+    if q <= 1:
+        return np.zeros(1, dtype=np.float32), np.ones(1, dtype=np.float32)
+    t, v = np.polynomial.hermite.hermgauss(q)
+    return (math.sqrt(2.0) * t).astype(np.float32), (v / math.sqrt(math.pi)).astype(np.float32)
+
+
+_NUFFT_W = 6
+_NUFFT_BETA = 11.4
+_NUFFT_SCALE = 2048
+
+
+@lru_cache(maxsize=1)
+def _nufft_kb_table() -> np.ndarray:
+    fracs = (np.arange(_NUFFT_SCALE, dtype=np.float64) + 0.5) / _NUFFT_SCALE
+    offs = np.arange(_NUFFT_W, dtype=np.float64) - (_NUFFT_W // 2 - 1)
+    u = (offs[None, :] - fracs[:, None]) / (_NUFFT_W / 2.0)
+    return np.where(
+        np.abs(u) <= 1.0,
+        np.i0(_NUFFT_BETA * np.sqrt(np.clip(1.0 - u * u, 0.0, 1.0))),
+        0.0,
+    ).astype(np.float32)
+
+
+@lru_cache(maxsize=16)
+def _nufft_deapod(n: int) -> tuple[int, np.ndarray, np.ndarray]:
+    m = _next_smooth_even((3 * n + 1) // 2)
+    ratio = m / float(n)
+
+    def _kb_hat(freqs_m: np.ndarray) -> np.ndarray:
+        z2 = _NUFFT_BETA**2 - (math.pi * _NUFFT_W * freqs_m) ** 2
+        z = np.sqrt(np.abs(z2))
+        sinh_over_z = np.where(
+            z > 1e-6,
+            np.sinh(z) / np.where(z > 1e-6, z, 1.0),
+            1.0 + z * z / 6.0,
+        )
+        return (_NUFFT_W * np.where(z2 >= 0.0, sinh_over_z, np.sinc(z / math.pi))).astype(
+            np.float32
+        )
+
+    dy_hat = _kb_hat(np.fft.fftfreq(n) / ratio)
+    dx_hat = _kb_hat(np.fft.rfftfreq(n) / ratio)
+    return m, dy_hat, dx_hat
+
+
+def _nufft1_2d_rfft(n: int, xp: np.ndarray, yp: np.ndarray, wp: np.ndarray) -> np.ndarray:
+    """1.5x oversampled 6-tap Kaiser-Bessel Type-1 real NUFFT (`~2e-4` rel L2 error)."""
+    m, dy_hat, dx_hat = _nufft_deapod(n)
+    tbl = _nufft_kb_table()
+    ratio = np.float32(m / float(n))
+    grid = np.zeros(m * m, dtype=np.float32)
+    d_offs = np.arange(_NUFFT_W, dtype=np.int32) - (_NUFFT_W // 2 - 1)
+
+    for s0 in range(0, len(wp), 65536):
+        sl = slice(s0, s0 + 65536)
+        xm = (xp[sl] * ratio) % m
+        ym = (yp[sl] * ratio) % m
+        ix0 = np.floor(xm).astype(np.int32)
+        iy0 = np.floor(ym).astype(np.int32)
+        fx = np.minimum(((xm - ix0) * _NUFFT_SCALE).astype(np.int32), _NUFFT_SCALE - 1)
+        fy = np.minimum(((ym - iy0) * _NUFFT_SCALE).astype(np.int32), _NUFFT_SCALE - 1)
+        kx_w = tbl[fx]
+        ky_w = tbl[fy] * wp[sl, None]
+        ry = ((iy0[:, None] + d_offs[None, :]) % m) * m
+        rx = (ix0[:, None] + d_offs[None, :]) % m
+        np.add.at(
+            grid,
+            (ry[:, :, None] + rx[:, None, :]).ravel(),
+            (ky_w[:, :, None] * kx_w[:, None, :]).ravel(),
+        )
+
+    spec_m = np.fft.rfft2(grid.reshape(m, m))
+    h = n // 2
+    out = np.empty((n, h + 1), dtype=np.complex64)
+    out[:h, :] = spec_m[:h, : h + 1]
+    out[h:, :] = spec_m[m - (n - h) :, : h + 1]
+    out /= dy_hat[:, None] * dx_hat[None, :]
+    return out
+
+
+@dataclass(frozen=True)
+class SmearingMeta:
+    min_retention: float
+    bw_min_retention: float
+    time_min_retention: float
+    channel_width_mhz: float
+    dump_time_s: float
+    max_smear_arcsec: float
+
+
+@dataclass(frozen=True)
+class SmearingModel:
+    """Anisotropic radial bandwidth and multi-segment UV-track time-average smearing model."""
+
+    frac_bw: float
+    d_ha_rad: float
+    sin_dec: float
+    a_uu: float
+    a_uv: float
+    channel_width_mhz: float
+    eff_freq_mhz: float
+    dump_time_s: float
+    segments: tuple[tuple[float, float, float], ...] = ()  # (weight_share, a_uu_k, a_uv_k)
+    # Trace-normalized UV covariance (suu + svv = 1) and residual du/dH variance (S1 2-branch split)
+    suu: float = 0.0
+    suv: float = 0.0
+    svv: float = 0.0
+    res2: float = 0.0
+
+    @property
+    def active_segments(self) -> tuple[tuple[float, float, float], ...]:
+        return self.segments if self.segments else ((1.0, self.a_uu, self.a_uv),)
+
+    def vectors_rad(self, l_rad, m_rad):
+        dl_bw = self.frac_bw * l_rad
+        dm_bw = self.frac_bw * m_rad
+        dl_t = self.d_ha_rad * (self.a_uu * l_rad + self.sin_dec * m_rad)
+        dm_t = self.d_ha_rad * (self.a_uv * l_rad)
+        return (dl_bw, dm_bw), (dl_t, dm_t)
+
+    def time_segments_rad(self, l_rad, m_rad):
+        if self.res2 > 0.0:
+            du0 = self.a_uu * l_rad + self.sin_dec * m_rad
+            dv0 = self.a_uv * l_rad
+            px = self.svv * dv0 + self.suv * du0
+            py = -(self.suv * dv0 + self.suu * du0)
+            small = (px * px + py * py) < 1e-30
+            if np.ndim(small) == 0:
+                if small:
+                    px, py = 1.0, 0.0
+            else:
+                px = np.where(small, 1.0, px)
+                py = np.where(small, 0.0, py)
+            q_norm = px * px * self.suu + 2.0 * px * py * self.suv + py * py * self.svv
+            sc = np.sqrt((l_rad * l_rad * self.res2) / np.maximum(q_norm, 1e-30))
+            dl0 = self.d_ha_rad * du0
+            dm0 = self.d_ha_rad * dv0
+            cdl = self.d_ha_rad * px * sc
+            cdm = self.d_ha_rad * py * sc
+            return [(0.5, dl0 + cdl, dm0 + cdm), (0.5, dl0 - cdl, dm0 - cdm)]
+        return [
+            (
+                w_k,
+                self.d_ha_rad * (auu_k * l_rad + self.sin_dec * m_rad),
+                self.d_ha_rad * (auv_k * l_rad),
+            )
+            for w_k, auu_k, auv_k in self.active_segments
+        ]
+
+    def vectors_px(self, east_deg, north_deg, cs_deg: float):
+        l_rad = np.deg2rad(east_deg)
+        m_rad = np.deg2rad(north_deg)
+        (dl_bw, dm_bw), (dl_t, dm_t) = self.vectors_rad(l_rad, m_rad)
+        cell_rad = math.radians(cs_deg)
+        return (-dl_bw / cell_rad, -dm_bw / cell_rad), (-dl_t / cell_rad, -dm_t / cell_rad)
+
+    def time_segments_px(self, east_deg, north_deg, cs_deg: float):
+        l_rad = np.deg2rad(east_deg)
+        m_rad = np.deg2rad(north_deg)
+        cell_rad = math.radians(cs_deg)
+        return [
+            (w_k, -dl_k / cell_rad, -dm_k / cell_rad)
+            for w_k, dl_k, dm_k in self.time_segments_rad(l_rad, m_rad)
+        ]
+
+    def retention_at(self, east_deg, north_deg, beam_arcsec) -> np.ndarray:
+        """Combined bandwidth x multi-segment time peak retention at `(east_deg, north_deg)`."""
+        beam_arr = np.asarray(beam_arcsec, dtype=np.float64)
+        if np.all(beam_arr <= 0):
+            return np.ones_like(np.asarray(east_deg, dtype=np.float64))
+        beam_rad = np.deg2rad(np.maximum(beam_arr, 1e-9) / 3600.0)
+        l_rad = np.deg2rad(east_deg)
+        m_rad = np.deg2rad(north_deg)
+        (dl_bw, dm_bw), _ = self.vectors_rad(l_rad, m_rad)
+        p_bw = exact_boxcar_retention(np.hypot(dl_bw, dm_bw) / beam_rad)
+        p_t = np.zeros_like(p_bw, dtype=np.float64)
+        for w_k, dl_k, dm_k in self.time_segments_rad(l_rad, m_rad):
+            p_t += w_k * exact_boxcar_retention(np.hypot(dl_k, dm_k) / beam_rad)
+        return np.clip(p_bw * p_t, 1e-4, 1.0)
+
+    def view_meta(
+        self, cl_deg: float, cm_deg: float, half_deg: float, beam_arcsec: float
+    ) -> SmearingMeta:
+        corners_e = np.array(
+            [cl_deg - half_deg, cl_deg + half_deg, cl_deg - half_deg, cl_deg + half_deg, cl_deg]
+        )
+        corners_n = np.array(
+            [cm_deg - half_deg, cm_deg - half_deg, cm_deg + half_deg, cm_deg + half_deg, cm_deg]
+        )
+        l_rad = np.deg2rad(corners_e)
+        m_rad = np.deg2rad(corners_n)
+        (dl_bw, dm_bw), _ = self.vectors_rad(l_rad, m_rad)
+        len_bw = np.hypot(dl_bw, dm_bw)
+        segs = self.time_segments_rad(l_rad, m_rad)
+        max_len_t = np.max([np.hypot(dl_k, dm_k) for _, dl_k, dm_k in segs], axis=0)
+        max_arcsec = float(np.rad2deg(np.max(len_bw + max_len_t)) * 3600.0)
+        if beam_arcsec <= 0:
+            return SmearingMeta(1.0, 1.0, 1.0, self.channel_width_mhz, self.dump_time_s, max_arcsec)
+        beam_rad = math.radians(beam_arcsec / 3600.0)
+        p_bw = exact_boxcar_retention(len_bw / beam_rad)
+        p_t = sum(
+            w_k * exact_boxcar_retention(np.hypot(dl_k, dm_k) / beam_rad)
+            for w_k, dl_k, dm_k in segs
+        )
+        return SmearingMeta(
+            min_retention=float(np.min(p_bw * p_t)),
+            bw_min_retention=float(np.min(p_bw)),
+            time_min_retention=float(np.min(p_t)),
+            channel_width_mhz=self.channel_width_mhz,
+            dump_time_s=self.dump_time_s,
+            max_smear_arcsec=max_arcsec,
+        )
+
+
+def _fit_uv_velocity_2x2(
+    wt: np.ndarray, u: np.ndarray, v: np.ndarray, meridian: np.ndarray, sd: float
+):
+    suu = float(np.sum(wt * u * u))
+    suv = float(np.sum(wt * u * v))
+    svv = float(np.sum(wt * v * v))
+    smu = float(np.sum(wt * meridian * u))
+    smv = float(np.sum(wt * meridian * v))
+    trace = suu + svv
+    det = suu * svv - suv * suv
+    if det > 1e-12 * max(trace * trace, 1e-30):
+        return (smu * svv - smv * suv) / det, (smv * suu - smu * suv) / det
+    if trace > 1e-30:
+        # Rank-1 minimum-norm pseudoinverse for degenerate single-dump snapshots
+        denom = suu * suu + 2.0 * suv * suv + svv * svv
+        if denom > 1e-30:
+            num = (smu * suu + smv * suv) if suu >= svv else (smu * suv + smv * svv)
+            scale = num / denom
+            if suu >= svv:
+                return scale, scale * (suv / max(suu, 1e-30))
+            return scale * (suv / max(svv, 1e-30)), scale
+    if abs(sd) > 1e-4:
+        return 0.0, -1.0 / sd
+    return 0.0, 0.0
+
+
+def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> SmearingModel:
+    """Fit variance-preserving 2-branch UV velocity `(du/dH, dv/dH)` (cached per weights & freq)."""
+    f_mhz = float(eff_freq_mhz if eff_freq_mhz is not None else run.channel_frequencies_mhz.mean())
+    df_mhz = float(run.grid.channel_width_mhz)
+    tau_s = float(run.dump_time_s)
+    dec_rad = float(run.center.dec.rad)
+    cache_key = (
+        id(weights),
+        round(f_mhz, 5),
+        round(df_mhz, 8),
+        round(tau_s, 5),
+        round(dec_rad, 8),
+        round(float(run.hour_angle_start_rad), 7),
+        round(float(run.hour_angle_end_rad), 7),
+        int(run.n_timesteps),
+    )
+    with _SMEAR_MODEL_LOCK:
+        hit = _SMEAR_MODEL_CACHE.get(cache_key)
+        if hit is not None:
+            owner = hit[0]()
+            if owner is weights:
+                _SMEAR_MODEL_CACHE.move_to_end(cache_key)
+                return hit[1]
+            if owner is None:
+                _SMEAR_MODEL_CACHE.pop(cache_key, None)
+
+    d_ha = OMEGA_E * tau_s
+    sd, cd = math.sin(dec_rad), math.cos(dec_rad)
+    x, y, z = baseline_vectors(run.array)
+    b_step = max(1, len(x) // 4096)
+    xb, yb, zb = x[::b_step], y[::b_step], z[::b_step]
+    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
+    nt = min(16, max(1, run.n_timesteps))
+    h = run.hour_angle_start_rad + (np.arange(nt)[:, None] + 0.5) * (sweep / nt)
+    sh, ch = np.sin(h), np.cos(h)
+
+    scale = f_mhz * 1e6 / C_M_S
+    u = (sh * xb + ch * yb) * scale
+    meridian = (ch * xb - sh * yb) * scale
+    v = -sd * meridian + cd * (zb * scale)
+
+    ref_arr = np.asarray(weights.frequencies_mhz, dtype=float)
+    ref_f = float(ref_arr[int(np.abs(ref_arr - f_mhz).argmin())])
+    r_f = ref_f / f_mhz
+    nat = weights.density.natural[::b_step]
+    wt = nat[None, :] * weights.sample_gain(u * r_f, v * r_f)
+
+    a_uu, a_uv = _fit_uv_velocity_2x2(wt, u, v, meridian, sd)
+    w_tot = float(np.sum(wt))
+    segments: list[tuple[float, float, float]] = [(1.0, a_uu, a_uv)]
+    suu_n = suv_n = svv_n = res2_n = 0.0
+    if w_tot > 0:
+        suu = float(np.sum(wt * u * u)) / w_tot
+        suv = float(np.sum(wt * u * v)) / w_tot
+        svv = float(np.sum(wt * v * v)) / w_tot
+        smu = float(np.sum(wt * meridian * u)) / w_tot
+        smv = float(np.sum(wt * meridian * v)) / w_tot
+        smm = float(np.sum(wt * meridian * meridian)) / w_tot
+        trace = suu + svv
+        det = suu * svv - suv * suv
+        res2 = max(0.0, smm - (a_uu * smu + a_uv * smv))
+        # Exact 2nd-moment closure: store trace-normalized (suu, suv, svv, res2) so
+        # time_segments_rad picks c(l, m) Sigma_uv-orthogonal to the full mean drift
+        # (a_uu * l + sin_dec * m, a_uv * l) with c^T Sigma_uv c = l^2 * res2.
+        if res2 > 1e-4 * max(smm, 1e-30) and det > 1e-12 * trace * trace:
+            suu_n = suu / trace
+            suv_n = suv / trace
+            svv_n = svv / trace
+            res2_n = res2 / trace
+            px = svv_n * a_uv + suv_n * a_uu
+            py = -(suv_n * a_uv + suu_n * a_uu)
+            if px * px + py * py < 1e-30:
+                px, py = 1.0, 0.0
+            q_norm = px * px * suu_n + 2.0 * px * py * suv_n + py * py * svv_n
+            scale_c = math.sqrt(res2_n / max(q_norm, 1e-30))
+            cu, cv = px * scale_c, py * scale_c
+            segments = [(0.5, a_uu + cu, a_uv + cv), (0.5, a_uu - cu, a_uv - cv)]
+
+    model = SmearingModel(
+        frac_bw=df_mhz / f_mhz,
+        d_ha_rad=d_ha,
+        sin_dec=sd,
+        a_uu=a_uu,
+        a_uv=a_uv,
+        channel_width_mhz=df_mhz,
+        eff_freq_mhz=f_mhz,
+        dump_time_s=tau_s,
+        segments=tuple(segments),
+        suu=suu_n,
+        suv=suv_n,
+        svv=svv_n,
+        res2=res2_n,
+    )
+    try:
+        w_ref: weakref.ref[object] | None = weakref.ref(weights)
+    except TypeError:
+        w_ref = None
+    if w_ref is not None:
+        with _SMEAR_MODEL_LOCK:
+            dead = [k for k, (ref, _) in _SMEAR_MODEL_CACHE.items() if ref() is None]
+            for k in dead:
+                _SMEAR_MODEL_CACHE.pop(k, None)
+            _SMEAR_MODEL_CACHE[cache_key] = (w_ref, model)
+            _SMEAR_MODEL_CACHE.move_to_end(cache_key)
+            while len(_SMEAR_MODEL_CACHE) > 32:
+                _SMEAR_MODEL_CACHE.popitem(last=False)
+    return model
+
+
+def _splat_parallelogram_kernel(
+    fft_n: int,
+    xbw: float,
+    ybw: float,
+    time_segs: list[tuple[float, float, float]] | tuple[tuple[float, float, float], ...],
+) -> np.ndarray:
+    """Non-negative kernel in FFT wrap-around order, physically clipped without aliasing."""
+    kern = np.zeros((fft_n, fft_n), dtype=np.float32)
+    flat = kern.ravel()
+    half_lim = fft_n // 2 - 2
+    l1 = math.hypot(xbw, ybw)
+    m1_raw = _splat_axis_count(l1)
+
+    for w_seg, xt, yt in time_segs:
+        l2 = math.hypot(xt, yt)
+        m2_raw = _splat_axis_count(l2)
+        m1, m2 = _cap_splat_pair(m1_raw, m2_raw)
+        s1, w1 = _splat_box_rule(m1)
+        s2, w2 = _splat_box_rule(m2)
+        dx = (s1[:, None] * xbw + s2[None, :] * xt).ravel()
+        dy = (s1[:, None] * ybw + s2[None, :] * yt).ravel()
+        w_pts = (w_seg * (w1[:, None] * w2[None, :]).ravel()).astype(np.float32)
+        keep = (np.abs(dx) <= half_lim) & (np.abs(dy) <= half_lim)
+        if not keep.all():
+            if not keep.any():
+                continue
+            dx, dy, w_pts = dx[keep], dy[keep], w_pts[keep]
+        ix = np.floor(dx).astype(np.int64)
+        iy = np.floor(dy).astype(np.int64)
+        fx = (dx - ix).astype(np.float32)
+        fy = (dy - iy).astype(np.float32)
+        for ox, wx in ((0, 1.0 - fx), (1, fx)):
+            cx = (ix + ox) % fft_n
+            for oy, wy in ((0, 1.0 - fy), (1, fy)):
+                cy = (iy + oy) % fft_n
+                np.add.at(flat, cy * fft_n + cx, w_pts * wx * wy)
+    return kern
+
+
+def smear_plane_batched(
+    plane: np.ndarray,
+    smear: SmearingModel,
+    cs_deg: float,
+    cl_deg: float,
+    cm_deg: float,
+    *,
+    stride: int | None = None,
+) -> np.ndarray:
+    """Streaming Hann-overlap-add position-dependent smearing of an `(n, n)` plane."""
+    n = plane.shape[0]
+    if not plane.any():
+        return plane
+    half_plane_deg = 0.5 * n * cs_deg
+    ce = np.array(
+        [
+            cl_deg - half_plane_deg,
+            cl_deg + half_plane_deg,
+            cl_deg - half_plane_deg,
+            cl_deg + half_plane_deg,
+        ]
+    )
+    cn = np.array(
+        [
+            cm_deg - half_plane_deg,
+            cm_deg - half_plane_deg,
+            cm_deg + half_plane_deg,
+            cm_deg + half_plane_deg,
+        ]
+    )
+    (c_xbw, c_ybw), _ = smear.vectors_px(ce, cn, cs_deg)
+    c_segs = smear.time_segments_px(ce, cn, cs_deg)
+    max_t_corner = float(np.max([np.hypot(xt_k, yt_k) for _, xt_k, yt_k in c_segs]))
+    max_span = float(0.5 * (np.max(np.hypot(c_xbw, c_ybw)) + max_t_corner))
+    if max_span < 0.025:
+        return plane
+
+    if stride is None:
+        base_s = 96 if n >= 768 else 64
+        # Shrink tile stride when smearing length varies rapidly across one tile
+        if smear.res2 > 0.0:
+            lam_min = 0.5 * (
+                (smear.suu + smear.svv) - math.hypot(smear.suu - smear.svv, 2.0 * smear.suv)
+            )
+            c_max = math.sqrt(smear.res2 / max(lam_min, 1e-30))
+            time_rate = math.hypot(smear.a_uu, smear.a_uv) + c_max + abs(smear.sin_dec)
+        else:
+            time_rate = max(
+                math.hypot(auu, auv) + abs(smear.sin_dec) for _, auu, auv in smear.active_segments
+            )
+        max_rate = smear.frac_bw + smear.d_ha_rad * time_rate
+        while base_s > 16 and base_s * max_rate > 2.0:
+            base_s //= 2
+        stride = base_s
+    win_w = 2 * stride
+    t = np.arange(win_w, dtype=np.float32)
+    w1d = (np.sin(np.float32(math.pi) * (t + np.float32(0.5)) / np.float32(win_w)) ** 2).astype(
+        np.float32
+    )
+
+    pad = min(n, int(math.ceil(max_span)) + 3)
+    fft_n = _next_smooth_even(max(8, win_w + 2 * pad))
+    max_batch = max(1, min(8, (16 * 1024 * 1024) // max(1, 8 * fft_n * fft_n)))
+    starts = list(range(-stride, n, stride))
+    out = np.zeros((n, n), dtype=np.float32)
+
+    patches: list[np.ndarray] = []
+    kernels: list[np.ndarray] = []
+    meta: list[tuple[int, int, int, int]] = []
+    plane32 = np.asarray(plane, dtype=np.float32)
+
+    def _flush() -> None:
+        if not patches:
+            return
+        batch = np.stack(patches, axis=0)
+        k_batch = np.stack(kernels, axis=0)
+        smeared_batch = np.fft.irfft2(np.fft.rfft2(batch) * np.fft.rfft2(k_batch), s=(fft_n, fft_n))
+        for k_idx, (sy0_b, sx0_b, py_b, px_b) in enumerate(meta):
+            dy0 = sy0_b - py_b
+            dx0 = sx0_b - px_b
+            oy0, oy1 = max(0, dy0), min(n, dy0 + fft_n)
+            ox0, ox1 = max(0, dx0), min(n, dx0 + fft_n)
+            out[oy0:oy1, ox0:ox1] += smeared_batch[
+                k_idx, oy0 - dy0 : oy1 - dy0, ox0 - dx0 : ox1 - dx0
+            ]
+        patches.clear()
+        kernels.clear()
+        meta.clear()
+
+    for y0 in starts:
+        sy0, sy1 = max(0, y0), min(n, y0 + win_w)
+        if sy1 <= sy0:
+            continue
+        wy = w1d[sy0 - y0 : sy1 - y0]
+        yc_px = 0.5 * (sy0 + sy1 - 1)
+        north_c = cm_deg - (yc_px - n // 2) * cs_deg
+        for x0 in starts:
+            sx0, sx1 = max(0, x0), min(n, x0 + win_w)
+            if sx1 <= sx0:
+                continue
+            sub = plane32[sy0:sy1, sx0:sx1]
+            if not sub.any():
+                continue
+            wx = w1d[sx0 - x0 : sx1 - x0]
+            w_patch = sub * wy[:, None] * wx[None, :]
+            xc_px = 0.5 * (sx0 + sx1 - 1)
+            east_c = cl_deg - (xc_px - n // 2) * cs_deg
+            (xbw, ybw), _ = smear.vectors_px(east_c, north_c, cs_deg)
+            t_segs = [
+                (float(wk), float(xtk), float(ytk))
+                for wk, xtk, ytk in smear.time_segments_px(east_c, north_c, cs_deg)
+            ]
+            max_tk = max(math.hypot(xtk, ytk) for _, xtk, ytk in t_segs)
+            if 0.5 * (math.hypot(xbw, ybw) + max_tk) < 0.025:
+                out[sy0:sy1, sx0:sx1] += w_patch
+                continue
+            buf = np.zeros((fft_n, fft_n), dtype=np.float32)
+            h_p, w_p = sy1 - sy0, sx1 - sx0
+            py = (fft_n - h_p) // 2
+            px = (fft_n - w_p) // 2
+            buf[py : py + h_p, px : px + w_p] = w_patch
+            patches.append(buf)
+            kernels.append(_splat_parallelogram_kernel(fft_n, float(xbw), float(ybw), t_segs))
+            meta.append((sy0, sx0, py, px))
+            if len(patches) >= max_batch:
+                _flush()
+
+    _flush()
+    return out
+
+
+def compact_spectrum_anisotropic(
+    n: int,
+    x: np.ndarray,
+    y: np.ndarray,
+    flux: np.ndarray,
+    maj_px: np.ndarray,
+    min_px: np.ndarray,
+    pa_deg: np.ndarray,
+    dx_bw: np.ndarray,
+    dy_bw: np.ndarray,
+    dx_t: np.ndarray,
+    dy_t: np.ndarray,
+    *,
+    time_segments: list[tuple[float, np.ndarray, np.ndarray]] | None = None,
+) -> np.ndarray:
+    """Fast `rfft2` of compact/Gaussian sources with radial BW and multi-segment time smearing.
+
+    Decomposes elliptical Gaussians into an exact isotropic minor-axis factor plus 1D
+    Gauss-Hermite quadrature along the major-axis excess `sqrt(a^2 - b^2)`, combined with
+    Gauss-Legendre nodes along the BW and time smearing vectors. Point-like sub-points use a
+    1.5x Kaiser-Bessel Type-1 NUFFT on large grids or `float32` `cgemm` on smaller batches;
+    extreme sources fall back to 32-row-blocked Fourier strips.
+    """
+    ky_64 = np.fft.fftfreq(n)
+    kx_64 = np.fft.rfftfreq(n)
+    ky_1d = ky_64.astype(np.float32)
+    kx_1d = kx_64.astype(np.float32)
+    out = np.zeros((n, n // 2 + 1), dtype=np.complex64)
+    if not len(flux):
+        return out
+
+    segs = time_segments if time_segments is not None else [(1.0, dx_t, dy_t)]
+    n_seg = len(segs)
+    l_bw = np.abs(dx_bw) + np.abs(dy_bw)
+    max_lt = np.max([np.abs(xt_k) + np.abs(yt_k) for _, xt_k, yt_k in segs], axis=0)
+    q1_arr = np.where(l_bw < 0.01, 1, np.ceil(0.95 * np.minimum(l_bw, 1e6)).astype(np.int64) + 3)
+    q2_max = np.where(
+        max_lt < 0.01, 1, np.ceil(0.95 * np.minimum(max_lt, 1e6)).astype(np.int64) + 3
+    )
+
+    a_raw = np.asarray(maj_px, dtype=np.float64) * _FWHM_TO_SIGMA
+    b_raw = np.asarray(min_px, dtype=np.float64) * _FWHM_TO_SIGMA
+    swap = b_raw > a_raw
+    a_sig = np.where(swap, b_raw, a_raw)
+    b_sig = np.where(swap, a_raw, b_raw)
+    ang = np.deg2rad(np.where(swap, pa_deg + 90.0, pa_deg))
+    s_del = np.sqrt(np.maximum(a_sig * a_sig - b_sig * b_sig, 0.0))
+    dgx_all = s_del * np.sin(ang)
+    dgy_all = s_del * np.cos(ang)
+    l_g = np.abs(dgx_all) + np.abs(dgy_all)
+    qg_arr = np.where(l_g < 0.005, 1, np.ceil(10.0 * np.minimum(l_g, 1e6)).astype(np.int64) + 3)
+
+    is_point = (b_sig < 1e-4) & (qg_arr == 1)
+    n_nodes = q1_arr * q2_max * qg_arr * n_seg
+    bounded = (q1_arr <= 128) & (q2_max <= 128) & (s_del <= 1.35)
+    use_sub = bounded & np.where(is_point, n_nodes <= 4096, n_nodes <= 600)
+
+    sub_idx = np.flatnonzero(use_sub)
+    if len(sub_idx):
+        sig_iso = np.where(b_sig[sub_idx] < 1e-4, 0.0, b_sig[sub_idx]).astype(np.float32)
+        xp_parts: list[np.ndarray] = []
+        yp_parts: list[np.ndarray] = []
+        wp_parts: list[np.ndarray] = []
+        sp_parts: list[np.ndarray] = []
+
+        xg, yg, fg = x[sub_idx], y[sub_idx], flux[sub_idx]
+        xbwg, ybwg = dx_bw[sub_idx], dy_bw[sub_idx]
+        dgxg, dgyg = dgx_all[sub_idx], dgy_all[sub_idx]
+        q1g = q1_arr[sub_idx]
+        qgg = qg_arr[sub_idx]
+
+        radix = 8192
+        for w_seg, xt_all, yt_all in segs:
+            xtg, ytg = xt_all[sub_idx], yt_all[sub_idx]
+            ltg = np.abs(xtg) + np.abs(ytg)
+            q2g = np.where(ltg < 0.01, 1, np.ceil(0.95 * np.minimum(ltg, 1e6)).astype(np.int64) + 3)
+            triples = (qgg * radix + q1g) * radix + q2g
+            for code in np.unique(triples):
+                q2 = int(code % radix)
+                rem = int(code // radix)
+                q1 = int(rem % radix)
+                qg = int(rem // radix)
+                sel = triples == code
+                n1, w1 = _gl_unit_box(q1)
+                n2, w2 = _gl_unit_box(q2)
+                ng, wg = _gh_std_normal(qg)
+                sx = (
+                    xg[sel, None, None, None]
+                    + xbwg[sel, None, None, None] * n1[None, :, None, None]
+                    + xtg[sel, None, None, None] * n2[None, None, :, None]
+                    + dgxg[sel, None, None, None] * ng[None, None, None, :]
+                )
+                sy = (
+                    yg[sel, None, None, None]
+                    + ybwg[sel, None, None, None] * n1[None, :, None, None]
+                    + ytg[sel, None, None, None] * n2[None, None, :, None]
+                    + dgyg[sel, None, None, None] * ng[None, None, None, :]
+                )
+                sw = (fg[sel, None, None, None] * w_seg) * (
+                    w1[None, :, None, None] * w2[None, None, :, None] * wg[None, None, None, :]
+                )
+                ss = np.broadcast_to(sig_iso[sel, None, None, None], sx.shape)
+                xp_parts.append(sx.ravel().astype(np.float32))
+                yp_parts.append(sy.ravel().astype(np.float32))
+                wp_parts.append(sw.ravel().astype(np.float32))
+                sp_parts.append(ss.ravel())
+
+        xp = np.concatenate(xp_parts)
+        yp = np.concatenate(yp_parts)
+        wp = np.concatenate(wp_parts)
+        sp = np.concatenate(sp_parts)
+
+        zero_m = sp == 0.0
+        if n >= 1024 and int(np.count_nonzero(zero_m)) > 1200:
+            out += _nufft1_2d_rfft(n, xp[zero_m], yp[zero_m], wp[zero_m])
+            rem_m = ~zero_m
+            xp, yp, wp, sp = xp[rem_m], yp[rem_m], wp[rem_m], sp[rem_m]
+
+        if len(wp):
+            ky_tau = (np.float32(-2.0 * math.pi) * ky_1d)[:, None]
+            kx_tau = (np.float32(-2.0 * math.pi) * kx_1d)[:, None]
+            has_sig = bool(np.any(sp > 0.0))
+            ky2 = (ky_1d * ky_1d)[:, None] if has_sig else None
+            kx2 = (kx_1d * kx_1d)[:, None] if has_sig else None
+            for s0 in range(0, len(wp), 1024):
+                sl = slice(s0, s0 + 1024)
+                py = ky_tau * yp[sl][None, :]
+                px = kx_tau * xp[sl][None, :]
+                ay = np.cos(py) + np.complex64(1j) * np.sin(py)
+                ax = np.cos(px) + np.complex64(1j) * np.sin(px)
+                if has_sig and np.any(sp[sl] > 0.0):
+                    c = (np.float32(2.0 * math.pi**2) * sp[sl] * sp[sl])[None, :]
+                    ay *= np.exp(-ky2 * c)
+                    ax *= np.exp(-kx2 * c)
+                out += (ay * wp[sl][None, :]) @ ax.T
+
+    ani_idx = np.flatnonzero(~use_sub)
+    if len(ani_idx):
+        kx = kx_1d[None, None, :]
+        for s0 in range(0, len(ani_idx), 16):
+            sl = ani_idx[s0 : s0 + 16]
+            fl = flux[sl].astype(np.float32)[:, None, None]
+            ey_full = np.exp(
+                (-2j * np.pi) * np.asarray(y[sl], dtype=np.float64)[:, None] * ky_64[None, :]
+            ).astype(np.complex64)
+            ex_full = np.exp(
+                (-2j * np.pi) * np.asarray(x[sl], dtype=np.float64)[:, None] * kx_64[None, :]
+            ).astype(np.complex64)
+            a = (maj_px[sl] * _FWHM_TO_SIGMA).astype(np.float32)[:, None, None]
+            b = (min_px[sl] * _FWHM_TO_SIGMA).astype(np.float32)[:, None, None]
+            pa = np.deg2rad(pa_deg[sl]).astype(np.float32)[:, None, None]
+            sp_a, cp_a = np.sin(pa), np.cos(pa)
+            s_xx = (a * sp_a) ** 2 + (b * cp_a) ** 2
+            s_yy = (a * cp_a) ** 2 + (b * sp_a) ** 2
+            s_xy = (a * a - b * b) * sp_a * cp_a
+            has_g = bool(np.any(s_xx + s_yy > 0))
+            xbw = dx_bw[sl].astype(np.float32)[:, None, None]
+            ybw = dy_bw[sl].astype(np.float32)[:, None, None]
+            seg_sl = [
+                (
+                    np.float32(wk),
+                    xtk[sl].astype(np.float32)[:, None, None],
+                    ytk[sl].astype(np.float32)[:, None, None],
+                )
+                for wk, xtk, ytk in segs
+            ]
+            for r0 in range(0, n, 32):
+                r1 = min(n, r0 + 32)
+                ky = ky_1d[None, r0:r1, None]
+                env_bw = _sinc32(kx * xbw + ky * ybw)
+                env_t = np.zeros_like(env_bw)
+                for wk32, xts, yts in seg_sl:
+                    env_t += wk32 * _sinc32(kx * xts + ky * yts)
+                env = env_bw * env_t
+                if has_g:
+                    q = np.float32(2.0 * math.pi**2) * (
+                        s_xx * kx * kx + np.float32(2.0) * s_xy * ky * kx + s_yy * ky * ky
+                    )
+                    env = env * np.exp(-q).astype(np.float32, copy=False)
+                phase = ey_full[:, r0:r1, None] * ex_full[:, None, :]
+                out[r0:r1] += np.sum(phase * (fl * env), axis=0)
+
+    return out

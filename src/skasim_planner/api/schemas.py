@@ -43,6 +43,8 @@ class PreviewRequest(ObservationRequest):
     # Restored view: draw what CLEAN leaves behind (flux outside the image and below the CLEAN
     # depth). The dirty view always draws every source and ignores it.
     residuals: bool = False
+    # Observed views: include realistic anisotropic bandwidth and time-average smearing.
+    smearing: bool = False
 
 
 class SolveTimeRequest(ObservationRequest):

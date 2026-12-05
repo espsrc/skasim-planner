@@ -192,6 +192,19 @@ def _grid_tuple_bytes(built: Any) -> int:
     return total
 
 
+def _smearing_meta(smear: Any) -> dict[str, Any] | None:
+    if smear is None:
+        return None
+    return {
+        "min_retention": float(smear.min_retention),
+        "bw_min_retention": float(smear.bw_min_retention),
+        "time_min_retention": float(smear.time_min_retention),
+        "channel_width_mhz": float(smear.channel_width_mhz),
+        "dump_time_s": float(smear.dump_time_s),
+        "max_smear_arcsec": float(smear.max_smear_arcsec),
+    }
+
+
 def _residual_meta(layer: Any) -> dict[str, Any] | None:
     """Summary of the full-sky dirty-beam layer for the preview header (None when not drawn).
 
@@ -1658,6 +1671,7 @@ def build_router() -> APIRouter:
                 models=run.models if (session_managed and not explicit_flux) else None,
                 uv_grid_cache=partial(_cached_preview_grid, gkey),
                 residuals=req.residuals,
+                smearing=req.smearing,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1739,6 +1753,7 @@ def build_router() -> APIRouter:
             "footprints": footprints,
             "provenance": Provenance.ESTIMATE.value,
             "residuals": _residual_meta(prev.residuals),
+            "smearing": _smearing_meta(prev.smearing),
         }
         return Response(
             content=np.asarray(arr, dtype="<f4").tobytes(),
@@ -1789,6 +1804,7 @@ def build_router() -> APIRouter:
                 models=run.models if (session_managed and not explicit_flux) else None,
                 uv_grid_cache=partial(_cached_preview_grid, gkey),
                 residuals=req.residuals,
+                smearing=req.smearing,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

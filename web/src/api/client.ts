@@ -401,6 +401,18 @@ export interface PreviewMeta {
   /** Restored view: present when CLEAN residuals are drawn. Dirty view: always present (the
    * whole sky is drawn through the dirty beam, whatever the switch). */
   residuals?: ResidualMeta | null;
+  /** Present when realistic bandwidth and time-average smearing is enabled in observed views. */
+  smearing?: SmearingMeta | null;
+}
+
+/** Bandwidth and time-average smearing summary for the displayed sky preview. */
+export interface SmearingMeta {
+  min_retention: number;
+  bw_min_retention: number;
+  time_min_retention: number;
+  channel_width_mhz: number;
+  dump_time_s: number;
+  max_smear_arcsec: number;
 }
 
 /** What CLEAN leaves behind in the preview (Estimate). */

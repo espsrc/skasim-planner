@@ -55,13 +55,13 @@ crossings along the fitted principal directions.
 
 ## CLEAN residuals (Estimate)
 
-The **CLEAN residuals** switch in the sky preview is off by default. When it is on, the restored view becomes `cleaned ⊗ clean beam + uncleaned ⊛ dirty PSF + noise`. The switch affects the restored view only. The dirty view always sends every source through the residual layer, with nothing cleaned, whatever the switch (see Fourier preview). Its header reports the layer either way (`limited_by` "dirty view", outside and dropped sources) without a layer rms, because there the layer is the whole image. An empty sky still returns an (empty) residual layer, and the legacy generated `source_flux_jy` singleton is split like a catalogue component.
+The **CLEAN residuals** switch under **Imaging effects** in the Setup panel is off by default. When it is on, the restored view becomes `cleaned ⊗ clean beam + uncleaned ⊛ dirty PSF + noise`. The switch affects the restored view only. The dirty view always sends every source through the residual layer, with nothing cleaned, whatever the switch (see Fourier preview). Its header reports the layer either way (`limited_by` "dirty view", outside and dropped sources) without a layer rms, because there the layer is the whole image. An empty sky still returns an (empty) residual layer, and the legacy generated `source_flux_jy` singleton is split like a catalogue component.
 
 1. **Inside and outside.** "Outside" means outside the pass's imaged field, which is `pixels × cell`. It never means outside the zoomed or panned view. Sources outside the imaged field are never cleaned. Their uncleaned fraction is 1.
 2. **What CLEAN leaves.** CLEAN finds peaks in the dirty image and stops at the residual level `T`, so the split uses dirty-image brightness `P_dirty`, the source convolved with the dirty PSF (unit peak). For extended emission with a core-heavy array, `P_dirty` can be 2–3× the clean-beam peak.
    - **Catalogue components** leave `min(1, T/P_dirty)` of their flux uncleaned. A point source has `P_dirty = S`. For a Gaussian, `P_dirty/S` is the PSF-weighted mean of the unit-flux profile, measured on the dirty PSF of the split grid.
    - **Image models** are split per native pixel. Each model is drawn once, after the primary beam, onto a fixed grid of 1024² pixels with six pixels across the dirty beam's minor axis. The cell doubles until the grid is twice the model's footprint. The grid is convolved with the dirty PSF there. The uncleaned fraction starts at `min(1, T/|P_dirty|)` per grid pixel. It is then lowered, in up to eight passes, wherever the dirty image of the uncleaned part still exceeds `T` inside the image, because neighbouring emission adds dirty-beam wings. The fraction is interpolated to the model's native pixels and gives two copies of the model, cleaned and uncleaned, whose sum is the original. Cubes and Taylor terms are scaled per spatial pixel in every channel. The split is measured on the band-weighted image of the shown band, or on the shown channel. The split never depends on zoom, pan or preview size. Image models carry Stokes I only, so for Q, U and V only catalogue components are split.
-   - The split is cached by content: model hashes, phase centre, primary beam, weights, frequencies, Stokes, beams, gridding and image field.
+   - The split is cached by content: model hashes, phase centre, primary beam, weights, frequencies, Stokes, beams, gridding, image field and smearing.
 3. **CLEAN depth.** `T` is the highest of three levels:
    - the `-threshold` value, with Jy, mJy or µJy units;
    - `auto_threshold × σ`, where `σ` is the image rms when noise is simulated and 0 otherwise;
@@ -72,10 +72,60 @@ The **CLEAN residuals** switch in the sky preview is off by default. When it is 
    - **Level 1:** a grid five view-widths wide at the view cell. Sources within 1.5 view widths of the view centre are drawn on it. Their nearest periodic copy is at least 3 view widths from the view, and the error against a direct visibility sum stays below about 6% up to the edge of the zone.
    - **Level 0:** a full-field grid at cell `effective_fov/size`, also five widths wide. It holds everything within 1.5 image widths of the phase centre, minus the level-1 sources. It is evaluated at the view pixels by an exact separable Fourier sum, with the box ratio `sinc(k·cs/cs0)/sinc(k)`. Level 0 is cached by content (the split's key, phase centre, primary beam, weights, frequencies, Stokes, gridding, cell), bounded at 256 MB. Panning and zooming reuse it. Level 0 is band-limited at its own cell. Long-baseline sidelobe structure from far sources is therefore missing at fine zooms; real time and bandwidth smearing suppress most of it.
    - Sources beyond both zones are reported as dropped.
-5. **Compact sources.** Components smaller than three cells are placed exactly in Fourier space, brightest first and up to 4000 per level. Each is a circular Gaussian with the component's geometric-mean size, convolved with a smearing blur of FWHM `θ√(1/p − 1)`. Here `p` is the combined Bridle–Schwab time and bandwidth peak retention at the source offset. Extended components, compact ones beyond the budget and image-model pixels go through the preview's model plane, with no smearing blur.
+5. **Compact sources.** Components smaller than three cells are placed in Fourier space, brightest first and up to 4000 per level. With **Realistic smearing** off, each uses a circular Gaussian with the component's geometric-mean size convolved with an isotropic smearing blur of FWHM `θ√(1/p − 1)`, where `p` is the combined Bridle–Schwab time and bandwidth peak retention at the source offset, while extended components and image-model pixels go through the preview's model plane unblurred. With **Realistic smearing** on, every catalogue component and image-model pixel uses the anisotropic radial-bandwidth and UV-track time-smearing kernel below, and the CLEAN split uses the smeared dirty peaks.
 6. **Estimate check.** `outside_sources` lists the catalogue sources outside each pass's image and the brightest of them after the primary beam. It is a warning at ≥1000σ of the image rms and information otherwise.
 
 **Limitations.** The model is Högbom-like and unmasked. Real CLEAN without a mask can also place components on sidelobes of outside sources above `T`, and `-auto-mask` is not modelled. Inside, the residual peaks near `T` (within about 10–15%), but its spatial pattern is an approximation. Overlapping sources are split independently. The primary beam is the Gaussian main lobe, with no sidelobes, matching SKASim. The w-term is ignored (coplanar). The 2-D FITS download includes the residual layer when it is drawn; FITS cubes do not.
+
+## Realistic smearing (Estimate)
+
+The **Realistic smearing** switch under **Imaging effects** in the Setup panel is off by default. When enabled, observed views (`restored` and `dirty`), the CLEAN residual split and sidelobe layers, and both 2-D and 3-D FITS exports model anisotropic radial chromatic aberration over one channel width `Δν` and Earth-rotation UV-track smearing over one correlator dump `τ`, conserving total flux while reducing off-axis peaks and elongating off-axis sources.
+
+1. **Bandwidth smearing vector.** Averaging visibilities uniformly across a rectangular channel of width `Δν` centred on `ν̄` scales `(u, v) ∝ ν`. By the Fourier scaling theorem, a point source at SIN direction cosines `(l, m)` (radians) is convolved radially toward/away from the phase centre with a 1-D boxcar segment:
+
+   ```text
+   Δℓ_bw = (Δl_bw, Δm_bw) = (Δν / ν̄) · (l, m)
+   K_bw(k_l, k_m) = sinc(k_l Δl_bw + k_m Δm_bw),   sinc(x) = sin(πx) / (πx)
+   ```
+
+   For multi-frequency synthesis, `ν̄ = Σ_c s_c ν_c` is the imaging-weight-averaged frequency of the pass; for single-channel views and 3-D FITS cubes, `ν̄` is each channel's own centre frequency `ν_c` (so low-frequency channels smear more strongly than high-frequency channels across wide fractional bands).
+
+2. **UV-track time-average smearing vector.** Over one correlator integration `τ` (`ΔH = ω_E τ`, `ω_E = 2π / 86164.0905 rad/s`), a baseline `(X, Y, Z)` moves along its UV ellipse with exact derivatives:
+
+   ```text
+   du/dH = (cosH · X − sinH · Y) / λ =: m_⊥(H)
+   dv/dH = sinδ₀ · (sinH · X + cosH · Y) / λ = sinδ₀ · u
+   ```
+
+   Whereas `dv/dH = sinδ₀ · u` is exact for every baseline and hour angle, `du/dH` depends on baseline azimuth, non-coplanar `Z`, and hour angle. Fitting `du/dH ≈ a_uu u + a_uv v` by imaging-weight least squares across the track (`w_s = w_nat · g(u_s · ν_sub/ν̄, v_s · ν_sub/ν̄)`):
+
+   ```text
+   [ a_uu ]   [ S_uu   S_uv ]⁺ [ S_mu ]
+   [ a_uv ] = [ S_uv   S_vv ]  [ S_mv ]
+   ```
+
+   (using a rank-1 minimum-norm pseudoinverse on degenerate single-dump snapshots) leaves an unexplained variance `R² = S_mm − (a_uu S_mu + a_uv S_mv) ≥ 0` on multi-hour or non-coplanar tracks. Splitting the full mean drift `d₀(l, m) = (a_uu l + sinδ₀ m, a_uv l)` into two equal-weight symmetric branches `d₀ ± c(l, m)` with `c` `Σ_uv`-orthogonal to `d₀` (`c ∝ (S_vv d_{0,v} + S_uv d_{0,u}, −S_uv d_{0,v} − S_uu d_{0,u})`, scaled so `cᵀ Σ_uv c = l² R²`) preserves both the least-squares drift vector and the full-track second moment `E_w[(u' l + v' m)²]` across all position angles without mid-azimuth branch cancellation:
+
+   ```text
+   Δℓ_{t,±} = (Δl_{t,±}, Δm_{t,±}) = (ω_E τ) · (d₀(l, m) ± c(l, m))
+   K_t(k_l, k_m) = ½ sinc(k_l Δl_{t,+} + k_m Δm_{t,+}) + ½ sinc(k_l Δl_{t,−} + k_m Δm_{t,−})
+   ```
+
+   This reduces to a single branch near the poles (`R² → 0`, `(a_uu, a_uv) = (0, −1/sinδ₀)`), stays nonsingular at the equator (`δ₀ = 0°`, `dv/dH = 0`), and matches 96-sub-dump direct visibility integrations across `δ₀ ∈ [−80°, +45°]` and `PA ∈ [0°, 90°]` on 4 h tracks to `0.00%–6.1%` (`0.00%–5.5%` at `δ₀ = +45°`).
+
+3. **Exact boxcar peak retention.** Convolving a unit-peak Gaussian beam of FWHM `θ` (`σ = θ / √(8 ln 2)`) with a 1-D boxcar of length `L = β θ` gives the exact non-truncated peak retention:
+
+   ```text
+   R_box(β) = [ √(π / (4 ln 2)) · erf(√(ln 2) · β) ] / β,   R_box(0) = 1
+   ```
+
+   Notice `√(π / (4 ln 2)) ≈ 1.06447` and `√(ln 2) ≈ 0.83255` (matching Bridle & Schwab's bandwidth formula), but evaluating `R_box(|Δℓ_bw|/θ) · ∑_k w_k R_box(|Δℓ_{t,k}|/θ)` for **both** bandwidth and time avoids the unphysical zero clamping of the quadratic Taylor expansion `1 − 1.22×10⁻⁹ (r/θ)² τ²` at large offsets or long dumps.
+
+4. **Zoom-safe rendering without Nyquist Dirichlet crosses.**
+   - **Restored sky and 3-D FITS cubes (both `restored` and `dirty`):** When zoomed out (for example `cs ≈ 5″` vs a `1.5″` beam), the pixel-integrated unit-peak restoring beam (whose integral in pixel units is the beam solid angle `2π σ_maj σ_min` so `sky ⊗ beam` reads in Jy/beam) spans a single pixel, so its discrete Fourier transfer is flat out to Nyquist (`k = ±0.5`). Placing fractional-pixel Dirac deltas via continuous Fourier phases `exp(−2πi k·x₀)` against a flat transfer function would sample a 2-D Dirichlet kernel and create unphysical horizontal/vertical `sinc` crosses on compact sources. Instead, compact components are deposited onto the Jy/pixel sky plane along their exact `(Δx_bw, Δy_bw)` and `(Δx_{t,k}, Δy_{t,k})` pixel segments via bilinear splatting using positive Gauss–Legendre quadrature (`2–5` nodes for `0.05 < l ≤ 2 px`, giving exact `1/12` boxcar variance already at `2` nodes) and midpoint quadrature (`step ≤ 0.4 px` above `2 px`, with the product capped at `m₁ × m₂ ≤ 65536`; `m = 1` only for `l ≤ 0.05 px`). Extended Gaussians and FITS/cube image planes are convolved via 50%-overlapping 2-D Hann (`sin²`) tiles (`∑ w_p(x, y) ≡ 1`, adaptive tile stride when smearing varies rapidly across a tile) with non-negative physically clipped splatted parallelogram kernels before convolving with the restoring (or per-channel dirty-cube) transfer. Because the smearing quadrature weights, bilinear splatting, Hann tiles, parallelogram kernels and restoring kernel are all non-negative, non-negative Stokes `I` models stay non-negative (up to `~10⁻⁸` float32 FFT roundoff) while signed Stokes `Q/U/V` or absorption cubes preserve their sign without Nyquist Dirichlet cross artefacts at any zoom.
+   - **Dirty view and CLEAN residual sidelobes:** On the 5× padded UV-gridded sidelobe levels (`residuals.py`), compact and elliptical Gaussian components in the exact Fourier budget decompose into an exact isotropic minor-axis factor `exp(−2π² σ_min² (k_x² + k_y²))` plus 1-D Gauss-Hermite quadrature along the major-axis excess `√(σ_maj² − σ_min²)` and Gauss-Legendre quadrature along `(Δx_bw, Δy_bw)` and `(Δx_{t,k}, Δy_{t,k})`. Point-like sub-point batches on large grids (`n ≥ 1024`) are evaluated in one pass via a `1.5×`-oversampled 6-tap Kaiser–Bessel Type-1 NUFFT, while smaller or isotropic-width batches use separable `float32` `cgemm` products (with 32-row-blocked `sinc` strips as an extreme-streak fallback). Extended components and uncleaned image planes pass through the streaming Hann overlap-add parallelogram convolution before multiplying by the dirty transfer. In `prepare_split`, dirty-image component peaks and `1024²` image-model dirty maps include smearing attenuation before solving for the CLEAN stopping threshold `T`, reflecting the shallower effective CLEAN depth on smeared off-axis sources.
+
+**Limitations.** Channel bandpasses and correlator dumps are modelled as uniform rectangular boxcars. Higher-order (`≥ 3`-moment) baseline-to-baseline dispersion in `du/dH` beyond the 2-branch `Σ_uv`-orthogonal variance closure, non-coplanar `w`-term phase curvature, and time-varying primary-beam rotation are not included.
 
 ## Other estimates and diagnostics
 

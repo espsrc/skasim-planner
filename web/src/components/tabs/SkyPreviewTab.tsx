@@ -328,10 +328,10 @@ interface Props {
   centerM: number;
   onZoomPan: (zoom: number, l: number, m: number) => void;
   onNewNoise: () => void;
-  /** Restored view: draw CLEAN residuals (outside sources and flux below the CLEAN depth).
-   * The dirty view always draws every source and does not depend on it. */
+  /** Restored view: draw CLEAN residuals (outside sources and flux below the CLEAN depth). */
   residuals: boolean;
-  onResidualsChange: (on: boolean) => void;
+  /** Observed views: include realistic anisotropic bandwidth and time-average smearing. */
+  smearing: boolean;
   onDownloadFits: () => void;
   fitsBusy?: boolean;
   isCubePass?: boolean;
@@ -367,7 +367,7 @@ export function SkyPreviewTab({
   onZoomPan,
   onNewNoise,
   residuals,
-  onResidualsChange,
+  smearing,
   onDownloadFits,
   fitsBusy = false,
   isCubePass = false,
@@ -1963,10 +1963,18 @@ export function SkyPreviewTab({
                   </span>
                 )}
                 <span title={`UV gridding kernel: ${meta.gridding}`}>{meta.gridding === "kaiser_bessel" ? "KB" : meta.gridding}</span>
+                {smearing && (meta.view === "restored" || meta.view === "dirty") && meta.smearing && (
+                  <span
+                    className="sky-readout-tag"
+                    title="Realistic bandwidth and time-average smearing is enabled (Imaging effects in the setup panel)"
+                  >
+                    smearing
+                  </span>
+                )}
                 {residuals && meta.view === "restored" && meta.residuals && (
                   <span
                     className="sky-readout-tag"
-                    title="CLEAN residuals are drawn (Deconvolution in the display panel)"
+                    title="CLEAN residuals are drawn (Imaging effects in the setup panel)"
                   >
                     residuals
                   </span>
@@ -2422,29 +2430,6 @@ export function SkyPreviewTab({
             </section>
 
             <section className="insp-section">
-              <h3 className="insp-h3-tagged">
-                Deconvolution
-                <span className="insp-experimental" title="Experimental: an approximate model of CLEAN residuals, still being validated">
-                  experimental
-                </span>
-              </h3>
-              <Switch
-                on={residuals}
-                onChange={() => onResidualsChange(!residuals)}
-                label="CLEAN residuals"
-                hint="estimate"
-                title={
-                  "Affects the restored view only: it restores just the flux CLEAN removes and adds what " +
-                  "CLEAN leaves behind, convolved with the dirty beam: sources outside the imaged field " +
-                  "(pixels × cell, not the zoomed view) and inside flux below the CLEAN depth. " +
-                  "The dirty view always includes every source, whatever this switch. " +
-                  "Slower: the first render takes a few seconds."
-                }
-              />
-              {residuals && <ResidualSummary meta={meta} view={view} busy={busy} />}
-            </section>
-
-            <section className="insp-section">
               <h3>Preview &amp; export</h3>
               <div className="insp-row">
                 <label className="insp-inline">
@@ -2493,84 +2478,6 @@ export function SkyPreviewTab({
           </aside>
         )}
       </div>
-    </div>
-  );
-}
-
-/** A fraction as a percentage with two significant digits (0.0034 → "0.34%"). */
-function fmtPercent(fraction: number): string {
-  const pct = fraction * 100;
-  if (pct >= 99.95) return "100%";
-  if (pct < 0.001) return "<0.001%";
-  return `${pct >= 10 ? pct.toFixed(0) : pct.toPrecision(2)}%`;
-}
-
-/** CLEAN depth and outside-source numbers behind the residual layer. */
-function ResidualSummary({
-  meta,
-  view,
-  busy,
-}: {
-  meta: PreviewResult["meta"] | null | undefined;
-  view: PreviewView;
-  busy: boolean;
-}) {
-  if (view !== "restored" && view !== "dirty") {
-    return <p className="insp-note">Applies to the Restored view.</p>;
-  }
-  const r = meta?.residuals;
-  if (!r) {
-    // With the switch on, every restored or dirty preview carries a residual layer (an empty
-    // sky too). A preview without one is from before the switch was turned on: its residuals
-    // request is pending (possibly still in the debounce window, before `busy` is set).
-    return <p className="insp-note">{busy || meta ? "Computing…" : "No preview yet."}</p>;
-  }
-  const sigma = r.sigma_jy && r.sigma_jy > 0 ? r.sigma_jy : null;
-  const depth =
-    r.limited_by === "dirty view"
-      ? "Dirty view: nothing is deconvolved and every source is drawn, whatever this switch."
-      : r.limited_by === "imager"
-        ? "This imager does not deconvolve."
-        : r.threshold_jy == null
-          ? "No CLEAN iterations (niter 0)."
-          : `CLEAN to ${fmtJy(r.threshold_jy, "/b")}${sigma ? ` (${(r.threshold_jy / sigma).toFixed(1)}σ)` : ""}, ` +
-            (r.limited_by === "niter"
-              ? `where ${r.niter.toLocaleString()} iterations run out`
-              : r.limited_by === "auto-threshold"
-                ? "the auto-threshold"
-                : "the -threshold flag");
-  return (
-    <div className="insp-note">
-      <p>{depth}</p>
-      <p>
-        {r.outside_count > 0
-          ? `${r.outside_count.toLocaleString()} ${r.outside_count === 1 ? "source" : "sources"} outside the image, brightest ${fmtJy(r.brightest_outside_jy ?? 0)} after the primary beam.`
-          : "No catalogue sources outside the image."}
-      </p>
-      {r.dropped_count > 0 && (
-        <p>
-          {r.dropped_count.toLocaleString()} beyond 1.5 image widths are not drawn ({fmtJy(r.dropped_flux_jy ?? 0)} in total).
-        </p>
-      )}
-      {r.threshold_jy != null && r.uncleaned_fraction != null && (
-        <p>
-          {r.uncleaned_fraction > 0
-            ? `${fmtPercent(r.uncleaned_fraction)} of the flux inside the image stays uncleaned.`
-            : "No flux inside the image to clean."}
-        </p>
-      )}
-      {r.limited_by !== "dirty view" && r.multiscale && (
-        <p>
-          WSClean is set to multiscale CLEAN, while this estimate assumes Högbom-like CLEAN: the
-          residual of extended emission is a conservative upper bound.
-        </p>
-      )}
-      {r.layer_rms_jy != null && (
-        <p>
-          Residual layer here: rms {fmtJy(r.layer_rms_jy, "/b")}, peak {fmtJy(r.layer_peak_jy ?? 0, "/b")}
-          {sigma ? ` (${((r.layer_peak_jy ?? 0) / sigma).toFixed(1)}σ)` : ""}.
-        </p>
-      )}
     </div>
   );
 }

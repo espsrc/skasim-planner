@@ -15,7 +15,17 @@ from ..registry import station_sefds
 from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities, gridding_response
 from .sensitivity import sigma_natural_jy
-from .smearing import _block_reduce, catalogue_flux, primary_beam, stokes_flux_columns
+from .smearing import (
+    _block_reduce,
+    _cap_splat_pair,
+    _splat_axis_count,
+    _splat_box_rule,
+    build_smearing_model,
+    catalogue_flux,
+    primary_beam,
+    smear_plane_batched,
+    stokes_flux_columns,
+)
 from .uv import ARCSEC, uv_subband_freqs
 
 FWHM_TO_SIGMA = 1 / np.sqrt(8 * np.log(2))
@@ -780,11 +790,153 @@ class SkyPreview:
     beam_maj_arcsec: float | None = None
     beam_min_arcsec: float | None = None
     beam_pa_deg: float | None = None
-    # residuals.ResidualLayer: always in the dirty view, in the restored view with CLEAN residuals
-    residuals: object | None = None
+    residuals: object | None = None  # residuals.ResidualLayer when CLEAN residuals are drawn
+    smearing: object | None = None  # smearing.SmearingMeta when realistic smearing is enabled
 
 
 _STOKES_SEED_OFFSET = {"I": 0, "Q": 100_000, "U": 200_000, "V": 300_000}
+
+
+def _smeared_restored_plane(
+    run,
+    models,
+    singleton_flux: float,
+    freqs,
+    shares,
+    n: int,
+    cs: float,
+    cl: float,
+    cm: float,
+    stokes: str,
+    smear_mod,
+) -> np.ndarray:
+    """Build a strictly non-negative Jy/pixel plane with per-source & tiled parallelogram smearing.
+
+    Unlike unwindowed Fourier Dirac-delta placement (which aliases against an under-sampled
+    restoring beam into Dirichlet crosses when zoomed out), midpoint quadrature along each
+    source's bandwidth and time segments deposits strictly positive weights onto the pixel grid,
+    guaranteeing zero crosses or negative undershoots at every zoom while conserving flux.
+    """
+    from dataclasses import replace as dc_replace
+
+    ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
+    f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
+    sh = np.asarray(shares, dtype=np.float64)
+    sigma2 = np.array([run.beam.sigma_rad(fh) ** 2 for fh in f_hz], dtype=np.float64)
+
+    half_deg = 0.5 * n * cs
+    ce = np.array([cl - half_deg, cl + half_deg, cl - half_deg, cl + half_deg])
+    cn = np.array([cm - half_deg, cm - half_deg, cm + half_deg, cm + half_deg])
+    (cxbw, cybw), _ = smear_mod.vectors_px(ce, cn, cs)
+    c_segs = smear_mod.time_segments_px(ce, cn, cs)
+    max_ct = float(np.max([np.hypot(cxt, cyt) for _, cxt, cyt in c_segs]))
+    margin = max(32.0, float(0.5 * (np.max(np.hypot(cxbw, cybw)) + max_ct)) + 16.0)
+
+    cat_plane = np.zeros((n, n), dtype=np.float64)
+    ext_and_img_models = []
+
+    for m in models:
+        cols = getattr(m, "source_columns", None) if m.kind == "component_sky_model" else None
+        if cols is None:
+            ext_and_img_models.append(m)
+            continue
+        east_all, north_all = off_deg(cols.ra, cols.dec, ra0, dec0)
+        x_all = n // 2 - (east_all - cl) / cs
+        y_all = n // 2 - (north_all - cm) / cs
+        keep = (
+            np.isfinite(east_all)
+            & np.isfinite(north_all)
+            & (np.minimum(x_all, y_all) >= -margin)
+            & (np.maximum(x_all, y_all) <= n + margin)
+        )
+        if stokes == "V":
+            keep &= cols.flux_v != 0
+        elif stokes in ("Q", "U"):
+            keep &= (cols.flux_q != 0) | (cols.flux_u != 0)
+        if not keep.any():
+            continue
+        keep_idx = np.flatnonzero(keep)
+        rfk = cols.ref_freq[keep_idx]
+        safe_ref = np.where(rfk > 0, rfk, 1.0)
+        ratio = np.where(rfk > 0, f_hz[:, None] / safe_ref, 1.0)
+        spec_f = stokes_flux_columns(cols, keep_idx, f_hz, stokes) * (
+            ratio ** cols.spec_index[keep_idx]
+        )
+        r2 = np.deg2rad(east_all[keep_idx]) ** 2 + np.deg2rad(north_all[keep_idx]) ** 2
+        spec_f *= np.exp(-r2[None, :] / sigma2[:, None])
+        flux_vis = sh @ spec_f
+
+        maj_px = cols.major_axis[keep_idx] / (3600.0 * cs)
+        is_comp = maj_px < 1.2
+        comp_local = np.flatnonzero(is_comp)
+        if len(comp_local):
+            ec = east_all[keep_idx[comp_local]]
+            nc = north_all[keep_idx[comp_local]]
+            xc = x_all[keep_idx[comp_local]]
+            yc = y_all[keep_idx[comp_local]]
+            fc = flux_vis[comp_local]
+            (xbw, ybw), _ = smear_mod.vectors_px(ec, nc, cs)
+            l1 = np.hypot(xbw, ybw)
+            m1_raw = _splat_axis_count(l1)
+            radix = 131072
+            for w_seg, xt, yt in smear_mod.time_segments_px(ec, nc, cs):
+                fc_seg = fc * w_seg
+                l2 = np.hypot(xt, yt)
+                m2_raw = _splat_axis_count(l2)
+                m1_arr, m2_arr = _cap_splat_pair(m1_raw, m2_raw)
+                unsm = (m1_arr == 1) & (m2_arr == 1)
+                if unsm.any():
+                    _splat(cat_plane, xc[unsm], yc[unsm], fc_seg[unsm])
+                sm_idx = np.flatnonzero(~unsm)
+                if len(sm_idx):
+                    pairs = m1_arr[sm_idx] * radix + m2_arr[sm_idx]
+                    for code in np.unique(pairs):
+                        m1_v, m2_v = int(code // radix), int(code % radix)
+                        sel_all = sm_idx[pairs == code]
+                        s1, w1 = _splat_box_rule(m1_v)
+                        s2, w2 = _splat_box_rule(m2_v)
+                        w12 = w1[None, :, None] * w2[None, None, :]
+                        chunk_src = max(1, 65536 // max(1, m1_v * m2_v))
+                        for c0 in range(0, len(sel_all), chunk_src):
+                            sel = sel_all[c0 : c0 + chunk_src]
+                            sx = (
+                                xc[sel, None, None]
+                                + xbw[sel, None, None] * s1[None, :, None]
+                                + xt[sel, None, None] * s2[None, None, :]
+                            )
+                            sy = (
+                                yc[sel, None, None]
+                                + ybw[sel, None, None] * s1[None, :, None]
+                                + yt[sel, None, None] * s2[None, None, :]
+                            )
+                            sf = fc_seg[sel, None, None] * w12
+                            _splat(cat_plane, sx.ravel(), sy.ravel(), sf.ravel())
+
+        ext_local = np.flatnonzero(~is_comp)
+        if len(ext_local):
+            scale = np.zeros(len(cols.flux_i), dtype=np.float64)
+            scale[keep_idx[ext_local]] = 1.0
+            new_cols = dc_replace(
+                cols,
+                flux_i=cols.flux_i * scale,
+                flux_q=cols.flux_q * scale,
+                flux_u=cols.flux_u * scale,
+                flux_v=cols.flux_v * scale,
+            )
+            m_ext = dc_replace(m)
+            object.__setattr__(m_ext, "_source_columns", new_cols)
+            ext_and_img_models.append(m_ext)
+
+    if singleton_flux:
+        _splat(cat_plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_flux)
+
+    if ext_and_img_models:
+        img_plane = model_plane(
+            run, ext_and_img_models, freqs, shares, n, cs, cl, cm, True, stokes=stokes
+        )
+        if img_plane.any():
+            cat_plane += smear_plane_batched(img_plane, smear_mod, cs, cl, cm)
+    return cat_plane.astype(np.float32, copy=False)
 
 
 def render_sky_preview(
@@ -808,6 +960,7 @@ def render_sky_preview(
     exact=False,
     uv_grid_cache=None,
     residuals=False,
+    smearing=False,
 ):
     """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid).
 
@@ -867,18 +1020,21 @@ def render_sky_preview(
             exact=exact,
             channel_freq_mhz=float(freqs[0]) if channel is not None else None,
             grid_cache=uv_grid_cache,
+            smearing=bool(smearing),
         )
         split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
-    if split is not None and view == "restored":
-        from .residuals import cleaned_plane
+    smear_mod = smear_meta = None
+    if smearing and observed:
+        import math as _math
 
-        plane = cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes)
-    elif split is not None:
-        plane = None  # the dirty view is drawn entirely by the residual layer
-    else:
-        plane = model_plane(run, sky, freqs, shares, n, cs, cl, cm, view != "model", stokes=stokes)
+        f_eff = float(np.dot(freqs, shares))
+        smear_mod = build_smearing_model(run, weights, eff_freq_mhz=f_eff)
+        smear_meta = smear_mod.view_meta(
+            float(cl), float(cm), 0.5 * size * cs, _math.sqrt(eff_maj * eff_min)
+        )
     singleton = models is None and not run.models and len(run.config.source_flux_jy or ()) == 1
-    if singleton and split is None:  # in the full-sky path the split carries the singleton
+    singleton_flux = 0.0
+    if singleton and split is None:
         gen_flux = {
             "I": run.config.source_flux_jy,
             "Q": run.config.stokes_q_jy,
@@ -886,8 +1042,27 @@ def render_sky_preview(
             "V": run.config.stokes_v_jy,
         }.get(stokes)
         if gen_flux and len(gen_flux) == 1 and gen_flux[0]:
+            singleton_flux = float(gen_flux[0])
+    if smear_mod is not None and view == "restored":
+        restored_models = (
+            split.component_models(1.0 - split.fraction) + split.cleaned_images
+            if split is not None
+            else tuple(sky)
+        )
+        plane = _smeared_restored_plane(
+            run, restored_models, singleton_flux, freqs, shares, n, cs, cl, cm, stokes, smear_mod
+        )
+    elif split is not None and view == "restored":
+        from .residuals import cleaned_plane
+
+        plane = cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes)
+    elif split is not None:
+        plane = None  # the dirty view is drawn entirely by the residual layer
+    else:
+        plane = model_plane(run, sky, freqs, shares, n, cs, cl, cm, view != "model", stokes=stokes)
+        if singleton_flux:
             # A generated singleton is represented at the resolved phase centre.
-            _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, gen_flux[0])
+            _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_flux)
     sigma = expected_sigma = 0.0
     layer = None
     if observed:
@@ -977,6 +1152,7 @@ def render_sky_preview(
         beam_min_arcsec=eff_min,
         beam_pa_deg=eff_pa,
         residuals=layer,
+        smearing=smear_meta,
     )
 
 
@@ -1003,6 +1179,7 @@ def render_sky_preview_fits(
     exact=False,
     uv_grid_cache=None,
     residuals=False,
+    smearing=False,
 ) -> tuple[bytes, bool, int]:
     """Render the displayed sky preview viewport as a FITS image (2D) or spectral cube (3D).
 
@@ -1046,6 +1223,7 @@ def render_sky_preview_fits(
             exact=exact,
             uv_grid_cache=uv_grid_cache,
             residuals=residuals,
+            smearing=smearing,
         )
         cs = prev.cell_arcsec / 3600.0
         cl, cm = prev.center_l_deg, prev.center_m_deg
@@ -1193,20 +1371,36 @@ def render_sky_preview_fits(
 
         for ch in range(n_chan):
             f_ch = float(all_freqs[ch])
-            plane = model_plane(
-                run,
-                active_models,
-                np.array([f_ch]),
-                np.array([1.0]),
-                n,
-                cs,
-                cl,
-                cm,
-                view != "model",
-                stokes=stokes,
-            )
-            if singleton_val:
-                _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_val)
+            if observed and smearing:
+                smear_ch = build_smearing_model(run, weights, eff_freq_mhz=f_ch)
+                plane = _smeared_restored_plane(
+                    run,
+                    active_models,
+                    singleton_val,
+                    np.array([f_ch]),
+                    np.array([1.0]),
+                    n,
+                    cs,
+                    cl,
+                    cm,
+                    stokes,
+                    smear_ch,
+                )
+            else:
+                plane = model_plane(
+                    run,
+                    active_models,
+                    np.array([f_ch]),
+                    np.array([1.0]),
+                    n,
+                    cs,
+                    cl,
+                    cm,
+                    view != "model",
+                    stokes=stokes,
+                )
+                if singleton_val:
+                    _splat(plane, n // 2 + cl / cs, n // 2 + cm / cs, singleton_val)
             if observed:
                 if view == "dirty":
                     f_grid = _dirty_channel_grid_freq(f_ch, mean_freq)
@@ -1223,7 +1417,8 @@ def render_sky_preview_fits(
                 else:
                     scale_f = 1.0 if fixed_beam else (mean_freq / f_ch)
                     transfer_r = _get_restoring(scale_f)
-                spec_c64 = np.fft.rfft2(plane.astype(np.float32, copy=False)) * transfer_r
+                plane_rfft = np.fft.rfft2(plane.astype(np.float32, copy=False))
+                spec_c64 = plane_rfft * transfer_r
                 if use_noise:
                     tn_base = local_tn.get(f_grid)
                     if tn_base is None:
@@ -1331,6 +1526,8 @@ def render_sky_preview_fits(
         hdr["HISTORY"] = "Cube export does not include the CLEAN residual layer."
     elif residuals and view == "restored":
         hdr["HISTORY"] = "Includes the estimated CLEAN residual layer (experimental)."
+    if smearing and view in ("restored", "dirty"):
+        hdr["HISTORY"] = "Includes realistic anisotropic bandwidth and time-average smearing."
     buf = io.BytesIO()
     hdul = fits.HDUList([hdu, beams_hdu]) if beams_hdu is not None else fits.HDUList([hdu])
     hdul.writeto(buf)
