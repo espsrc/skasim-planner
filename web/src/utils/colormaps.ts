@@ -207,8 +207,10 @@ export interface SigmaRefInputs {
  *
  * "image" (CARTA-like, default): the full-resolution image noise, so the scale does not change
  * when zooming even though zoomed-out display pixels average the noise down. The full-resolution
- * (pixel-averaging corrected) rms of each displayed artefact layer is added in quadrature. Falls
- * back to the displayed σ (with displayed layer rms) when the server reports no image noise.
+ * (pixel-averaging corrected) rms of each displayed artefact layer (CLEAN residuals and
+ * calibration scatter) is added in quadrature, including on noiseless plans (`image_sigma_jy = 0`,
+ * `sigma_jy = 0`). Falls back to the displayed σ (with displayed layer rms) only when an older
+ * server omits `image_sigma_jy` while reporting a positive `sigma_jy`.
  * "display": the measured rms of the displayed pixels (drops as √N when pixel-averaged).
  */
 export function referenceSigma(meta: SigmaRefInputs | null | undefined, mode: SigmaRefMode): number {
@@ -218,15 +220,16 @@ export function referenceSigma(meta: SigmaRefInputs | null | undefined, mode: Si
   const img = meta.image_sigma_jy;
   const hasImg = img != null && Number.isFinite(img) && img > 0;
   const base = hasImg ? img : shown;
-  const layer = hasImg
+  const useFull = hasImg || !(shown > 0);
+  const resRaw = useFull
     ? meta.residuals?.layer_rms_jy
     : (meta.residuals?.layer_rms_display_jy ?? meta.residuals?.layer_rms_jy);
-  const clean = base > 0 && layer != null && Number.isFinite(layer) && layer > 0
-    ? Math.hypot(base, layer) : base;
-  const cal = hasImg || !(shown > 0)
+  const calRaw = useFull
     ? meta.calibration?.layer_rms_jy
     : (meta.calibration?.layer_rms_display_jy ?? meta.calibration?.layer_rms_jy);
-  return cal != null && Number.isFinite(cal) && cal > 0 ? Math.hypot(clean, cal) : clean;
+  const resRms = resRaw != null && Number.isFinite(resRaw) && resRaw > 0 ? resRaw : 0;
+  const calRms = calRaw != null && Number.isFinite(calRaw) && calRaw > 0 ? calRaw : 0;
+  return Math.hypot(base, resRms, calRms);
 }
 
 /** Fraction of the display span below which a bright field starts to dominate β.

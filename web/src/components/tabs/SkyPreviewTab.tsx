@@ -1979,6 +1979,19 @@ export function SkyPreviewTab({
                     residuals
                   </span>
                 )}
+                {(meta.view === "restored" || meta.view === "dirty") &&
+                  meta.calibration &&
+                  (meta.calibration.amp_rms_pct > 0 || meta.calibration.phase_rms_deg > 0) && (
+                    <span
+                      className="sky-readout-tag"
+                      title={
+                        `Experimental calibration errors are active: ${meta.calibration.amp_rms_pct}% amp, ` +
+                        `${meta.calibration.phase_rms_deg}° phase, ${meta.calibration.interval_s} s interval (Imaging effects in the setup panel)`
+                      }
+                    >
+                      cal errors
+                    </span>
+                  )}
                 {meta.view === "dirty" && (meta.residuals?.dropped_count ?? 0) > 0 && (
                   <span
                     className="sky-readout-tag"

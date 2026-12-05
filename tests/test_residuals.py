@@ -707,3 +707,29 @@ def test_high_zoom_midfield_dirty_and_residual_use_intermediate_level(small_fiel
     corr = float(np.corrcoef(got, truth)[0, 1])
     assert 0.90 <= ratio <= 1.10
     assert corr >= 0.90
+
+
+def test_k_sinc2_avg_asymptotic_and_wideband():
+    th = (np.arange(16384, dtype=np.float64) + 0.5) * (0.5 * np.pi / 16384)
+    ct = np.cos(th)
+    for a in (0.0, 0.5, 5.0, 25.0, 50.0):
+        ref = float(np.mean(np.sinc(a * ct) ** 2))
+        got = float(residuals_module._k_sinc2_avg(np.array([a]))[0])
+        assert got == pytest.approx(ref, rel=2e-3)
+    for a in (60.0, 500.0, 3000.0, 50000.0):
+        ref = 1.0 / (math.pi * a)
+        got = float(residuals_module._k_sinc2_avg(np.array([a]))[0])
+        assert got == pytest.approx(ref, rel=5e-4)
+
+
+def test_sidelobe_ladder_zoom_lt_1_omits_covered_full_level():
+    ef, size = 0.7, 256
+    cs0 = ef / size
+    # Zoom 0.5 unpanned: view.zone already covers the full-field level, so only 1 level is emitted.
+    lad_unpanned = residuals_module.sidelobe_ladder(ef, size, cs0 / 0.5, 0.0, 0.0)
+    assert len(lad_unpanned) == 1
+    assert not lad_unpanned[0].coarse
+    # Zoom 0.5 heavily panned: view.zone does not cover full-field, so full-field level is kept.
+    lad_panned = residuals_module.sidelobe_ladder(ef, size, cs0 / 0.5, 2.0 * ef, 0.0)
+    assert len(lad_panned) == 2
+    assert lad_panned[1].coarse and lad_panned[1].cs == pytest.approx(cs0)

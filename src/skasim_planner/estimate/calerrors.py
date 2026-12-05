@@ -23,25 +23,31 @@ from .residuals import (
     SPLIT_GRID,
     _BoundedCache,
     _footprint,
+    _grid_lm,
+    _q,
     _run_key,
     _split_cell,
     component_peaks,
     level_source_weights,
+    model_key,
     prepare_split,
     render_sidelobe_image,
     sidelobe_ladder,
     sidelobe_sampling,
     weighted_quantiles,
 )
-from .uv import baseline_vectors, uv_chunks, uv_subband_freqs
+from .uv import baseline_vectors_ordered, uv_subband_freqs
 
 CAL_LADDER_STEP = 2
 _N_UV_BINS = 64
-_ORTH_N_ANGLES = 32
+_ORTH_N_ANGLES = 128
+_ORTH_N_HALF = 48
+_ORTH_LARGE_A = 40.0
 _ORTH_N_QUANTILES = 16
 _ORTH_THETA = (np.arange(_ORTH_N_ANGLES, dtype=np.float64) + 0.5) * (0.5 * np.pi / _ORTH_N_ANGLES)
-_ORTH_COS = np.cos(_ORTH_THETA)[None, None, :]
-_ORTH_SIN = np.sin(_ORTH_THETA)[None, None, :]
+_ORTH_COS = np.cos(_ORTH_THETA)
+_ORTH_SIN = np.sin(_ORTH_THETA)
+_ORTH_U = (np.arange(_ORTH_N_HALF, dtype=np.float64) + 0.5) / _ORTH_N_HALF
 
 
 @dataclass(frozen=True)
@@ -119,34 +125,6 @@ def _interval_overlaps(first_dump, end_dump, dump_time, interval):
     edges = np.ceil(np.arange(first + 1, last + 1) * (interval / dump_time) - 0.5)
     fractions = np.diff(np.r_[first_dump, edges, end_dump]) / (end_dump - first_dump)
     return first, fractions
-
-
-class _IntervalPower:
-    """Accumulate the squared weight per physical interval and baseline."""
-
-    def __init__(self, baselines):
-        self.pending = np.zeros(baselines)
-        self.last = -1
-        self.power = 0.0
-
-    def add(self, first, fractions, wt):
-        if first != self.last:
-            self.power += self._square(self.pending)
-            self.pending = fractions[0] * wt
-        else:
-            self.pending += fractions[0] * wt
-        if len(fractions) > 1:
-            interior = fractions[1:-1]
-            self.power += self._square(self.pending) + self._square(interior) * self._square(wt)
-            self.pending = fractions[-1] * wt
-        self.last = first + len(fractions) - 1
-
-    def total(self):
-        return self.power + self._square(self.pending)
-
-    @staticmethod
-    def _square(vector):
-        return np.einsum("i,i->", vector, vector)
 
 
 @dataclass(frozen=True)
@@ -295,6 +273,17 @@ def _cell_clip_cells(
     return tuple(dict.fromkeys(clips))
 
 
+def _sinc_f32(x: np.ndarray) -> np.ndarray:
+    """Fast float32 sin(pi x) / (pi x) without float64 promotion."""
+    px = np.asarray(x, dtype=np.float32) * np.float32(np.pi)
+    zero = px == np.float32(0.0)
+    safe = np.where(zero, np.float32(1.0), px)
+    out = np.sin(px)
+    out /= safe
+    out[zero] = np.float32(1.0)
+    return out
+
+
 class _ErrorGrid:
     """Grid one orientation, then add its reversed, conjugate counterpart."""
 
@@ -304,21 +293,26 @@ class _ErrorGrid:
         width = n * self.scale
         self.data = np.zeros((width, width), dtype=np.complex64)
 
-    def add(self, u, v, value, uv_to_cell):
+    def add_inbounds(self, u, v, value, uv_to_cell):
         width = self.data.shape[0]
+        scale = uv_to_cell * self.scale
+        # Array columns run west and rows run south. The positive visibility phase in
+        # (east, north) is the negative Fourier-grid index in array coordinates.
+        a = -np.floor(u * scale + 0.5).astype(np.int32)
+        b = -np.floor(v * scale + 0.5).astype(np.int32)
+        a += np.where(a < 0, np.int32(width), np.int32(0))
+        b += np.where(b < 0, np.int32(width), np.int32(0))
+        b *= np.int32(width)
+        b += a
+        np.add.at(self.data.ravel(), b, value)
+
+    def add(self, u, v, value, uv_to_cell):
         # Equivalent to keeping abs(floor(uv * uv_to_cell + 0.5)) < n / 2.
         limit = ((self.n - 1) // 2 + 0.5) / uv_to_cell
         keep = (u >= -limit) & (u < limit) & (v >= -limit) & (v < limit)
         if not keep.any():
             return
-        scale = uv_to_cell * self.scale
-        # Array columns run west and rows run south. The positive visibility phase in
-        # (east, north) is the negative Fourier-grid index in array coordinates.
-        a = -np.floor(u[keep] * scale + 0.5).astype(np.int32)
-        b = -np.floor(v[keep] * scale + 0.5).astype(np.int32)
-        a += np.where(a < 0, np.int32(width), np.int32(0))
-        b += np.where(b < 0, np.int32(width), np.int32(0))
-        np.add.at(self.data.ravel(), b * width + a, value[keep])
+        self.add_inbounds(u[keep], v[keep], value[keep], uv_to_cell)
 
     def finish(self):
         grid = self.data
@@ -363,19 +357,29 @@ def _sample_rule(ctx, n):
 def _build_transfers(ctx, params, n, cells, nt, freqs):
     run = ctx.run
     stations = run.array.n_stations
-    i, j = np.triu_indices(stations, 1)
+    bx, by, bz, perm = baseline_vectors_ordered(run.array)
+    i_raw, j_raw = np.triu_indices(stations, 1)
+    i = i_raw[perm]
+    j = j_raw[perm]
+    nat = np.ascontiguousarray(ctx.weights.density.natural[perm])
     interval = _interval(run, params)
     gains = _gains(params, _solution_count(run, interval), stations)
     coherence = params.coherence
     # Assign every physical dump to one of the retained UV steps. This leaves the UV
     # quadrature unchanged, while gains are averaged over the actual dumps in the step.
     edges = (np.arange(nt + 1, dtype=np.int64) * run.n_timesteps + nt // 2) // nt
-    refs = np.asarray(uv_subband_freqs(run))
-    freqs_arr = np.asarray(freqs)
+    refs = np.asarray(uv_subband_freqs(run), dtype=np.float64)
+    freqs_arr = np.asarray(freqs, dtype=np.float64)
     sub_idx = np.abs(freqs_arr[:, None] - refs[None, :]).argmin(axis=1)
-    ratio = refs[sub_idx] / freqs_arr
+    f_scales = freqs_arr * (1e6 / C_M_S)
+    ref_scales = refs * (1e6 / C_M_S)
+    used_bands = tuple(int(b) for b in np.unique(sub_idx))
+    band_counts = {b: int(np.sum(sub_idx == b)) for b in used_bands}
+    band_mean_scale = {b: float(f_scales[sub_idx == b].mean()) for b in used_bands}
     grids = [_ErrorGrid(n, ctx.gridding) for _ in cells]
     uv_to_cell = n * np.deg2rad(cells)
+    grid_limits = [((n - 1) // 2 + 0.5) / float(scale) for scale in uv_to_cell]
+    grid_order = sorted(range(len(grids)), key=lambda gi: grid_limits[gi], reverse=True)
     ef = run.geometries[ctx.tag].effective_fov_deg
     size = max(1, n // PAD)
     cell_clips = {cell: _cell_clip_cells(ef, size, cell) for cell in cells}
@@ -385,100 +389,143 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
             pairs.append((clip_cs, cell))
     pairs = list(dict.fromkeys(pairs))
     pair_index = {pair: idx for idx, pair in enumerate(pairs)}
-    # Group pairs by box_cs so sinc(u * box) * sinc(v * box) is evaluated once per unique box_cs.
-    box_groups: list[tuple[np.float32, float, list[tuple[float, int]]]] = []
+    # Group pairs by box_cs and sort descending by outer UV limit so clip masks nest.
+    box_groups: list[tuple[float, float, list[tuple[float, int]]]] = []
     for box_cs in dict.fromkeys(cells):
-        box_rad = np.float32(np.deg2rad(box_cs))
-        lim_outer = ((n - 1) // 2 + 0.5) / (n * np.deg2rad(box_cs))
-        sub = [
-            (((n - 1) // 2 + 0.5) / (n * np.deg2rad(clip_cs)), pair_index[(clip_cs, box_cs)])
-            for clip_cs in cell_clips[box_cs]
-        ]
+        box_rad = float(np.deg2rad(box_cs))
+        sub = sorted(
+            (
+                (((n - 1) // 2 + 0.5) / (n * np.deg2rad(clip_cs)), pair_index[(clip_cs, box_cs)])
+                for clip_cs in cell_clips[box_cs]
+            ),
+            key=lambda item: item[0],
+            reverse=True,
+        )
+        lim_outer = sub[0][0]
         box_groups.append((box_rad, lim_outer, sub))
-    bx, by, bz = baseline_vectors(run.array)
+    box_groups.sort(key=lambda item: item[1], reverse=True)
     sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd = math.sin(run.center.dec.rad)
+    cd = math.cos(run.center.dec.rad)
     f_mid = (
         float(ctx.channel_freq_mhz)
         if ctx.channel_freq_mhz is not None
         else float(run.channel_frequencies_mhz.mean())
     )
     scale_mid = f_mid * 1e6 / C_M_S
-    f_to_mid = f_mid / float(freqs[0])
     b_max = float(np.sqrt(np.max(bx * bx + by * by + bz * bz))) if len(bx) else 1.0
     d = ctx.weights.density
     u_hi = max(10.0, d.du * len(d.grid) * 0.72, b_max * scale_mid * 1.01)
     u_lo = max(0.5, min(d.du * 0.5, u_hi * 1e-4))
     radial_hist = _RadialIntervalHist(len(i), len(pairs), u_lo, u_hi, _N_UV_BINS)
     sw = 0.0
-    row = 0
-    for k, u, v in uv_chunks(run, nt, freqs):
-        if k == 0:
-            t_rows = np.arange(row, row + len(u))
-            overlaps = [
-                _interval_overlaps(edges[t], edges[t + 1], run.dump_time_s, interval)
-                for t in t_rows
-            ]
-            h = run.hour_angle_start_rad + (t_rows[:, None] + 0.5) * sweep / nt
-            u_mid = u * f_to_mid
-            v_mid = v * f_to_mid
-            mer = (np.cos(h) * bx[None, :] - np.sin(h) * by[None, :]) * scale_mid
-            u_rad = np.hypot(u_mid, v_mid)
-            du_rad = np.hypot(mer, sd * u_mid)
-            row += len(u)
-            eta = np.empty(u.shape, dtype=np.complex64)
-            for t, (first, fractions) in enumerate(overlaps):
-                g = gains[first : first + len(fractions)]
-                if len(fractions) == 1:
-                    eta[t] = g[0, i] * g[0, j].conj() - coherence
+    nb = len(bx)
+    step = max(1, 131072 // max(1, nb))
+    single_band = len(used_bands) == 1
+    for start in range(0, nt, step):
+        end = min(start + step, nt)
+        t_rows = np.arange(start, end)
+        overlaps = [
+            _interval_overlaps(edges[t], edges[t + 1], run.dump_time_s, interval) for t in t_rows
+        ]
+        h = run.hour_angle_start_rad + (t_rows[:, None] + 0.5) * sweep / nt
+        sh, ch = np.sin(h), np.cos(h)
+        um = sh * bx + ch * by
+        mer_m = ch * bx - sh * by
+        vm = (-sd) * mer_m + cd * bz
+        u_mid = um * scale_mid
+        v_mid = vm * scale_mid
+        mer = mer_m * scale_mid
+        u_rad = np.hypot(u_mid, v_mid)
+        du_rad = np.hypot(mer, sd * u_mid)
+        eta = np.empty(um.shape, dtype=np.complex64)
+        for t, (first, fractions) in enumerate(overlaps):
+            g = gains[first : first + len(fractions)]
+            if len(fractions) == 1:
+                eta[t] = g[0, i] * g[0, j].conj() - coherence
+            elif len(fractions) <= 4:
+                f32 = fractions.astype(np.float32)
+                acc = f32[0] * (g[0, i] * g[0, j].conj())
+                for m in range(1, len(f32)):
+                    acc += f32[m] * (g[m, i] * g[m, j].conj())
+                eta[t] = acc - coherence
+            else:
+                product = (g.T * fractions.astype(np.float32)) @ g.conj()
+                eta[t] = product[i, j] - coherence
+        interval_weights = np.zeros(um.shape, dtype=np.float64)
+        disp_weights = [np.zeros(um.shape, dtype=np.float32) for _ in pairs]
+        um_f32 = um.astype(np.float32)
+        vm_f32 = vm.astype(np.float32)
+        band_val: dict[int, np.ndarray] = {}
+        for band in used_bands:
+            gain = ctx.weights._sample_gain_scaled(um, vm, float(ref_scales[band]))
+            wt = nat * gain
+            bc = band_counts[band]
+            wt_band = wt if bc == 1 else wt * bc
+            interval_weights += wt_band
+            band_val[band] = np.multiply(wt, eta, dtype=np.complex64)
+            # Evaluate the pixel-box sinc once per sub-band (once per chunk on narrow bands).
+            bs = band_mean_scale[band]
+            inv_bs = 1.0 / bs
+            um_g, vm_g = um, vm
+            uf_g, vf_g = um_f32, vm_f32
+            wt_g = wt_band.astype(np.float32, copy=False)
+            idx_g: np.ndarray | None = None
+            for box_rad, lim_outer, sub in box_groups:
+                lim_m = lim_outer * inv_bs
+                keep = (um_g >= -lim_m) & (um_g < lim_m) & (vm_g >= -lim_m) & (vm_g < lim_m)
+                if not keep.any():
+                    break
+                um_g, vm_g = um_g[keep], vm_g[keep]
+                uf_g, vf_g, wt_g = uf_g[keep], vf_g[keep], wt_g[keep]
+                idx_g = np.flatnonzero(keep) if idx_g is None else idx_g[keep]
+                scale_f32 = np.float32(bs * box_rad)
+                wb = wt_g * (_sinc_f32(uf_g * scale_f32) * _sinc_f32(vf_g * scale_f32))
+                if single_band:
+                    disp_weights[sub[0][1]].ravel()[idx_g] = wb
                 else:
-                    product = (g.T * fractions.astype(np.float32)) @ g.conj()
-                    eta[t] = product[i, j] - coherence
-            interval_weights = np.zeros(u.shape)
-            disp_weights = [np.zeros(u.shape) for _ in pairs]
-            band_cache = {}
-        band = sub_idx[k]
-        if band not in band_cache:
-            gain = (
-                ctx.weights.sample_gain(u, v)
-                if ratio[k] == 1
-                else ctx.weights.sample_gain(u * ratio[k], v * ratio[k])
+                    disp_weights[sub[0][1]].ravel()[idx_g] += wb
+                if len(sub) > 1:
+                    um_s, vm_s, wb_s, idx_s = um_g, vm_g, wb, idx_g
+                    for lim_sub, pi in sub[1:]:
+                        lim_sm = lim_sub * inv_bs
+                        sub_keep = (
+                            (um_s >= -lim_sm)
+                            & (um_s < lim_sm)
+                            & (vm_s >= -lim_sm)
+                            & (vm_s < lim_sm)
+                        )
+                        if not sub_keep.any():
+                            break
+                        um_s, vm_s = um_s[sub_keep], vm_s[sub_keep]
+                        wb_s, idx_s = wb_s[sub_keep], idx_s[sub_keep]
+                        if single_band:
+                            disp_weights[pi].ravel()[idx_s] = wb_s
+                        else:
+                            disp_weights[pi].ravel()[idx_s] += wb_s
+        for ti, (first, fractions) in enumerate(overlaps):
+            radial_hist.add(
+                first,
+                fractions,
+                interval_weights[ti],
+                [dw[ti] for dw in disp_weights],
+                u_rad[ti],
+                du_rad[ti],
             )
-            band_cache[band] = ctx.weights.density.natural * gain
-        wt = band_cache[band]
-        interval_weights += wt
-        for box_rad, lim_outer, sub in box_groups:
-            keep0 = (u >= -lim_outer) & (u < lim_outer) & (v >= -lim_outer) & (v < lim_outer)
-            if not keep0.any():
-                continue
-            uk = u[keep0]
-            vk = v[keep0]
-            wb = (
-                wt[keep0]
-                * np.sinc(uk.astype(np.float32) * box_rad)
-                * np.sinc(vk.astype(np.float32) * box_rad)
-            )
-            disp_weights[sub[0][1]][keep0] += wb
-            if len(sub) > 1:
-                idx0 = np.flatnonzero(keep0)
-                for lim_sub, pi in sub[1:]:
-                    sub_keep = (uk >= -lim_sub) & (uk < lim_sub) & (vk >= -lim_sub) & (vk < lim_sub)
-                    if sub_keep.any():
-                        disp_weights[pi].ravel()[idx0[sub_keep]] += wb[sub_keep]
-        if k == len(freqs) - 1:
-            for ti, (first, fractions) in enumerate(overlaps):
-                radial_hist.add(
-                    first,
-                    fractions,
-                    interval_weights[ti],
-                    [dw[ti] for dw in disp_weights],
-                    u_rad[ti],
-                    du_rad[ti],
-                )
-            sw += interval_weights.sum()
-        values = np.multiply(wt, eta, dtype=np.complex64)
-        for grid, scale in zip(grids, uv_to_cell, strict=True):
-            grid.add(u, v, values, scale)
+        sw += interval_weights.sum()
+        for k in range(len(freqs)):
+            fs = float(f_scales[k])
+            inv_fs = 1.0 / fs
+            um_k, vm_k, val_k = um, vm, band_val[int(sub_idx[k])]
+            for gi in grid_order:
+                lim_m = grid_limits[gi] * inv_fs
+                keep = (um_k >= -lim_m) & (um_k < lim_m) & (vm_k >= -lim_m) & (vm_k < lim_m)
+                if not keep.any():
+                    break
+                um_k = um_k[keep]
+                vm_k = vm_k[keep]
+                val_k = val_k[keep]
+                grids[gi].add_inbounds(um_k, vm_k, val_k, uv_to_cell[gi] * fs)
     if not sw:
         raise ValueError("No weighted visibilities on the calibration track")
     # Fringe-diagonal prediction at unit PSF peak, before the viewport clips or averages UV.
@@ -488,7 +535,6 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
     dr = sw / math.sqrt(variance) if variance > 0 else None
     box, _, inverse_response = _grid_box_and_response(n, ctx.gridding)
     out = {}
-    del grid
     for cell in reversed(cells):
         transfer = grids.pop().finish() * np.float32(n * n / (2 * sw))
         if inverse_response is not None:
@@ -504,7 +550,7 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
 
 
 _TRANSFER_CACHE = _BoundedCache(160 * 2**20)
-_PEAK_CACHE = _BoundedCache(64 * 1024)
+_PEAK_CACHE = _BoundedCache(8 * 1024)
 # Lock only the cache miss path, including the large gridding allocation.
 _BUILD_LOCK = threading.Lock()
 
@@ -524,38 +570,128 @@ def _transfers(ctx, params, n, cells):
     return found
 
 
-def _apparent_peak(ctx, split):
-    """Peak apparent brightness in an unaveraged restoring beam, before calibration."""
-    key = split.key
-    peak = _PEAK_CACHE.get(key, ctx.weights)
-    if peak is not None:
-        return peak
-    peak = float(component_peaks(split.comps, ctx.beam).max(initial=0))
-    if ctx.stokes == "I":
+def _apparent_peak(ctx, split, dropped, zones):
+    """Peak apparent brightness of rendered sources in an unaveraged restoring beam."""
+    kept = ~dropped
+    peak = (
+        float(component_peaks(split.comps, ctx.beam)[kept].max(initial=0.0)) if kept.any() else 0.0
+    )
+    if ctx.stokes == "I" and split.uncleaned_images:
         run = ctx.run
+        ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
         n = SPLIT_GRID
+        split_cs = _split_cell(ctx)
+        ctx_key = (
+            round(ra0, 10),
+            round(dec0, 10),
+            repr(run.beam),
+            # model_plane integrates spectral cubes over the channel width or band edges.
+            _q(run.grid.channel_width_mhz, 12),
+            tuple(_q(b, 12) for b in run.band_edges_mhz),
+            tuple(_q(f, 12) for f in ctx.freqs),
+            tuple(_q(s, 12) for s in ctx.shares),
+            tuple(_q(b) for b in ctx.beam),
+            split_cs,
+        )
         for model in split.uncleaned_images:
-            e0, e1, n0, n1 = _footprint(model, run.center.ra.deg, run.center.dec.deg)
+            e0, e1, n0, n1 = _footprint(model, ra0, dec0)
             if not np.all(np.isfinite([e0, e1, n0, n1])):
                 continue
-            cs = max(_split_cell(ctx), 2 * max(e1 - e0, n1 - n0) / n)
-            plane = model_plane(
-                run,
-                (model,),
-                ctx.freqs,
-                ctx.shares,
-                n,
-                cs,
-                (e0 + e1) / 2,
-                (n0 + n1) / 2,
-                True,
+            fully_inside = any(
+                z.bounds[0] <= e0 and e1 <= z.bounds[1] and z.bounds[2] <= n0 and n1 <= z.bounds[3]
+                for z in zones
             )
-            a, b = np.array(ctx.beam[:2]) * FWHM_TO_SIGMA / (cs * 3600)
-            beam = _restoring_transfer_r32(n, a, b, np.deg2rad(ctx.beam[2]))
-            apparent = irfft2(rfft2(plane.astype(np.float32)) * beam, s=(n, n))
-            peak = max(peak, float(np.max(np.abs(apparent), initial=0)))
-    _PEAK_CACHE.put(key, ctx.weights, peak, 1024)
+            if fully_inside:
+                hit_zones = ()
+                mask_key: object = "full"
+            else:
+                hit_zones = tuple(
+                    z
+                    for z in zones
+                    if e1 >= z.bounds[0]
+                    and e0 <= z.bounds[1]
+                    and n1 >= z.bounds[2]
+                    and n0 <= z.bounds[3]
+                )
+                if not hit_zones:
+                    continue
+                mask_key = tuple(
+                    (round(z.cl, 9), round(z.cm, 9), round(z.half, 9)) for z in hit_zones
+                )
+            key = (model_key(model), ctx_key, mask_key)
+            m_peak = _PEAK_CACHE.get(key, None)
+            if m_peak is None:
+                cs = max(split_cs, 2 * max(e1 - e0, n1 - n0) / n)
+                cl_m, cm_m = (e0 + e1) / 2, (n0 + n1) / 2
+                plane = model_plane(
+                    run,
+                    (model,),
+                    ctx.freqs,
+                    ctx.shares,
+                    n,
+                    cs,
+                    cl_m,
+                    cm_m,
+                    True,
+                )
+                if not fully_inside:
+                    east, north = _grid_lm(n, cs, cl_m, cm_m)
+                    in_zones = np.zeros(plane.shape, dtype=bool)
+                    for z in hit_zones:
+                        in_zones |= z.contains(east, north)
+                    plane = plane * in_zones
+                a, b = np.array(ctx.beam[:2]) * FWHM_TO_SIGMA / (cs * 3600)
+                beam = _restoring_transfer_r32(n, a, b, np.deg2rad(ctx.beam[2]))
+                apparent = irfft2(rfft2(plane.astype(np.float32)) * beam, s=(n, n))
+                m_peak = float(np.max(np.abs(apparent), initial=0))
+                _PEAK_CACHE.put(key, None, m_peak, 1024)
+            peak = max(peak, m_peak)
     return peak
+
+
+def _k_orth_half(a_end: np.ndarray, a_far: np.ndarray) -> np.ndarray:
+    """Integrate (2/pi) int_0^{pi/4} sinc^2(a_end sin th) sinc^2(a_far cos th) dth."""
+    q = 0.25 * np.pi
+    du = 1.0 / _ORTH_N_HALF
+    s = np.maximum(np.maximum(a_end, np.sqrt(np.maximum(a_far, 0.0))), 1.0)[:, None]
+    alpha = np.arctan(s * q)
+    t = np.tan(alpha * _ORTH_U[None, :])
+    th = t / s
+    dth = (alpha / s) * (1.0 + t * t) * du
+    w = (2.0 / np.pi) * dth
+    st = np.sin(th)
+    ct = np.cos(th)
+    x_end = a_end[:, None] * st
+    x_far = a_far[:, None] * ct
+    dx_end = a_end[:, None] * ct * dth
+    dx_far = a_far[:, None] * st * dth
+    s2_end = np.where(
+        dx_end > 0.75, 0.5 / ((np.pi * np.maximum(x_end, 1e-30)) ** 2), np.sinc(x_end) ** 2
+    )
+    s2_far = np.where(
+        dx_far > 0.75, 0.5 / ((np.pi * np.maximum(x_far, 1e-30)) ** 2), np.sinc(x_far) ** 2
+    )
+    return np.sum(w * s2_end * s2_far, axis=-1)
+
+
+def _k_orth(a_bw: np.ndarray, a_t: np.ndarray) -> np.ndarray:
+    """Azimuthal average (2/pi) int_0^{pi/2} sinc^2(a_bw cos th) sinc^2(a_t sin th) dth."""
+    abw, at = np.broadcast_arrays(
+        np.asarray(a_bw, dtype=np.float64), np.asarray(a_t, dtype=np.float64)
+    )
+    out = np.empty(abw.shape, dtype=np.float64)
+    large = np.maximum(abw, at) > _ORTH_LARGE_A
+    small = ~large
+    if np.any(small):
+        out[small] = np.mean(
+            (np.sinc(abw[small, None] * _ORTH_COS) * np.sinc(at[small, None] * _ORTH_SIN)) ** 2,
+            axis=-1,
+        )
+    if np.any(large):
+        al_bw = abw[large]
+        al_t = at[large]
+        out[large] = _k_orth_half(al_t, al_bw) + _k_orth_half(al_bw, al_t)
+    return out
 
 
 def _cal_level_factor(
@@ -586,9 +722,9 @@ def _cal_level_factor(
     r_w = np.broadcast_to(w2[:, None], r_rad.shape)
     r_q = weighted_quantiles(r_rad.ravel(), r_w.ravel(), _ORTH_N_QUANTILES)
     ur = hist.u_centers[:, None] * r_q[None, :]
-    a_bw = (bw_frac * ur)[:, :, None]
-    a_t = (dh_sol * hist.rate_per_bin[:, None] * ur)[:, :, None]
-    k_orth = np.mean((np.sinc(a_bw * _ORTH_COS) * np.sinc(a_t * _ORTH_SIN)) ** 2, axis=(1, 2))
+    a_bw = bw_frac * ur
+    a_t = dh_sol * hist.rate_per_bin[:, None] * ur
+    k_orth = np.mean(_k_orth(a_bw, a_t), axis=1)
     p_full = float(np.dot(hist.hist_full, k_orth))
     p_disp = float(np.dot(h_disp, k_orth))
     return max(1.0, math.sqrt(p_full / p_disp)) if p_disp > 0 else 1.0
@@ -602,7 +738,7 @@ def calibration_layer(ctx, split, sky, params, *, size, cs, cl, cm):
     ladder = sidelobe_ladder(ef, size, cs, cl, cm, step=CAL_LADDER_STEP)
     cells = tuple(dict.fromkeys(lv.cs for lv in ladder))
     transfers = _transfers(ctx, params, PAD * size, cells)
-    image, _, _, contribs = render_sidelobe_image(
+    image, dropped, _, contribs = render_sidelobe_image(
         ctx,
         split,
         size=size,
@@ -645,7 +781,7 @@ def calibration_layer(ctx, split, sky, params, *, size, cs, cl, cm):
         )
         var_full += (fk * fk - 1.0) * contrib.variance
     full_rms = math.sqrt(max(var_full, 0.0))
-    brightest = _apparent_peak(ctx, split)
+    brightest = _apparent_peak(ctx, split, dropped, tuple(lv.zone for lv in ladder))
     return image, CalibrationMeta(
         params.amp_rms_pct,
         params.phase_rms_deg,

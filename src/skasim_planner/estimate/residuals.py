@@ -1365,7 +1365,16 @@ def sidelobe_ladder(
         cl_k = round(cl / snap) * snap + 0.0
         cm_k = round(cm / snap) * snap + 0.0
         levels.append(SidelobeLevel(cs_k, cl_k, cm_k, Box(cl_k, cm_k, ZONE * w_k), coarse=True))
-    levels.append(SidelobeLevel(cs0, 0.0, 0.0, Box(0.0, 0.0, ZONE * size * cs0), coarse=True))
+    full_zone = Box(0.0, 0.0, ZONE * size * cs0)
+    vb = view.zone.bounds
+    fb = full_zone.bounds
+    if not (
+        vb[0] <= fb[0] + 1e-12
+        and fb[1] <= vb[1] + 1e-12
+        and vb[2] <= fb[2] + 1e-12
+        and fb[3] <= vb[3] + 1e-12
+    ):
+        levels.append(SidelobeLevel(cs0, 0.0, 0.0, full_zone, coarse=True))
     return tuple(levels)
 
 
@@ -1374,7 +1383,7 @@ def _sinc2_avg_table() -> tuple[np.ndarray, np.ndarray]:
     """Tabulate K(a) = (1/2pi) int_0^{2pi} sinc^2(a cos theta) dtheta on a log grid."""
     theta = (np.arange(1024, dtype=np.float64) + 0.5) * (0.5 * np.pi / 1024)
     ct = np.cos(theta)
-    a_grid = np.concatenate([[0.0], np.geomspace(1e-3, 1e4, 800)])
+    a_grid = np.concatenate([[0.0], np.geomspace(1e-3, 50.0, 512)])
     k_grid = np.empty_like(a_grid)
     k_grid[0] = 1.0
     k_grid[1:] = np.mean(np.sinc(a_grid[1:, None] * ct[None, :]) ** 2, axis=1)
@@ -1382,11 +1391,11 @@ def _sinc2_avg_table() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _k_sinc2_avg(a: np.ndarray) -> np.ndarray:
-    """Azimuthal average <sinc^2(a cos theta)>_theta; asymptotic 1/(pi a) for a > 1e4."""
+    """Azimuthal average <sinc^2(a cos theta)>_theta; asymptotic 1/(pi a) for a > 50."""
     a_grid, k_grid = _sinc2_avg_table()
     arr = np.asarray(a, dtype=np.float64)
     return np.where(
-        arr > 1e4, 1.0 / (np.pi * np.maximum(arr, 1e-30)), np.interp(arr, a_grid, k_grid)
+        arr > 50.0, 1.0 / (np.pi * np.maximum(arr, 1e-30)), np.interp(arr, a_grid, k_grid)
     )
 
 

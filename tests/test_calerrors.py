@@ -168,6 +168,34 @@ def test_symmetry_and_phase_decorrelation(compact_array):
     assert 1 - mean.real == pytest.approx(0.06624, abs=0.0015)
 
 
+class _IntervalPower:
+    """Reference helper: accumulate squared weight per physical interval and baseline."""
+
+    def __init__(self, baselines):
+        self.pending = np.zeros(baselines)
+        self.last = -1
+        self.power = 0.0
+
+    def add(self, first, fractions, wt):
+        if first != self.last:
+            self.power += self._square(self.pending)
+            self.pending = fractions[0] * wt
+        else:
+            self.pending += fractions[0] * wt
+        if len(fractions) > 1:
+            interior = fractions[1:-1]
+            self.power += self._square(self.pending) + self._square(interior) * self._square(wt)
+            self.pending = fractions[-1] * wt
+        self.last = first + len(fractions) - 1
+
+    def total(self):
+        return self.power + self._square(self.pending)
+
+    @staticmethod
+    def _square(vector):
+        return np.einsum("i,i->", vector, vector)
+
+
 def test_averaging_uses_physical_dumps_and_fractional_solutions():
     # 17 dumps thinned to 4 UV steps. A solution boundary can cut a UV step.
     dump, interval = 3.0, 7.5
@@ -175,7 +203,7 @@ def test_averaging_uses_physical_dumps_and_fractional_solutions():
     rng = np.random.default_rng(4)
     weight = rng.random((len(edges) - 1, 5))
     summed = np.zeros((7, 5))
-    power = calerrors._IntervalPower(len(weight[0]))
+    power = _IntervalPower(len(weight[0]))
     for (lo, hi), wt in zip(zip(edges[:-1], edges[1:], strict=True), weight, strict=True):
         first, fractions = calerrors._interval_overlaps(lo, hi, dump, interval)
         ids = np.floor((np.arange(lo, hi) + 0.5) * dump / interval).astype(int)
@@ -553,7 +581,7 @@ def test_radial_interval_hist_matches_interval_power_and_direct_bins():
     disp_w = weight * rng.uniform(0.2, 0.9, weight.shape)
     u_rad = rng.uniform(50.0, 50_000.0, weight.shape)
     du_rad = u_rad * rng.uniform(0.5, 1.0, weight.shape)
-    power = calerrors._IntervalPower(nb)
+    power = _IntervalPower(nb)
     rhist = calerrors._RadialIntervalHist(nb, 1, 10.0, 100_000.0, 64)
     summed = np.zeros((7, nb))
     summed_d = np.zeros((7, nb))
@@ -637,3 +665,168 @@ def test_high_zoom_midfield_calibration_uses_intermediate_level(compact_array):
     corr = float(np.corrcoef(got, truth)[0, 1])
     assert 0.90 <= ratio <= 1.10
     assert corr >= 0.90
+
+
+def test_k_orth_wideband_matches_exact_quadrature():
+    # High-resolution endpoint-clustered reference integral on [0, pi/2].
+    n_ref = 131072
+    u = (np.arange(n_ref, dtype=np.float64) + 0.5) / n_ref
+    th = 0.5 * np.pi * np.sin(0.5 * np.pi * u) ** 2
+    w = 0.5 * np.pi * np.sin(np.pi * u) / n_ref
+    for a_bw, a_t in (
+        (0.0, 0.0),
+        (1.5, 0.4),
+        (15.0, 3.0),
+        (35.0, 5.0),
+        (800.0, 1.5),
+        (3000.0, 0.0),
+        (5000.0, 1.5),
+        (1.5, 800.0),
+    ):
+        ref = float(np.sum(w * (np.sinc(a_bw * np.cos(th)) * np.sinc(a_t * np.sin(th))) ** 2))
+        got = float(calerrors._k_orth(np.array([a_bw]), np.array([a_t]))[0])
+        assert got == pytest.approx(ref, rel=0.02)
+        sym = float(calerrors._k_orth(np.array([a_t]), np.array([a_bw]))[0])
+        assert got == pytest.approx(sym, rel=1e-12)
+
+
+def test_apparent_peak_ignores_dropped_sources():
+    # Narrow-FoV pass (fov=0.07 deg, outer zone +-6.3') where PB FWHM (~43.6') is much wider.
+    from skasim_planner.estimate.psf import compute_psf
+    from skasim_planner.estimate.uv import compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+    from skasim_planner.skasim_adapter import resolve_run
+
+    cfg = dict(
+        telescope="SKA-MID-AAstar",
+        center="10h -30d",
+        observation=dict(
+            frequency_mhz=1393.24, bandwidth_mhz=25.0, n_channels=32, observation_time_s=600
+        ),
+        noise_injection=dict(enabled=True, sefd_file="injected.json"),
+        imaging=[
+            dict(
+                tag="hi",
+                imager="wsclean",
+                robust=0.0,
+                pixels=512,
+                fov_deg=0.07,
+                wsclean_command="wsclean -taper-gaussian 6asec",
+            )
+        ],
+    )
+    run = resolve_run(cfg)
+    keep = np.sort(np.random.default_rng(11).choice(run.array.n_stations, 24, replace=False))
+    array = replace(
+        run.array,
+        e=run.array.e[keep],
+        n=run.array.n[keep],
+        u=run.array.u[keep],
+        n_stations=len(keep),
+    )
+    sefd = run.sefd.model_copy(update={"value": np.asarray(run.sefd.value)[keep]})
+    run_hi = replace(run, array=array, sefd=sefd)
+    uv = compute_uv_samples(run_hi)
+    weights = compute_weights(run_hi, uv, "hi")
+    psf = compute_psf(run_hi, uv, weights)
+    # 1 mJy at centre (rendered), 2 Jy at 12' (inside PB, outside 6.3' zone -> dropped).
+    sky = [catalogue((0.001, 0.0, 0.0), (2.0, 720.0, 0.0))]
+    cal = CalibrationErrors(2.0, 5.0, 60.0, 3)
+    p = render_sky_preview(
+        run_hi,
+        "hi",
+        psf,
+        weights,
+        98.7e-6,
+        models=sky,
+        size=64,
+        zoom=1.0,
+        view="restored",
+        residuals=True,
+        noise=False,
+        calibration=cal,
+    )
+    assert p.residuals.dropped_count == 1
+    assert p.calibration.brightest_apparent_peak_jy == pytest.approx(0.001, rel=0.05)
+    assert (
+        0.5 * p.calibration.predicted_dr
+        <= p.calibration.measured_dr
+        <= 2.0 * p.calibration.predicted_dr
+    )
+
+
+def test_zoom_lt_1_calibration_and_peak_cache_bounds(compact_array):
+    sky = [catalogue((1.0, 180.0, 90.0), (0.25, 1900.0, 100.0))]
+    cal = CalibrationErrors(2.0, 5.0, 60.0, 9)
+    for cl in (0.0, 1.5):
+        p = draw(
+            compact_array,
+            size=64,
+            zoom=0.5,
+            center_l_deg=cl,
+            models=sky,
+            view="restored",
+            residuals=True,
+            noise=False,
+            calibration=cal,
+        )
+        assert np.all(np.isfinite(p.image))
+        assert p.calibration.layer_rms_jy >= p.calibration.layer_rms_display_jy >= 0
+    assert calerrors._PEAK_CACHE.max_bytes == 8 * 1024
+    assert all(entry[0] is None for entry in calerrors._PEAK_CACHE.data.values())
+
+
+def test_apparent_peak_cache_tracks_channel_width():
+    # A spectral cube's apparent peak depends on the channel width it is integrated over;
+    # changing only the bandwidth must not return the cached peak of the previous plan.
+    from skasim_planner.estimate.psf import compute_psf
+    from skasim_planner.estimate.uv import compute_uv_samples
+    from skasim_planner.estimate.weighting import compute_weights
+    from skasim_planner.models import demo_hi
+    from skasim_planner.skasim_adapter import resolve_run
+
+    cal = CalibrationErrors(2.0, 5.0, 60.0, 3)
+    peaks = {}
+    for bw in (20.0, 0.2):
+        cfg = dict(
+            telescope="SKA-MID-AAstar",
+            center="10h -30d",
+            observation=dict(
+                frequency_mhz=1393.24, bandwidth_mhz=bw, n_channels=1, observation_time_s=600
+            ),
+            noise_injection=dict(enabled=True, sefd_file="injected.json"),
+            imaging=[
+                dict(
+                    tag="cont",
+                    imager="wsclean",
+                    robust=0.0,
+                    pixels=2048,
+                    fov_deg=0.3,
+                    wsclean_command="wsclean",
+                )
+            ],
+        )
+        run = resolve_run(cfg)
+        keep = np.sort(np.random.default_rng(11).choice(run.array.n_stations, 24, replace=False))
+        array = replace(
+            run.array,
+            e=run.array.e[keep],
+            n=run.array.n[keep],
+            u=run.array.u[keep],
+            n_stations=len(keep),
+        )
+        sefd = run.sefd.model_copy(update={"value": np.asarray(run.sefd.value)[keep]})
+        run = replace(run, array=array, sefd=sefd)
+        uv = compute_uv_samples(run)
+        weights = compute_weights(run, uv, "cont")
+        psf = compute_psf(run, uv, weights)
+        hi = demo_hi(run.center.ra.deg, run.center.dec.deg)
+        opts = dict(models=[hi], size=64, zoom=1.0, view="restored", noise=False, calibration=cal)
+        cached = render_sky_preview(run, "cont", psf, weights, 5e-6, **opts)
+        calerrors._PEAK_CACHE.clear()
+        fresh = render_sky_preview(run, "cont", psf, weights, 5e-6, **opts)
+        assert cached.calibration.brightest_apparent_peak_jy == pytest.approx(
+            fresh.calibration.brightest_apparent_peak_jy, rel=1e-9
+        )
+        peaks[bw] = fresh.calibration.brightest_apparent_peak_jy
+    assert peaks[0.2] > 10 * peaks[20.0]
