@@ -137,9 +137,40 @@ export interface StoredModelInfo {
   footprint_radius_deg: number | null;
   inline_sources: InlineSourceInput[] | null;
   checks: DiagnosticCheck[];
+  /** Where the model came from (what a saved session can rebuild, or only reference). */
+  origin?: ModelOrigin;
+  /** Server-side path of a model attached from the local filesystem (origin "local"). */
+  source_path?: string | null;
+  alpha_source_path?: string | null;
+  /** Centre the model was moved to (exact request), or null when not moved. */
+  moved_center_ra_deg?: number | null;
+  moved_center_dec_deg?: number | null;
+  /** Builder catalogues: the centre their source offsets are relative to. */
+  build_center_ra_deg?: number | null;
+  build_center_dec_deg?: number | null;
+  /** Synthetic background: the exact generator inputs (regenerates the identical catalogue). */
+  background_recipe?: BackgroundRecipe | null;
+}
+
+export type ModelOrigin = "demo" | "builder" | "background" | "upload" | "local" | "other";
+
+export interface BackgroundRecipe {
+  center_ra_deg: number;
+  center_dec_deg: number;
+  frequency_mhz: number;
+  pb_fwhm_deg: number | null;
+  pb_fraction: number | null;
+  field_diameter_deg: number | null;
+  n_sources: number | null;
+  density_per_deg2: number | null;
+  extended_agn: boolean;
+  seed: number;
 }
 
 export interface BackgroundSourcesSummary {
+  /** Phase centre the catalogue was generated around (deg). */
+  center_ra_deg?: number;
+  center_dec_deg?: number;
   field_diameter_deg: number;
   solid_angle_deg2: number;
   pb_fwhm_deg: number;
@@ -831,6 +862,11 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
+  listModels: (sessionId: string) =>
+    jsonReq<{ session_id: string; models: StoredModelInfo[] }>(
+      `/api/models?session_id=${encodeURIComponent(sessionId)}`,
+    ),
+
   toggleModel: (modelId: string, sessionId: string, enabled: boolean) =>
     jsonReq<{ session_id: string; model: StoredModelInfo }>(
       `/api/models/${encodeURIComponent(modelId)}`,
@@ -1042,15 +1078,21 @@ export const api = {
       body: JSON.stringify(body),
     }),
 
-  exportSession: (state: Record<string, unknown>) =>
+  exportSession: (body: { state: Record<string, unknown>; ui?: unknown; sky_models?: unknown[] }) =>
     jsonReq<{ json: string }>("/api/session/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ state }),
+      body: JSON.stringify(body),
     }),
 
   importSession: (raw_json: string) =>
-    jsonReq<{ state: PlannerState }>("/api/session/import", {
+    jsonReq<{
+      format_version: number;
+      state: PlannerState;
+      ui: unknown;
+      /** null for a version-1 file (no models saved). */
+      sky_models: unknown[] | null;
+    }>("/api/session/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ raw_json }),

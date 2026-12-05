@@ -564,6 +564,9 @@ def _serialize_stored_model(
     orig_center_str: str | None = None
     if entry.is_moved and entry.original_descriptor is not None:
         orig_ra, orig_dec, orig_center_str, _ = _model_intrinsic_geometry(entry.original_descriptor)
+    origin = entry.origin
+    moved = entry.moved_center_deg
+    build = entry.build_center_deg
     return {
         "model_id": entry.model_id,
         "name": d.name,
@@ -594,6 +597,17 @@ def _serialize_stored_model(
         "footprint": footprint,
         "inline_sources": entry.inline_sources,
         "checks": [_check_dict(c) for c in d.checks],
+        # What a saved planner session needs to rebuild the model.
+        "origin": origin,
+        "source_path": str(entry.file_path) if origin == "local" else None,
+        "alpha_source_path": (
+            str(entry.alpha_path) if origin == "local" and entry.alpha_path is not None else None
+        ),
+        "moved_center_ra_deg": None if moved is None else moved[0],
+        "moved_center_dec_deg": None if moved is None else moved[1],
+        "build_center_ra_deg": None if build is None else build[0],
+        "build_center_dec_deg": None if build is None else build[1],
+        "background_recipe": entry.background_recipe,
     }
 
 
@@ -1094,9 +1108,22 @@ def build_router() -> APIRouter:
                 extended_agn=req.extended_agn,
                 seed=req.seed,
             )
+            # The exact generator inputs: a saved session regenerates the identical catalogue.
+            recipe = {
+                "center_ra_deg": float(center_ra),
+                "center_dec_deg": float(center_dec),
+                "frequency_mhz": float(freq_mhz),
+                "pb_fwhm_deg": None if pb_fwhm_deg is None else float(pb_fwhm_deg),
+                "pb_fraction": req.pb_fraction,
+                "field_diameter_deg": req.field_diameter_deg,
+                "n_sources": req.n_sources,
+                "density_per_deg2": req.density_per_deg2,
+                "extended_agn": req.extended_agn,
+                "seed": req.seed,
+            }
             if result.n_sources > 0:
                 sid, entry = store.upsert_background_catalogue(
-                    req.session_id, descriptor=result.descriptor
+                    req.session_id, descriptor=result.descriptor, recipe=recipe
                 )
                 model_payload: dict[str, Any] | None = _serialize_stored_model(
                     entry, center_ra_deg=float(center_ra), center_dec_deg=float(center_dec)
@@ -1112,6 +1139,8 @@ def build_router() -> APIRouter:
             "session_id": sid,
             "model": model_payload,
             "summary": {
+                "center_ra_deg": float(center_ra),
+                "center_dec_deg": float(center_dec),
                 "field_diameter_deg": result.field_diameter_deg,
                 "solid_angle_deg2": result.solid_angle_deg2,
                 "pb_fwhm_deg": result.pb_fwhm_deg,
@@ -1308,6 +1337,25 @@ def build_router() -> APIRouter:
             "model": _serialize_stored_model(
                 entry, center_ra_deg=req.center_ra_deg, center_dec_deg=req.center_dec_deg
             ),
+        }
+
+    @router.get("/models")
+    def list_session_models(
+        request: Request,
+        session_id: str = Query(...),
+        center_ra_deg: float | None = Query(default=None, ge=0.0, lt=360.0),
+        center_dec_deg: float | None = Query(default=None, ge=-90.0, le=90.0),
+    ) -> dict[str, Any]:
+        """The models of a session, in load order (an unknown session has none)."""
+        store = _store(request)
+        return {
+            "session_id": session_id,
+            "models": [
+                _serialize_stored_model(
+                    m, center_ra_deg=center_ra_deg, center_dec_deg=center_dec_deg
+                )
+                for m in store.list_models(session_id)
+            ],
         }
 
     @router.patch("/models/{model_id}")
@@ -2689,15 +2737,17 @@ def build_router() -> APIRouter:
 
     @router.post("/session/export")
     def api_session_export(req: SessionExportRequest) -> dict[str, Any]:
-        return {"json": serialize_planner_session(req.state)}
+        try:
+            return {"json": serialize_planner_session(req.state, req.ui, req.sky_models)}
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     @router.post("/session/import")
     def api_session_import(req: SessionImportRequest) -> dict[str, Any]:
         try:
-            state = deserialize_planner_session(req.raw_json)
+            return deserialize_planner_session(req.raw_json)
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
-        return {"state": state}
 
     @router.post("/wsclean-commands")
     def api_wsclean_commands(req: ObservationRequest, request: Request) -> dict[str, Any]:

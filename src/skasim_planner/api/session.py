@@ -52,10 +52,28 @@ class StoredModel:
     session_dir: Path | None = None
     original_descriptor: SkyModelDescriptor | None = None
     moved_center_deg: tuple[float, float] | None = None
+    #: Builder catalogues: the centre their source offsets were built around (RA, Dec deg).
+    build_center_deg: tuple[float, float] | None = None
+    #: Synthetic background: the exact generator inputs, so a saved session can regenerate it.
+    background_recipe: dict | None = None
 
     @property
     def is_moved(self) -> bool:
         return self.moved_center_deg is not None
+
+    @property
+    def origin(self) -> str:
+        """Where the model came from: demo, builder, background, upload, local or other."""
+        if self.descriptor.demo:
+            return "demo"
+        if self.inline_sources is not None:
+            return "builder"
+        if self.background_recipe is not None or self.model_id == "synthetic_background":
+            return "background"
+        if self.file_path is not None:
+            owned = self.session_dir is not None and self.file_path.parent == self.session_dir
+            return "upload" if owned else "local"
+        return "other"
 
     def export_path(self, value: str) -> str:
         path = Path(value)
@@ -805,6 +823,7 @@ class SessionStore:
                 entry.descriptor = desc
                 entry.storage_bytes = size
                 entry.inline_sources = raw_sources
+                entry.build_center_deg = (float(center_ra_deg), float(center_dec_deg))
                 entry.original_descriptor = None
                 entry.moved_center_deg = None
                 return bucket.session_id, entry
@@ -818,6 +837,7 @@ class SessionStore:
                 enabled=True,
                 color_index=color,
                 inline_sources=raw_sources,
+                build_center_deg=(float(center_ra_deg), float(center_dec_deg)),
             )
             bucket.models[mid] = entry
             return bucket.session_id, entry
@@ -828,6 +848,7 @@ class SessionStore:
         *,
         descriptor: SkyModelDescriptor,
         model_id: str = "synthetic_background",
+        recipe: dict | None = None,
     ) -> tuple[str, StoredModel]:
         with self._lock:
             bucket = self.get_or_create(session_id)
@@ -838,6 +859,7 @@ class SessionStore:
             if existing is not None:
                 existing.descriptor = descriptor
                 existing.storage_bytes = size
+                existing.background_recipe = recipe
                 existing.enabled = True
                 existing.original_descriptor = None
                 existing.moved_center_deg = None
@@ -850,6 +872,7 @@ class SessionStore:
                 storage_bytes=size,
                 enabled=True,
                 color_index=color,
+                background_recipe=recipe,
             )
             bucket.models[model_id] = entry
             return bucket.session_id, entry

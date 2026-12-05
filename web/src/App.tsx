@@ -61,8 +61,22 @@ import {
   activeBaselineRange,
   parseUvCut,
 } from "./utils/planner";
-
-type TabId = "sky" | "spectrum" | "array" | "beam" | "config";
+import {
+  DEFAULT_ARRAY_VIEW,
+  DEFAULT_LINE_NAME,
+  DEFAULT_SESSION_UI,
+  DEFAULT_SETUP_UI,
+  readSessionModels,
+  readSessionUi,
+  writeSessionModels,
+  writeSessionUi,
+  type ArrayView,
+  type FluxUnitId,
+  type SessionSkyModel,
+  type SessionUi,
+  type SetupUi,
+  type TabId,
+} from "./utils/session";
 
 const SETUP_MIN_W = 270;
 const SETUP_MAX_W = 560;
@@ -173,6 +187,24 @@ interface PreviewKey {
   pbCorrected: boolean;
   pbCutoff: number;
 }
+
+/** Run `reset` whenever `key` changes (not on mount). Returns the key ref: restoring a session
+ * seeds it with the imported key, so the restore itself does not count as a change. */
+function useResetOnKeyChange(key: string, reset: () => void) {
+  const keyRef = useRef(key);
+  const resetRef = useRef(reset);
+  resetRef.current = reset;
+  useEffect(() => {
+    if (keyRef.current === key) return;
+    keyRef.current = key;
+    resetRef.current();
+  }, [key]);
+  return keyRef;
+}
+
+/** Key of the observed band: a change resets the uv-coverage zoom. */
+const uvZoomKey = (telescopeKey: string | null, obs: SimConfigPayload["observation"] | undefined) =>
+  obs ? `${telescopeKey}|${obs.frequency_mhz}|${spectralGrid(obs).bandwidth}` : `${telescopeKey}`;
 
 const sameExceptChannel = (a: PreviewKey, b: PreviewKey) =>
   a.core === b.core && a.view === b.view && a.size === b.size && a.zoom === b.zoom &&
@@ -292,7 +324,7 @@ export function App() {
   const [zoom, setZoom] = useState(1.0);
   const [centerL, setCenterL] = useState(0.0);
   const [centerM, setCenterM] = useState(0.0);
-  const [lineName, setLineName] = useState("HI 21 cm");
+  const [lineName, setLineName] = useState(DEFAULT_LINE_NAME);
   const [noiseSeed, setNoiseSeed] = useState(1);
   /** Sky preview: draw what CLEAN leaves behind (outside sources, flux below the CLEAN depth). */
   const [residuals, setResiduals] = useState(false);
@@ -301,6 +333,17 @@ export function App() {
   const [calibrationOn, setCalibrationOn] = useState(false);
   const [calibration, setCalibration] = useState<CalibrationParams>(DEFAULT_CALIBRATION);
   const [skyDisplay, setSkyDisplay] = useState<SkyDisplay>(DEFAULT_SKY_DISPLAY);
+  // Tab-local view settings, held here so they survive tab switches and are saved in a session.
+  const [skyFluxUnit, setSkyFluxUnit] = useState<FluxUnitId | null>(null);
+  const [showOH, setShowOH] = useState(false);
+  const [arrayView, setArrayView] = useState<ArrayView>(DEFAULT_ARRAY_VIEW);
+  const [setupUi, setSetupUi] = useState<SetupUi>(DEFAULT_SETUP_UI);
+  /** After a session import: the sky models the user must add again (uploads, server paths). */
+  const [importNotice, setImportNotice] = useState<string | null>(null);
+  const handleArrayViewChange = useCallback((patch: Partial<ArrayView>) =>
+    setArrayView((v) => ({ ...v, ...patch })), []);
+  const handleSetupUiChange = useCallback((patch: Partial<SetupUi>) =>
+    setSetupUi((v) => ({ ...v, ...patch })), []);
   const [resetKey, setResetKey] = useState(0);
   // Bumped by "Reset all" so every view refetches even if the state identity is unchanged.
   const [requestEpoch, setRequestEpoch] = useState(0);
@@ -569,11 +612,16 @@ export function App() {
 
   // Reset sky pan/zoom only when the target phase centre changes; preserve viewer status
   // across telescope, configuration, band, and imaging-pass switches.
-  useEffect(() => {
+  const centreResetKey = useResetOnKeyChange(state?.config.center ?? "", () => {
     setZoom(1.0);
     setCenterL(0.0);
     setCenterM(0.0);
-  }, [state?.config.center]);
+  });
+  // Array & PSF zooms: the layout zoom follows the telescope, the uv zoom also the band.
+  const layoutResetKey = useResetOnKeyChange(telescopeName ?? "", () =>
+    setArrayView((v) => (v.layoutSpan === "full" ? v : { ...v, layoutSpan: "full" })));
+  const uvResetKey = useResetOnKeyChange(uvZoomKey(telescopeName, state?.config.observation), () =>
+    setArrayView((v) => (v.uvSpan === "full" ? v : { ...v, uvSpan: "full" })));
 
   // /api/estimate — immediate on Spectrum/Beam/Config, right after the plots on Sky/Array,
   // and deferred while only the channel index changes (channel scrubbing in Sky preview).
@@ -964,6 +1012,7 @@ export function App() {
     baseRequest,
     coreRequest,
     sessionId,
+    models,
     enabledModelIds,
     flaggedStations,
     presets,
@@ -979,6 +1028,7 @@ export function App() {
     baseRequest,
     coreRequest,
     sessionId,
+    models,
     enabledModelIds,
     flaggedStations,
     presets,
@@ -989,6 +1039,54 @@ export function App() {
     currentTel,
     geometryIssue,
   };
+  // What a saved session restores of the display (read by the export handler).
+  const sessionUiRef = useRef<SessionUi | null>(null);
+  sessionUiRef.current = {
+    tab,
+    view,
+    pbCorrected,
+    pbCutoff,
+    channel: activeChannel,
+    previewSize,
+    zoom,
+    centerL,
+    centerM,
+    noiseSeed,
+    residuals,
+    smearing,
+    calibrationOn,
+    calibration,
+    skyDisplay,
+    lineName,
+    skyFluxUnit,
+    showOH,
+    arrayView,
+    setup: setupUi,
+  };
+
+  /** Apply a whole display state (session import, Reset all). */
+  const applySessionUi = useCallback((ui: SessionUi) => {
+    setTab(ui.tab);
+    setView(ui.view);
+    setPbCorrected(ui.pbCorrected);
+    setPbCutoff(ui.pbCutoff);
+    setChannel(ui.channel);
+    setPreviewSize(ui.previewSize);
+    setZoom(ui.zoom);
+    setCenterL(ui.centerL);
+    setCenterM(ui.centerM);
+    setNoiseSeed(ui.noiseSeed);
+    setResiduals(ui.residuals);
+    setSmearing(ui.smearing);
+    setCalibrationOn(ui.calibrationOn);
+    setCalibration(ui.calibration);
+    setSkyDisplay(ui.skyDisplay);
+    setLineName(ui.lineName);
+    setSkyFluxUnit(ui.skyFluxUnit);
+    setShowOH(ui.showOH);
+    setArrayView(ui.arrayView);
+    setSetupUi(ui.setup);
+  }, []);
 
   const handleResolveTarget = useCallback(async (query: string) => {
     const trimmed = query.trim();
@@ -1130,24 +1228,10 @@ export function App() {
     setRequestEpoch((n) => n + 1);
     setState(pre.default_state);
     setFlagState({ telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
-    setLineName("HI 21 cm");
-    setView("restored");
-    setPbCorrected(false);
-    setPbCutoff(DEFAULT_PB_CUTOFF);
-    setChannel(null);
-    setPreviewSize(256);
-    setZoom(1);
-    setCenterL(0);
-    setCenterM(0);
-    setNoiseSeed(1);
-    setResiduals(false);
-    setSmearing(false);
-    setCalibrationOn(false);
-    setCalibration(DEFAULT_CALIBRATION);
-    setSkyDisplay(DEFAULT_SKY_DISPLAY);
-    setTab("sky");
+    applySessionUi(DEFAULT_SESSION_UI);
     setBuilderTarget(null);
     setErrorBanner(null);
+    setImportNotice(null);
     setResetKey((k) => k + 1);
     try {
       const res = await api.loadDemos(null, ...DEMO_CENTER);
@@ -1157,7 +1241,7 @@ export function App() {
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
     }
-  }, [flagKeyFor, setErrorBanner]);
+  }, [flagKeyFor, setErrorBanner, applySessionUi]);
 
   const applyModelResponse = useCallback((res: {
     session_id: string;
@@ -1338,10 +1422,15 @@ export function App() {
   }, [showError]);
 
   const handleExportSession = useCallback(async () => {
-    const { state: st, flaggedStations: fSt } = cbDepsRef.current;
-    if (!st) return;
+    const { state: st, flaggedStations: fSt, models: ms, demoCenter: dc } = cbDepsRef.current;
+    const ui = sessionUiRef.current;
+    if (!st || !ui) return;
     try {
-      const res = await api.exportSession({ ...st, flagged_stations: fSt } as unknown as Record<string, unknown>);
+      const res = await api.exportSession({
+        state: { ...st, flagged_stations: fSt } as unknown as Record<string, unknown>,
+        ui: writeSessionUi(ui),
+        sky_models: writeSessionModels(ms, dc),
+      });
       downloadTextFile(res.json, "skasim-planner-session.json", "application/json");
     } catch (e) {
       showError("other", e);
@@ -1397,11 +1486,155 @@ export function App() {
     return res.checks;
   }, [updateState]);
 
-  /** Restore a saved planner session (throws on failure). */
+  /** Rebuild the sky models a session file lists, in the current server session: demos (centre,
+   * enabled, moves), builder catalogues and the synthetic background (from its exact recipe).
+   * Uploaded files and server paths are only referenced: one still loaded with the same name
+   * is kept, the others are returned so the user can add them again. The model list is
+   * refreshed once, at the end. */
+  const rebuildSessionModels = useCallback(async (saved: SessionSkyModel[]): Promise<string[]> => {
+    const { sessionId: startSid, models: current } = cbDepsRef.current;
+    let sid = startSid;
+    const problems: string[] = [];
+    const missing: string[] = [];
+    const note = (what: string, e: unknown) =>
+      problems.push(`${what}: ${e instanceof Error ? e.message : String(e)}`);
+
+    // Uploaded / server-path models still in this session are reused when the file names match.
+    const kept = new Map<SessionSkyModel, StoredModelInfo>();
+    const used = new Set<string>();
+    for (const ref of saved) {
+      if (ref.origin !== "upload" && ref.origin !== "local") continue;
+      const hit = current.find((m) =>
+        !used.has(m.model_id) &&
+        (m.origin === "upload" || m.origin === "local") &&
+        m.name === ref.name &&
+        (ref.origin !== "local" || !ref.path || m.source_path === ref.path));
+      if (hit) {
+        kept.set(ref, hit);
+        used.add(hit.model_id);
+      }
+    }
+    if (sid) {
+      for (const m of current) {
+        if (used.has(m.model_id)) continue;
+        try {
+          await api.deleteModel(m.model_id, sid);
+        } catch {
+          // already gone (e.g. replaced on the server): nothing to remove
+        }
+      }
+    }
+
+    const finish = async (modelId: string, enabled: boolean, movedTo: [number, number] | null, label: string) => {
+      if (!sid) return;
+      try {
+        if (movedTo) {
+          await api.moveModel(modelId, { session_id: sid, target_ra_deg: movedTo[0], target_dec_deg: movedTo[1] });
+        }
+        if (!enabled) await api.toggleModel(modelId, sid, false);
+      } catch (e) {
+        note(label, e);
+      }
+    };
+
+    let demoCentre: [number, number] | null = null;
+    let demosFailed = false;
+    const savedDemoIds = new Set(saved.flatMap((m) => (m.origin === "demo" ? [m.model_id] : [])));
+    for (const m of saved) {
+      if (m.origin === "demo") {
+        if (demosFailed) continue; // one note for the whole demo field
+        if (!demoCentre) {
+          try {
+            const res = await api.loadDemos(sid, m.center[0], m.center[1]);
+            sid = res.session_id;
+            demoCentre = m.center;
+            // Demos the saved session had deleted.
+            for (const d of res.models) {
+              if (!savedDemoIds.has(d.model_id)) await api.deleteModel(d.model_id, sid).catch(() => undefined);
+            }
+          } catch (e) {
+            note("Demo sky models", e);
+            demosFailed = true;
+            continue;
+          }
+        }
+        await finish(m.model_id, m.enabled, m.moved_to, m.model_id);
+      } else if (m.origin === "builder") {
+        try {
+          const res = await api.upsertBuilderModel({
+            session_id: sid,
+            model_id: null,
+            name: m.name,
+            center_ra_deg: m.center[0],
+            center_dec_deg: m.center[1],
+            sources: m.sources,
+          });
+          sid = res.session_id;
+          await finish(res.model.model_id, m.enabled, m.moved_to, m.name);
+        } catch (e) {
+          note(m.name, e);
+        }
+      } else if (m.origin === "background") {
+        const r = m.recipe;
+        try {
+          const res = await api.generateBackgroundSources({
+            session_id: sid,
+            center_ra_deg: r.center_ra_deg,
+            center_dec_deg: r.center_dec_deg,
+            frequency_mhz: r.frequency_mhz,
+            ...(r.pb_fwhm_deg != null ? { pb_fwhm_deg: r.pb_fwhm_deg } : {}),
+            ...(r.pb_fraction != null ? { pb_fraction: r.pb_fraction } : {}),
+            ...(r.field_diameter_deg != null ? { field_diameter_deg: r.field_diameter_deg } : {}),
+            ...(r.n_sources != null ? { n_sources: r.n_sources } : {}),
+            ...(r.density_per_deg2 != null ? { density_per_deg2: r.density_per_deg2 } : {}),
+            extended_agn: r.extended_agn,
+            seed: r.seed,
+          });
+          sid = res.session_id;
+          if (res.model) await finish(res.model.model_id, m.enabled, m.moved_to, "Background sources");
+        } catch (e) {
+          note("Background sources", e);
+        }
+      } else {
+        const hit = kept.get(m);
+        if (hit && sid) {
+          if (hit.enabled !== m.enabled) await finish(hit.model_id, m.enabled, null, m.name);
+        } else {
+          missing.push(m.origin === "local" && m.path ? `${m.name} (${m.path})` : m.name);
+        }
+      }
+    }
+
+    if (sid) {
+      const res = await api.listModels(sid);
+      setSessionId(res.session_id);
+      setModels(res.models);
+    } else {
+      setModels([]);
+    }
+    if (demoCentre) setDemoCenter(demoCentre);
+    const notes: string[] = [];
+    if (missing.length) {
+      notes.push(
+        `Add these sky models again (a session file names uploaded files and server paths but does not contain them): ${missing.join(", ")}.`,
+      );
+    }
+    if (problems.length) notes.push(`Not restored: ${problems.join("; ")}.`);
+    return notes;
+  }, []);
+
+  /** Restore a saved planner session (throws on failure). The plan and the whole display are
+   * applied in one batch, then the sky models are rebuilt. */
   const importSessionText = useCallback(async (txt: string) => {
     const res = await api.importSession(txt);
     const { flagged_stations: savedFlags, ...saved } = res.state;
     const config = editableConfig(saved.config);
+    const ui = readSessionUi(res.ui);
+    const telKey = flagKeyFor(config);
+    // The imported centre, telescope and band are not "changes": keep the imported zooms.
+    centreResetKey.current = config.center ?? "";
+    layoutResetKey.current = telKey ?? "";
+    uvResetKey.current = uvZoomKey(telKey, config.observation);
     setState({
       ...saved,
       beam_model: saved.beam_model === "skasim" ? "skasim" : "physical",
@@ -1412,10 +1645,17 @@ export function App() {
         ? saved.active_tag : config.imaging[0].tag,
     });
     setFlagState({
-      telescope: flagKeyFor(config),
+      telescope: telKey,
       stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
     });
-  }, [flagKeyFor]);
+    applySessionUi(ui);
+    setBuilderTarget(null);
+    setImportNotice(null);
+    // Version-1 files never listed models: keep the current ones.
+    if (res.sky_models == null) return;
+    const notes = await rebuildSessionModels(readSessionModels(res.sky_models));
+    setImportNotice(notes.length ? notes.join(" ") : null);
+  }, [flagKeyFor, applySessionUi, rebuildSessionModels, centreResetKey, layoutResetKey, uvResetKey]);
 
   /** Open a planner session or a SKASim config, telling them apart by the session envelope. */
   const openPlannerFile = useCallback(async (file: File): Promise<{ kind: "session" | "config"; checks: DiagnosticCheck[] }> => {
@@ -1891,6 +2131,8 @@ export function App() {
           previewMeta={preview?.meta ?? null}
           previewView={view}
           busyPreview={busyPreview}
+          setupUi={setupUi}
+          onSetupUiChange={handleSetupUiChange}
         />
 
         <div
@@ -1926,6 +2168,20 @@ export function App() {
             <div className="error-banner" role="alert">
               <span>{errorBanner}</span>
               <button className="btn btn-sm" onClick={() => clearError()}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {importNotice && (
+            <div className="info-banner" role="status" data-testid="session-import-notice">
+              <span>
+                <b>Session restored.</b> {importNotice}
+              </span>
+              <button className="btn btn-sm" onClick={() => setFocusedSection({ section: "models", field: "models" })}>
+                Sky models…
+              </button>
+              <button className="btn btn-sm" onClick={() => setImportNotice(null)}>
                 Dismiss
               </button>
             </div>
@@ -2002,6 +2258,8 @@ export function App() {
                 display={skyDisplay}
                 onDisplayChange={setSkyDisplay}
                 onResetView={resetSkyView}
+                fluxUnit={skyFluxUnit}
+                onFluxUnitChange={setSkyFluxUnit}
               />
             )}
 
@@ -2042,6 +2300,8 @@ export function App() {
                     };
                   })
                 }
+                showOH={showOH}
+                onShowOHChange={setShowOH}
                 onRetuneFreq={(f) =>
                   updateReceiver((prev) => ({
                     ...prev,
@@ -2082,6 +2342,8 @@ export function App() {
                 onUvCutChange={setUvCut}
                 uvCutDisabledReason={uvCutDisabledReason}
                 uvRange={uvRange}
+                view={arrayView}
+                onViewChange={handleArrayViewChange}
               />
             )}
 

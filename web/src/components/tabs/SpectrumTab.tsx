@@ -46,6 +46,9 @@ interface Props {
   onRetuneFreq: (freqMhz: number) => void;
   /** Resize/move the observed band: new centre frequency and bandwidth (MHz). */
   onBandChange: (freqMhz: number, bandwidthMhz: number) => void;
+  /** "Show OH lines" (held by the App: survives tab switches and is saved in a session). */
+  showOH: boolean;
+  onShowOHChange: (on: boolean) => void;
 }
 
 type BandZone = "lo" | "hi" | "move";
@@ -219,6 +222,8 @@ export function SpectrumTab({
   onSelectChannel,
   onRetuneFreq,
   onBandChange,
+  showOH,
+  onShowOHChange: setShowOH,
 }: Props) {
   const topWrap = useRef<HTMLDivElement>(null);
   const zoomWrap = useRef<HTMLDivElement>(null);
@@ -228,7 +233,6 @@ export function SpectrumTab({
   const dragRef = useRef<BandDrag | null>(null);
   const [hoverZone, setHoverZone] = useState<BandZone | null>(null);
   const [dragTip, setDragTip] = useState<{ x: number; text: string } | null>(null);
-  const [showOH, setShowOH] = useState(false);
   const [hoverFreq, setHoverFreq] = useState<number | null>(null);
   const [liveBand, setLiveBand] = useState<{ freq: number; bw: number } | null>(null);
   const bandRafRef = useRef<number>(0);

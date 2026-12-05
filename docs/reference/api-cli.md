@@ -22,6 +22,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `POST` | `/api/models/builder` | Creates or updates an inline point/Gaussian component catalogue from the Quick Source Builder. |
 | `PATCH` | `/api/models/{model_id}` | Toggles a stored sky model's enabled/disabled state. |
 | `POST` | `/api/models/{model_id}/move` | Re-centres a stored sky model on a target `(target_ra_deg, target_dec_deg)` or `center` coordinate string in memory (spherical rotation for catalogues; WCS re-centring for images/cubes/$\alpha$ maps), or restores its original position (`restore=true`). |
+| `GET` | `/api/models?session_id=…` | Lists a session's models in load order. Each record has `origin` (`demo`, `builder`, `background`, `upload`, `local`, `other`), the exact moved centre, a builder's centre, and the background's `background_recipe`. |
 | `DELETE` | `/api/models/{model_id}` | Removes a stored sky model from the session. |
 | `GET` | `/api/models/{model_id}/catalogue` | Downloads a stored `component_sky_model` as formatted SKASim JSON. |
 | `POST` | `/api/resolve` | Validates a configuration and returns resolved spectral grid, geometry, active stations, primary beam, and diagnostic checks. |
@@ -36,8 +37,8 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `POST` | `/api/config/bundle` | Builds and streams a self-contained `.zip` run bundle (`skasim-plan.json` + all relative sky-model files). |
 | `POST` | `/api/config/import` | Imports and validates a SKASim JSON config (from uploaded text or local server path) into planner state + import checks. |
 | `POST` | `/api/export/summary` | Generates a formatted Markdown (`.md`) or structured JSON (`.json`) observation summary report. |
-| `POST` | `/api/session/export` | Serialises the full planner state (including planner-only options) to a saveable session JSON file. |
-| `POST` | `/api/session/import` | Validates and restores a previously saved planner session JSON file. |
+| `POST` | `/api/session/export` | Wraps `state` (plan), `ui` (display settings) and `sky_models` (how to rebuild the models) in a session JSON file (`format_version` 2). |
+| `POST` | `/api/session/import` | Validates a saved session file (format version 1 or 2) and returns `format_version`, `state`, `ui` (`{}` when absent) and `sky_models` (`null` for version 1). |
 | `POST` | `/api/wsclean-commands` | Returns the WSClean command SKASim runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv`). Takes the same body as `/api/estimate` plus `title`. Each entry of `passes` has `tag`, `imager`, `spectral_mode`, `work_dir`, `argv` (list, `null` for `oskar-dirty` passes), `command` (one shell-quoted line, `shlex.join`), `command_lines` (one flag per line), and `notes`. Also returns `text` (all commands, for the clipboard), `script` (`wsclean_commands.sh`), and `placeholders`: `<output_dir>` stands for the SKASim run directory. |
 
 ---

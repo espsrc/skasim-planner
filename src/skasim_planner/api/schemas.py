@@ -168,6 +168,10 @@ class SummaryExportRequest(ObservationRequest):
 
 class SessionExportRequest(BaseModel):
     state: dict[str, Any]
+    #: Display and view settings (format version 2; the frontend owns the schema).
+    ui: dict[str, Any] | None = None
+    #: How to rebuild the session's sky models (format version 2).
+    sky_models: list[dict[str, Any]] | None = Field(default=None, max_length=256)
 
 
 class SessionImportRequest(BaseModel):

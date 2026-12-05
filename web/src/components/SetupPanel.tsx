@@ -52,6 +52,7 @@ import {
   type UvCut,
 } from "../utils/planner";
 import type { UvRange } from "../utils/uvRange";
+import type { SetupUi, TimeUnit } from "../utils/session";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
 import { BufferedNumberInput } from "./BufferedNumberInput";
 import { Icon, type IconName } from "./Icons";
@@ -71,7 +72,6 @@ export type SetupSection =
 export type QuickPresetKind = "mid_hi" | "mid_cont" | "low_full" | "meerkat_l" | "vla_a";
 type GeometryPair = "fov-pixels" | "fov-cell" | "pixels-cell";
 type Observation = SimConfigPayload["observation"];
-type TimeUnit = "s" | "min" | "h";
 
 const DAY_S = 86400;
 const MAX_TIME_S = 30 * DAY_S;
@@ -294,6 +294,10 @@ interface Props {
   previewMeta: PreviewResult["meta"] | null;
   previewView: PreviewView;
   busyPreview: boolean;
+  /** Form values that are not part of the plan (spectral tab, duration unit, "Time for rms",
+   * background form). Held by the App so a saved session restores them. */
+  setupUi: SetupUi;
+  onSetupUiChange: (patch: Partial<SetupUi>) => void;
 }
 
 export const SetupPanel = memo(function SetupPanel({
@@ -344,9 +348,23 @@ export const SetupPanel = memo(function SetupPanel({
   previewMeta,
   previewView,
   busyPreview,
+  setupUi,
+  onSetupUiChange,
 }: Props) {
   const [open, setOpen] = useState<Record<SetupSection, boolean>>(DEFAULT_OPEN);
-  const [specTab, setSpecTab] = useState<"continuum" | "zoom" | "line">("continuum");
+  const {
+    specTab, timeUnit, rmsMicroJy: rmsMicro, rmsMode,
+    bgSizeMode, bgDiameterDeg, bgDensity, bgExtended, bgSeed,
+  } = setupUi;
+  const setSpecTab = (specTab: SetupUi["specTab"]) => onSetupUiChange({ specTab });
+  const setTimeUnit = (timeUnit: TimeUnit) => onSetupUiChange({ timeUnit });
+  const setRmsMicro = (rmsMicroJy: number) => onSetupUiChange({ rmsMicroJy });
+  const setRmsMode = (rmsMode: SolveMode) => onSetupUiChange({ rmsMode });
+  const setBgSizeMode = (bgSizeMode: string) => onSetupUiChange({ bgSizeMode });
+  const setBgDiameterDeg = (bgDiameterDeg: number) => onSetupUiChange({ bgDiameterDeg });
+  const setBgDensity = (bgDensity: number) => onSetupUiChange({ bgDensity });
+  const setBgExtended = (bgExtended: boolean) => onSetupUiChange({ bgExtended });
+  const setBgSeed = (bgSeed: number) => onSetupUiChange({ bgSeed });
   const panelRef = useRef<HTMLElement>(null);
   const [sefdBusy, setSefdBusy] = useState(false);
   const [sefdError, setSefdError] = useState<string | null>(null);
@@ -376,23 +394,22 @@ export const SetupPanel = memo(function SetupPanel({
   useEffect(() => {
     setFlagsFocused(false);
   }, [state.active_tag]);
-  const [rmsMicro, setRmsMicro] = useState(5);
-  const rmsRef = useRef(5);
-  const [rmsMode, setRmsMode] = useState<SolveMode>("auto");
+  // Latest committed values for async handlers (kept in step with imported sessions).
+  const rmsRef = useRef(rmsMicro);
+  useEffect(() => {
+    rmsRef.current = rmsMicro;
+  }, [rmsMicro]);
   const [solveStatus, setSolveStatus] = useState<SolveStatus>(null);
-  const [timeUnit, setTimeUnit] = useState<TimeUnit>("h");
   const [dragOver, setDragOver] = useState(false);
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
   const [movingModelId, setMovingModelId] = useState<string | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
   const [demoNotice, setDemoNotice] = useState<string | null>(null);
-  const [bgSizeMode, setBgSizeMode] = useState<string>("2");
-  const [bgDiameterDeg, setBgDiameterDeg] = useState<number>(1.0);
-  const bgDiameterDegRef = useRef<number>(1.0);
-  const [bgDensity, setBgDensity] = useState<number>(1000);
-  const [bgExtended, setBgExtended] = useState(true);
-  const [bgSeed, setBgSeed] = useState(1);
+  const bgDiameterDegRef = useRef<number>(bgDiameterDeg);
+  useEffect(() => {
+    bgDiameterDegRef.current = bgDiameterDeg;
+  }, [bgDiameterDeg]);
   const [bgBusy, setBgBusy] = useState(false);
   const [bgNotice, setBgNotice] = useState<{
     text: string;

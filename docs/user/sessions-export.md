@@ -1,6 +1,6 @@
 # Sessions, Export & SKASim
 
-`skasim-planner` separates **SKASim simulation inputs** (portable configs and run bundles for running OSKAR/WSClean) from **planner sessions** (which also remember planner-only settings like active pass, station flags, beam model, and display state). Both are accessible from the header **Export** dropdown and the **Config** tab (`5`).
+`skasim-planner` separates **SKASim simulation inputs** (portable configs and run bundles for running OSKAR/WSClean) from **planner sessions** (which also remember planner-only settings such as the active pass, station flags and beam model, the display, and how to rebuild the sky models; see [What a planner session contains](#what-a-planner-session-contains)). Both are accessible from the header **Export** dropdown and the **Config** tab (`5`).
 
 <figure markdown="span">
   ![Annotated Config tab showing Open a file, Export for SKASim, Summary and session, Run commands, and live JSON editor](../assets/screenshots/annotated/tab-config.webp){ .screenshot }
@@ -15,7 +15,7 @@
 6. **Run bundle contents** — live file manifest and sizes packaged into the `.zip`.
 7. **Download run bundle / Config only** — download the complete `.zip` directory or `skasim-plan.json` alone.
 8. **Observation summary** — download a human-readable `.md` or machine-readable `.json` report.
-9. **Save planner session** — save full planner state (including planner-only settings) to reopen later.
+9. **Save planner session** — save the plan, the display and the sky-model recipe to reopen later.
 10. **Commands to run SKASim** — ready-to-copy shell commands for running the downloaded bundle.
 11. **Live SKASim config JSON** — editable, syntax-highlighted `skasim-plan.json`.
 12. **Copy / Download JSON** — copy the config to clipboard or download it directly.
@@ -27,7 +27,7 @@
 You can open either a **SKASim config (`.json`)** or a **Planner session (`.json`)** via **Export → Open…** or the **Config** tab's **Open a file** dropzone — the planner detects which format it is automatically:
 
 - **SKASim config:** validates the JSON against SKASim's schema (`SimConfig`), populates telescope, observation, noise, imaging passes, and WSClean flags, and displays any import diagnostic notes.
-- **Planner session:** restores the full planner state including title, active pass, dump time, flagged stations, `beam_model`, `low_model`, `gridding`, `exact`, and WSClean extra flags. Note that a saved planner session JSON **does not embed uploaded sky-model files** (re-attach or re-upload local sky models if needed).
+- **Planner session:** restores the plan, the display and the sky models listed in [What a planner session contains](#what-a-planner-session-contains). Uploaded files and server paths are **not** inside the file: a banner after opening names the ones to add again.
 - **Load from server path** *(localhost only, unless `--disable-local-paths`)*: enter a path on disk in the **Config** tab to load a SKASim config in place, automatically resolving and attaching relative sky-model paths next to it.
 - **Paste a SKASim config:** expand **Paste a SKASim config instead**, paste raw JSON, and click **Validate & load**.
 
@@ -59,7 +59,7 @@ Under **Export for SKASim** (in the **Config** tab) — or from the top-right **
 4. **WSClean commands (`.sh`)** — `wsclean_commands.sh`, the WSClean command SKASim runs for each imaging pass (see [Exporting the WSClean commands](imaging-passes.md#exporting-the-wsclean-commands)).
 5. **Observation summary (`.md`)** — human-readable Markdown report.
 6. **Observation summary (`.json`)** — machine-readable JSON report.
-7. **Save session (`.json`)** — saves full planner state to reopen later.
+7. **Save session (`.json`)** — saves the plan, the display and the sky-model recipe to reopen later.
 8. **Open…** — loads a planner session or a SKASim config JSON.
 
 <!-- -->
@@ -98,4 +98,18 @@ The **Run the full simulation** card in the **Config** tab also lists any items 
 
 - **Observation summary (`.md`):** human-readable Markdown report recording the setup, every KPI with its provenance tag, smearing table, detectability table, and diagnostics — ideal for proposals or lab notebooks.
 - **Observation summary (`.json`):** machine-readable structured JSON equivalent of the summary (same structure emitted by `skasim-planner estimate plan.json --json`).
-- **Save planner session (`.json`):** saves your planner state (including planner-only options such as `beam_model`, `low_model`, `dump_time_s`, `flagged_stations`, `gridding`, and `exact`) so you can reopen it later with **Open…**. It is **not** a SKASim input file.
+- **Save planner session (`.json`):** saves the plan, the display and the sky-model recipe (below) so you can reopen it later with **Open…**. It is **not** a SKASim input file.
+
+### What a planner session contains
+
+A session file (`skasim-planner-session.json`, format version 2) has three parts. Opening it restores them in this order: the plan and the display together, then the sky models.
+
+| Part | Saved |
+| --- | --- |
+| **Plan** (`state`) | Title, telescope and configuration, spectral setup, phase centre, observation time and start, noise settings, imaging passes and their WSClean extra flags, active pass, track mode, beam model, LOW model, gridding, exact mode, minimum elevation, dump time, flagged stations. |
+| **Display** (`ui`) | Active tab. Sky preview: image product, PB-corrected view, PB cutoff, channel, resolution, zoom and pan, noise seed, CLEAN residuals, realistic smearing, calibration errors (on/off, amplitude and phase rms, interval, seed), colour map, stretch, scale preset or locked limits, overlays and contours, flux unit. Selected spectral line, **Show OH lines** (Spectrum), PSF scale and layout / uv zoom (Array & PSF). Setup panel: spectral tab, duration unit, **Time for rms** target and mode, background-source form. |
+| **Sky models** (`sky_models`) | Demo models: centre, enabled, moved position. Builder catalogues: their sources, centre, enabled, moved position. Synthetic background: its generation recipe (centre, frequency, PB FWHM, field size, density, seed, extended galaxies), so the identical catalogue is generated again, plus enabled and moved position. Uploaded files and server paths: **name (and path) only**. |
+
+Not saved: theme, panel widths, open setup sections, the provenance-text toggle, whether the results column is shown, the Config tab's run options (such as **Merge component catalogues**), hover read-outs, unsaved edits, and the contents of uploaded or server-path sky models. After opening a session, a banner names the uploaded or server-path models to add again; a model still loaded in the running planner under the same name is kept. Moved positions of uploaded models are not restored. Model colours can differ from the saved session.
+
+Sessions saved before format version 2 (plan and station flags only) still open: the display returns to its defaults and the current sky models are kept.

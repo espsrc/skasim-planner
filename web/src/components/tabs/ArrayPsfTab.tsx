@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import type { EstimateResponse, PsfResponse, TelescopeInfo, UvResponse } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
+import type { ArrayView, PsfScale } from "../../utils/session";
 import { INFERNO_LUT, lutIndex, renderWithTransfer } from "../../utils/colormaps";
 import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { fmtAngleArcsec, fmtFreq, fmtLambda, fmtLength } from "../../utils/format";
@@ -30,9 +31,6 @@ import {
   type Tick,
 } from "../../utils/plot";
 
-type PsfScale = "asinh" | "db" | "linear";
-/** Station-layout half-width: a preset or an explicit radius in metres. */
-type LayoutSpan = "full" | "core" | number;
 
 interface Props {
   telescope: TelescopeInfo | null;
@@ -56,6 +54,10 @@ interface Props {
   uvCutDisabledReason?: string | null;
   /** uv-range slider track ends (shared with the Imaging passes slider); null while unknown. */
   uvRange: UvRange | null;
+  /** PSF scale, station-layout and uv zoom. Held by the App, which also resets the zooms when
+   * the telescope or band changes, so they survive tab switches and are saved in a session. */
+  view: ArrayView;
+  onViewChange: (patch: Partial<ArrayView>) => void;
 }
 
 const NO_STATIONS: number[] = [];
@@ -159,8 +161,13 @@ export function ArrayPsfTab({
   onUvCutChange,
   uvCutDisabledReason = null,
   uvRange,
+  view,
+  onViewChange,
 }: Props) {
-  const [layoutSpan, setLayoutSpan] = useState<LayoutSpan>("full");
+  const { layoutSpan, psfScale, uvSpan } = view;
+  const setLayoutSpan = (layout: ArrayView["layoutSpan"]) => onViewChange({ layoutSpan: layout });
+  const setPsfScale = (scale: ArrayView["psfScale"]) => onViewChange({ psfScale: scale });
+  const setUvSpan = (uvZoom: ArrayView["uvSpan"]) => onViewChange({ uvSpan: uvZoom });
   const [hoverStation, setHoverStation] = useState<{ idx: number; group: number[]; x: number; y: number } | null>(null);
   const [flagNote, setFlagNote] = useState<string | null>(null);
   const stationGeom = useRef<StationGeom | null>(null);
@@ -170,7 +177,6 @@ export function ArrayPsfTab({
     const t = window.setTimeout(() => setFlagNote(null), 6000);
     return () => window.clearTimeout(t);
   }, [flagNote]);
-  const [psfScale, setPsfScale] = useState<PsfScale>("db");
   const [robustDraft, setRobustDraft] = useState<number | null>(null);
   const robustTimerRef = useRef<number | undefined>(undefined);
   const [uvCutDraft, setUvCutDraft] = useState<UvCut | null>(null);
@@ -269,9 +275,6 @@ export function ArrayPsfTab({
     const coreR = Math.min(fullR, Math.max(400, (sorted[Math.floor(sorted.length * 0.6)] ?? 400) * 1.3));
     return { fullR, coreR };
   }, [telescope]);
-  useEffect(() => {
-    setLayoutSpan("full");
-  }, [telescope?.name, telescope?.telescope_version]);
   const presetR = layoutSpan === "core" ? layoutRadii.coreR : layoutRadii.fullR;
   // Presets snap the frame to a nice tick; numeric spans are shown exactly.
   const layoutR = typeof layoutSpan === "number"
@@ -297,10 +300,6 @@ export function ArrayPsfTab({
   }, []);
 
   // ---- uv-coverage zoom ("full" or explicit half-width in wavelengths) ----
-  const [uvSpan, setUvSpan] = useState<"full" | number>("full");
-  useEffect(() => {
-    setUvSpan("full");
-  }, [telescope?.name, telescope?.telescope_version, estimate?.grid.band_edges_mhz?.join("|") ?? Math.round(freqMhz)]);
   const fullUvLam = useMemo(() => {
     const raw = Math.max(uv?.umax_lambda ?? 0, uvCircleLam, 1) * 1.06;
     const step = niceStep(raw, 4);

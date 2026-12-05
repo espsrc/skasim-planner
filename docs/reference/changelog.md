@@ -8,6 +8,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ### Robustness
 
+- **Planner sessions keep the display and sky models:** **Save session** now writes format version 2: besides the plan and station flags, the active tab, the whole sky-preview display (view, PB correction and cutoff, channel, resolution, zoom and pan, noise seed, residuals, smearing, calibration errors and their parameters, colour scale, overlays, contours, flux unit), the selected line, the Spectrum and Array & PSF view settings, the Setup panel form values, and a recipe for the sky models (demos with their moves and on/off state, builder catalogues, the synthetic background regenerated identically from its seed and centre). Uploaded and server-path models are saved by name, and a banner lists the ones to add again. Version 1 files still open. The Sky flux unit, **Show OH lines** and the Array & PSF zooms now also survive tab switches.
 - **Hardening from the audit:** `import skasim_planner.skasim_adapter` and `skasim-planner validate` work in a fresh interpreter (projection helpers moved to `skasim_planner.projection`). Deeply nested or over-16 MiB import JSON, non-finite `robust`, and out-of-range `center_ra_deg` now return `422`; oversized uploads are refused with `413` from `Content-Length` before the body is read; unknown session IDs are replaced by a server-issued one instead of being adopted.
 
 ### Observation time

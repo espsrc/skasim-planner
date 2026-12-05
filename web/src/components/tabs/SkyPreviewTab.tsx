@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ImagingPassConfig, PreviewResult, PreviewView, PrimaryBeamProfile } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
+import type { FluxUnitId } from "../../utils/session";
 import {
   COLORMAP_OPTIONS,
   computePresetScale,
@@ -26,7 +27,6 @@ import { Switch } from "../Switch";
 
 export type { ScaleMode };
 
-type FluxUnitId = "Jy" | "mJy" | "uJy" | "nJy";
 const FLUX_UNITS: Array<{ id: FluxUnitId; label: string; factor: number }> = [
   { id: "Jy", label: "Jy", factor: 1 },
   { id: "mJy", label: "mJy", factor: 1e3 },
@@ -370,6 +370,10 @@ interface Props {
   isCubePass?: boolean;
   display: SkyDisplay;
   onDisplayChange: (updater: (d: SkyDisplay) => SkyDisplay) => void;
+  /** Colour-bar flux unit chosen by the user (null: automatic). Held by the App so it
+   * survives tab switches and is saved in a session. */
+  fluxUnit?: FluxUnitId | null;
+  onFluxUnitChange?: (unit: FluxUnitId | null) => void;
   onResetView?: () => void;
 }
 
@@ -410,6 +414,8 @@ function beamCutoffRadius(profile: PrimaryBeamProfile, cutoff: number): number |
     profile.max_radius_deg / (profile.power.length - 1);
 }
 
+const NOOP_UNIT = () => {};
+
 export function SkyPreviewTab({
   preview,
   busy,
@@ -441,6 +447,8 @@ export function SkyPreviewTab({
   isCubePass = false,
   display,
   onDisplayChange,
+  fluxUnit: userFluxUnit = null,
+  onFluxUnitChange: setUserFluxUnit = NOOP_UNIT,
 }: Props) {
   const stageRef = useRef<HTMLDivElement>(null);
   const rasterCanvasRef = useRef<HTMLCanvasElement>(null);
@@ -463,7 +471,6 @@ export function SkyPreviewTab({
   const [floatOpen, setFloatOpen] = useState(false);
   const [dpr, setDpr] = useState(() => window.devicePixelRatio || 1);
   const [cursorInfo, setCursorInfo] = useState<CursorReadout | null>(null);
-  const [userFluxUnit, setUserFluxUnit] = useState<FluxUnitId | null>(null);
   const [editingBound, setEditingBound] = useState<"min" | "max" | null>(null);
   const [minDraft, setMinDraft] = useState("");
   const [maxDraft, setMaxDraft] = useState("");

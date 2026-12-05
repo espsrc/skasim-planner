@@ -11,7 +11,11 @@ from .estimate import ObservationEstimate
 from .provenance import Provenance
 from .skasim_adapter import ResolvedRun
 
-SESSION_FORMAT_VERSION = 1
+SESSION_FORMAT_VERSION = 2
+#: Session versions the importer reads. Version 1 holds only the plan state and station flags.
+SUPPORTED_SESSION_VERSIONS = (1, 2)
+#: Most sky-model entries a session file may list (the planner rebuilds each one on import).
+MAX_SESSION_SKY_MODELS = 256
 
 
 def _fmt_jy(val: float | None) -> str:
@@ -290,30 +294,87 @@ def render_summary_markdown(
     return "\n".join(lines)
 
 
-def serialize_planner_session(state: dict[str, Any]) -> str:
-    """Wrap frontend/planner state in a versioned JSON envelope."""
+#: Deepest JSON nesting a planner session may use (real files stay below ~10).
+MAX_SESSION_JSON_DEPTH = 64
+
+
+def _check_json_depth(value: Any, limit: int = MAX_SESSION_JSON_DEPTH) -> None:
+    """Raise ``ValueError`` when ``value`` nests lists/dicts deeper than ``limit`` (iterative)."""
+    stack: list[tuple[Any, int]] = [(value, 1)]
+    while stack:
+        item, depth = stack.pop()
+        if isinstance(item, dict):
+            children = item.values()
+        elif isinstance(item, list):
+            children = item
+        else:
+            continue
+        if depth > limit:
+            raise ValueError(f"Invalid JSON: nested too deeply (more than {limit} levels).")
+        stack.extend((child, depth + 1) for child in children)
+
+
+def serialize_planner_session(
+    state: dict[str, Any],
+    ui: dict[str, Any] | None = None,
+    sky_models: list[dict[str, Any]] | None = None,
+) -> str:
+    """Wrap frontend/planner state in a versioned JSON envelope.
+
+    Version 2 adds ``ui`` (display and view settings) and ``sky_models`` (how to rebuild the
+    session's sky models: demos, builder catalogues, the background recipe, and references to
+    uploaded or server-path models). The planner frontend owns their detailed schema.
+    """
+    _check_json_depth([state, ui, sky_models])
     payload = {
         "format": "skasim-planner-session",
         "format_version": SESSION_FORMAT_VERSION,
         "planner_version": __version__,
         "saved_at_utc": datetime.now(UTC).isoformat(),
         "state": state,
+        "ui": ui if ui is not None else {},
+        "sky_models": sky_models if sky_models is not None else [],
     }
     return json.dumps(payload, indent=2)
 
 
 def deserialize_planner_session(raw: str | bytes) -> dict[str, Any]:
-    """Validate and unwrap a saved planner session JSON document."""
+    """Validate and unwrap a saved planner session JSON document (version 1 or 2).
+
+    Returns ``{"format_version", "state", "ui", "sky_models"}``. Missing or malformed optional
+    parts become empty defaults; ``sky_models`` is ``None`` for version 1 files, which never
+    listed models (the importer then keeps the current ones).
+    """
     try:
         data = json.loads(raw)
     except RecursionError as exc:
         raise ValueError("Invalid JSON: nested too deeply.") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON: {exc.msg} (line {exc.lineno}).") from exc
+    _check_json_depth(data)
     if not isinstance(data, dict) or data.get("format") != "skasim-planner-session":
         raise ValueError("Not a valid skasim-planner session file.")
     version = data.get("format_version")
-    if version != SESSION_FORMAT_VERSION:
+    if isinstance(version, bool) or version not in SUPPORTED_SESSION_VERSIONS:
         raise ValueError(f"Unsupported planner session version: {version!r}")
     state = data.get("state")
     if not isinstance(state, dict):
         raise ValueError("Planner session is missing a valid 'state' object.")
-    return state
+    ui = data.get("ui") if version >= 2 else None
+    sky_models: list[dict[str, Any]] | None = None
+    if version >= 2:
+        raw_models = data.get("sky_models")
+        sky_models = (
+            [m for m in raw_models if isinstance(m, dict)] if isinstance(raw_models, list) else []
+        )
+        if len(sky_models) > MAX_SESSION_SKY_MODELS:
+            raise ValueError(
+                f"Planner session lists {len(sky_models)} sky models "
+                f"(at most {MAX_SESSION_SKY_MODELS})."
+            )
+    return {
+        "format_version": int(version),
+        "state": state,
+        "ui": ui if isinstance(ui, dict) else {},
+        "sky_models": sky_models,
+    }
