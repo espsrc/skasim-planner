@@ -1,0 +1,175 @@
+{
+  "base_commit": "29245ea",
+  "environment": {
+    "blas_runtime_core": "SkylakeX",
+    "blas_threads": 1,
+    "numpy_version": "2.5.5",
+    "openblas_configuration": "OpenBLAS 0.3.34.237.2  USE64BITINT DYNAMIC_ARCH NO_AFFINITY SkylakeX MAX_THREADS=64",
+    "simd_found": [
+      "X86_V3",
+      "X86_V4"
+    ]
+  },
+  "hashes": {
+    "z1-apparent-sm0-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
+      "sigma_jy": 0.0
+    },
+    "z1-apparent-sm0-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
+      "sigma_jy": 0.0
+    },
+    "z1-apparent-sm1-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
+      "sigma_jy": 0.0
+    },
+    "z1-apparent-sm1-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
+      "sigma_jy": 0.0
+    },
+    "z1-dirty-sm0-res0": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "2e80cf70eadebcfd17aa37225f3761fa8b2141b746cf4f3814e010ee00a225b9",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-dirty-sm0-res1": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "2e80cf70eadebcfd17aa37225f3761fa8b2141b746cf4f3814e010ee00a225b9",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-dirty-sm1-res0": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "f5663a7b78c6af57e49348519cca85df16c090a1f37c0299adacf90bbb4ddfb7",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-dirty-sm1-res1": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "f5663a7b78c6af57e49348519cca85df16c090a1f37c0299adacf90bbb4ddfb7",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-model-sm0-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
+      "sigma_jy": 0.0
+    },
+    "z1-model-sm0-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
+      "sigma_jy": 0.0
+    },
+    "z1-model-sm1-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
+      "sigma_jy": 0.0
+    },
+    "z1-model-sm1-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
+      "sigma_jy": 0.0
+    },
+    "z1-restored-sm0-res0": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "b340e56e7dc5807b1c6fcfacad61dff6dc376a9035468a16fe7e07470723a0e7",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-restored-sm0-res1": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "86c4594964eac525fe91098f11a53e1bf09fe467df00eb804af318807992098e",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-restored-sm1-res0": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "b340e56e7dc5807b1c6fcfacad61dff6dc376a9035468a16fe7e07470723a0e7",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z1-restored-sm1-res1": {
+      "expected_sigma_jy": 6.58581474051529e-07,
+      "sha256": "584f585301bdfa427108ec241b26f6a5e8f51db15e90cabf3ae35eea98ccb253",
+      "sigma_jy": 6.523805566335269e-07
+    },
+    "z4-apparent-sm0-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
+      "sigma_jy": 0.0
+    },
+    "z4-apparent-sm0-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
+      "sigma_jy": 0.0
+    },
+    "z4-apparent-sm1-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
+      "sigma_jy": 0.0
+    },
+    "z4-apparent-sm1-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
+      "sigma_jy": 0.0
+    },
+    "z4-dirty-sm0-res0": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "e0605f7d2750f785dcd27dad492119e18fb955df8658518e11858c6fbc285690",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-dirty-sm0-res1": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "e0605f7d2750f785dcd27dad492119e18fb955df8658518e11858c6fbc285690",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-dirty-sm1-res0": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "bba708f6b3f73a2b3da9ac1aeb69f176fd618454c275eb5981bb7f5ced7d347f",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-dirty-sm1-res1": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "bba708f6b3f73a2b3da9ac1aeb69f176fd618454c275eb5981bb7f5ced7d347f",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-model-sm0-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
+      "sigma_jy": 0.0
+    },
+    "z4-model-sm0-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
+      "sigma_jy": 0.0
+    },
+    "z4-model-sm1-res0": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
+      "sigma_jy": 0.0
+    },
+    "z4-model-sm1-res1": {
+      "expected_sigma_jy": 0.0,
+      "sha256": "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
+      "sigma_jy": 0.0
+    },
+    "z4-restored-sm0-res0": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "20a4e504f9e46cc4eea847e148bf6dd8df70a88b4da4aee7e97cc5d3f3b97910",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-restored-sm0-res1": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "4aa831bd9f05727b536d20f3a780fb3015d47e6df5386becd99454ea5108a074",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-restored-sm1-res0": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "20a4e504f9e46cc4eea847e148bf6dd8df70a88b4da4aee7e97cc5d3f3b97910",
+      "sigma_jy": 1.953678589722251e-06
+    },
+    "z4-restored-sm1-res1": {
+      "expected_sigma_jy": 1.7952694327474901e-06,
+      "sha256": "293e07653a546d828a9d1275773d1bccd5ea7acd636b1c0fff3631ffce26002c",
+      "sigma_jy": 1.953678589722251e-06
+    }
+  }
+}

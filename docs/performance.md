@@ -115,3 +115,13 @@ Every level in `sidelobe_ladder` operates on a `PAD = 5` padded grid (`n = 5 · 
 | **Warm re-render** (revisiting a zoom/pan, toggling display stretch/PB-corrected view, switching `beam_model`) | `_PSF_CACHE`, `_PREVIEW_GRIDS`, `_TRANSFER_CACHE` hit (`_SPLIT_CACHE` & `_LEVEL0_CACHE` hit unless `beam_model` changed) | For stretch or PB-corrected toggle: only browser colour mapping or one `size × size` division. Switching `beam_model` reuses `_PSF_CACHE`, `_PREVIEW_GRIDS`, and `_TRANSFER_CACHE`, rebuilding only sky-dependent split/level-0 spectra. |
 | **Pan at fixed zoom** | `_PSF_CACHE`, `_PREVIEW_GRIDS`, `_SPLIT_CACHE`, `_TRANSFER_CACHE`, and `_LEVEL0_CACHE` (within half-level snap) all hit | Rebuilds only the finest level's sky spectrum (`_level_spectrum`), one cropped inverse FFT (`irfft2_crop`), inner-zone subtraction + separable `_eval_rfft` for each coarse level, and quadtree noise (`white_noise`) for the shifted viewport. Zero UV re-gridding. |
 | **Zooming along the ladder** (e.g., `1 → 4 → 8 → 16`) | All coarser levels' transfers and `_LEVEL0_CACHE` entries hit | Grids only the new finest cell size `cs` (and any newly inserted intermediate level not yet cached); previously built `z = 1, 4, 8` levels are reused directly. |
+
+---
+
+## 5. Byte-parity tests
+
+`tests/test_calerrors.py` (`tests/data/calerrors_29245ea_parity.json`, 32 entries from `29245ea`) and `tests/test_primary_beam_integration.py` (`tests/data/primary_beam_phase2_parity.json`, 264 hashes from `a164384`) check SHA-256 digests of `float32` preview/FITS bytes, which depend on BLAS reduction order (`estimate/smearing.py` `cgemm`) but not on `SKASIM_FFT_THREADS`.
+
+- **Session pinning:** `tests/conftest.py` forces `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and `MKL_NUM_THREADS` to `1` before NumPy is imported; if NumPy was already imported first, the parity tests skip rather than fail.
+- **Environment fingerprint:** Each fixture records `numpy_version`, the build-time `openblas configuration` string, the OpenBLAS kernel selected at run time (`blas_runtime_core`, read from the loaded library; DYNAMIC_ARCH builds pick it per CPU), NumPy's run-time SIMD features (`simd_found`) and `blas_threads`. On any mismatch the parity tests skip with the regeneration command instead of failing or silently passing; on another machine, regenerate the fixtures locally first.
+- **Regenerating fixtures:** Run `python tests/tools/regenerate_parity.py` to extract `src/` from `29245ea` and `a164384` via `git archive` into temporary directories and rebuild both JSON fixtures in isolated subprocesses under the pinned thread count.

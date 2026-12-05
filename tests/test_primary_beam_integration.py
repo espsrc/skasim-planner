@@ -130,10 +130,20 @@ def _parity_hashes(low, cube=False):
 
 
 @pytest.mark.parametrize("low,cube", tuple(product((False, True), repeat=2)))
-def test_skasim_phase2_matches_base_bytes(low, cube):
+def test_skasim_phase2_matches_base_bytes(require_parity_env, low, cube):
     name = f"{'low' if low else 'mid'}_{'cube' if cube else 'continuum'}"
-    reference = json.loads(HASH_FILE.read_text())
-    assert _parity_hashes(low, cube) == reference[name]
+    reference = json.loads(HASH_FILE.read_text(encoding="utf-8"))
+    require_parity_env(reference.get("environment"))
+    assert _parity_hashes(low, cube) == reference["hashes"][name]
+
+
+def test_parity_env_mismatch_skips_with_regenerate_command(require_parity_env, monkeypatch):
+    import conftest
+
+    # Exercise the mismatch message even if numpy happened to be imported before conftest.
+    monkeypatch.setattr(conftest, "_NUMPY_IMPORTED_BEFORE_CONFTEST", False)
+    with pytest.raises(pytest.skip.Exception, match=r"tests/tools/regenerate_parity\.py"):
+        require_parity_env({"numpy_version": "0.0.0", "openblas_configuration": "other"})
 
 
 @pytest.mark.parametrize(

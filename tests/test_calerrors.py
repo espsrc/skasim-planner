@@ -5,6 +5,7 @@ import io
 import itertools
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -462,168 +463,7 @@ def test_measured_dr_consistent_across_zooms(compact_array):
 
 
 # Byte-for-byte reference digests and noise summaries captured from commit 29245ea.
-_PARITY_29245EA = {
-    "z1-apparent-sm0-res0": (
-        "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
-        0.0,
-        0.0,
-    ),
-    "z1-apparent-sm0-res1": (
-        "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
-        0.0,
-        0.0,
-    ),
-    "z1-apparent-sm1-res0": (
-        "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
-        0.0,
-        0.0,
-    ),
-    "z1-apparent-sm1-res1": (
-        "b74debea27cc657d72862ecbb0cc83748823dd003af537613b9c9fe5e7dd6087",
-        0.0,
-        0.0,
-    ),
-    "z1-dirty-sm0-res0": (
-        "2e80cf70eadebcfd17aa37225f3761fa8b2141b746cf4f3814e010ee00a225b9",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-dirty-sm0-res1": (
-        "2e80cf70eadebcfd17aa37225f3761fa8b2141b746cf4f3814e010ee00a225b9",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-dirty-sm1-res0": (
-        "8d109d2898baa351bbfb75d485873b031619a1eaf90036ebc765d1ee477d6c79",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-dirty-sm1-res1": (
-        "8d109d2898baa351bbfb75d485873b031619a1eaf90036ebc765d1ee477d6c79",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-model-sm0-res0": (
-        "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
-        0.0,
-        0.0,
-    ),
-    "z1-model-sm0-res1": (
-        "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
-        0.0,
-        0.0,
-    ),
-    "z1-model-sm1-res0": (
-        "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
-        0.0,
-        0.0,
-    ),
-    "z1-model-sm1-res1": (
-        "0b2e89009cd8b8addc4a59207af77f8beb9713b7554c72fd7b1d9b8d34a7f741",
-        0.0,
-        0.0,
-    ),
-    "z1-restored-sm0-res0": (
-        "b340e56e7dc5807b1c6fcfacad61dff6dc376a9035468a16fe7e07470723a0e7",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-restored-sm0-res1": (
-        "86c4594964eac525fe91098f11a53e1bf09fe467df00eb804af318807992098e",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-restored-sm1-res0": (
-        "b340e56e7dc5807b1c6fcfacad61dff6dc376a9035468a16fe7e07470723a0e7",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z1-restored-sm1-res1": (
-        "94d4fd4931dfa65f3a388478ce5bcd41d254725c2259171cb55d91c7557f66e4",
-        6.523805566335269e-07,
-        6.58581474051529e-07,
-    ),
-    "z4-apparent-sm0-res0": (
-        "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
-        0.0,
-        0.0,
-    ),
-    "z4-apparent-sm0-res1": (
-        "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
-        0.0,
-        0.0,
-    ),
-    "z4-apparent-sm1-res0": (
-        "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
-        0.0,
-        0.0,
-    ),
-    "z4-apparent-sm1-res1": (
-        "b2f673621f6a7e3c9371676020f70ccf680b9f94718a62b7d21165f79683a91c",
-        0.0,
-        0.0,
-    ),
-    "z4-dirty-sm0-res0": (
-        "e0605f7d2750f785dcd27dad492119e18fb955df8658518e11858c6fbc285690",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-dirty-sm0-res1": (
-        "e0605f7d2750f785dcd27dad492119e18fb955df8658518e11858c6fbc285690",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-dirty-sm1-res0": (
-        "f8a2df40d7f2eeeda1b3987d525d75e6cb02c60dde93ce217c528afadfee30a0",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-dirty-sm1-res1": (
-        "f8a2df40d7f2eeeda1b3987d525d75e6cb02c60dde93ce217c528afadfee30a0",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-model-sm0-res0": (
-        "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
-        0.0,
-        0.0,
-    ),
-    "z4-model-sm0-res1": (
-        "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
-        0.0,
-        0.0,
-    ),
-    "z4-model-sm1-res0": (
-        "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
-        0.0,
-        0.0,
-    ),
-    "z4-model-sm1-res1": (
-        "2d3f329c254607d7529fd9e38b5abbd7f8d3a8b129a3afa72acecfc12abcce06",
-        0.0,
-        0.0,
-    ),
-    "z4-restored-sm0-res0": (
-        "20a4e504f9e46cc4eea847e148bf6dd8df70a88b4da4aee7e97cc5d3f3b97910",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-restored-sm0-res1": (
-        "4aa831bd9f05727b536d20f3a780fb3015d47e6df5386becd99454ea5108a074",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-restored-sm1-res0": (
-        "20a4e504f9e46cc4eea847e148bf6dd8df70a88b4da4aee7e97cc5d3f3b97910",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-    "z4-restored-sm1-res1": (
-        "ba413f89127293794cc7b771a1f7de8e302e479e8443c00df6f2977a21d66b91",
-        1.953678589722251e-06,
-        1.7952694327474901e-06,
-    ),
-}
+_PARITY_29245EA_FILE = Path(__file__).parent / "data" / "calerrors_29245ea_parity.json"
 
 
 @pytest.mark.parametrize(
@@ -633,8 +473,10 @@ _PARITY_29245EA = {
     ),
 )
 def test_calibration_off_zoom_lt_8_byte_parity_29245ea(
-    compact_array, zoom, view, smearing, residuals
+    compact_array, require_parity_env, zoom, view, smearing, residuals
 ):
+    reference = json.loads(_PARITY_29245EA_FILE.read_text(encoding="utf-8"))
+    require_parity_env(reference.get("environment"))
     sky = [catalogue((1.0, 180.0, 90.0), (0.25, 1900.0, 100.0))]
     run, tag, psf, weights = compact_array
     p = draw(
@@ -650,10 +492,10 @@ def test_calibration_off_zoom_lt_8_byte_parity_29245ea(
         calibration=None,
     )
     key = f"z{zoom}-{view}-sm{int(smearing)}-res{int(residuals)}"
-    expected_sha, expected_sig, expected_exp_sig = _PARITY_29245EA[key]
-    assert hashlib.sha256(p.image.tobytes()).hexdigest() == expected_sha
-    assert p.sigma_jy == expected_sig
-    assert p.expected_sigma_jy == expected_exp_sig
+    expected = reference["hashes"][key]
+    assert hashlib.sha256(p.image.tobytes()).hexdigest() == expected["sha256"]
+    assert p.sigma_jy == expected["sigma_jy"]
+    assert p.expected_sigma_jy == expected["expected_sigma_jy"]
 
 
 def test_radial_interval_hist_matches_interval_power_and_direct_bins():
