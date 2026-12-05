@@ -202,7 +202,7 @@ In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table ta
   g_taper(u, v) = exp( −(π · θ_taper)² · (u² + v²) / (4 ln 2) )
   g = g_weight · g_taper
   ```
-  where `R` is the Briggs robust parameter (any finite value; no `R < 5` cutoff) and `θ_taper` is the `-taper-gaussian` image-plane FWHM in radians. `oskar-dirty` always uses `g = 1` (natural weighting, no taper).
+  where `R` is the Briggs robust parameter. With `-weight briggs R` any finite value applies (`R ≥ 150` is natural, `R ≤ −150` uniform); without `-weight`, the pass's `robust` keeps the convention that `robust ≥ 5` means natural (`g_weight = 1`) and `θ_taper` is the `-taper-gaussian` image-plane FWHM in radians. `oskar-dirty` always uses `g = 1` (natural weighting, no taper).
 - **Weighting penalty:**
   ```text
   F_wt = sqrt( max(Σ W, W_total) · Σ (W · g²) ) / Σ (W · g)       (WSClean / homogeneous)
@@ -467,9 +467,9 @@ When **Realistic smearing** is enabled, channel bandpasses and correlator dumps 
    Δℓ_bw = (df / ν̄) · (l, m)
    K_bw(k_l, k_m) = sinc(k_l · Δl_bw + k_m · Δm_bw)
    ```
-2. **2-branch UV-track time smearing.** Over one dump `ΔH = ω_E · τ` (`ω_E = 2π / 86,164.0905 rad/s`), exact baseline velocities are `du/dH = (cos H · X − sin H · Y) / λ =: m_⊥(H)` and `dv/dH = sin(δ₀) · u`. `build_smearing_model` samples up to 4,096 baselines and `min(16, N_t)` hour angles, weights by `w_nat · g(u · f_sub / ν̄, v · f_sub / ν̄)`, and fits `du/dH ≈ a_uu u + a_uv v` by weighted least squares (using a rank-1 minimum-norm pseudoinverse for degenerate snapshots), leaving residual variance `R² = S_mm − (a_uu S_mu + a_uv S_mv) ≥ 0`. Splitting the mean drift `d₀(l, m) = (a_uu l + sin(δ₀) m, a_uv l)` into two equal-weight symmetric branches `d₀ ± c(l, m)` with `c` `Σ_uv`-orthogonal to `d₀` and `cᵀ Σ_uv c = l² R²` preserves both the mean drift and full-track second moment `E_w[(u̇ l + v̇ m)²]`:
+2. **2-branch UV-track time smearing.** Over one dump `ΔH = ω_E · τ_eff` (`ω_E = 2π / 86,164.0905 rad/s`), exact baseline velocities are `du/dH = (cos H · X − sin H · Y) / λ =: m_⊥(H)` and `dv/dH = sin(δ₀) · u`. `build_smearing_model` samples up to 4,096 baselines and `min(16, N_t)` hour angles, weights by `w_nat · g(u · f_sub / ν̄, v · f_sub / ν̄)`, and fits `du/dH ≈ a_uu u + a_uv v` by weighted least squares (using a rank-1 minimum-norm pseudoinverse for degenerate snapshots), leaving residual variance `R² = S_mm − (a_uu S_mu + a_uv S_mv) ≥ 0`. Splitting the mean drift `d₀(l, m) = (a_uu l + sin(δ₀) m, a_uv l)` into two equal-weight symmetric branches `d₀ ± c(l, m)` with `c` `Σ_uv`-orthogonal to `d₀` and `cᵀ Σ_uv c = l² R²` preserves both the mean drift and full-track second moment `E_w[(u̇ l + v̇ m)²]`:
    ```text
-   Δℓ_{t,±} = (ω_E · τ) · (d₀(l, m) ± c(l, m))
+   Δℓ_{t,±} = (ω_E · τ_eff) · (d₀(l, m) ± c(l, m))
    K_t(k_l, k_m) = ½ sinc(k_l · Δl_{t,+} + k_m · Δm_{t,+}) + ½ sinc(k_l · Δl_{t,−} + k_m · Δm_{t,−})
    ```
    Cached in `_SMEAR_MODEL_CACHE` (32 entries, keyed by `weights` weakref and observing parameters).
