@@ -1,265 +1,560 @@
 # Algorithms and conventions
 
-This specification defines the v1 estimate engine. The reviewed PoC v2.1 is the parity reference for geometry, weighting, PSF and preview conventions. The v1 changes below apply to the channel grid, LOW SEFDs, gridding, time sampling and diagnostics. Frequencies are in MHz in configs and Hz in physical formulas. Use radians in trigonometric and Fourier expressions and `λ = c/ν`. [PoC formulas](../handoff/docs/algorithms.md), [Numerical reviews](../handoff/docs/review-summaries.md)
+This document specifies the physics, numerical algorithms, and provenance rules implemented in `skasim-planner`. Every formula and constant matches the committed codebase. For the assumptions, error bounds, and failure regimes of these approximations, see [Assumptions and trade-offs](assumptions.md). For threading, gridding optimisations, and caching, see [Performance](performance.md).
 
-## Run inputs
+## Conventions and provenance
 
-- **Channel grid (SKASim rule).** Resolve bandwidth `B`, channel count `n` and width `df` from two inputs. Use `B = n*df` or `df = B/n`. For a missing count, use `n = max(1, round_half_even(B/df))` and adjust `B = n*df`. All three must agree within `1e-6 MHz`. Defaults are 100 MHz, eight channels and 12.5 MHz. OSKAR's first channel centre is `f0 = nu_center - n*df/2 + df/2` and channel `k` is `f0 + k*df`, for `0 ≤ k < n`. The mean is `nu_center`, matching `fix/open-issues` commit `1294878`.
-- **Track.** Use `N_t = max(1, floor(T/7.997 s))` for duration `T`. Evaluate the track at dump midpoints. The planner centres the track on culmination by default. SKASim at `fae01dc` starts at culmination when `start_time` is absent. Both honour an explicit start time. Report the default-track difference when relevant.
-- **Image geometry (SKASim rule).** Resolve FoV, pixel count and cell size per pass using the SKASim rules. Its sampling reference is `λ/B_max` for the longest physical baseline. It targets five pixels per reference beam for FoV-only input, rounds derived dimensions up to a power of two in 64–16384, and warns below three or above ten pixels per reference beam.
-- **Simulated primary beam (SKASim rule).** At reference frequency `ν_ref = nu_center`, the Gaussian voltage FWHM `F` is the maximum of `1.25λ/D` and the effective imaging FoVs. Use `D = 15 m` for MID and `38 m` for LOW. At frequency `ν`, use `s = sin(F*ν_ref/ν)/(2√(2 ln 2))` and power response `P(θ,ν) = exp(−sin²θ/s²)`. Power FWHM is `2 asin(s√ln 2)`. At the minimum field it is approximately `0.884λ/D` at `ν_ref`. Report when a large image FoV widens the simulated beam. [Phase 1 RFC](skasim-phase1-rfc.md)
+- **Units and mathematical conventions.** Configuration frequencies are in MHz; physical formulas use Hz and wavelength `λ = c / ν` with `c = 299,792,458 m/s` (`astropy.constants.c`). Trigonometric and Fourier expressions use radians. Flux densities are in Jy, image brightnesses in Jy/beam (observed views) or Jy/pixel (model/apparent views), and baselines in metres (physical) or wavelengths (projected). Throughout this document, `sinc(x)` denotes the normalised sinc `sin(πx) / (πx)` with `sinc(0) = 1` (matching `numpy.sinc`).
+- **Sky coordinates.** Phase-centre offsets use orthographic (SIN) direction cosines `(l, m)` stored in degrees as `(east, north)`, with `l_rad = deg2rad(east)` and `m_rad = deg2rad(north)` so `sin²θ = l_rad² + m_rad²`. Preview images orient east to the left (decreasing column index) and north up (decreasing row index); both the phase centre and snapped view centre fall on pixel centres.
+- **Provenance labels.** Every scientific output carries one of four provenance tags (`provenance.py::Provenance`):
+  - **SKASim rule** (`skasim_rule`): configuration or runtime rule mirrored from audited `espsrc/skasim` (`fix/open-issues`, commit `fae01dc`).
+  - **Estimate** (`estimate`): planner-side analytical or numerical calculation.
+  - **Placeholder** (`placeholder`): provisional model or value derived from one (for example, Braun-shaped SKA-LOW SEFD anchored to SKASim's 200 MHz value, or SKA-MID Bands 3–4).
+  - **Full simulation needed** (`full_sim_needed`): quantity that requires running OSKAR/SKASim (for example, OSKAR telescope-model noise when `rms=true`).
 
-## Planner primary beam
+---
 
-**Physical (Estimate)** is the default. The planner evaluates Stokes-I station beams using the
-station types and observing frequency. SKA-MID uses a cosine taper fitted to FEKO patterns.
-MeerKAT uses the Mauch et al. cosine taper and SARAO JimBeam widths. SKA-LOW uses an Airy model
-fitted to as-built station layouts. LOFAR uses Airy models with the measured HBA and LBA
-station-width laws. [SKA-MID FEKO patterns](https://gitlab.com/ska-telescope/external/rascil-main/-/tree/master/data/models),
-[MeerKAT DEEP2](https://arxiv.org/abs/1912.06212), [JimBeam](https://github.com/ska-sa/katbeam/blob/main/katbeam/jimbeam.py),
-[SKA-LOW layouts](https://gitlab.com/ska-telescope/ska-low-tmdata), [van Haarlem et al.](https://arxiv.org/abs/1305.3550)
+## 1. Run resolution and SKASim rules
 
-The other models include the VLA's per-frequency Stokes-I polynomial, ATCA's inverse polynomials,
-tapered dish models for e-MERLIN, ALMA and SMA, and CARMA's measured Gaussian widths. The catalogue
-records model parameters, individual source citations, frequency ranges and power floors. The
-estimate API emits a warning when a station type in the effective beam is used outside its
-frequency range. [Perley, EVLA Memo 195](https://library.nrao.edu/public/memos/evla/EVLAM_195.pdf),
-[Packaged beam catalogue](../src/skasim_planner/data/primary_beams.json)
+**What it computes.** Validates a SKASim JSON configuration, resolves the spectral grid, time sampling, track hour angles, per-pass image geometry, simulation field, station SEFDs, and sky-model checks without invoking OSKAR or WSClean.
 
-For stations `i,j`, response `P_ij = V_i V_j` is the product of the real, signed station voltage
-patterns. In the main lobe this is `√(P_i P_j)`. Group baselines by pair of station types `c` and
-form `P_eff = Σ_c W_c P_c / Σ_c W_c`. Each `W_c` sums the active imaging pass's sampled visibility
-weights across its track and sub-bands, including Briggs or near-uniform weighting, taper and uv
-cuts. A planar aperture model broadens the elevation axis by `1/sin(el)` at the imaging-weighted
-mean elevation. The planner uses one projected ellipse for the track and averages the projected
-zenith direction modulo 180°. Each time sample contributes to the angle in proportion to its
-imaging weight and the squared length of its projected zenith direction.
+**Code.** `skasim_adapter.py::resolve_run`, `resolve_grid`, `channel_frequencies`, `resolve_image_geometry`, `GaussianStationBeam`, `flags.py::parse_extra`, `registry.py::get_array`, `models/loaders.py::validate_models`.
 
-For a fixed frequency, the exact dirty image sums `PSF_c ⊛ (P_c · sky)` over classes, with the
-class PSFs scaled by their imaging weight shares. The preview convolves `P_eff · sky` with the
-combined PSF. The approximation is exact at an isolated point source's peak for unit-peak class
-PSFs. The table gives measured relative peak errors for off-axis Gaussian sources of one and ten
-synthesised-beam FWHM at Briggs robust 0.
+### Spectral grid (`SKASim rule`)
 
-| Array | At half power | At 20% power |
-|---|---:|---:|
-| SKA-MID AA*, 1360 MHz | −1.05%, −2.99% | −2.69%, −7.47% |
-| e-MERLIN with Lovell, 1420 MHz, Lovell–Mk2 flagged | +3.22%, +17.48% | +4.64%, +53.55% |
+Given any two of total bandwidth `B`, channel count `n`, and channel width `df` (all positive; `B` and `df` in MHz):
 
-**SKASim 0.5 parity (SKASim rule)** uses the widened Gaussian above. Its minimum voltage FWHM is
-`1.25λ/D`, which gives approximately `0.884λ/D` in power. Typical tapered dishes have a wider
-main lobe. Heterogeneous arrays can also have a narrower effective physical beam if large dishes
-carry enough weight. The choice lives in the planner session and estimate requests.
-
-## Geometry and sampling (Estimate)
-
-Station coordinates are east, north and up (ENU) in metres relative to the array centre. At site latitude `φ`, transform to equatorial XYZ using `X = −sinφ*N + cosφ*U`, `Y = E`, `Z = cosφ*N + sinφ*U`. Use baselines `r_j − r_i` for `i < j`. With hour angle `H = LST − RA` and declination `δ`, project the baseline into wavelengths:
-
-```text
-u = ( sinH*X + cosH*Y ) / λ
-v = (−sinδ*cosH*X + sinδ*sinH*Y + cosδ*Z) / λ
-w = ( cosδ*cosH*X − cosδ*sinH*Y + sinδ*Z) / λ
-```
-
-Hour angle advances at `2π/86164.0905` rad/s. Add Hermitian partners at `(−u, −v)`. The coplanar preview uses `u,v`. For a source with declination `δ` and RA offset `Δα` from phase centre `(α₀,δ₀)`, use SIN direction cosines `l = cosδ sinΔα` and `m = sinδ cosδ₀ − cosδ sinδ₀ cosΔα`. FITS inputs may use SIN or TAN WCS with one-based CRPIX. East is left, north is up, and the phase and snapped view centres lie on pixel centres.
-
-Use one representative frequency at the channel mean for fractional bandwidth `B/nu_center ≤ 2%`. Otherwise use `n_f = min(5,n)` sub-bands with centres `f0 + ((k+½)*n/n_f − ½)*df`, `0 ≤ k < n_f`. The display may decimate points independently of the density and PSF passes.
-
-**Time modes.** Stream baselines by time chunk. For a sub-second compute target on giant arrays such as LOW AA*/AA4, adaptive mode thins the time samples across the full track. Bin the Briggs density on a coarser grid so sparsely sampled tracks do not create spurious empty cells. For `n_s` retained time samples and `stepU ≈ u_max*|H_end−H_start|/n_s`, choose the density cell width to keep `stepU` within roughly 1.5 cells where grid limits allow. The effective super-weight is `N_img/N_density`. Record the retained dump count and super-weight. **Exact** streams every dump with no thinning-driven super-weight. It uses the same frequency and imaging approximations as the adaptive mode.
-
-## Sensitivity and weighting (Estimate)
-
-- **Radiometer equation.** For Stokes I, natural continuum RMS in Jy/beam is `σ_nat = 1/(2η_c √(T*B*Σ_{i<j} 1/(SEFD_i*SEFD_j)))`. Use `η_c = 0.88` for SKASim parity. Channel RMS is `σ_nat√n` for equal-width channels with the same SEFD. Use the channel's own SEFD when it varies across the band. Convert to brightness temperature with `ΔT_b = σ*1e−26*λ²/(2 k_B Ω_b)`, where `Ω_b = π θ_maj θ_min/(4 ln 2)`. For unchanged observing parameters, the time to reach a target RMS scales as `T*(σ/σ_target)²`.
-- **LOW SEFD (Placeholder).** Convert the per-station sensitivity in Braun et al. (2019), Table 9, to Jy with `S_B = 2 k_B*10²⁶/(A_eff/T_sys)` and interpolate in log frequency and log SEFD. Scale the shape by `5283.2 Jy/S_B(200 MHz)` (about 2.34). For a continuum band use the inverse-square mean `S_eff = ⟨S(ν)^−2⟩^−½` over the covered bandwidth. The anchored curve and RMS derived from it carry `placeholder`. The flat 200 MHz value is available for SKASim parity. [Braun et al., Table 9](https://www.skao.int/sites/default/files/documents/Anticipated%20Performance%20of%20the%20SKA.pdf#page=24)
-  - **Approximation:** For SKA-LOW `braun2019_anchored`, the continuum effective SEFD `S_eff = ⟨S(ν)^−2⟩^−½` (`5791 Jy` across `50–350 MHz`, `ν_eff ≈ 229 MHz`) assumes inverse-variance spectral weighting `w(ν) ∝ SEFD(ν)^−2`, whereas `weighting`, `psf` and `preview` grid the sub-bands with equal channel weights (`ν_eff ≈ 199 MHz`, equivalent unweighted continuum SEFD `10281 Jy`) for parity with SKASim 0.5's flat noise injection.
-- **MID SEFD.** Use the applicable station-type values in Bands 1, 2, 5a and 5b. In overlap regions prefer receivers with a SKASim table and then the closest band centre. Warn when the band straddles receivers. Bands 3 and 4 use a 350 Jy per SKA dish placeholder and exclude MeerKAT. In Bands 5a and 5b, the `1e12 Jy` MeerKAT sentinel gives negligible inverse-variance weight. Warn if the simulator uses unweighted `oskar-dirty` with that injected noise.
-- **Noise ramp.** For OSKAR per-visibility RMS ramp endpoints `a,b`, natural RMS is `√((a²+ab+b²)/3) / √(2*N_baselines*N_t*n)`.
-- **Density and gridding.** Use natural sample weights `w = 1/(SEFD_i*SEFD_j)` for SEFD injection and unity for equal-noise sampling. Count Hermitian samples in the uv density grid. For image cell size `Δ` in radians, drop samples when either `abs(u)` or `abs(v)` reaches `1/(2Δ)` and report the excluded weight fraction. Apply supported WSClean `-minuv-l` and `-maxuv-l` cuts. Use a compact anti-aliasing kernel (Kaiser–Bessel or spheroidal) for PSF and preview Fourier gridding. Normalise the gridding weights and account for the kernel response in the image. Keep a configurable nearest-cell mode for PoC parity tests.
-- **Briggs and taper.** With natural cell sums `W` and robust parameter `R`, use `f² = (5*10^(−R))²/(ΣW²/ΣW)` and `g = 1/(1+W*f²)`. At `R ≥ 5`, use the natural limit. Model `oskar-dirty` without Briggs. A Gaussian WSClean taper of image-plane FWHM `θ` multiplies `g` by `exp(−(πθ)²(u²+v²)/(4 ln 2))`. The imaging weight is `w*g`. Multiply natural RMS by the weighting penalty `√(ΣW * Σ(g²W))/Σ(gW)`.
-
-## PSF (Estimate)
-
-Stream a dedicated pass with the imaging weights. The reference PSF uses a 512² grid with image cell `1/(2.2*u_max)` rad, where `u_max` is the maximum absolute uv coordinate. Fourier-transform the Hermitian grid and normalise the central peak to unity.
-
-Measure the first crossing of 0.5 of the peak along 12 position angles from 0° to 165° in 15° steps. Bracket on the bilinearly interpolated image at quarter-cell steps and refine by bisection with a direct cosine sum. Fit `1/r² = a + b cos(2PA) + c sin(2PA)`, where `r` is the half-width. With `q = √(b²+c²)`, the full widths are `2/√(a−q)` and `2/√(a+q)`. The major-axis PA is `(atan2(c,b)+π)/2`, mapped to `(−90°, 90°]`, north through east. Measure the highest sidelobe outside `1.5 θ_maj` and report major/minor cuts out to `2.5 θ_maj`.
-
-Sparse arrays can produce a half-power contour whose ellipse fit is unbounded.
-In that case the planner measures the two full widths directly at the half-power
-crossings along the fitted principal directions.
-
-**Approximation:** The planner measures the true 0.5-power contour along 12 azimuths (matching PoC v2.1), whereas WSClean's default restoring-beam fit (`-beam-fitting-size 10`) runs an unweighted 2-D least-squares Gaussian fit over a `10 × FWHM` box. On core-heavy SKA-MID and SKA-LOW arrays at `robust ≥ 0`, the dirty PSF consists of a narrow long-baseline spike atop a broad short-baseline plateau, so WSClean's default `10×` fit reports a `25%–116%` (up to `~2.2×`) wider restoring beam (e.g. `2.80″` vs `2.23″` on MID `R = 0`, `19.4″` vs `12.1″` on LOW `R = 0`, `15.3″` vs `7.10″` on MID `R = +2`) unless `-beam-fitting-size 2` is passed.
-
-## Fourier preview (Estimate)
-
-1. **Model plane.** Build a Jy/pixel plane on a grid padded to twice the display width, then crop the filtered result. Evaluate one channel centre or, for multi-frequency synthesis (MFS), up to nine channel centres. Divide each uv sub-band's imaging-weight share across the preview frequencies mapped to it. Apply the primary beam per frequency and sky position for apparent-sky layers. Evaluate catalogue and `continuum_i_alpha` spectra with `I*(ν/ν_ref)^α`. Static Stokes maps keep their input intensity. For cubes, combine input channels with overlap weights `overlap/df` against the requested channel edges. Reproject with flux-conserving sampling.
-2. **Restored and dirty filters.** The restored transfer function is `2πσ_majσ_min exp(−2π² kᵀΣk)`. The rotated covariance `Σ` comes from the PSF ellipse in display-pixel units and `k` is in cycles per pixel. The dirty transfer function is `N_pad² * gridded_imaging_weights/Σ_all w_imaging` for the padded grid width `N_pad`. Keep the denominator from before clipping to the display grid. Both filters include the pixel-box factor `sinc(k_x)*sinc(k_y)` and return Jy/beam. Label the view pixel-averaged when the PSF minor axis spans fewer than two pixels.
-3. **Dirty view.** A dirty image has nothing to do with CLEAN, so the dirty view does not depend on the CLEAN residuals switch. It is always rendered through the full-sky residual layer with nothing cleaned (see CLEAN residuals): every source within 1.5 image widths of the phase centre, including those outside the image and far outside the zoomed view, with compact sources placed exactly in Fourier space. The padded-grid path above would miss sources beyond the padded grid and under-read off-grid point sources through the bilinear splat (a 1 Jy source reads 0.82 instead of 0.89 at 0.6″ cells). The noise is added as in the restored view, with the same realisation and rms. The 2-D FITS download is the displayed image. FITS cubes keep the per-channel padded-grid path with the dirty transfer above, because a full-sky layer per channel would need one sidelobe grid per channel; a dirty cube therefore omits sources beyond the padded grid, and its header says so.
-4. **Channel gridding.** The robust gain is tabulated on the density grid of the weights' uv sub-band frequencies. One channel is gridded at its own frequency (or a 0.5% frequency slab for dirty cubes), so each sample takes the gain at its uv position scaled to the nearest sub-band frequency, `g(u·f_sub/f, v·f_sub/f)`. Without the scaling, samples fall into density cells their frequency never filled, get zero weight and bias the channel beam: a 1 Jy point source at the phase centre read up to 40% high in a dirty cube channel.
-5. **Residual noise.** Use the same residual-noise model in both views. The nearest-cell reference power per uv cell is `G2 = Σ w_imaging² σ_vis² ∝ Σ w*g²`. Filter white noise by `√G2` times the pixel-box response, with pixel-size scaling. Normalise to the imaging RMS using the all-sample noise weight and report the RMS of the displayed, band-limited noise. Anchor white noise in sky coordinates with a seeded quadtree. Hash the seed, level and cell index and make each set of four children average to its parent, so pans and zooms show the same realisation.
-6. **Colour-scale and contour reference σ.** Zoomed out, the sky preview averages the image into display pixels: at the default 0.7° field a 256-px preview has 9.8″ cells, about 20 beams each. That lowers the measured noise of the displayed pixels (`sigma_jy`) by up to √N. By default the planner follows CARTA and anchors the Auto stretch (min = −2.5σ, asinh β = 3σ), the colour-bar σ ticks and the σ contours to the full-resolution image noise `image_sigma_jy`. That is the continuum rms, or the channel rms when one channel is shown. It does not depend on zoom and is used even when preview noise is off. Each displayed artefact layer's full-resolution rms (scaled from its displayed rms by the pixel-averaging and UV-clipping factor of its own transfer) is added in quadrature: CLEAN residuals in the restored view, and calibration scatter in both the restored and dirty views. When thermal noise is off (plans without simulated noise), the Image reference symmetrically combines any active artefact layers' full-resolution rms in quadrature, falling back to 0 when neither thermal noise nor an artefact layer is active (such as model and apparent views). The image itself stays pixel-averaged. The "Display" reference stays on the displayed rms (`sigma_jy`).
-
-**PB-corrected view.** For restored and dirty images, divide the final plane by
-`P_eff(l,m)` where `P_eff ≥ cutoff`. The division includes the sky, residuals, calibration
-scatter and thermal noise. Store NaN elsewhere and hatch those pixels on the canvas.
-The default cutoff is CASA's `pblimit = 0.2`, with 0.1 and 0.05 also available. The nominal
-noise is `σ₀/P_eff`. The maximum amplification is the reciprocal of the cutoff (5, 10 or
-20 for the presets). Colour scaling excludes masked pixels and clips the corrected Auto
-stretch using finite-pixel percentiles. Layer rms, measured calibration DR and the thermal
-σ readouts use the apparent image. The corrected colourbar shows brightness units. The
-inspector gives contour brightness levels at the pointing centre and the contours use
-local S/N with `σ(l,m) = σ₀/P_eff(l,m)`. The continuum divisor uses the preview's band
-weights and frequency samples, assuming a flat spectrum for the divisor. Channel previews
-and FITS cube planes use their own frequency. The overlays mark the main-lobe half-power
-and cutoff contours.
-
-Physical, PB-corrected and calibrated 2-D FITS exports include `PBMODEL`, `PBCOR`,
-`PBCUTOFF` and a history entry. Calibrated 2-D exports also carry `CALAMP`, `CALPHASE`,
-`CALINT` and `CALSEED`. Cube exports record the omission of experimental calibration in
-the history. An uncorrected, uncalibrated SKASim 0.5 parity export keeps the legacy FITS
-header and image bytes.
-[CASA tclean parameter reference](https://casadocs.readthedocs.io/en/stable/api/tt/casatasks.imaging.tclean.html)
-
-**Approximation (per-channel beam scaling):** Single-channel previews and 3-D FITS `BEAMS` tables scale the band-mean PSF axes linearly as `ν̄/ν` with fixed PA. This is exact for untapered uniform-weight tracks, but breaks when a fixed angular `-taper-gaussian` is applied across a wide fractional band (e.g. on a `60″`-tapered SKA-LOW `68–332 MHz` cube, `ν̄/ν` predicts `276.5″` at `68 MHz` and `56.6″` at `332 MHz` vs actual `116.8″` and `83.7″`).
-
-**Approximation (MFS factorisation):** Continuum MFS dirty and residual previews factorise the band sum as `Σ_c s_c (S_c ⊛ B_c) ≈ (Σ_c s_c S_c) ⊛ (Σ_c s_c B_c)`. This is exact for `restored` views (single restoring beam) and flat-spectrum skies, but omits frequency-dependent PSF sidelobes (`I_1 · (B(ν) − B̄)`) from steep-spectrum sources across wide fractional bands (flagged by `wideband_mfs`).
-
-**Approximation (zoomed-out Nyquist clipping and DC bin):** Zoomed-out previews clip visibilities at the display Nyquist `1/(2Δ_disp)` (`clip=True`) rather than folding higher-frequency baselines through `sinc(u Δ_disp) sinc(v Δ_disp)`. That avoids aliased UV speckles on dirty views, but under-predicts coarse-pixel box-averaged `sigma_jy` and dirty point-source pixel peaks (by `~25%–28%` at `zoom = 1`, converging to `< 0.1%` once the beam is resolved; CARTA stretch uses zoom-independent `image_sigma_jy`). Visibilities landing in UV cell `(0, 0)` enter `expected_sigma_jy` but produce a spatially constant DC offset with zero sample `std` (`sigma_jy`).
-
-## CLEAN residuals (Estimate)
-
-The **CLEAN residuals** switch under **Imaging effects** in the Setup panel is off by default. When it is on, the restored view becomes `cleaned ⊗ clean beam + uncleaned ⊛ dirty PSF + noise`. The switch affects the restored view only. The dirty view always sends every source through the residual layer, with nothing cleaned, whatever the switch (see Fourier preview). Its header reports the layer either way (`limited_by` "dirty view", outside and dropped sources) without a layer rms, because there the layer is the whole image. An empty sky still returns an (empty) residual layer, and the legacy generated `source_flux_jy` singleton is split like a catalogue component.
-
-1. **Inside and outside.** "Outside" means outside the pass's imaged field, which is `pixels × cell`. It never means outside the zoomed or panned view. Sources outside the imaged field are never cleaned. Their uncleaned fraction is 1.
-2. **What CLEAN leaves.** CLEAN finds peaks in the dirty image and stops at the residual level `T`, so the split uses dirty-image brightness `P_dirty`, the source convolved with the dirty PSF (unit peak). For extended emission with a core-heavy array, `P_dirty` can be 2–3× the clean-beam peak.
-   - **Catalogue components** leave `min(1, T/P_dirty)` of their flux uncleaned. A point source has `P_dirty = S`. For a Gaussian, `P_dirty/S` is the PSF-weighted mean of the unit-flux profile, measured on the dirty PSF of the split grid.
-   - **Image models** are split per native pixel. Each model is drawn once, after the primary beam, onto a fixed grid of 1024² pixels with six pixels across the dirty beam's minor axis. The cell doubles until the grid is twice the model's footprint. The grid is convolved with the dirty PSF there. The uncleaned fraction starts at `min(1, T/|P_dirty|)` per grid pixel. It is then lowered, in up to eight passes, wherever the dirty image of the uncleaned part still exceeds `T` inside the image, because neighbouring emission adds dirty-beam wings. The fraction is interpolated to the model's native pixels and gives two copies of the model, cleaned and uncleaned, whose sum is the original. Cubes and Taylor terms are scaled per spatial pixel in every channel. The split is measured on the band-weighted image of the shown band, or on the shown channel. The split never depends on zoom, pan or preview size. Image models carry Stokes I only, so for Q, U and V only catalogue components are split.
-   - The split is cached by content: model hashes, phase centre, primary beam, weights, frequencies, Stokes, beams, gridding, image field and smearing.
-3. **CLEAN depth.** `T` is the highest of three levels:
-   - the `-threshold` value, with Jy, mJy or µJy units;
-   - `auto_threshold × σ`, where `σ` is the image rms when noise is simulated and 0 otherwise;
-   - the depth that uses up `niter`.
-
-   A peak `P_dirty` takes `ln(P_dirty/T)/(−ln(1−g))` iterations at loop gain `g`, from the last `-gain` flag, with a default of 0.1 (clamping `1 − g ≥ 1e−12` at `g = 1.0`). When absent from the config/flags, WSClean passes inherit SKASim's defaults (`SKASim rule`): `-auto-threshold 0.3`, `-auto-mask 3.0` (recorded as unmodelled in the CLEAN depth meta), and continuum `-multiscale` (disabled in `cube` mode). That count is multiplied by about one CLEAN component per dirty-beam volume. That is `max(1, S/P_dirty)` for a component and `|S_pixel|/|P_dirty|` for each image-model pixel. Noise peaks add `n_beams × E(T/σ)/(−ln(1−g))` iterations, where `n_beams` uses the dirty beam (`psf_beam`, independent of `-beam-size`) and `E(t) = 2∫_t^∞ Q(x)/x dx` for a Gaussian tail `Q`. Solve `N(T) = niter` for `T`. The `oskar-dirty` imager or `niter = 0` cleans nothing. When a flag is given twice, the last one wins, the same rule as for the pass's extra flags. With `-multiscale`, the Högbom-like model is kept and the layer is flagged (`multiscale`). Its extended-emission residual is then a conservative upper bound. The layer also reports `uncleaned_fraction`, the share of the apparent flux inside the image left uncleaned.
-4. **Sidelobe levels.** The uncleaned sky is gridded with the imaging weights and multiplied by its own gridded transfer function. The time and frequency sampling keep hour-angle and fractional-bandwidth steps below `4/n` of the grid's uv limit, with a 1.5 safety factor. Within that cap, time is sampled twice as finely again, because far sidelobes need the finer track sampling to be accurate. Frequency uses at most 64 steps and the total is capped at 6×10⁷ samples. Exact mode uses every dump up to the same cap. The robust weighting density is tabulated at the weights' sub-band frequencies. A sample at another frequency therefore takes the weight at its uv position scaled to the nearest sub-band frequency. Otherwise it would fall into cells that frequency never filled and get no weight. A single channel is gridded at its frequency quantised to 0.1% logarithmic slabs, so scrubbing through a cube reuses the grids. The dirty beam is then at most 0.05% too wide or narrow, which shifts the sidelobes of the farthest level-1 source by at most a quarter of a pixel at 256 px (half a pixel at 512 px); the layer differs from the exact-frequency one by about 1% rms.
-   - **Finest (view) level:** a grid five view-widths wide at the view cell `cs`. Sources within 1.5 view widths of the view centre are drawn on it. Their nearest periodic copy is at least 3 view widths from the view, and the error against a direct visibility sum stays below about 6% up to the edge of the zone.
-   - **Coarse ladder and full-field level:** when the view is zoomed or panned, coarser levels cover wider zones out to 1.5 image widths of the phase centre, each on a five-width grid evaluated onto the view pixels by an exact separable Fourier sum with the box ratio `sinc(k·cs/cs_k)/sinc(k)`. For `zoom < 8`, only the phase-centred full-field level at `cs₀ = effective_fov/size` is added (exact two-level path). For `zoom ≥ 8`, intermediate levels are inserted starting at zoom 4 (`cs₀/4`) and growing by a step factor of 4 (`z = 4, 16, …` while `zoom ≥ 2z`, so `z = 4` is active at zooms 8 and 16). Each intermediate level snaps its centre to half a level width around the view centre, keeping the full 3-width wrap-free margin even on panned views while preserving cache hits across local pans. Each coarse level subtracts the already-rendered inner zone and is cached by content in `_LEVEL0_CACHE` (bounded at 256 MB).
-   - Sources beyond all zones are reported as dropped.
-5. **Compact sources.** Components smaller than three cells are placed in Fourier space, brightest first and up to 4000 per level. With **Realistic smearing** off, each uses a circular Gaussian with the component's geometric-mean size convolved with an isotropic smearing blur of FWHM `θ√(1/p − 1)`, where `p` is the combined Bridle–Schwab time and bandwidth peak retention at the source offset, while extended components and image-model pixels go through the preview's model plane unblurred. With **Realistic smearing** on, every catalogue component and image-model pixel uses the anisotropic radial-bandwidth and UV-track time-smearing kernel below, and the CLEAN split uses the smeared dirty peaks.
-6. **Estimate check.** `outside_sources` lists the catalogue sources outside each pass's image and the brightest of them after the primary beam. It is a warning at ≥1000σ of the image rms and information otherwise.
-
-**Limitations.** The model is Högbom-like and unmasked. Real CLEAN without a mask can also place components on sidelobes of outside sources above `T`, and `-auto-mask` is not modelled. Inside, the residual peaks near `T` (within about 10–15%), but its spatial pattern is an approximation. Overlapping sources are split independently. Primary-beam attenuation uses the selected planner or SKASim 0.5 beam. The w-term is ignored (coplanar). The 2-D FITS download includes the residual layer when it is drawn; FITS cubes do not.
-
-**Approximation (gridding oversampling and wideband sidelobe frequency cap):** To keep oversampled grid memory bounded, `VisibilityGrid` lowers Kaiser–Bessel oversampling to `scale = max(2, min(8, 4096 // n))`, dropping to `scale = 2` (half-cell rounding) at `n ≥ 2048` (`~1.9%` max in-view DFT error at `n = 2560` vs `0.4%` at `scale = 8`). On ultra-wideband SKA-LOW tracks (`300 MHz` at `200 MHz`), `sidelobe_sampling` caps `n_f ≤ 64` (and `43` under `MAX_SAMPLES = 6×10⁷` at `n = 2560`), leaving weak concentric MFS grating rings (`~0.3%` peak, `0.07%` RMS) in far sidelobes.
-
-## Realistic smearing (Estimate)
-
-The **Realistic smearing** switch under **Imaging effects** in the Setup panel is off by default. When enabled, observed views (`restored` and `dirty`), the CLEAN residual split and sidelobe layers, and both 2-D and 3-D FITS exports model anisotropic radial chromatic aberration over one channel width `Δν` and Earth-rotation UV-track smearing over one correlator dump `τ`, conserving total flux while reducing off-axis peaks and elongating off-axis sources.
-
-1. **Bandwidth smearing vector.** Averaging visibilities uniformly across a rectangular channel of width `Δν` centred on `ν̄` scales `(u, v) ∝ ν`. By the Fourier scaling theorem, a point source at SIN direction cosines `(l, m)` (radians) is convolved radially toward/away from the phase centre with a 1-D boxcar segment:
-
-   ```text
-   Δℓ_bw = (Δl_bw, Δm_bw) = (Δν / ν̄) · (l, m)
-   K_bw(k_l, k_m) = sinc(k_l Δl_bw + k_m Δm_bw),   sinc(x) = sin(πx) / (πx)
-   ```
-
-   For multi-frequency synthesis, `ν̄ = Σ_c s_c ν_c` is the imaging-weight-averaged frequency of the pass; for single-channel views and 3-D FITS cubes, `ν̄` is each channel's own centre frequency `ν_c` (so low-frequency channels smear more strongly than high-frequency channels across wide fractional bands).
-
-2. **UV-track time-average smearing vector.** Over one correlator integration `τ` (`ΔH = ω_E τ`, `ω_E = 2π / 86164.0905 rad/s`), a baseline `(X, Y, Z)` moves along its UV ellipse with exact derivatives:
-
-   ```text
-   du/dH = (cosH · X − sinH · Y) / λ =: m_⊥(H)
-   dv/dH = sinδ₀ · (sinH · X + cosH · Y) / λ = sinδ₀ · u
-   ```
-
-   Whereas `dv/dH = sinδ₀ · u` is exact for every baseline and hour angle, `du/dH` depends on baseline azimuth, non-coplanar `Z`, and hour angle. Fitting `du/dH ≈ a_uu u + a_uv v` by imaging-weight least squares across the track (`w_s = w_nat · g(u_s · ν_sub/ν̄, v_s · ν_sub/ν̄)`):
-
-   ```text
-   [ a_uu ]   [ S_uu   S_uv ]⁺ [ S_mu ]
-   [ a_uv ] = [ S_uv   S_vv ]  [ S_mv ]
-   ```
-
-   (using a rank-1 minimum-norm pseudoinverse on degenerate single-dump snapshots) leaves an unexplained variance `R² = S_mm − (a_uu S_mu + a_uv S_mv) ≥ 0` on multi-hour or non-coplanar tracks. Splitting the full mean drift `d₀(l, m) = (a_uu l + sinδ₀ m, a_uv l)` into two equal-weight symmetric branches `d₀ ± c(l, m)` with `c` `Σ_uv`-orthogonal to `d₀` (`c ∝ (S_vv d_{0,v} + S_uv d_{0,u}, −S_uv d_{0,v} − S_uu d_{0,u})`, scaled so `cᵀ Σ_uv c = l² R²`) preserves both the least-squares drift vector and the full-track second moment `E_w[(u' l + v' m)²]` across all position angles without mid-azimuth branch cancellation:
-
-   ```text
-   Δℓ_{t,±} = (Δl_{t,±}, Δm_{t,±}) = (ω_E τ) · (d₀(l, m) ± c(l, m))
-   K_t(k_l, k_m) = ½ sinc(k_l Δl_{t,+} + k_m Δm_{t,+}) + ½ sinc(k_l Δl_{t,−} + k_m Δm_{t,−})
-   ```
-
-   This reduces to a single branch near the poles (`R² → 0`, `(a_uu, a_uv) = (0, −1/sinδ₀)`), stays nonsingular at the equator (`δ₀ = 0°`, `dv/dH = 0`), and matches 96-sub-dump direct visibility integrations across `δ₀ ∈ [−80°, +45°]` and `PA ∈ [0°, 90°]` on 4 h tracks to `0.00%–6.1%` (`0.00%–5.5%` at `δ₀ = +45°`).
-
-3. **Exact boxcar peak retention.** Convolving a unit-peak Gaussian beam of FWHM `θ` (`σ = θ / √(8 ln 2)`) with a 1-D boxcar of length `L = β θ` gives the exact non-truncated peak retention:
-
-   ```text
-   R_box(β) = [ √(π / (4 ln 2)) · erf(√(ln 2) · β) ] / β,   R_box(0) = 1
-   ```
-
-   Notice `√(π / (4 ln 2)) ≈ 1.06447` and `√(ln 2) ≈ 0.83255` (matching Bridle & Schwab's bandwidth formula). For combined bandwidth and time retention (`SmearingModel.retention_at` and `SmearingMeta`), each branch integrates the exact 2-D parallelogram Gaussian convolution over both `Δℓ_bw` and `Δℓ_{t,k}` in beam-whitened coordinates (handling non-orthogonal or collinear streaks and elliptical beam PA without under-predicting collinear retention as `R_box(β_bw) · R_box(β_t)` would).
-
-4. **Zoom-safe rendering without Nyquist Dirichlet crosses.**
-   - **Restored sky and 3-D FITS cubes (both `restored` and `dirty`):** When zoomed out (for example `cs ≈ 5″` vs a `1.5″` beam), the pixel-integrated unit-peak restoring beam (whose integral in pixel units is the beam solid angle `2π σ_maj σ_min` so `sky ⊗ beam` reads in Jy/beam) spans a single pixel, so its discrete Fourier transfer is flat out to Nyquist (`k = ±0.5`). Placing fractional-pixel Dirac deltas via continuous Fourier phases `exp(−2πi k·x₀)` against a flat transfer function would sample a 2-D Dirichlet kernel and create unphysical horizontal/vertical `sinc` crosses on compact sources. Instead, compact components are deposited onto the Jy/pixel sky plane along their exact `(Δx_bw, Δy_bw)` and `(Δx_{t,k}, Δy_{t,k})` pixel segments via bilinear splatting using positive Gauss–Legendre quadrature (`2–5` nodes for `0.05 < l ≤ 2 px`, giving exact `1/12` boxcar variance already at `2` nodes) and midpoint quadrature (`step ≤ 0.4 px` above `2 px`, with the product capped at `m₁ × m₂ ≤ 65536`; `m = 1` only for `l ≤ 0.05 px`). Extended Gaussians and FITS/cube image planes are convolved via 50%-overlapping 2-D Hann (`sin²`) tiles (`∑ w_p(x, y) ≡ 1`, adaptive tile stride when smearing varies rapidly across a tile) with non-negative physically clipped splatted parallelogram kernels before convolving with the restoring (or per-channel dirty-cube) transfer. Because the smearing quadrature weights, bilinear splatting, Hann tiles, parallelogram kernels and restoring kernel are all non-negative, non-negative Stokes `I` models stay non-negative (up to `~10⁻⁸` float32 FFT roundoff) while signed Stokes `Q/U/V` or absorption cubes preserve their sign without Nyquist Dirichlet cross artefacts at any zoom.
-   - **Dirty view and CLEAN residual sidelobes:** On the 5× padded UV-gridded sidelobe levels (`residuals.py`), compact and elliptical Gaussian components in the exact Fourier budget decompose into an exact isotropic minor-axis factor `exp(−2π² σ_min² (k_x² + k_y²))` plus 1-D Gauss-Hermite quadrature along the major-axis excess `√(σ_maj² − σ_min²)` and Gauss-Legendre quadrature along `(Δx_bw, Δy_bw)` and `(Δx_{t,k}, Δy_{t,k})`. Point-like sub-point batches on large grids (`n ≥ 1024`) are evaluated in one pass via a `1.5×`-oversampled 6-tap Kaiser–Bessel Type-1 NUFFT, while smaller or isotropic-width batches use separable `float32` `cgemm` products (with 32-row-blocked `sinc` strips as an extreme-streak fallback). Extended components and uncleaned image planes pass through the streaming Hann overlap-add parallelogram convolution before multiplying by the dirty transfer. In `prepare_split`, dirty-image component peaks and `1024²` image-model dirty maps include smearing attenuation before solving for the CLEAN stopping threshold `T`, reflecting the shallower effective CLEAN depth on smeared off-axis sources.
-
-**Limitations.** Channel bandpasses and correlator dumps are modelled as uniform rectangular boxcars. Higher-order (`≥ 3`-moment) baseline-to-baseline dispersion in `du/dH` beyond the 2-branch `Σ_uv`-orthogonal variance closure, non-coplanar `w`-term phase curvature, and time-varying primary-beam rotation are not included.
-
-## Calibration errors (Estimate)
-
-**Calibration errors** in Setup → **Imaging effects** is an experimental sky-preview control. It defaults to off. The initial setting when enabled is 2% amplitude rms and 5° phase rms, with a 60 s solution interval and seed 1. The Good and Poor presets use 1% / 1° and 5% / 15°. The settings apply to Restored, Dirty and the corresponding 2-D FITS export. Spectral cube export records the omission in FITS HISTORY. This control is independent of the exported SKASim config.
-
-1. **Antenna gains.** Draw independent zero-mean Gaussian amplitude offsets `a` and phase offsets `φ` with rms `ε_a` and `ε_φ` (fraction and radians). For each antenna use `g = (1+a) exp(iφ)`, constant across frequency and over each solution interval. Assign dump midpoints to the intervals. The interval spans at least one dump and at most the sampled track. Full track draws one random gain per antenna. The model has one random component. A separate static offset combined with fast random terms is a possible extension. Stokes I, Q, U and V use the same scalar gains. Jones-matrix polarisation leakage (D-terms) is outside the model.
-2. **Coherent and scattered terms.** For a cross-correlation write `g_i g_j* = C + η_ij`, with `C = exp(−ε_φ²)` and `E[η_ij] = 0`. Multiply imaging weights by `η_ij` to build the scatter transfer `Ẽ`. At 15° the expected coherent attenuation is 6.62%. Restoring the coherent flux with the clean beam gives that attenuation the shape of the restored source. Applying the mean loss through the dirty beam would leave a mean negative dirty response around a restored point source even in the limit of infinitely many solutions.
-3. **Composition.** Apply the scatter to the whole apparent sky, including its uncleaned flux and off-field sources within the existing sidelobe zones. With Realistic smearing enabled the scatter uses the same anisotropically smeared apparent sky as the sidelobe renderer. This approximates the joint visibility averaging by applying smearing to the sky before convolution. With it disabled the scatter inherits the sidelobe renderer's compact-source approximation. The CLEAN stopping depth `T` and cleaned/uncleaned split are computed from the un-attenuated sky prior to applying `C` and `Ẽ`. The Dirty view is `C (sky ⊛ PSF) + sky ⊛ Ẽ`, which is `sky ⊛ (PSF + E)` with `E = (C−1) PSF + Ẽ`. For Restored, scale the entire coherent signal by `C`, using the clean beam for restored flux and the dirty beam for any CLEAN residuals, and add `sky ⊛ Ẽ`. Add thermal noise after this composition. Zero gain rms leaves the pixels identical to the off state.
-4. **Sampling and gridding.** Use the sidelobe UV and frequency quadrature, Briggs and taper weights, clipping, and pixel-box response. Keep the sum of weights before clipping. At a thinned UV step, average the *baseline gain products* over the solution intervals represented by that step, weighted by the number of physical dumps from each interval. This keeps independent one-dump solutions even when the UV pass samples far fewer time steps. Grid `wη_ij` at the UV position for baseline `i,j` and its conjugate at the reversed position. The transfer is Hermitian and the scatter image is real. Pure amplitude errors produce an even impulse response. Small phase errors are odd to first order. The second-order phase term is even.
-5. **Fields and caching.** Uses the same generalised sidelobe ladder as CLEAN residuals, with a finer intermediate step factor of 2 for `zoom ≥ 8` (`z = 4, 8, 16, …` while `zoom ≥ 2z`, adding a zoom-8 level at `zoom = 16` so mid-field sources 4′–8′ away retain high-`|u|` calibration scatter). One UV pass fills all missing transfer grids in the ladder when cold together. A bounded cache (160 MB) keys each transfer by gain settings, track and weights, the effective primary beam (including model and baseline-class weights), grid and frequency sampling, independent of the view centre or sky model, alongside a compact 64-bin radial `|u|` power histogram (~2 KB per cell). The sky split, residual planes and apparent peak also key on the effective beam. Pans and revisiting cached zooms reuse the transfers; zooming `8 → 16` reuses the cached `z = 8, 4, 1` transfers.
-6. **Full-resolution rms estimators and decorrelation factors.** Display-pixel averaging and UV clipping attenuate the rendered scatter and CLEAN-residual layers when zoomed out or on coarse ladder levels. Here **full resolution** means the point-sampled image (no display-pixel box averaging) band-limited at the imaging pass's native Nyquist `u_nyq = 1 / (2 Δ_img)`, matching `weights.density`. Each layer estimates its full-resolution rms (`layer_rms_jy`) from its displayed rms (`layer_rms_display_jy`, also reported in metadata) by combining per-level variance ratios `f_k ≥ 1` across the ladder:
-
-   ```text
-   Var_full = Var_disp + Σ_k (f_k² − 1) Var(img_k)
-   ```
-
-   - **Calibration layer (`K_orth`).** Within a solution interval `k` (hour-angle span `ΔH_sol = ω_E Δt_sol`) and baseline `b`, the antenna gain product error `η_kb = g_i g_j* − C` is constant across frequency and across dumps in interval `k`. For a point source at sky separation `(Δl, Δm)` (distance `r = √(Δl² + Δm²)`), averaging the visibility fringe `exp(2πi (u Δl + v Δm))` uniformly over a flat continuum band of fractional width `B/ν̄` (or single channel `Δν/ν_c`) scales `(u, v)` radially and multiplies the interval sum by `D_bw = sinc((B/ν̄)(u Δl + v Δm))`, while Earth rotation over `ΔH_sol` moves the baseline along its UV ellipse with velocity `(u̇, v̇) = (du/dH, dv/dH)` and multiplies it by `D_t = sinc(ΔH_sol (u̇ Δl + v̇ Δm))`. Under the fringe-diagonal assumption (distinct baselines and intervals decorrelate), each `(k, b)` contributes variance `∝ U_kb² D_bw² D_t²` (with `U_kb,disp` including the level's UV clip `|u|,|v| < u_clip` and display pixel box `sinc(u Δ_disp) sinc(v Δ_disp)`). Because `(u̇, v̇)` is tangent to the UV ellipse and approximately orthogonal to radial `(u, v)`, azimuthally averaging over baseline orientation gives the orthogonal decorrelation kernel:
-
-     ```text
-     K_orth(a_bw, a_t) = (1 / 2π) ∫_0^{2π} sinc²(a_bw cos θ) sinc²(a_t sin θ) dθ
-     ```
-
-     with `a_bw = (B/ν̄) |u| r` and `a_t = ΔH_sol ρ(|u|) |u| r`, where `ρ(|u|) = ⟨|du/dH| / |u|⟩` is accumulated alongside 64 log-`|u|` radial bins of `U_full²` (`H_full`) and `U_disp²` (`H_disp,k`) inside the existing calibration UV pass in `O(N_baselines)` streaming memory. For each ladder level `k`, `K_orth` is evaluated with 128 midpoint angles on `[0, π/2]` for `max(a_bw, a_t) ≤ 40` and an endpoint-clustered tangent-mapped quadrature with phase-step tail averaging above 40, averaged over 16 `S²`-weighted radius quantiles drawn from an `8 × 8` viewport mesh against the top 32 sources in level `k`'s zone (`zone_k \ zone_{k−1}`), giving `f_k = max(1, √(Σ_b H_full,b K̄_orth,b / Σ_b H_disp,k,b K̄_orth,b))`. Because `K_orth` itself carries the radial decay of calibration scatter (un-decorrelated random phases are spatially flat), uniform `S²` source weighting is exact.
-   - **CLEAN-residual layer (`K_bw`).** When uncleaned emission sits inside the viewport on the finest level, its unresolved main lobe (`r ≈ 0`, `K_bw = 1`) dominates full-view variance, so the finest level keeps the undecorrelated dirty-PSF imaging-weight ratio `f = √(Σ W_img² / Σ (B² W_img²))` on the density grid. For strictly off-view levels (every coarse ladder level, and the finest level when no uncleaned source lies inside the viewport), every pixel sees off-source sidelobes whose dirty-PSF variance decays approximately as `S² / r²` and whose long-baseline sidelobes are suppressed by MFS bandwidth decorrelation `K_bw(a_bw) = (1 / 2π) ∫_0^{2π} sinc²(a_bw cos θ) dθ`. Weighting 64 radial `|u|` bins of `W_img²` and `B² W_img²` by `K_bw` averaged over 16 `(S² / r²)`-weighted radius quantiles yields `f_k`.
-   - **Assumptions and caveats.** The derivation assumes (i) **frequency-independent antenna gains** across the band (spectral gain variations would further decorrelate channels and lower true scatter), (ii) a **flat continuum bandpass** and flat source spectra within the decorrelation factor (steep spectra or strongly frequency-varying primary beams slightly alter the effective band weighting), (iii) **azimuthal isotropy and `u̇ ⊥ u` orthogonality** (exact at the celestial pole; UV foreshortening at low declination introduces mild PA dependence, typically within ~10–15%), and (iv) **fringe-diagonal independence** across baselines and intervals (ignoring shared-antenna covariances near a bright source and short-track cross-baseline correlations). Image-model-only levels approximate source positions from model footprints.
-   - **Reference σ and measured DR.** The Image σ reference adds these full-resolution layer rms values in quadrature with `image_sigma_jy` (and combines them symmetrically even when `image_sigma_jy = 0`); Display mode stays on the displayed rms (`sigma_jy`). Measured dynamic range divides the brightest apparent source peak among rendered sources (in the full-resolution restoring beam before gain errors and optional smearing) by the full-resolution calibration `layer_rms_jy`. Both use the pass's selected effective primary beam. Source structure, multiple sources, bandwidth/time decorrelation and the selected viewport affect the measured value.
-
-### Single-source variance
-
-The predicted DR uses the selected pass and a unit apparent point source. The effective
-beam scales both the source peak and its scatter by the same gain in this approximation,
-so changing the beam model at fixed imaging weights leaves the predicted ratio unchanged.
-
-Let `U_kb` be the sum of imaging weights for solution interval `k` and baseline `b`, including fractional dump counts at thinned UV steps, and `W = Σ U_kb` for one baseline orientation. Write `M = 1+ε_a²` and `H = M exp(−2ε_φ²)`. Then `E[|η|²] = M²−C²`. If fringes from different baselines decorrelate across the region being measured and each interval's samples of a baseline have effectively the same fringe phase, the scatter variance is `(M²−C²) Σ U_kb² / (2 W²)`. The reciprocal of its rms is the UI's approximate predicted dynamic range (labelled with `≈`). With equal weights and small gains it tends to `√(N(N−1) N_int) / √(2(ε_a²+ε_φ²))`, about `N√N_int/(√2 ε)` for many antennas. Because it is a single-source interval-coherent estimate before bandwidth and interval time decorrelation, shared-antenna covariances can make local DR lower near a bright source while bandwidth and time decorrelation reduce far-field scatter and raise wide-field measured DR above this single-source figure.
-
-The fringe approximation need not hold near the source, for redundant baselines or across wide time and frequency spans. At an individual sky position let `A_kb + i B_kb` sum the weighted complex fringes in each interval and baseline, including the UV cutoff and pixel response, divided by `W`. The real and imaginary variances of `η` are `v_R = (M²+H²)/2 − C²` and `v_I = (M²−H²)/2`. For distinct baselines sharing an antenna, their real covariance is `c_R = C(M+H)/2 − C²`. Their imaginary covariance is `±c_I` with `c_I = C(M−H)/2`. Use the plus sign when the shared antenna is in the same orientation in both baselines and minus otherwise. All real/imaginary cross-covariances vanish. Different intervals have independent gains. The exact pointwise variance for these sampled visibilities is
-
-```text
-Σ_k [(v_R − 2c_R) Σ_b A_kb² + c_R Σ_i (Σ_b touching i A_kb)²
-   + (v_I − 2c_I) Σ_b B_kb² + c_I Σ_i (Σ_b signed at i B_kb)²].
-```
-
-For the ensemble expectation of the variance measured across pixels, subtract each coefficient's mean across those pixels and average the resulting variance over them. This calculation explains why an interval-weight prediction alone cannot give an exact viewport rms.
-
-The model uses direction-independent gains on the planner's sampled coplanar UV coverage. It assumes no further self-calibration. Direction-dependent errors, including pointing, primary-beam errors and ionospheric structure, require a different model.
-
-## Other estimates and diagnostics
-
-| Output | Convention |
+| Missing input | Resolution rule |
 | --- | --- |
-| Elevation | `asin(sinφ sinδ + cosφ cosδ cosH)`, with transit elevation `90° − abs(φ−δ)`. Use 200 track samples for the fraction below the limit. Warn below the elevation limit and report an error for a field that never rises. |
-| Largest angular scale | `0.983/L5` rad from the natural-weighted fifth percentile of projected baseline lengths in wavelengths. Use `0.6λ/B_min` before projected baselines are available. |
-| Shadowing | Natural-weight fraction on projected baselines shorter than the dish or station diameter. Warn above 0.1%. |
-| Bandwidth smearing | Bridle & Schwab (1999) peak fraction `1.0645 erf(0.8326β)/β`, with `β = (df/ν)*r/θ`, offset `r` and `θ = √(θ_maj θ_min)`. Use the unity limit at zero offset. |
-| Time smearing | Bridle & Schwab peak approximation `1 − 1.22e−9*(r/θ)²*τ²`, with dump duration `τ` in seconds. Report both smearing terms at the primary-beam half-power radius and image edges. Warn below 95% peak retention. |
-| Measurement Set size | `rows = N_baselines*N_t`. Estimate bytes as `rows*(120 + n*(32 + 16 + model_bytes))`, with `model_bytes = 32` when image-model prediction writes MODEL_DATA and zero otherwise. Warn above 200 GB. |
+| None (all three given) | Must satisfy `|B − n · df| ≤ 1e-6 MHz`, else error. |
+| All three missing | Defaults: `B = 100.0 MHz`, `n = 8`, `df = 12.5 MHz`. |
+| `B` | `B = n · df` |
+| `df` | `df = B / n` |
+| `n` | `n = max(1, round_half_even(B / df))`, then adjust `B = n · df`. |
 
-- **LOW ionosphere.** Warn when low frequencies and long projected baselines make ionospheric phase errors relevant. The thermal-noise and PSF estimates omit those errors. Quantifying their image impact requires a full simulation with a propagation model.
-- **Wide-band MFS.** Warn about spectral-index artefacts when a broad MFS pass combines appreciably different source spectra or frequency-dependent beams and PSFs. The preview includes frequency-dependent flux and attenuation. Residual spectral structure after deconvolution requires a full simulation.
+Limits: `1 ≤ n ≤ 65,536`, lower band edge `ν_center − B / 2 > 0 MHz`.
 
-## Parity checks
+Channel centres in OSKAR order (`0 ≤ k < n`):
 
-For PoC comparisons, use nearest-cell gridding and the legacy PoC channel and SEFD inputs so the v1 changes can be tested independently. Check uv signs, PSF axes and PA, the Briggs noise penalty, and the radiometer RMS. A centred 1 Jy point source approaches 1 Jy/beam in both preview modes as pixel averaging and uv clipping become negligible. Verify the displayed noise RMS against the image standard deviation and the sky registration of the noise across zooms. [PoC reference cases](../handoff/docs/plan.md)
+```text
+f_k = ν_center + (k − n / 2 + 1/2) · df
+```
+
+The mean of `f_k` equals `ν_center` (matching SKASim `1294878`). Passing `legacy_half_channel_offset=True` omits the `+1/2` shift for PoC v2.1 parity (`f_k` shifted down by `df / 2`).
+
+### Time sampling and track (`SKASim rule` / `Estimate`)
+
+- **Dump count.** For observation duration `T` (integer seconds, `1 ≤ T ≤ 30 × 86,400 s`) and correlator dump time `τ`:
+  ```text
+  N_t = max(1, floor(T / τ))
+  ```
+  with hard cap `N_t ≤ 1,000,000`. The planner defaults to `τ = 8.0 s` (`DUMP_TIME_S`, configurable via `dump_time_s`). SKASim 0.5's pipeline hardcodes `SKASIM_PIPELINE_DUMP_S = 7.997 s`; the planner emits an info check (`custom_dump_time`) when `τ` is outside `[7.5, 8.5] s` and a warning (`short_observation`) when `T < τ`.
+- **Track hour angles.** With sidereal day `T_sid = 86,164.0905 s`, the hour-angle sweep is `ΔH_track = 2π · T / T_sid` rad:
+  - `centred` (planner default, `Estimate`): `H_start = −ΔH_track / 2`, `H_end = +ΔH_track / 2`. Emits warning `centred_track` because SKASim 0.5 starts at culmination when `start_time` is absent. (Note: `export.py::build_summary_dict` and `render_summary_markdown` currently tag the combined `observation` / `Integration` summary row as `SKASim rule` regardless of `track_mode`.)
+  - `skasim_culmination_start` (`SKASim rule`): `H_start = 0`, `H_end = ΔH_track`.
+  - `explicit_start` (`SKASim rule`): when `observation.start_time` (UTC) is given, `H_start = wrap(LST(start_time, lon) − RA, ±180°)` using astropy's packaged IERS table (`auto_download=False`).
+
+### Image geometry (`SKASim rule`)
+
+Resolved independently per imaging pass from `(fov_deg, pixels, cell_size_arcsec)` using the longest active physical baseline `B_max` (m) and registry dish diameter `D` (m) at `ν_center`:
+
+- Diffraction field: `F_diff = degrees(1.25 · λ / D)`.
+- Reference beam: `θ_ref = degrees(λ / B_max) · 3600` (arcsec).
+- Power-of-two helper `derive_px(r)`: smallest power of two `≥ max(64, ceil(r))`; raises an error if `> 16,384`.
+
+| Provided inputs | Resolution rule |
+| --- | --- |
+| All three | Must satisfy `fov ≈ px · cell / 3600` within `1e-6` relative tolerance. |
+| None (legacy) | `fov = F_diff`, `px = 512`, `cell = fov · 3600 / 512` (warning). |
+| `px` + `cell` | `fov = px · cell / 3600`. |
+| `fov` + `px` | `cell = fov · 3600 / px`. |
+| `fov` + `cell` | `px = derive_px(fov · 3600 / cell)`, then `fov = px · cell / 3600`. |
+| `fov` only | Target 5 pixels per `θ_ref`: `px = derive_px(fov · 3600 / (θ_ref / 5))`, clamped to `16,384` with warning; `cell = fov · 3600 / px`. |
+| `px` only | `fov = F_diff`, `cell = fov · 3600 / px`. |
+| `cell` only | `px = derive_px(F_diff · 3600 / cell)`, `fov = px · cell / 3600`. |
+
+Warnings are emitted when `θ_ref / cell < 3` (under-sampled) or `> 10` (over-sampled).
+
+### Station filtering and WSClean flags (`SKASim rule` / `Estimate`)
+
+- **Flagged and band-excluded stations.** User-flagged stations (`flagged_stations`, `Estimate`) and SKA-MID MeerKAT stations in Bands 3, 4, 5a, or 5b (`band_excluded_stations`, where MeerKAT has no receiver) are removed from `run.array` via `registry.py::filter_array` before geometry, UV, PSF, and primary-beam calculations. At least two stations must remain.
+- **WSClean flags (`flags.py::parse_extra`, `flags.py::extra_checks`, `skasim_adapter.py::resolve_run`).** SKASim-managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`) warn because SKASim sets them after `wsclean_command`. Supported planner flags are `-taper-gaussian`, `-minuv-l`, `-maxuv-l`, `-beam-size`, `-pol`, `-gain`, `-threshold`, `-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale`, and `-multiscale-scales`. When a flag appears more than once, the last occurrence wins. Absent WSClean defaults reported by `wsclean_defaults` (`SKASim rule`) are `-local-rms`, `-auto-threshold 0.3`, `-auto-mask 3.0`, `-multiscale` (continuum only; disabled in `cube` mode), and `-join-channels` (disabled in `cube` mode or when `spectral_mode="continuum"` with `channels_out=None`; note that when `spectral_mode="auto"` resolves to `continuum` with `channels_out=None`, `skasim_adapter.py` does not clear `join_channels`, so `wsclean_defaults` still lists `-join-channels`). `SKASIM_WSCLEAN_MGAIN = 0.8` is recorded as a constant in `skasim_adapter.py` to match SKASim's `build_wsclean_argv`, but is neither reported in `wsclean_defaults` nor consumed by `estimate/residuals.py::clean_settings`.
+- **Sky-model checks (`models/loaders.py::validate_models`).** Spectral cubes must lie inside the observing band within `±1%` of `B` (`cube_outside_band`); non-`TOPOCENT` spectral frames emit `cube_specsys_topocentric` because no Doppler conversion is applied; non-Stokes-I image/cube headers are rejected; image corners must project within `90°` of the phase centre.
+
+---
+
+## 2. Geometry and UV sampling
+
+**What it computes.** Equatorial baseline vectors, Earth-rotation `(u, v, w)` coordinates, sky projections, and representative frequency/time sample sets.
+
+**Provenance.** `Estimate`.
+
+**Code.** `estimate/uv.py::enu_to_xyz`, `baseline_vectors`, `baseline_vectors_ordered`, `uv_subband_freqs`, `dump_count`, `uvw`, `uv_chunks`, `compute_uv_samples`; `estimate/projection.py::off_deg`, `lm_to_radec`, `wcs_pixel_to_icrs_deg`, `wcs_icrs_deg_to_pixel`.
+
+### Coordinate transforms
+
+Station positions are local East, North, Up `(E, N, U)` in metres relative to the array centre at site latitude `φ` (rad). Conversion to equatorial `(X, Y, Z)` (m):
+
+```text
+X = −sin(φ) · N + cos(φ) · U
+Y = E
+Z =  cos(φ) · N + sin(φ) · U
+```
+
+Unique baselines are `b = r_j − r_i` for station indices `0 ≤ i < j < N_stat` (`N_b = N_stat (N_stat − 1) / 2`). At hour angle `H` and phase-centre declination `δ₀`, the projected baseline in wavelengths is:
+
+```text
+u = ( sin(H) · X + cos(H) · Y ) / λ
+v = (−sin(δ₀) · cos(H) · X + sin(δ₀) · sin(H) · Y + cos(δ₀) · Z ) / λ
+w = ( cos(δ₀) · cos(H) · X − cos(δ₀) · sin(H) · Y + sin(δ₀) · Z ) / λ
+```
+
+Hermitian conjugate visibilities sit at `(−u, −v)`. All imaging previews are coplanar (`w = 0`).
+
+For a sky position `(α, δ)` with `Δα = α − α₀`, SIN direction cosines (radians) on the front hemisphere (`sin(δ) sin(δ₀) + cos(δ) cos(δ₀) cos(Δα) > 0`) are:
+
+```text
+l = cos(δ) · sin(Δα)
+m = sin(δ) · cos(δ₀) − cos(δ) · sin(δ₀) · cos(Δα)
+```
+
+FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_deg`, `wcs_icrs_deg_to_pixel`, supporting SIN, TAN, CAR, and non-ICRS frames via `.icrs`).
+
+### Frequency and time sampling
+
+- **UV sub-bands (`uv_subband_freqs`).** If `B / ν_center ≤ 0.02`, use `n_f = 1` at the mean channel frequency `ν̄`. Otherwise use `n_f = min(5, n)` sub-band centres:
+  ```text
+  ν_k = ν̄ + ((k + 1/2) / n_f − 1/2) · B,   0 ≤ k < n_f
+  ```
+- **Time sampling (`dump_count`, `uv_chunks`).** Time steps are evaluated at bin midpoints `H_t = H_start + (t + 1/2) · (H_end − H_start) / n_t` for `0 ≤ t < n_t`, streamed in memory-bounded chunks:
+  - **Adaptive mode (`exact=False`, default):** uses all `N_t` dumps whenever `N_t · N_b · n_f ≤ 2.5 × 10⁷`; otherwise thins to `n_t = max(1, min(N_t, floor(budget / (N_b · n_f))))` with `budget = 1.6 × 10⁷` for the density grid and `3.0 × 10⁶` for the PSF and plain preview grids.
+  - **Exact mode (`exact=True`):** uses every physical dump `n_t = N_t`, raising `ValueError` if `N_t · N_b · n_f > 2.5 × 10⁹`.
+  - **Display UV sample (`compute_uv_samples`):** caps `n_f ≤ floor(1.2 × 10⁶ / (8 N_b))` and `n_t ≤ min(96, N_t, floor(1.2 × 10⁶ / (N_b n_f)))` for plots, LAS/shadowing histograms, and initial `u_max`.
+
+---
+
+## 3. Sensitivity and weighting
+
+**What it computes.** Natural Stokes-I thermal noise, Briggs/natural/uniform imaging weights, Gaussian UV taper, UV range cuts, and the weighting noise penalty.
+
+**Provenance.** Radiometer equation and weighting penalty: `Estimate` (inherits `Placeholder` when driven by a placeholder SEFD, `SKASim rule` when noise is disabled, `Full simulation needed` when `rms=true`). Bundled SKASim SEFD tables: `SKASim rule`; SKA-LOW `braun2019_anchored` and SKA-MID Bands 3–4: `Placeholder`.
+
+**Code.** `registry.py::station_sefds`, `pick_band`; `estimate/sensitivity.py::sigma_natural_jy`, `weighted_rms`, `range_rms_jy`, `brightness_temp_k`, `solve_time_for_rms`; `estimate/weighting.py::visibility_natural_weights`, `compute_density_grid`, `compute_weights`; `estimate/__init__.py::_sensitivity`.
+
+### Thermal noise and SEFD models
+
+- **Radiometer equation (`sigma_natural_jy`).** For Stokes I, natural continuum RMS in Jy/beam is:
+  ```text
+  σ_nat = 1 / ( 2 · η_c · sqrt( T · B_Hz · Σ_{i < j} 1 / (SEFD_i · SEFD_j) ) )
+  ```
+  where `η_c` is the correlator efficiency (default `0.88` for SKASim parity), `T` is integration time (s), `B_Hz = B · 10⁶` Hz, and `SEFD_i` is station `i`'s system equivalent flux density (Jy).
+- **Weighted continuum and channel RMS (`weighted_rms`, `_sensitivity`).**
+  ```text
+  σ_cont = σ_nat · F_wt
+  σ_chan = σ_cont · sqrt(n)
+  ```
+  where `F_wt` is the weighting penalty below. For SKA-LOW with `low_model="braun2019_anchored"` (the only model with `sefd.formula` populated; `registry.py::station_sefds`), `σ_chan` is recomputed at `ν_center` (or at `f_channel` when `channel` is given) using that channel's own SEFD and width `df · 10⁶` Hz (`estimate/__init__.py::_sensitivity`). Both `skasim_flat` and `poc_v21` scale `σ_chan = σ_cont · sqrt(n)` from the band-centre SEFD.
+- **OSKAR noise ramp (`range_rms_jy`).** When `noise_rms_start = a` and `noise_rms_end = b` (Jy per visibility, ramped linearly across channels):
+  ```text
+  σ_nat = sqrt( (a² + a·b + b²) / (6 · N_b · N_t · n) )
+  ```
+- **Brightness temperature (`brightness_temp_k`) and time solver (`solve_time_for_rms`).**
+  ```text
+  Ω_b = π · θ_maj · θ_min / (4 ln 2)   [rad²]
+  ΔT_b = σ · 10⁻²⁶ · λ² / (2 · k_B · Ω_b)   [K],   k_B = 1.380649 × 10⁻²³ J/K
+  T_new = clip( T · (σ / σ_target)², 1 s, 30 d )
+  ```
+  `ΔT_b` uses `σ_chan` in `cube` mode and `σ_cont` in `continuum` mode.
+
+#### Station SEFD sources (`registry.py::station_sefds`)
+
+| Telescope / band | SEFD value (Jy) | Provenance | Notes |
+| --- | --- | --- | --- |
+| SKA-MID Band 1 (350–1050 MHz) | SKA 538.2269; MeerKAT 618.9414 | `SKASim rule` | Bundled SKASim AA* table. |
+| SKA-MID Band 2 (950–1760 MHz) | SKA 303.8493; MeerKAT 461.2323 | `SKASim rule` | Bundled SKASim AA* table. |
+| SKA-MID Bands 3, 4 (1650–5180 MHz) | SKA 350 | `Placeholder` | MeerKAT excluded from active array. |
+| SKA-MID Band 5a (4600–8500 MHz) | SKA 309.2263 | `SKASim rule` | MeerKAT excluded from active array (`1e12 Jy` sentinel in SKASim table; warns with `oskar-dirty`). |
+| SKA-MID Band 5b (8300–15400 MHz) | SKA 401.38 | `SKASim rule` | Same as Band 5a. |
+| SKA-LOW `braun2019_anchored` (default) | Braun et al. (2019) Table 9 (`S_B = 2 k_B · 10²⁶ / (A_eff / T_sys)`), log–log interpolated, scaled by `5283.2201 / S_B(200 MHz) ≈ 2.34` | `Placeholder` | Continuum uses exact piecewise power-law inverse-variance mean `S_eff = <S(ν)⁻²>⁻¹/²` over `[max(50, ν_lo), min(350, ν_hi)]` MHz. |
+| SKA-LOW `skasim_flat` | 5283.2201 (flat across 50–350 MHz) | `SKASim rule` | Matches SKASim 0.5 bundled 200 MHz table. |
+| SKA-LOW `poc_v21` | `5283.2201 · [T_sys(λ)/A_e(λ)] / [T_sys(λ_200)/A_e(λ_200)]` | `Placeholder` | Legacy PoC v2.1 formula (`T_sys = 40 + 60 λ^2.55 K`, `A_e = min(256 λ²/3, π · 19²) m²`). |
+| MeerKAT, VLA, e-MERLIN | Bundled SKASim L-band tables (`e-MERLIN`: `[350, 175, 400, 450, 400, 40, 400]`) | `SKASim rule` (L-band) / `Placeholder` (outside L-band) | Custom user `sefd_file` overrides when present. |
+| LOFAR, ATCA, ALMA, CARMA, SMA | None bundled | — | Enabling `noise_injection` requires a `sefd_file` (`NoiseInjectionConfig` rejects `sefd_file=None`). When `allow_external_paths=True` (Python CLI or library, and verified direct loopback HTTP requests to `skasim-planner serve` without `--disable-local-paths`), a missing local `sefd_file` emits error `missing_sefd_file`; when `allow_external_paths=False` (non-loopback or forwarded HTTP requests, `--disable-local-paths`, or a default `create_app()`), the path is left unchecked (info `external_paths_unchecked`, `run.sefd = None`). In both cases `estimate_observation` raises `ValueError` (HTTP 422) unless a readable local `sefd_file` was loaded. |
+
+In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table take precedence, then the nearest band centre. Straddling two MID bands emits warning `receiver_band_straddle`.
+
+### Visibility density, Briggs weighting, and taper (`estimate/weighting.py`)
+
+- **Natural per-baseline weight (`visibility_natural_weights`).** When `noise_injection.enabled` is true, `w_b = [1 / (SEFD_i · SEFD_j)] / max(w)`; otherwise `w_b = 1`.
+- **UV density grid (`compute_density_grid`).** With image cell `Δ` (rad), the image Nyquist limit is `u_lim = 1 / (2 Δ)`. Grid dimension `N_d` starts at `min(N_img, 2048)`. When adaptive time thinning is active (`n_t < N_t`), `N_d` is reduced to `min(N_d, max(128, floor(3 · u_lim / step_u)))` where `step_u = u_max · |H_end − H_start| / n_t`, then made even (`≥ 2`). The effective super-weight is `N_img / N_d`, and cell width is `du = 2 u_lim / N_d`.
+  - Samples are mapped to integer cell `(x, y) = floor(u / du + N_d/2 + 0.5)`. Samples outside `1 ≤ x, y < N_d` are dropped and their weight fraction is reported (`dropped_fraction`).
+  - Samples failing `-minuv-l` (`√(u² + v²) < u_min`) or `-maxuv-l` (`> u_max`) are excluded from the density grid (but remain in `total_inside_weight`, which counts all samples inside `u_lim` before UV cuts so the weighting penalty captures the SNR loss from UV cuts).
+  - Hermitian conjugates `(−u, −v)` are added to the density grid.
+- **Briggs factor and Gaussian taper (`compute_weights`).** Over occupied cells with natural weight sum `W`:
+  ```text
+  f² = (5 · 10⁻ᴿ)² · (Σ W) / (Σ W²)    (for imager == "wsclean" and R < 5; else f² = 0)
+  g_Briggs = 1 / (1 + W · f²)
+  g_taper(u, v) = exp( −(π · θ_taper)² · (u² + v²) / (4 ln 2) )
+  g = g_Briggs · g_taper
+  ```
+  where `R` is the Briggs robust parameter and `θ_taper` is the `-taper-gaussian` image-plane FWHM in radians. `oskar-dirty` always uses `g = 1` (natural weighting, no taper).
+- **Weighting penalty:**
+  ```text
+  F_wt = sqrt( max(Σ W, W_inside) · Σ (W · g²) ) / Σ (W · g)
+  ```
+  Each visibility sample carries imaging weight `w_img = w_b · g` and noise power weight `w_noise = w_b · g²`.
+- **Sub-band shares and pass weights.** Each sub-band `k`'s imaging-weight share is `s_k = Σ_{cells in k} W_k · g / Σ_all`. Per-baseline and per-time imaging weight sums (`sample_baseline_weights`, `sample_time_weights`) are accumulated on `uv` (falling back to the density-grid stream if UV cuts exclude all display samples) and passed to the effective primary beam.
+
+---
+
+## 4. Point-spread function (PSF)
+
+**What it computes.** Synthesised dirty beam image on a `512²` grid, fitted main-lobe ellipse `(θ_maj, θ_min, PA)`, highest sidelobe, principal-axis cuts, and an optional band-limited resampled display patch.
+
+**Provenance.** `Estimate`.
+
+**Code.** `estimate/psf.py::VisibilityGrid`, `gridding_response`, `grid_visibilities`, `compute_psf`, `_measure_psf`, `display_psf_patch`.
+
+### Gridding and deapodization (`VisibilityGrid`, `grid_visibilities`)
+
+A dedicated visibility pass grids imaging weights `w_img = w_b · g` onto an `N × N` Hermitian UV grid (default `N = 512` for PSF; budget `3.0 × 10⁶` samples in adaptive mode, all dumps in exact mode):
+
+- **Kaiser–Bessel anti-aliasing (default, `gridding="kaiser_bessel"`).** Uses a 4-cell (`W = 4`) Kaiser–Bessel kernel with shape parameter `β = 8.6` evaluated via polyphase accumulation on an oversampled `(N · s) × (N · s)` grid, with `s = max(2, min(8, 4096 // N))` (`s = 8` at `N = 512`; `s = 2` at `N ≥ 2048`). Each fractional phase is normalised to unit sum. After the 2-D FFT, the image is divided by the separable analytical kernel Fourier transform (`gridding_response`):
+  ```text
+  z² = β² − (π · W · k)²,   z = sqrt(|z²|)
+  C(k) = (β / sinh β) · { sinh(z) / z  if z² ≥ 0 ;  sin(z) / z  if z² < 0 }
+  ```
+  with `k ∈ [−0.5, 0.5)` in cycles per grid cell (evaluated in code via `np.sinc(z / np.pi) = sin(z) / z` for `z² < 0`).
+- **Nearest-cell mode (`gridding="nearest"`).** Sets `s = 1` and `C(k) = 1` (retained for PoC v2.1 parity).
+
+### Adaptive cell size and half-power ellipse fit (`compute_psf`, `_measure_psf`)
+
+1. **Cell size.** Scale `u_max` from the display sample to the highest UV sub-band frequency; clip by `-maxuv-l` and by `2.2 / θ_taper` when tapered; set `cell = max(1 / (2.2 · u_max), θ_taper / 48)`. If active weighted cells span `< u_max / 2`, widen `cell` by powers of two. If any of the 12 azimuths fails to cross `0.5` inside `N/4` cells or if `2.5 · θ_maj > N/4`, double `cell` and retry (up to 8 steps).
+2. **Half-power contour.** Normalise the central peak to `1.0` (dividing by total weight `Σ w_img` and `C(0)²`). Along 12 position angles `PA_m = 15° · m` (`0° ≤ PA_m ≤ 165°`, north through east), march outward on the bilinearly interpolated PSF in quarter-cell steps to bracket the **first** crossing of `0.5`, then refine with 9 bisection steps using a direct cosine sum over the occupied half-plane UV cells divided by `C(r sin PA / N) · C(r cos PA / N)`.
+3. **Ellipse fit.** Fit `1 / r(PA)² = a + b cos(2 PA) + c sin(2 PA)` by discrete Fourier projection over the 12 angles. With `q = √(b² + c²)`:
+   ```text
+   θ_maj = 2 / √(a − q),   θ_min = 2 / √(a + q)
+   PA = (atan2(c, b) + π) / 2   mapped to (−90°, +90°], north through east
+   ```
+   If `q ≥ a` (non-elliptical contour on sparse arrays), measure `θ_maj` and `θ_min` directly by finding the first `0.5` crossings along the fitted principal directions.
+4. **Sidelobe and cuts.** The highest sidelobe is `max(PSF)` for pixels with `r > 1.5 · θ_maj` and `max(|Δx|, |Δy|) ≤ floor(0.75 · N / 2)` (`±192` pixels on the `512²` grid). Major and minor cuts run to `min(2.5 · θ_maj, N/2 − 2)` (61 points), using the direct cosine sum when `θ_maj < 10` cells. `display_psf_patch` resamples the central crop to `~12` pixels across `θ_min` (up to `256²`) by exact band-limited Fourier evaluation.
+
+---
+
+## 5. Primary beam
+
+**What it computes.** Per-station Stokes-I power and signed voltage patterns, heterogeneous baseline beams `P_ij`, imaging-weighted effective array beams `P_eff`, planar aperture-array foreshortening, SKASim 0.5 parity beams, and PB-corrected images/noise maps.
+
+**Provenance.** Physical mode (planner default): `Estimate` (`Placeholder` for unknown custom `.tm` arrays using the generic `1.13 λ/D` cosine-taper fallback). SKASim 0.5 parity mode: `SKASim rule`.
+
+**Code.** `estimate/primary_beam.py::bessel_j1`, `cosine_taper_voltage`, `airy_voltage`, `StationBeam`, `baseline_power`, `baseline_class_weights`, `EffectivePrimaryBeam`, `resolve_primary_beam`, `pb_correct`, `pb_noise_map`; data in `data/primary_beams.json`; parity Gaussian in `skasim_adapter.py::GaussianStationBeam`.
+
+### Normalised shapes and station models
+
+For angular distance `θ` (rad) from the pointing centre (`θ = arcsin(√(l² + m²))` on a SIN grid, zero outside `|θ| ≤ π/2`), define `t = θ / FWHM(ν)` where `FWHM(ν) = c_FWHM · (λ / D)` uses the station type's physical diameter `D` (not the single registry `dish_diameter_m`):
+
+| Shape | Signed voltage `V(t)` | Power `P(t)` | `r(0.1) / FWHM` | 1st null / FWHM | 1st sidelobe |
+| --- | --- | --- | ---: | ---: | ---: |
+| `gaussian` | `exp(−2 ln 2 · t²)` | `exp(−4 ln 2 · t²)` | 0.9113 | — | — |
+| `cosine_taper` | `cos(π a t) / (1 − 4 a² t²) = (π/4) · sinc(a|t| − 1/2) / (a|t| + 1/2)`, `a = 1.1889647809` | `V(t)²` | 0.8573 | 1.2616 | −23.0 dB |
+| `airy` | `2 J₁(x) / x`, `x = 2 · 1.6163399483 · t` (`J₁` via Abramowitz & Stegun 9.4.4/9.4.6, max error `3.5 × 10⁻⁸`) | `V(t)²` | 0.8449 | 1.1853 | −17.6 dB |
+
+The cosine-taper form is the Mauch et al. (2020) / `katbeam` illumination pattern; the unbranched `sinc` identity removes the `a|t| = 1/2` removable singularity to machine precision (`1.1 × 10⁻¹⁶`).
+
+#### Packaged physical station models (`data/primary_beams.json`)
+
+| Telescope / station type | `D` (m) | Model & width law | Valid range (MHz) | Citations |
+| --- | ---: | --- | --- | --- |
+| SKA-MID `SKA15` | 15.0 | `cosine_taper`, log-`ν` table from FEKO (`1.089–1.129 λ/D` across 365–12,179 MHz, clamped outside) | 350–15,400 | RASCIL FEKO patterns; SKA-TEL-SKO-0000645; Braun et al. (2019) |
+| MeerKAT / SKA-MID `MeerKAT13.5` | 13.5 | `cosine_taper`, per-band Stokes-I FWHM tables (UHF `≤1050`, L `1050–1731`, S `>1731` MHz; `1.12–1.32 λ/D`) | 544–3,500 | Mauch et al. (2020, ApJ 888, 61); SARAO `katbeam` JimBeam (BSD-3-Clause) |
+| SKA-LOW `LOW38` | 38.0 (`D_eff = 38.3`) | Planar `airy` (`1.02899 λ / 38.3 m = 1.0209 λ / 38 m`, fitting as-built zenith `1.019–1.025 λ / 38 m`) | 50–350 | `ska-low-tmdata` as-built layouts; `ska-sdp-func-python` |
+| LOFAR HBA Dutch / Remote* / Intl | 30.75 / 41.05* / 56.5 | Planar `airy`, `1.02 λ/D` | 110–250 | van Haarlem et al. (2013, A&A 556, A2); Shimwell et al. (2017); Morabito et al. (2025) |
+| LOFAR LBA Outer / Inner* / Intl | 81.34 / 32.25* / 65.0 | Planar `airy`, `1.10 λ/D` (auto-selected when `ν < 100 MHz`) | 10–90 | van Haarlem et al. (2013) |
+| VLA `VLA25` | 25.0 | Perley even polynomial `P(x) = Σ_k A_k x^(2k)` (`x = r_arcmin · ν_GHz`), 236 rows (nearest row in band), clipped at `r_clip` (`P = 0` beyond); 4-band (`<150 MHz`): Gaussian `11.9°` at 74 MHz | 54–86 (4-band); 9 non-contiguous P–Q bands across 224–50,000 (gaps: 480–1,000, 18,000–19,000, 26,000–28,000, 38,100–41,000) | Perley (2016, EVLA Memo 195); CASA `PBMath1DEVLA.cc`; Cohen et al. (2007) |
+| ATCA `ATCA22` | 22.0 | Inverse even polynomial `P(x) = 1 / Σ_k c_k x^(2k)`, linearly interpolated across 7 CABB 16 cm bins; clipped below `0.06` (16 cm) / `0.03` (C–W) | 6 non-contiguous bands across 1,100–120,000 (16 cm 1,100–3,100; C 4,000–7,000; X 7,000–12,500; K 15,000–26,000; Q 30,000–50,000; W 80,000–120,000) | J. Stevens 16 cm fits; Wieringa & Kesteven (1992); MIRIAD `pb.for`; CASA `PBMath` |
+| e-MERLIN Lovell / Mk2 / Cambridge / 25 m | 76.2 / 31.1 / 32.0 / 25.0 | `cosine_taper`: `1.13 / 1.13 / 1.13 / 1.09 λ/D` | 1,250–7,500 (Lovell); 1,250–25,000 (others) | e-MERLIN tech page; Muxlow et al. (2020) |
+| ALMA `ALMA12` | 12.0 | `cosine_taper`, `1.13 λ/D` | 35,000–950,000 | ALMA Cycle 13 Technical Handbook §3 |
+| SMA `SMA6` | 6.0 | `cosine_taper`, `1.14 λ/D` (`50.9″` at 230.9 GHz) | 219,000–231,000 | MacGregor et al. (2015, ApJ 809, 47) |
+| CARMA OVRO / BIMA | 10.4 / 6.1 | `gaussian`, `121.0 / 198.0 arcmin / ν_GHz` (`1.221 / 1.172 λ/D`) | 85,000–270,000 | CARMA Memo 52 (Wright et al. 2009); MIRIAD `pb.for` |
+
+\* For LOFAR, `resolve_primary_beam` auto-assigns stations `0–61` (all Dutch core and remote stations, matching `HBA_DUAL_INNER`) to `HBA_DUTCH_24TILE` (`30.75 m`) at `ν ≥ 100 MHz` or `LBA_OUTER` (`81.34 m`) at `ν < 100 MHz`, and stations `62–75` (`LOFAR:ilt`) to `HBA_INTL_96TILE` (`56.5 m`) or `LBA_INTL` (`65.0 m`). `HBA_REMOTE_48TILE` (`41.05 m`) and `LBA_INNER` (`32.25 m`) are defined in `data/primary_beams.json` for direct `station_beam("LOFAR", ...)` calls only and are never auto-assigned.
+
+If any channel frequency lies outside an active station type's `valid_freq_mhz` — or inside any inter-band gap of the non-contiguous VLA or ATCA tables — `estimate_observation` emits warning `primary_beam_extrapolation`.
+
+### Heterogeneous baseline beams and effective beam (`baseline_power`, `EffectivePrimaryBeam`)
+
+For station types `i` and `j`, the baseline power response is the real signed voltage product:
+
+```text
+P_ij(θ, ν) = V_i(θ, ν) · V_j(θ, ν)
+```
+
+Inside the main lobe (before the first null), `V ≥ 0` so `P_ij = √(P_i P_j)`. Baselines are grouped by unordered station-type pair `c = (type_a, type_b)` and combined into the effective array primary beam:
+
+```text
+P_eff(l, m, ν) = Σ_c W_c · P_c(l, m, ν) / Σ_c W_c
+```
+
+where `W_c` is the sum of the active imaging pass's sampled visibility weights (`Weights.sample_baseline_weights`, incorporating natural SEFD weights, Briggs/uniform weighting, taper, and UV cuts). When resolved without an imaging pass (`/api/resolve`), natural SEFD weights (or uniform weights if noise injection is off) are used.
+
+### Planar aperture arrays (`_weighted_planar_projection`, `_sin_to_theta_rad`)
+
+For planar arrays (SKA-LOW, LOFAR), the aperture foreshortens along the elevation axis by `sin(el)`. With time-step imaging weights `w_t` on above-horizon samples (`el > 0`), the planner computes a single representative track elevation and parallactic angle `q`:
+
+```text
+el_eff = max( (Σ_t w_t · el_t) / (Σ_t w_t), 5° )
+east_t = cos(φ) · sin(H_t),   north_t = sin(φ) · cos(δ₀) − cos(φ) · sin(δ₀) · cos(H_t)
+q = (1/2) · atan2( Σ_t w_t · (2 · east_t · north_t), Σ_t w_t · (north_t² − east_t²) )
+```
+
+This averages the projected zenith axis modulo `180°`, down-weighting samples near zenith where `(east_t, north_t) → 0` and the beam is nearly circular. On the SIN sky grid:
+
+```text
+dl_az = l · cos(q) − m · sin(q),   dm_el = l · sin(q) + m · cos(q)
+θ_eff = arcsin( sqrt( min(1, dl_az² + (dm_el · sin(el_eff))²) ) )
+```
+
+This broadens the elevation FWHM to `FWHM_el = FWHM_zenith / sin(el_eff)` while leaving `FWHM_az = FWHM_zenith` and solid-angle-equivalent mean FWHM `FWHM_zenith / √(sin(el_eff))`. Without imaging weights, 64 uniform track samples give `el_eff` and `q = 0°`.
+
+### SKASim 0.5 parity mode (`GaussianStationBeam`, `SKASim rule`)
+
+In `"skasim"` mode, all stations share a single Gaussian voltage beam whose reference voltage FWHM at `ν_ref = ν_center` is `F = max(1.25 · λ_ref / D_registry, max_pass_fov_deg)`:
+
+```text
+F_ν = radians( min(90°, F · ν_ref / ν) )
+s(ν) = sin(F_ν) / (2 · sqrt(2 ln 2))
+P_1d(θ, ν) = exp( −sin²(θ) / s(ν)² )   for |θ| ≤ π/2, else 0   (GaussianStationBeam.power_response)
+P_2d(l, m, ν) = exp( −(l_rad² + m_rad²) / s(ν)² )              (EffectivePrimaryBeam.power_2d, unmasked)
+FWHM_power(ν) = 2 · arcsin( s(ν) · sqrt(ln 2) )
+```
+
+Note that 1-D `GaussianStationBeam.power_response(θ, ν)` masks `|θ| > π/2` to `0`, whereas 2-D `EffectivePrimaryBeam.power_2d(east, north, ν)` in `"skasim"` mode evaluates `exp(−(l_rad² + m_rad²) / s(ν)²)` for all finite `(east, north)` without checking `l_rad² + m_rad² ≤ 1` for bit-for-bit parity with legacy `estimate/smearing.py::primary_beam`. At the minimum diffraction field `F = 1.25 λ/D`, `FWHM_power ≈ 0.884 λ/D` (13–27% narrower than physical models). When any imaging pass asks for a field wider than `F_diff`, SKASim widens `F` and the planner warns (`widened_simulation_beam`).
+
+### PB-corrected view and noise map (`pb_correct`, `pb_noise_map`)
+
+For `restored` and `dirty` views with `pb_corrected=True`:
+
+```text
+I_pbcor(l, m) = I(l, m) / P_eff(l, m)       where P_eff(l, m) ≥ cutoff, else NaN
+σ_pbcor(l, m) = σ₀ / P_eff(l, m)            where P_eff(l, m) ≥ cutoff, else NaN
+```
+
+- The division applies to the entire final plane (signal, CLEAN residuals, calibration scatter, and thermal noise).
+- Default cutoff is `0.2` (CASA `tclean` `pblimit`, max noise amplification `5×`); the UI offers `0.2`, `0.1`, and `0.05` (`data/primary_beams.json` also lists `0.005` for WSClean parity). HTTP `PreviewRequest.pb_cutoff` accepts `(0, 1)` (`api/schemas.py`), while Python `estimate/primary_beam.py::pb_correct` accepts `[0, 1)` (masking only `P_eff ≤ 0` when `cutoff = 0.0`); the UI warns below `valid_down_to_power`.
+- For continuum views, the divisor `P_eff(l, m) = Σ_f s_f P_eff(l, m, f)` uses the preview's frequency samples and band weights (assuming a flat spectrum). Single-channel views and 3-D FITS cubes divide each channel by its own frequency's `P_eff`.
+- Layer RMS, measured calibration DR, and thermal `σ` readouts remain in apparent (uncorrected) units; browser `σ` contours use local `σ(l, m) = σ₀ / P_eff(l, m)`.
+
+---
+
+## 6. Fourier sky preview
+
+**What it computes.** Interactive `size × size` (`2 ≤ size ≤ 512`, API `64–512`) float32 images for `model` (intrinsic Jy/pixel), `apparent` (PB-attenuated Jy/pixel), `restored` (Jy/beam), and `dirty` (Jy/beam), plus 2-D and 3-D FITS exports.
+
+**Provenance.** `Estimate`.
+
+**Code.** `estimate/preview.py::spec_freqs`, `model_plane`, `_restoring_kernel`, `_wide_restoring_params`, `_convolve_restored_wide`, `white_noise`, `render_sky_preview`, `render_sky_preview_fits`, `preview_beam_profile`.
+
+### Grid geometry and frequency evaluation
+
+At display `size` and `zoom` (`zoom > 0`), the pixel scale is `cs = effective_fov_deg / (size · zoom)`. The view centre `(center_l_deg, center_m_deg)` snaps to the nearest multiple of `cs`: `cl = floor(center_l_deg / cs + 0.5) · cs`. Observed views (`restored`, `dirty`) evaluate convolutions on a padded grid (`N_pad = 2 · size` for plain restored, or `5 · size` on the sidelobe ladder) and crop the central `size × size`.
+
+- **Frequencies (`spec_freqs`).** Single-channel view evaluates `f_ch` with weight `1`. Continuum MFS picks `n_p = min(9, n)` channel centres across the band (`idx = floor((k + 0.5) · n / n_p)`), assigning each the imaging-weight share `subband_shares` of its nearest UV sub-band divided equally among the preview frequencies mapped to that sub-band.
+- **Model plane (`model_plane`, Jy/pixel).**
+  - *Catalogue components* (within 30 pixels of the padded grid): evaluate Stokes `I, Q, U, V` (including Faraday rotation `2 · RM · (λ² − λ_ref²)` for `Q, U`), power-law spectrum `(ν / ν_ref)^α`, and `P_eff(l, m, ν)` (except in `model` view). Compact components (`θ_maj < 1.2` px) are bilinearly splatted; wider Gaussians are drawn analytically and normalised to conserve flux.
+  - *Image and cube models* (Stokes I only): `continuum_i_alpha` uses `I · (ν / ν_ref)^α`; `casa_taylor_terms` uses `tt0 + tt1 · (ν − ν_ref) / ν_ref`; `static_stokes_maps` is frequency-independent; `spectral_cube` integrates native channels weighted by `overlap / width_hz` (for MFS continuum, integrated over one slab per UV sub-band).
+  - *Flux-conserving reprojection:* When the model's smallest pixel scale exceeds `1.5 · cs` **and** the local projected step `max(|∂(x,y)/∂row|, |∂(x,y)/∂col|)` on overlapping non-seam pixels stays `≤ 1 / 1.5`, inverse bilinear interpolation is used, multiplied by the local pixel-area Jacobian `|det(∂(x,y)/∂(col,row))|` (falling back to `(cs² / pixel_area) / max(cos θ, 1e-6)` across CAR wrap seams). Otherwise, forward sub-pixel splatting is used (with `k_x × k_y ≤ 36` subdivisions when model pixels exceed `cs`, or integer block-summing when `cs ≥ 2 · max_scale`).
+
+### Restored and dirty transfers
+
+- **Restored view (`_restoring_kernel`, `_wide_restoring_params`).** The restoring beam is `(θ_maj, θ_min, PA)` from the PSF (scaled by `ν̄ / f_ch` with fixed PA in single-channel mode, or replaced by a circular beam if `-beam-size` is set). The unit-peak 2-D Gaussian is integrated over each pixel with `n_quad × n_quad` Gauss–Legendre quadrature (`n_quad = 25, 13, 5` for `min(σ_x, σ_y) < 0.25, < 0.8, ≥ 0.8` px) and normalised to beam solid angle `2π σ_maj σ_min` (pixels), so `sky ⊗ kernel` reads directly in Jy/beam. When `ceil(5.5 · max(σ_maj, σ_min)) + 1 > size / 2` (extreme zoom or large taper/fan beam), `_convolve_restored_wide` coarsens by an integer stride `s` (keeping `min(σ_maj, σ_min) / s ≥ 12` px, relaxed to `≥ 2.5` px if `n_c > 1024`), performs linear wrap-free FFT convolution, and resamples onto the `size × size` viewport via exact separable Fourier evaluation.
+- **Dirty view.** Always rendered through the full-sky sidelobe ladder (`estimate/residuals.py::render_sidelobe_image`) with nothing cleaned (`split.everything = True`), regardless of the CLEAN residuals switch. Every source within `1.5` image widths of the phase centre (and `1.5` view widths of the view centre) is included, with compact sources placed analytically in Fourier space. The dirty transfer function on an `N`-pixel grid is:
+  ```text
+  T_dirty(k_x, k_y) = N² · (gridded_imaging_weights / Σ_all w_img) · deapod⁻¹ · sinc(k_x) · sinc(k_y)
+  ```
+  where `Σ_all w_img` is summed before UV clipping to the display Nyquist `1 / (2 cs)` and `sinc(k_x) · sinc(k_y)` is the pixel-box averaging response.
+- **Channel gridding gain rescaling.** Because Briggs gain `g` is tabulated on the density grid of the weights' UV sub-band frequencies, any sample gridded at a different frequency `f` looks up `g(u · f_sub / f, v · f_sub / f)` at its nearest sub-band frequency `f_sub`. Single-channel dirty grids quantise `f` into logarithmic slabs (`0.1%` for sidelobe grids, `0.5%` for dirty cubes) to reuse grids during channel scrubbing.
+
+### Sky-anchored thermal noise and reference `σ`
+
+- **Quadtree white noise (`white_noise`).** Anchors 2-D cell integrals of one Gaussian random field to sky coordinates `(east, north)` at depth `K = max(0, ceil(log₂(16 · ef / cs) − 1e-12))` by hashing `(level, x, y, seed)`, with level innovations scaled by `2⁻ˡᵉᵛᵉˡ`. Every `2 × 2` block of children **sums** to its parent (with Brownian-bridge boundary splitting for non-dyadic zooms), and the returned `(2 · size)²` array is multiplied by `4096`, so a dyadic cell has standard deviation `4096 · 2⁻ᴷ = cs / (ef / 256)`; the factor `N / (cs / (ef / 256))` in `T_n` below cancels this scaling. Panning and zooming therefore preserve the noise realisation. Separate Stokes planes offset `seed` by `0, 100k, 200k, 300k`; channels add `1000 + channel`.
+- **UV noise filter.** Nearest-cell gridded noise power `G₂ = Σ w_noise = Σ w_b · g²` (with `w_noise = w_img · g`, because a visibility's thermal variance scales as `1 / w_b`; clipped to the display grid, normalised by pre-clip `S_n = Σ_all w_b · g²`; `estimate/psf.py::grid_visibilities`) filters the white field by `T_n = √G₂ · sinc(k_x) · sinc(k_y) · [N / (cs / (ef / 256))]` and scales by `σ_img / √S_n`. Both the realised pixel standard deviation (`sigma_jy`) and analytical band-limited expectation (`expected_sigma_jy = σ_img · √(Σ G₂ sinc² / S_n)`) are returned. Views with `θ_min < 2 · cs` are flagged `pixel_averaged`.
+- **Colour-scale and contour reference `σ` (`web/src/utils/colormaps.ts::referenceSigma`).** By default (**Image** mode, following CARTA), the Auto stretch (`min = −2.5 σ`, `asinh β = 3 σ`), colourbar `σ` ticks, and `σ` contours anchor to the zoom-independent full-resolution noise `image_sigma_jy` combined in quadrature with any active artefact layer's full-resolution RMS (`residuals.layer_rms_jy` in restored view, `calibration.layer_rms_jy` in restored and dirty views). When thermal noise is off (`image_sigma_jy = 0`), active artefact layers still combine symmetrically in quadrature (falling back to `0` if none are active). **Display** mode uses the displayed pixel-averaged `sigma_jy`.
+
+### FITS export (`render_sky_preview_fits`)
+
+- **2-D FITS** (continuum passes or single-channel cubes): exports the exact displayed `float32` image (`RA---SIN`, `DEC--SIN`, `LONPOLE = 180.0`, `RADESYS = 'ICRS'`, `SPECSYS = 'TOPOCENT'`), including enabled CLEAN residuals, realistic smearing, calibration errors, and PB correction. Headers include `PBMODEL`, `PBCOR`, `PBCUTOFF`, and (when calibrated) `CALAMP`, `CALPHASE`, `CALINT`, `CALSEED`; uncorrected, uncalibrated `"skasim"` exports keep the legacy FITS header bytes.
+- **3-D FITS cubes** (`spectral_mode == "cube"` and `n > 1`, capped at `6.4 × 10⁷` voxels / 256 MB): renders per channel on the `2 × size` padded grid (with per-channel `BEAMS` binary table unless `-beam-size` is fixed), applying realistic smearing and PB correction per channel when enabled, and omitting CLEAN residuals and calibration errors (recorded in `HISTORY`).
+
+---
+
+## 7. CLEAN residuals
+
+**What it computes.** Splits the apparent sky into a cleaned portion (restored with the clean beam) and an uncleaned portion (flux outside the imaged field plus inside flux below the estimated CLEAN stopping depth `T`), then convolves the uncleaned portion with the dirty PSF on a multi-level wrap-free sidelobe ladder.
+
+**Provenance.** `Estimate` (inheriting WSClean defaults with `SKASim rule` provenance).
+
+**Code.** `estimate/residuals.py::clean_settings`, `clean_depth`, `dirty_peak_ratio`, `prepare_split`, `sidelobe_sampling`, `sidelobe_ladder`, `render_sidelobe_image`, `residual_layer`, `_dirty_rms_factor`, `_dirty_rms_factor_bw`, `outside_source_check`.
+
+### CLEAN stopping depth `T` (`clean_settings`, `clean_depth`)
+
+`T` is the highest (shallowest) of three limits:
+
+1. Explicit `-threshold` (Jy, mJy, or µJy).
+2. `auto_threshold × σ_img` (0 when noise is not simulated; defaults to `0.3 × σ_img` under WSClean).
+3. The depth reached after `niter` minor iterations at loop gain `g` (last `-gain` flag, default `0.1`, clamped to `[1e-3, 1.0]`):
+   ```text
+   N(T) = [ Σ_k m_k · max(0, ln(P_dirty,k / T)) + n_beams · E(T / σ_img) ] / (−ln(max(1 − g, 1e-12)))
+   E(t) = 2 · ∫_t^∞ Q(x) / x dx
+   ```
+   where `Q(x) = ½ erfc(x / √2)` is the standard normal upper tail, `n_beams = (fov_arcsec)² / (1.1331 · θ_psf,maj · θ_psf,min)` counts dirty beams inside the imaged field (independent of `-beam-size`), `P_dirty,k` is the dirty-image peak brightness (using smeared dirty peaks if realistic smearing is enabled), and `m_k` is the component multiplicity (`max(1, |S_k| / P_dirty,k)` for catalogue components; `|S_px| / |P_dirty,px|` per pixel for image models, histogrammed into 4,000 log bins). Solve `N(T) = niter` by 80-step geometric bisection. `oskar-dirty` or `niter = 0` yields `T = ∞` (nothing cleaned). `-auto-mask` (default `3.0 σ`) is recorded as `auto_mask_unmodelled=True`; `-multiscale` (default on for continuum) sets `multiscale=True`, marking the Högbom-like extended residual as a conservative upper bound.
+
+### Sky split (`prepare_split`, `_image_split`)
+
+- **Inside vs outside.** "Inside" means `max(|east|, |north|) ≤ effective_fov_deg / 2` (the pass's imaged field, independent of zoom or pan). Outside sources always have uncleaned fraction `1.0`.
+- **Catalogue components.** Inside components leave uncleaned fraction `f = min(1, T / P_dirty)`. For a point source, `P_dirty = |S|`; for an extended Gaussian, `P_dirty / |S|` is the dirty-PSF-weighted mean of the Gaussian profile measured on the split grid (quantised by 3% in size and `2°` in PA).
+- **Image models (Stokes I only).** Drawn onto a fixed `1024²` split grid (`SPLIT_GRID = 1024`) with cell `cs_split = min(θ_psf,maj, θ_psf,min) / 6`, doubling `cs_split` until the grid spans at least twice the model footprint. After convolving with the split-grid dirty PSF, the initial uncleaned fraction `min(1, T / |P_dirty|)` is refined for up to `SPLIT_REFINE = 8` passes: wherever the dirty image of the uncleaned fraction still exceeds `1.02 · T` inside the image, `frac` is scaled by `T / |resid|`. The result is bilinearly interpolated to native pixels (`1.0` outside) to yield lazy `_ScaledArray` cleaned and uncleaned copies whose sum equals the original model. Cached in `_SPLIT_CACHE` (512 MB).
+
+### Multi-level sidelobe ladder (`sidelobe_sampling`, `sidelobe_ladder`, `render_sidelobe_image`)
+
+Each level uses a `PAD = 5` view-widths padded grid (`N_pad = 5 · size`) rendering sources within `ZONE = 1.5` widths of its centre (guaranteeing a `≥ 3`-width wrap-free margin):
+
+- **Anti-grating UV sampling (`sidelobe_sampling`).** Keeps hour-angle and fractional-bandwidth steps below `4 / N_pad` with a `1.5` safety factor, oversampling time by `TIME_OVERSAMPLE = 2` within the sample cap `MAX_SAMPLES = 6 × 10⁷` (`n_f ≤ min(64, n_channels)` for continuum; `1` quantised `0.1%` log-slab frequency for single-channel views). If `n_t · n_f · N_b > MAX_SAMPLES`, `n_t` drops toward `n_t,min` first, then `n_t` and `n_f` scale down jointly by `√(MAX_SAMPLES / (n_t · n_f · N_b))`. Exact mode uses `min(N_t, floor(MAX_SAMPLES / (n_f · N_b)))`.
+- **Ladder structure (`sidelobe_ladder`, `step = 4` for dirty/residuals).**
+  - Finest level: view-centred at cell `cs`, covering `±1.5 · (size · cs)`.
+  - For `zoom < 8` (when zoomed or panned): adds only the phase-centred full-field level at `cs₀ = effective_fov_deg / size` (omitted if `zoom < 1` unpanned so the finest level already covers it).
+  - For `zoom ≥ 8`: inserts intermediate coarse levels at `z = 4, 16, …` while `zoom ≥ 2z` (`cs_k = cs₀ / z`), each snapped to `0.5` level widths around `(cl, cm)` to keep the 3-width margin and reuse `_LEVEL0_CACHE` (256 MB) across local pans.
+  - Each coarse level subtracts the already-rendered inner zone and evaluates onto the `size × size` viewport via an exact separable Fourier sum (`_eval_rfft`) re-boxed by `sinc(k · cs / cs_k) / sinc(k)`. Sources outside all zones are counted as `dropped`.
+- **Compact sources.** Up to `EXACT_SOURCES = 4,000` brightest components with `θ_maj < 3 · cs` per level are evaluated analytically in Fourier space. With realistic smearing off, each uses a circular Gaussian combining its geometric-mean size with an isotropic Bridle–Schwab blur `σ_smear = θ_psf · √(1/p − 1) / √(8 ln 2)` (`p = clip(p_bw · p_t, 1e-3, 1)`). With realistic smearing on, every component and image model uses the anisotropic smearing kernel below.
+- **Full-resolution RMS (`_dirty_rms_factor`, `_dirty_rms_factor_bw`).** Restores pixel-averaging and UV-clipping attenuation relative to native imaging Nyquist `1 / (2 Δ_img)` via `Var_full = Var_disp + Σ_k (f_k² − 1) Var(img_k)`:
+  - On the finest level when uncleaned emission lies inside the viewport (main lobe dominates): undecorrelated `f = max(1, √(Σ W_img² / Σ (B² W_img²)))`, where `W_img = density.grid · gain` and `B(k_x, k_y) = sinc(k_x cs) sinc(k_y cs) · 1_{|k| < 1/(2 cs_k)}`.
+  - On strictly off-view levels: weights 64 radial `|u|` bins of `W_img²` and `B² W_img²` by MFS bandwidth decorrelation `K_bw(a) = (1/2π) ∫_0^{2π} sinc²(a cos θ) dθ` (tabulated for `a ≤ 50`, asymptotic `1/(π a)` for `a > 50`), averaged over 16 `(S² / r²)`-weighted radius quantiles from an `8 × 8` viewport mesh against the top 32 sources in `zone_k \ zone_{k−1}`.
+- **Outside-source diagnostic (`outside_source_check`).** Counts catalogue components outside the pass's imaged field and reports the brightest after `P_eff` (warning at `≥ 1000 σ`, info otherwise).
+
+---
+
+## 8. Smearing
+
+**What it computes.** (1) Headline Bridle & Schwab peak-retention checks at the primary-beam half-power radius and image edges; (2) optional realistic anisotropic bandwidth and Earth-rotation time-average smearing in observed sky previews, CLEAN splits, and FITS exports.
+
+**Provenance.** `Estimate`.
+
+**Code.** `estimate/smearing.py::smearing`, `exact_boxcar_retention`, `exact_2d_boxcar_retention`, `SmearingModel`, `build_smearing_model`, `smear_plane_batched`, `compact_spectrum_anisotropic`; `estimate/preview.py::_smeared_restored_plane`.
+
+### Headline smearing check (`smearing`, `estimate/__init__.py`)
+
+Evaluated at radius `r` (arcsec) for geometric-mean PSF `θ = √(θ_maj θ_min)` (arcsec), channel width `df` (MHz), frequency `ν` (MHz), and nominal dump time `τ = run.dump_time_s` (s), following Bridle & Schwab (1999, ASP Conf. Ser. 180, Ch. 18):
+
+```text
+β = (df / ν) · (r / θ)
+R_bw(β) = min( 1, 1.0645 · erf(0.8326 · β) / β )    (1 for β ≤ 1e-6)
+R_time  = max( 0, 1 − 1.22 × 10⁻⁹ · (r / θ)² · τ² )
+```
+
+`R_time` is the leading-order Taylor expansion of the **circumpolar (`|δ₀| = 90°`), tangential** time-averaging boxcar (`(ln 2 / 3) ω_E² ≈ 1.2286 × 10⁻⁹ s⁻²`), clamped at `0`. Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`. Because `R_time` ignores declination/azimuth foreshortening and clamps to `0` at large loss, use the per-sample anisotropic smearing model in the preview (**Realistic smearing**, `SmearingModel` below) for declination-aware exact-boxcar retention. Both `smearing` and `build_smearing_model` use the nominal `τ = run.dump_time_s`, so neither is right when `T < τ` or `τ` does not divide `T` (OSKAR then integrates `T / N_t` per dump; see [Assumptions and trade-offs](assumptions.md#8-smearing)).
+
+### Realistic anisotropic smearing (`SmearingModel`, `build_smearing_model`)
+
+When **Realistic smearing** is enabled, channel bandpasses and correlator dumps are modelled as uniform rectangular boxcars:
+
+1. **Radial bandwidth smearing.** Uniform averaging across width `df` around `ν̄` (imaging-weight-averaged frequency for MFS; channel centre `f_ch` for single-channel views and cubes) convolves a source at SIN direction cosines `(l, m)` (rad) radially with a 1-D boxcar segment:
+   ```text
+   Δℓ_bw = (df / ν̄) · (l, m)
+   K_bw(k_l, k_m) = sinc(k_l · Δl_bw + k_m · Δm_bw)
+   ```
+2. **2-branch UV-track time smearing.** Over one dump `ΔH = ω_E · τ` (`ω_E = 2π / 86,164.0905 rad/s`), exact baseline velocities are `du/dH = (cos H · X − sin H · Y) / λ =: m_⊥(H)` and `dv/dH = sin(δ₀) · u`. `build_smearing_model` samples up to 4,096 baselines and `min(16, N_t)` hour angles, weights by `w_nat · g(u · f_sub / ν̄, v · f_sub / ν̄)`, and fits `du/dH ≈ a_uu u + a_uv v` by weighted least squares (using a rank-1 minimum-norm pseudoinverse for degenerate snapshots), leaving residual variance `R² = S_mm − (a_uu S_mu + a_uv S_mv) ≥ 0`. Splitting the mean drift `d₀(l, m) = (a_uu l + sin(δ₀) m, a_uv l)` into two equal-weight symmetric branches `d₀ ± c(l, m)` with `c` `Σ_uv`-orthogonal to `d₀` and `cᵀ Σ_uv c = l² R²` preserves both the mean drift and full-track second moment `E_w[(u̇ l + v̇ m)²]`:
+   ```text
+   Δℓ_{t,±} = (ω_E · τ) · (d₀(l, m) ± c(l, m))
+   K_t(k_l, k_m) = ½ sinc(k_l · Δl_{t,+} + k_m · Δm_{t,+}) + ½ sinc(k_l · Δl_{t,−} + k_m · Δm_{t,−})
+   ```
+   Cached in `_SMEAR_MODEL_CACHE` (32 entries, keyed by `weights` weakref and observing parameters).
+3. **Exact boxcar peak retention (`exact_boxcar_retention`, `exact_2d_boxcar_retention`).** For a 1-D boxcar of length `L = β θ` convolved with a Gaussian beam of FWHM `θ`:
+   ```text
+   R_box(β) = [ sqrt(π / (4 ln 2)) · erf(sqrt(ln 2) · β) ] / β   (1 at β = 0)
+   ```
+   For combined bandwidth and time smearing (`SmearingModel.retention_at`, `view_meta`), each branch integrates the exact 2-D parallelogram Gaussian convolution in elliptical beam-whitened coordinates (analytical `erf` along the longer streak, 16-point Gauss–Legendre quadrature along the shorter), avoiding the collinear error of multiplying `R_box(β_bw) · R_box(β_t)`.
+4. **Zoom-safe rendering.**
+   - *Restored views and 3-D cubes (`_smeared_restored_plane`, `smear_plane_batched`):* compact sources (`θ_maj < 1.2` px) are deposited onto the Jy/pixel plane along `(Δx_bw, Δy_bw)` and `(Δx_{t,±}, Δy_{t,±})` using strictly positive bilinear splatting with Gauss–Legendre (`2–5` nodes for `0.05 < l ≤ 2` px) or midpoint quadrature (`step ≤ 0.4` px above `2` px, `m₁ · m₂ ≤ 65,536`). Extended sources and image models are convolved via 50%-overlapping 2-D Hann (`sin²`) tiles (adaptive stride `16–96` px) with physically clipped non-negative parallelogram kernels. This avoids Nyquist Dirichlet `sinc` crosses on zoomed-out restored views and preserves non-negativity of Stokes `I`.
+   - *Dirty view and CLEAN sidelobes (`compact_spectrum_anisotropic`):* compact/elliptical components in the exact Fourier budget decompose into an isotropic minor-axis Gaussian plus 1-D Gauss–Hermite quadrature along `√(σ_maj² − σ_min²)` and Gauss–Legendre quadrature along the smearing vectors. Point-like batches on large grids (`n ≥ 1024`, `> 1200` sub-points) use a `1.5×`-oversampled 6-tap Kaiser–Bessel Type-1 NUFFT (`_nufft1_2d_rfft`, `β = 11.4`, `~2 × 10⁻⁴` rel L2 error); smaller or Gaussian batches use separable `float32` `cgemm`, with 32-row-blocked `sinc` strips as an extreme-streak fallback.
+
+---
+
+## 9. Calibration errors
+
+**What it computes.** Experimental direction-independent scalar antenna amplitude and phase gain errors applied to `restored` and `dirty` previews and 2-D FITS exports, together with full-resolution scatter RMS and predicted/measured dynamic range (DR).
+
+**Provenance.** `Estimate` (independent of the exported SKASim config).
+
+**Code.** `estimate/calerrors.py::CalibrationErrors`, `_gains`, `_interval_overlaps`, `_RadialIntervalHist`, `_ErrorGrid`, `_build_transfers`, `_transfers`, `_apparent_peak`, `_k_orth`, `_cal_level_factor`, `calibration_layer`.
+
+### Antenna gains and coherent/scatter decomposition
+
+Default presets: **Good** (`1% / 1°`), **Typical** (`2% / 5°`, initial default when enabled), **Poor** (`5% / 15°`), with `interval_s = 60 s` and `seed = 1`.
+
+1. **Gain draws (`_gains`).** For each solution interval `k` (`0 ≤ k < N_int`) and antenna `i`:
+   ```text
+   g_{k,i} = (1 + a_{k,i}) · exp(i · φ_{k,i})
+   a_{k,i} ~ N(0, ε_a²),   φ_{k,i} ~ N(0, ε_φ²)
+   ```
+   where `ε_a = amp_rms_pct / 100` and `ε_φ = radians(phase_rms_deg)`. Gains are constant across frequency and over each solution interval (clamped to `[τ, T_track]`; `None` gives `1` interval over the full track; capped at `N_int · N_stat ≤ 1.6 × 10⁷`). Same scalar gains apply to Stokes `I, Q, U, V`.
+2. **Coherent attenuation and zero-mean scatter.** For baseline `(i, j)`:
+   ```text
+   g_i · g_j* = C + η_ij,   C = exp(−ε_φ²),   E[η_ij] = 0
+   E[|η_ij|²] = M² − C² = ε_a² (2 + ε_a²) − (exp(−2 ε_φ²) − 1),   M = 1 + ε_a²
+   ```
+   Multiplying visibility weights by `η_ij` builds the Hermitian scatter transfer `Ẽ` (real scatter image).
+3. **Image composition (`estimate/preview.py::render_sky_preview`).** The CLEAN depth `T` and split are computed on the un-attenuated sky first; calibration scatter always acts on the **entire** apparent sky (`split.everything = True`, using the smeared sky if realistic smearing is enabled):
+   - **Dirty view:** `C · (sky ⊛ PSF) + sky ⊛ Ẽ`
+   - **Restored view:** `C · (cleaned ⊗ beam + uncleaned ⊛ PSF) + sky ⊛ Ẽ`
+   - Thermal noise is added after composition. Zero gain RMS (`ε_a = ε_φ = 0`) leaves pixels bit-identical to calibration off.
+
+### UV sampling, gridding, and step-2 sidelobe ladder
+
+- **Thinned-step interval averaging (`_interval_overlaps`, `_build_transfers`).** Every physical dump is assigned to a retained UV step (`_sample_rule`, same anti-grating rule and `6 × 10⁷` cap as CLEAN residuals). Each retained UV step averages the *baseline gain products* `g_{k,i} g_{k,j}*` over its contributing solution intervals weighted by physical dump counts, preserving independent one-dump statistics even when UV steps are thinned.
+- **Hermitian gridding (`_ErrorGrid`).** Grids `w_img · η_ij` at `(u, v)` and `w_img · η_ij*` at `(−u, −v)` with the selected gridding kernel (`kaiser_bessel` or `nearest`), deapodization, and display pixel-box `sinc` factor.
+- **Step-2 ladder and transfer cache (`CAL_LADDER_STEP = 2`, `_TRANSFER_CACHE`).** Uses `sidelobe_ladder(..., step=2)` so `zoom = 16` builds 4 levels (`z = 16, 8, 4, 1`), retaining high-`|u|` calibration scatter from mid-field sources `4′–12′` away. One shared UV pass builds all missing transfers in the ladder together. `_TRANSFER_CACHE` (160 MB) keys on `(params, id(weights), _run_key(run), gridding, n, nt, freqs, cs0, cell)` — intentionally independent of `beam_model` (switching beam models reuses the direction-independent gain transfers; the effective primary beam enters through the sky split, `_LEVEL0_CACHE`, and `_PEAK_CACHE`).
+
+### Full-resolution RMS (`K_orth`) and predicted vs measured DR
+
+- **Decorrelation-weighted full-resolution RMS (`_RadialIntervalHist`, `_k_orth`, `_cal_level_factor`).** Inside `_build_transfers`, a streaming `O(N_b)` histogram bins interval-coherent weight power `U_{k,b}²` (`H_full`), clipped/boxed display power `U_{k,b,disp}²` (`H_disp,k`), and baseline velocity ratio `ρ(|u|) = <|du/dH| / |u|>` into 64 log-`|u|` bins (~2 KB per cell). Because `η_{k,b}` is constant across the band and solution interval `ΔH_sol = |H_end − H_start| · (Δt_sol / T_track)`, averaging the visibility fringe at sky separation `r` attenuates each `(k, b)` variance by `D_bw² · D_t²`. Assuming `(u̇, v̇) ⊥ (u, v)` and azimuthal isotropy gives the orthogonal decorrelation kernel:
+  ```text
+  K_orth(a_bw, a_t) = (1 / 2π) ∫_0^{2π} sinc²(a_bw cos θ) · sinc²(a_t sin θ) dθ
+  a_bw = (B_eff / ν̄) · |u| · r,   a_t = ΔH_sol · ρ(|u|) · |u| · r
+  ```
+  where `B_eff` is `B` (continuum) or `df` (single channel). Evaluated with 128 midpoint angles on `[0, π/2]` for `max(a_bw, a_t) ≤ 40` and 48-node endpoint-clustered tangent-mapped quadrature with phase-step tail averaging above `40`, averaged over 16 `S²`-weighted radius quantiles (from an `8 × 8` viewport mesh against the top 32 sources in level `k`'s zone):
+  ```text
+  f_k = max( 1, sqrt( (Σ_b H_full,b · K̄_orth,b) / (Σ_b H_disp,k,b · K̄_orth,b) ) )
+  Var_full = Var_disp + Σ_k (f_k² − 1) · Var(img_k)
+  ```
+- **Measured DR.** `brightest_apparent_peak_jy / layer_rms_jy`, where `_apparent_peak` computes the brightest apparent peak (in the unaveraged restoring beam, before gain attenuation or optional smearing) restricted to rendered (non-dropped) catalogue sources and image-model footprints inside the ladder zones (cached in `_PEAK_CACHE`, 8 KB).
+- **Predicted DR (`≈`, single-source fringe-diagonal estimate).** Let `U_{k,b}` be the summed imaging weight for interval `k` and baseline `b`, and `W = Σ_{k,b} U_{k,b}` (one orientation). Under fringe-diagonal independence with interval coherence (before bandwidth/interval decorrelation and shared-antenna covariance):
+  ```text
+  Var_pred = (M² − C²) · (Σ_{k,b} U_{k,b}²) / (2 · W²)
+  DR_pred = 1 / sqrt(Var_pred)
+  ```
+  For equal weights and small errors, `DR_pred → √(N_stat (N_stat − 1) N_int) / √(2 (ε_a² + ε_φ²))`.
+- **Exact pointwise covariance (diagnostic reference).** At an individual sky pixel with weighted complex fringe sums `A_{k,b} + i B_{k,b}` (divided by `W`), `H = M exp(−2 ε_φ²)`, `v_R = (M² + H²)/2 − C²`, `v_I = (M² − H²)/2`, `c_R = C(M + H)/2 − C²`, and `c_I = C(M − H)/2`, the exact pointwise scatter variance is:
+  ```text
+  Var_exact = Σ_k [ (v_R − 2 c_R) Σ_b A_{k,b}² + c_R Σ_i (Σ_{b∋i} A_{k,b})²
+                  + (v_I − 2 c_I) Σ_b B_{k,b}² + c_I Σ_i (Σ_{b∋i, signed} B_{k,b})² ]
+  ```
+  where the signed antenna sum takes `+` when antenna `i` is in the same baseline orientation and `−` otherwise. This explains why local DR near a bright source is lower than `DR_pred` (shared-antenna covariances) while wide-field measured DR is higher (bandwidth/time decorrelation).
+
+---
+
+## 10. Other estimates and diagnostics
+
+**Code.** `estimate/track.py::compute_elevation_track`; `estimate/weighting.py::compute_weights`; `estimate/smearing.py::model_detectability`, `ms_size_bytes`, `fidelity_checks`; `estimate/__init__.py::estimate_observation`.
+
+| Output | Provenance | Formula / rule | Diagnostic trigger |
+| --- | --- | --- | --- |
+| Elevation track | `Estimate` | `el(H) = arcsin(sin φ sin δ₀ + cos φ cos δ₀ cos H)`, transit `90° − |φ − δ₀|`; 200 samples across track for fraction below `min_el_deg` (default `15°`). | Error `never_rises` if transit `≤ 0°`; warning `low_elevation` if any sample `< min_el_deg`. |
+| Largest angular scale (LAS) | `Estimate` | `0.983 / q₀₅` rad (`ARCSEC · 0.983 / q₀₅` arcsec), where `q₀₅` is the geometric midpoint of the 5th-percentile bin in a 200-bin log histogram of natural-weighted projected baseline lengths (after UV cuts, clipped to `[u_min, u_max]`). | Model `larger_than_las` flag when source extent `> LAS`. |
+| Shadowing | `Estimate` | Natural-weight fraction of display UV samples with projected length `< D_registry · ν / c`. | Warning `shadowing` above `0.1%` (`0.001`). |
+| Model detectability | `Estimate` | Catalogue peak `S_app · (θ_b,maj θ_b,min) / √det`, where `θ_b` are the restoring-beam axes and `det` combines beam and source axes (exact 2-D elliptical Gaussian convolution with the restoring beam, using `-beam-size` if set; Stokes I uses the signed maximum, Q/U/V the absolute value) inside `±effective_fov/2`, counting sources `≥ 5 σ`. Image/cube models (Stokes I) convolve the apparent plane with the restoring beam (coarse pass + fine patch refinement around top peaks when strided). | `peak_snr = peak / σ` (`None` when noiseless or `rms=true`). |
+| Measurement Set size | `Estimate` | `rows = N_b · N_t`; `bytes = rows · (120 + n · (48 + 32 · has_image_models))` (DATA 32 B + flags/weights 16 B + optional MODEL_DATA 32 B per channel + 120 B row overhead). | Warning `large_measurement_set` above `200 GB`. |
+| LOW ionosphere | `Estimate` (`Full simulation needed` for image impact) | Triggered for SKA-LOW when `ν < 200 MHz` and `B_max > 10 km` ("severely" when `ν < 100 MHz` or `B_max > 20 km`). | Warning `low_ionosphere`. |
+| Wide-band MFS | `Estimate` (`Full simulation needed` for post-CLEAN spectral structure) | Triggered for `continuum` mode when `B / ν > 0.25`; notes if any loaded model carries spectral-index or Taylor-term structure. | Warning `wideband_mfs`. |
+
+### Parity checks
+
+To compare against the audited PoC v2.1 reference numbers, pass `gridding="nearest"`, `beam_model="skasim"`, `legacy_half_channel_offset=True`, and `low_model="poc_v21"` (or `skasim_flat` for SKASim 0.5). Automated regression tests in `tests/` verify UV signs, PSF axes/PA, Briggs noise penalty, radiometer RMS, bit-identical `"skasim"` primary-beam parity (`tests/test_primary_beam_integration.py`), direct-sum residual and calibration fidelity (`tests/test_residuals.py`, `tests/test_calerrors.py`), and multi-threaded FFT / Morton-gridding parity (`tests/test_perf_parity.py`).

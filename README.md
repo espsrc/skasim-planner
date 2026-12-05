@@ -1,6 +1,8 @@
 # skasim-planner
 
-A fast, dependency-light radio interferometry observation planner and Fourier-plane preview tool — useful both for standalone observation exploration/optimisation and for preparing validated [SKASim](https://github.com/espsrc/skasim) configuration files.
+A local radio interferometry observation planner and Fourier-plane preview tool for standalone observation planning and preparing validated [SKASim](https://github.com/espsrc/skasim) configuration files.
+
+It computes sensitivity, Briggs/tapered weighting, synthesised PSFs, physical and SKASim-parity primary beams, elevation tracks, smearing, interactive Fourier sky previews (including experimental CLEAN residuals, anisotropic smearing, calibration errors, and primary-beam correction), and 2-D/3-D FITS exports using NumPy, Astropy, and Pydantic with no simulator runtime required.
 
 ## Quick start (development)
 
@@ -21,24 +23,27 @@ uv pip install --python .venv/bin/python -e . --no-deps
 
 ## Threading
 
-`skasim-planner serve` applies BLAS and FFT worker thread limits before NumPy is imported using one consistent precedence:
+`skasim-planner serve` configures BLAS and FFT worker limits before NumPy is imported using one precedence order:
 
-1. **Explicit flag (`--threads N`)**: sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` to `N`.
-2. **User environment variables**: if `--threads` is omitted, any existing `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, or `SKASIM_FFT_THREADS` setting is preserved (`fft_num_threads()` follows `SKASIM_FFT_THREADS`, else the BLAS variables capped at 8).
-3. **Default**: when neither `--threads` nor any of `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS` is set, `OPENBLAS_NUM_THREADS` (and the FFT pool) defaults to `min(8, os.cpu_count())` — on many-core hosts, uncapped OpenBLAS contention slows small `512²` PSF transforms while larger `cgemm` operations plateau around 8 threads.
+1. **Explicit `--threads N`**: sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` to `N`.
+2. **Existing environment variables**: preserved untouched (`fft_num_threads()` honours `SKASIM_FFT_THREADS` uncapped, then falls back to the BLAS variables capped at `8`).
+3. **Default**: when none of the three BLAS variables (`OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`) is set, `serve` sets `OPENBLAS_NUM_THREADS = min(8, os.cpu_count())` (while preserving any pre-set `SKASIM_FFT_THREADS`); if `SKASIM_FFT_THREADS` is also unset, the FFT pool defaults to `min(8, os.cpu_count())`.
 
-OpenBLAS and the threaded FFT helper use separate process-wide pools of up to `T` threads each, so under concurrent FastAPI requests (multi-user or channel prefetch) overlapping BLAS and FFT work can reach up to `2 × T` active threads. On machines with 8 or fewer cores under concurrent load, pass `--threads 4` (or lower) to avoid oversubscription.
+OpenBLAS and the threaded FFT pool (`estimate/fft.py`) are separate process-wide pools of up to `T` threads each, so concurrent FastAPI requests can reach up to `2 × T` active threads. Pass `--threads 4` (or lower) on `≤ 8`-core hosts under concurrent load.
 
 ## Development checks
 
 ```bash
-.venv/bin/ruff check src tests
+.venv/bin/ruff check src tests benchmarks
 .venv/bin/pytest
-cd web && npm run build
+cd web && npx tsc --noEmit -p . && npm run build
 ```
 
 ## Documentation
 
+- [docs/algorithms.md](docs/algorithms.md) — stage-by-stage physics, formulas, grids, provenance, and code pointers
+- [docs/assumptions.md](docs/assumptions.md) — assumptions, measured error bounds, and failure regimes
+- [docs/performance.md](docs/performance.md) — threading, gridding/FFT optimisations, and cache architecture
+- [docs/architecture.md](docs/architecture.md) — package layout, API/session boundaries, telescope discovery, and provenance contract
 - [docs/skasim-phase1-rfc.md](docs/skasim-phase1-rfc.md) — upstream RFC for `espsrc/skasim` (Phase 1 core split, `resolve()`, `.tm` registry, and bug fixes)
-- [docs/architecture.md](docs/architecture.md) — system architecture and settled design decisions
-- [docs/algorithms.md](docs/algorithms.md) — estimation algorithms, conventions, and provenance rules
+- [benchmarks/README.md](benchmarks/README.md) — standard benchmark workloads, cache protocol, and commit comparisons

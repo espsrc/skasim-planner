@@ -29,7 +29,7 @@ Both reference configurations use a **4-hour track** centred on culmination (`10
    - Zooms: `1`, `4`, and `16`.
    - Modes: plain, `residuals=True`, `smearing=True`, and `residuals=True + smearing=True`.
    - Cold vs warm pan latency (see Section 2).
-   - Forward-compatible `--calibration-errors` hook: passes `calibration_errors=True` if/when `render_sky_preview` exposes that parameter.
+   - Forward-compatible `--calibration-errors` hook: probes `render_sky_preview` for a `calibration_errors` keyword argument and passes `calibration_errors=True` if present (currently a no-op because `render_sky_preview` takes `calibration: CalibrationErrors | None`).
 3. **Thread scaling** (`--modes threads`):
    - Isolated subprocesses with `OPENBLAS_NUM_THREADS=OMP_NUM_THREADS=MKL_NUM_THREADS=T` for `T in (1, 2, 4, 8, 16, 24)` (filtered to host core count).
    - Measures `compute_psf` (512²), `fft_2560` (`rfft2 + irfft2`), `cgemm_2560` (`compact_spectrum_anisotropic`), and `grid_visibilities_1280`.
@@ -52,7 +52,7 @@ Both reference configurations use a **4-hour track** centred on culmination (`10
 
 ## 3. Thread settings
 
-`skasim-planner serve` resolves BLAS/FFT threads in one consistent precedence: (1) explicit `--threads N` (sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` before NumPy imports), (2) existing user environment variables (`OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `SKASIM_FFT_THREADS`), (3) default `min(8, os.cpu_count())` when no BLAS thread variable is set.
+`skasim-planner serve` resolves BLAS/FFT threads in one consistent precedence: (1) explicit `--threads N` (sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` before NumPy imports), (2) existing user environment variables (`OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, `SKASIM_FFT_THREADS`; `fft_num_threads()` honours `SKASIM_FFT_THREADS` uncapped and caps the BLAS-variable fallback at `8`), (3) default `OPENBLAS_NUM_THREADS = min(8, os.cpu_count())` when none of the three BLAS variables is set (preserving any pre-set `SKASIM_FFT_THREADS`).
 
 Note that OpenBLAS and the threaded FFT helper maintain separate process-wide pools of up to `T` threads each: under concurrent FastAPI requests (e.g. multi-user or channel prefetch), overlapping BLAS and FFT work can use up to `2 × T` active threads. On `<= 8`-core machines under concurrent load, pass `--threads 4` (or lower) to avoid oversubscription.
 

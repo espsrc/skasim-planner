@@ -2,63 +2,46 @@
 
 ## Purpose
 
-skasim-planner supports two workflows. Astronomers can plan and optimise observations offline by comparing frequency setups, tracks and imaging passes against their sky models. They can also import, validate and export SKASim configuration JSON for a simulation run. Standalone planning works with a normal wheel install and needs no simulator runtime.
+`skasim-planner` supports two workflows. Astronomers can plan and compare radio interferometry observations offline against their own sky models, and they can import, validate, and export [SKASim](https://github.com/espsrc/skasim) JSON configurations. Standalone planning installs as a pure-Python wheel (`numpy`, `astropy`, `pydantic`, `fastapi`, `uvicorn`) and needs no simulator runtime (`OSKAR`, `WSClean`, `CASA`, `Karabo`, or `scipy`).
 
-## Runtime and interfaces
+## Runtime layers
 
 | Layer | Responsibility |
 | --- | --- |
-| Python planning and estimate engine | NumPy handles geometry, weighting, PSFs, sensitivity and Fourier previews. Astropy handles FITS, WCS and coordinates. Pydantic defines the configuration, model and result contracts. |
-| FastAPI and uvicorn | Resolve configs, validate models and run estimates. Return structured JSON for results and diagnostics, and binary float32 arrays with display metadata for preview images. |
-| React, TypeScript and Vite | The single-page app handles forms and interactions. It draws charts and images with direct HTML5 Canvas 2D and applies display stretch and colour maps locally. All scientific calculations run in Python. Vite builds the static files before wheel packaging. |
-| CLI | `skasim-planner serve` opens the local UI. `validate plan.json` reports configuration and model checks. `estimate plan.json [--json]` uses the same service functions as the API. |
+| Core & SKASim compatibility (`src/skasim_planner/`) | `skasim_adapter.py` validates configs, resolves runs, and handles import/export. `registry.py` and `oskar_layout.py` load packaged and user `.tm` layouts, receiver bands, and SEFDs. `flags.py`, `presets.py`, `export.py`, and `provenance.py` handle WSClean flags, target/band presets, reports/sessions, and provenance contracts. |
+| Sky models (`models/`) | `loaders.py`, `casa_image.py`, `schemas.py`, `demos.py`, and `writers.py` load and validate component catalogues (JSON/CSV), FITS/CASA continuum+alpha and Taylor-term images, static Stokes maps, spectral cubes, and built-in demo models. |
+| Estimate engine (`estimate/`) | NumPy-only physics pipeline: `track.py` (elevation), `uv.py` (Morton-ordered baseline vectors and Earth rotation), `sensitivity.py` (radiometer noise), `weighting.py` (Briggs/taper density), `psf.py` (Kaiser–Bessel gridding and 12-PA beam fit), `primary_beam.py` (cited physical station beams, heterogeneous `P_eff`, planar projection, parity mode, PB correction), `smearing.py` (headline checks, detectability, anisotropic 2-D smearing), `preview.py` (Fourier sky preview, quadtree noise, 2-D/3-D FITS export), `residuals.py` (CLEAN split and multi-level sidelobe ladder), `calerrors.py` (scalar antenna gain errors, step-2 ladder, `K_orth` RMS and DR), and `fft.py` (shared threaded 2-D real FFTs). |
+| API & session store (`api/`) | `app.py`, `routes.py`, `schemas.py`, and `session.py` expose stateless FastAPI compute endpoints returning structured JSON and binary `float32` preview planes, plus session-scoped model upload/local-path storage with size caps and TTL expiry. |
+| Web UI (`web/`) | React, TypeScript, and Vite single-page app built into `src/skasim_planner/static/`. Draws sky rasters with WebGL2 (`webglRaster.ts`) with Canvas 2D fallback/overlays (`colormaps.ts`, `contours.ts`, `plot.ts`) and applies stretches and colour maps locally. All scientific calculations run in Python. |
+| CLI & benchmarks | `cli.py` provides `serve` (loopback default, `--threads`, configurable host/port), `validate`, and `estimate`, deferring NumPy imports until after thread configuration. `benchmarks/` (`run.py`, `plot.py`) provides repeatable CPU, thread-scaling, concurrency, and memory benchmarks. |
 
-The default server binds to loopback and opens the browser. The same application supports a configurable host and port for later espSRC deployment. The wheel targets Python `>=3.11,<3.13` and includes the pre-built UI, so Node is a build-time dependency.
+The wheel targets Python `>=3.11,<3.13` and bundles the pre-built UI and `data/*.json` (`arrays.json`, `skasim_sefd.json`, `braun2019_low_sefd.json`, `primary_beams.json`). Node is a build-time dependency only.
 
 ## Requests and model storage
 
-Compute endpoints are stateless. Each request supplies its configuration, options and any referenced model IDs. Uploads and their metadata live in an isolated temporary store per session. Enforce file and session size caps, expire uploads by TTL, and resolve opaque model IDs only within the owning session. The model store is the only session state the compute requests need. This keeps simultaneous users' models isolated for future hosted use.
+Compute endpoints are stateless: each request supplies its configuration, planner options (`beam_model`, `track_mode`, `low_model`, `gridding`, `exact`, `flagged_stations`, `dump_time_s`), and referenced model IDs. Uploaded models live in a temporary session store with file/session size caps and TTL expiry, isolated per session. Optional server-local FITS/CASA path attachments are restricted to verified direct loopback requests (`--disable-local-paths` disables them). Exported SKASim JSON uses portable file paths rather than session model IDs, and excludes planner-only settings such as `beam_model` or calibration errors.
 
-An optional localhost-only attachment can reference a server-local FITS path for large cubes. Restrict it to loopback deployments and keep the attachment session-scoped. Hosted deployments use uploads. A model ID is local to the planning session, so exported SKASim JSON uses model paths for the intended simulation environment.
+## SKASim integration and telescope discovery
 
-## SKASim integration
+`skasim_adapter.py` and `registry.py` align with audited `espsrc/skasim` `fix/open-issues` revision `fae01dc`. When the upstream Phase 1 core split lands ([Phase 1 RFC](skasim-phase1-rfc.md)), the adapter and registry will import the schema, `resolve(config)`, and telescope data directly from SKASim while the planner retains the independent estimate engine.
 
-`skasim_adapter.py` is the thin compatibility boundary for SKASim config validation, run resolution and import/export. `registry.py` supplies telescope layouts, receiver bands and SEFD inputs to that boundary and the estimate engine. Both align with the audited `espsrc/skasim` `fix/open-issues` revision `fae01dc`. The planner centres tracks on culmination by default. For parity with that revision, use its culmination-start mode or supply an explicit UTC start time for both tools.
-
-When Phase 1 lands, switch the adapter and registry to direct SKASim core imports for the schema, `resolve(config)` and telescope data. The simulator pipeline will call the same resolver. The planner owns the independent estimates. [Phase 1 RFC](skasim-phase1-rfc.md), [Algorithms spec](algorithms.md)
+`scripts/sync_skasim_telescopes.py` syncs dish diameters and `data/sefd/*.json` from SKASim with Karabo 0.34.0 OSKAR `.tm` layouts. The packaged snapshot contains 59 layouts across 10 observatories (SKA-MID, SKA-LOW, MeerKAT, VLA, LOFAR Dutch/ILT, e-MERLIN, ALMA, ATCA, CARMA, SMA), all with coordinates (`has_layout = True`). Additional `.tm` directories can be discovered at runtime via `SKASIM_KARABO_ROOT`, `SKASIM_TM_DIR`, or `--tm-dir` (each directory requires `position.txt` and `layout.txt`).
 
 ## Provenance contract
 
-Every scientific value carries its unit where applicable, provenance and source, with an optional formula. The API serialises the following identifiers and the UI displays their labels alongside the values. A derived result that depends on a placeholder retains that qualification.
+Every scientific value carries a provenance identifier (`provenance.py::Provenance`), displayed alongside values in the UI, API, and exports. Derived results that depend on a placeholder retain `placeholder`.
 
 | API value | UI label | Meaning |
 | --- | --- | --- |
-| `skasim_rule` | SKASim rule | An audited configuration or runtime rule applied by SKASim. |
-| `estimate` | Estimate | A planner calculation, such as a fitted PSF or weighted RMS. |
-| `placeholder` | Placeholder | A provisional input or a result derived from one, such as Braun-shaped LOW sensitivity anchored to the SKASim table. |
-| `full_sim_needed` | Full simulation needed | A result that requires a simulator run. |
+| `skasim_rule` | SKASim rule | Audited configuration or runtime rule applied by SKASim. |
+| `estimate` | Estimate | Planner calculation (PSF, weighted RMS, physical PB, preview, residuals, calibration). |
+| `placeholder` | Placeholder | Provisional input or result derived from one (e.g., Braun-anchored LOW SEFD, MID Bands 3–4, generic `.tm` beam fallback). |
+| `full_sim_needed` | Full simulation needed | Result requiring a full simulator run (e.g., OSKAR telescope-model noise `rms=true`, ionospheric phase errors). |
 
-## Roadmap
+## Related documentation
 
-- Keep typed resolution and estimate functions callable without HTTP or browser state so they can become a public Python API for Jupyter and scripts.
-- Extend the registry through multi-telescope plugins that supply site, stations, receiver and sensitivity data to the same engine.
-- Phase 5 runs a nightly SKASim matrix on espSRC covering short MID tracks, a LOW case and a spectral cube. Compare image RMS, restoring-beam size and recovered flux. Start with a 10% tolerance for RMS and beam size and open an issue when a comparison fails.
-- v1.1 adds station flagging, a Fourier visibility panel, side-by-side comparison and FITS export.
-
-## Telescope discovery
-
-`scripts/sync_skasim_telescopes.py` reads dish diameters from SKASim's `DIAMETERS`
-and per-antenna sensitivities from its `data/sefd/*.json`. Karabo's filename and
-version maps identify the OSKAR `.tm` layouts that supply site and station coordinates.
-The packaged snapshot uses SKASim `fae01dc` and Karabo 0.34.0.
-
-Set `SKASIM_KARABO_ROOT` to a Karabo checkout or its package directory to discover
-additional versions. For local OSKAR layouts, set `SKASIM_TM_DIR` to a colon-separated
-list of directories or pass `--tm-dir` to `serve`, `validate` or `estimate`. The first
-matching directory takes precedence. Each layout needs `position.txt` and `layout.txt`.
-Supply station rows in SKASim SEFD table order when using per-antenna noise.
-
-SKASim includes e-MERLIN's diameter and `emerlin-sefd.json`. Karabo 0.34.0 lacks
-`emerlin.tm` (see SKASim `7770612`), so the planner can export its SEFDs immediately
-and can estimate observations once a layout is available. ASKAP, MKATPlus, NGVLA,
-VLBA, WSRT, ACA and PDBI have Karabo layouts but lack diameters in SKASim.
+- [Algorithms and conventions](algorithms.md) — stage-by-stage formulas, grids, and code pointers
+- [Assumptions and trade-offs](assumptions.md) — approximations, measured errors, and validity limits
+- [Performance and caching](performance.md) — threading, gridding optimisations, and cache keys
+- [Phase 1 RFC](skasim-phase1-rfc.md) — upstream `espsrc/skasim` core split and fixes
+- [Benchmark suite](../benchmarks/README.md) — reproducible timing, scaling, and memory measurements
