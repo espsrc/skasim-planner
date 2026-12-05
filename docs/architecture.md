@@ -27,6 +27,8 @@ Compute endpoints are stateless: each request supplies its configuration, planne
 
 `scripts/sync_skasim_telescopes.py` syncs dish diameters and `data/sefd/*.json` from SKASim with Karabo 0.34.0 OSKAR `.tm` layouts. The packaged snapshot contains 59 layouts across 10 observatories (SKA-MID, SKA-LOW, MeerKAT, VLA, LOFAR Dutch/ILT, e-MERLIN, ALMA, ATCA, CARMA, SMA), all with coordinates (`has_layout = True`). Additional `.tm` directories can be discovered at runtime via `SKASIM_KARABO_ROOT`, `SKASIM_TM_DIR`, or `--tm-dir` (each directory requires `position.txt` and `layout.txt`).
 
+Arrays that have a single SKASim `.tm` telescope can still expose named planner station subsets via `registry.py::STATION_SUBSETS` (resolved to 0-based station indices by antenna name from the bundled SEFD table and served under `configurations` in `GET /api/telescopes`). For **e-MERLIN**, the planner offers two configurations: **with Lovell** (all 7 antennas) and **without Lovell** (6 antennas, excluding the 76.2 m Lovell Telescope). Because SKASim has no station-subset mechanism, exported SKASim JSON always writes the full `e-MERLIN` telescope while the planner passes `flagged_stations` to its own estimate/preview endpoints and warns in diagnostics that SKASim simulates the full array unless its `.tm` layout is modified.
+
 ## Provenance contract
 
 Every scientific value carries a provenance identifier (`provenance.py::Provenance`), displayed alongside values in the UI, API, and exports. Derived results that depend on a placeholder retain `placeholder`.

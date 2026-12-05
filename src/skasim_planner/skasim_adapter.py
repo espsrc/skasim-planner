@@ -39,15 +39,18 @@ from .registry import (
     DEFAULT_SEFD_FILES,
     LOW_SEFD_FILE,
     MID_SEFD,
+    STATION_SUBSETS,
     LowModel,
     ReceiverBand,
     StationSEFDs,
     TelescopeArray,
     band_includes_meerkat,
+    emerlin_out_of_band_sefd_note,
     filter_array,
     get_array,
     pick_band,
     skasim_metadata,
+    station_index,
     station_sefds,
 )
 
@@ -1043,10 +1046,19 @@ def _resolve_sefds(
     if excluded:
         keep = [i for i in range(raw_array.n_stations) if i not in excluded]
         names = sefd.antenna_names
+        kept_names = tuple(names[i] for i in keep) if names is not None else None
+        note = sefd.note
+        if (
+            raw_array.name == "e-MERLIN"
+            and note == emerlin_out_of_band_sefd_note()
+            and station_index(raw_array, "Lovell") in excluded
+        ):
+            note = emerlin_out_of_band_sefd_note(lovell_included=False)
         sefd = sefd.model_copy(
             update={
                 "value": sefd.value[keep],
-                "antenna_names": tuple(names[i] for i in keep) if names is not None else None,
+                "antenna_names": kept_names,
+                "note": note,
             }
         )
     return sefd
@@ -1193,12 +1205,13 @@ def resolve_run(
             )
     flagged = tuple(sorted(set(flagged_stations)))
     if flagged:
+        noun = "station" if len(flagged) == 1 else "stations"
         add(
             Severity.INFO,
             "Planner",
             "flagged_stations",
             "flagged_stations",
-            f"Flagged {len(flagged)} stations. SKASim simulates the full array unless "
+            f"Flagged {len(flagged)} {noun}. SKASim simulates the full array unless "
             "its .tm layout is modified.",
         )
     loaded = (
@@ -1263,14 +1276,33 @@ def resolve_run(
             "The legacy SKA1LOW layout is at longitude 0°, latitude −50°.",
         )
     if array.name == "e-MERLIN" and freq >= 18000:
+        flagged_set = set(flagged)
+        defford_idx = station_index(raw_array, "Defford")
+        lovell_idx = station_index(raw_array, "Lovell")
+        no_lovell = next(s.label for s in STATION_SUBSETS["e-MERLIN"] if s.id == "no-lovell")
+        defford_off = defford_idx in flagged_set
+        lovell_off = lovell_idx in flagged_set
+        if defford_off and lovell_off:
+            tail = "(both are excluded in the planner)."
+        elif lovell_off:
+            tail = (
+                "(Lovell is already excluded; exclude Defford in the Array tab "
+                "to match K-band uv coverage)."
+            )
+        elif defford_off:
+            tail = (
+                f"(Defford is already excluded; choose '{no_lovell}' or exclude "
+                "Lovell in the Array tab to match K-band uv coverage)."
+            )
+        else:
+            tail = "(exclude them in the Array tab to match K-band uv coverage)."
         add(
             Severity.INFO,
             "Planner",
             "emerlin_kband_antennas",
             "observation.frequency_mhz",
-            "e-MERLIN K-band (19–25 GHz) operates with 5 antennas: Defford (#1) and "
-            "Lovell (#6) have no K-band receiver (exclude them in the Array tab to "
-            "match K-band uv coverage).",
+            f"e-MERLIN K-band (19–25 GHz) operates with 5 antennas: Defford (#{defford_idx + 1}) "
+            f"and Lovell (#{lovell_idx + 1}) have no K-band receiver {tail}",
         )
     if array.name == "LOFAR" and freq < 100:
         add(

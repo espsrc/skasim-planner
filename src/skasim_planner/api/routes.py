@@ -55,7 +55,7 @@ from ..models import SkyModelDescriptor, footprint_radius_deg
 from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
-from ..registry import BANDS, C_M_S, get_array, list_telescopes, station_sefds
+from ..registry import BANDS, C_M_S, array_configurations, get_array, list_telescopes, station_sefds
 from ..skasim_adapter import (
     DUMP_TIME_S,
     ResolvedRun,
@@ -918,6 +918,14 @@ def build_router() -> APIRouter:
                     "e": arr.e.tolist(),
                     "n": arr.n.tolist(),
                     "u": arr.u.tolist(),
+                    "configurations": [
+                        {
+                            "id": cfg.id,
+                            "label": cfg.label,
+                            "flagged_stations": list(cfg.flagged_stations),
+                        }
+                        for cfg in array_configurations(arr)
+                    ],
                 }
             )
         bands = {

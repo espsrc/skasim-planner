@@ -30,6 +30,12 @@ export interface HealthInfo {
   max_upload_mb: number;
 }
 
+export interface TelescopeConfiguration {
+  id: string;
+  label: string;
+  flagged_stations: number[];
+}
+
 export interface TelescopeInfo {
   /** Unique configuration key, e.g. "SKA-MID-AAstar", "VLA:a", "ATCA:6a" (fallback `${name}:${telescope_version ?? ""}`). */
   key?: string;
@@ -59,6 +65,8 @@ export interface TelescopeInfo {
   e: number[];
   n: number[];
   u: number[];
+  /** Named station-subset configurations of this array (empty when none are defined). */
+  configurations: TelescopeConfiguration[];
 }
 
 export interface ReceiverBand {

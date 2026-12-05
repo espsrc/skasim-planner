@@ -19,7 +19,9 @@ import { downloadTextFile } from "../utils/canvasExport";
 import {
   ALL_MANAGED_KEYS,
   CORE_OBSERVATORIES,
+  CUSTOM_CONFIG_ID,
   combinedModelBounds,
+  configurationStats,
   defaultConfigFor,
   defaultSefdFor,
   findTelescope,
@@ -28,6 +30,7 @@ import {
   groupByObservatory,
   isBundledSefd,
   isSkaTelescope,
+  matchTelescopeConfiguration,
   observatoryOf,
   parseWscleanFlagsEditor,
   receiverBand,
@@ -96,6 +99,8 @@ const TIME_TICKS: Array<[number, string]> = [
   [8 * 3600, "8h"],
   [12 * 3600, "12h"],
 ];
+
+const NO_FLAGGED: number[] = [];
 
 type SolveStatus = { kind: "busy" | "ok" | "err"; text: string } | null;
 
@@ -233,6 +238,9 @@ interface Props {
   onApplyQuickPreset: (kind: QuickPresetKind) => void;
   /** Reset sky preview zoom/pan to frame the active phase centre and FoV. */
   onRecenterSky?: () => void;
+  /** 0-based indices of user-flagged stations on the active telescope. */
+  flaggedStations?: number[];
+  onFlaggedChange?: (next: number[]) => void;
   /** Stations used after user flags and receiver-band exclusions (null while loading). */
   activeStations?: number | null;
   /** Stations excluded because they lack the selected band's receiver. */
@@ -282,6 +290,8 @@ export const SetupPanel = memo(function SetupPanel({
   onOpenBuilder,
   onApplyQuickPreset,
   onRecenterSky,
+  flaggedStations = NO_FLAGGED,
+  onFlaggedChange,
   activeStations = null,
   bandExcludedCount = 0,
   uvRange,
@@ -368,9 +378,20 @@ export const SetupPanel = memo(function SetupPanel({
   const obsArrays = groups.find((g) => g.observatory === observatory)?.arrays ?? (currentTel ? [currentTel] : []);
   const noun = stationNoun(currentTel);
   const noLayout = currentTel?.has_layout === false;
-  const telSummaryLabel = currentTel
+  const telConfigs = currentTel?.configurations ?? [];
+  const hasSubConfigs = telConfigs.length > 1;
+  const selectedSubConfigId = hasSubConfigs
+    ? matchTelescopeConfiguration(telConfigs, flaggedStations)
+    : null;
+  const activeSubConfig = selectedSubConfigId && selectedSubConfigId !== CUSTOM_CONFIG_ID
+    ? telConfigs.find((c) => c.id === selectedSubConfigId) ?? null
+    : null;
+  const baseTelSummary = currentTel
     ? currentTel.label.toLowerCase().startsWith(observatory.toLowerCase()) ? currentTel.label : `${observatory} ${currentTel.label}`
     : state.config.telescope;
+  const telSummaryLabel = activeSubConfig ? `${baseTelSummary} ${activeSubConfig.label}` : baseTelSummary;
+  const groupConfigCount = (arrays: TelescopeInfo[]) =>
+    arrays.length > 1 ? arrays.length : Math.max(1, arrays[0]?.configurations?.length ?? 0);
   const hasMeerKAT = !!findTelescope(telescopes, "MeerKAT");
   const hasVla = !!findTelescope(telescopes, "VLA");
   const obs = state.config.observation;
@@ -794,18 +815,21 @@ export const SetupPanel = memo(function SetupPanel({
           <div className="section-body">
             {groups.length > 0 ? (
               <div className="obs-pills" role="group" aria-label="Observatory">
-                {coreGroups.map((g) => (
-                  <button
-                    key={g.observatory}
-                    type="button"
-                    className={`chip ${g.observatory === observatory ? "active" : ""}`}
-                    aria-pressed={g.observatory === observatory}
-                    onClick={() => selectObservatory(g.observatory)}
-                    title={g.arrays.length > 1 ? `${g.observatory} — ${g.arrays.length} configurations` : g.observatory}
-                  >
-                    {g.observatory}
-                  </button>
-                ))}
+                {coreGroups.map((g) => {
+                  const cfgCount = groupConfigCount(g.arrays);
+                  return (
+                    <button
+                      key={g.observatory}
+                      type="button"
+                      className={`chip ${g.observatory === observatory ? "active" : ""}`}
+                      aria-pressed={g.observatory === observatory}
+                      onClick={() => selectObservatory(g.observatory)}
+                      title={cfgCount > 1 ? `${g.observatory} — ${cfgCount} configurations` : g.observatory}
+                    >
+                      {g.observatory}
+                    </button>
+                  );
+                })}
                 {otherGroups.length > 0 && (
                   <select
                     className={`obs-other ${isOtherObservatory ? "active" : ""}`}
@@ -817,11 +841,14 @@ export const SetupPanel = memo(function SetupPanel({
                     }}
                   >
                     <option value="">Other…</option>
-                    {otherGroups.map((g) => (
-                      <option key={g.observatory} value={g.observatory}>
-                        {g.observatory}{g.arrays.length > 1 ? ` (${g.arrays.length})` : ""}
-                      </option>
-                    ))}
+                    {otherGroups.map((g) => {
+                      const cfgCount = groupConfigCount(g.arrays);
+                      return (
+                        <option key={g.observatory} value={g.observatory}>
+                          {g.observatory}{cfgCount > 1 ? ` (${cfgCount})` : ""}
+                        </option>
+                      );
+                    })}
                   </select>
                 )}
               </div>
@@ -859,7 +886,7 @@ export const SetupPanel = memo(function SetupPanel({
                   ))}
                 </select>
               </Prop>
-            ) : (
+            ) : hasSubConfigs && currentTel ? null : (
               <span className="tel-info-line" data-field="telescope">
                 <strong>{currentTel.label}</strong>
                 {" · "}
@@ -870,6 +897,37 @@ export const SetupPanel = memo(function SetupPanel({
                   noLayout && defaultSefdFor(currentTel, observatory) ? "SEFD bundled" : null,
                 ].filter(Boolean).join(" · ")}
               </span>
+            )}
+            {hasSubConfigs && currentTel && (
+              <Prop label={obsArrays.length > 1 ? "Station subset" : "Configuration"}>
+                <select
+                  value={selectedSubConfigId ?? ""}
+                  data-field={obsArrays.length > 1 ? "flagged_stations" : "telescope"}
+                  onChange={(e) => {
+                    const cfg = telConfigs.find((c) => c.id === e.target.value);
+                    if (!cfg || !onFlaggedChange) return;
+                    onFlaggedChange([...cfg.flagged_stations]);
+                  }}
+                >
+                  {telConfigs.map((cfg) => {
+                    const { activeCount, bmaxM } = configurationStats(currentTel, cfg);
+                    const unit = stationNoun(currentTel) === "stations" ? "st" : "ant";
+                    return (
+                      <option key={cfg.id} value={cfg.id}>
+                        {currentTel.label} {cfg.label} — {activeCount} {unit}
+                        {currentTel.has_layout === false
+                          ? " · no layout"
+                          : bmaxM != null ? ` · Bmax ${(bmaxM / 1000).toFixed(1)} km` : ""}
+                      </option>
+                    );
+                  })}
+                  {selectedSubConfigId === CUSTOM_CONFIG_ID && (
+                    <option value={CUSTOM_CONFIG_ID} disabled>
+                      custom ({flaggedStations.length} flagged)
+                    </option>
+                  )}
+                </select>
+              </Prop>
             )}
             <Prop
               label="Primary beam"

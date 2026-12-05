@@ -6,6 +6,7 @@ import type {
   ReceiverBand,
   SimConfigPayload,
   StoredModelInfo,
+  TelescopeConfiguration,
   TelescopeInfo,
 } from "../api/client";
 import { fmtSkasimCenter } from "./format";
@@ -381,6 +382,47 @@ export function activeBaselineRange(
     }
   }
   return Number.isFinite(bmin) && bmax > 0 ? { bminM: bmin, bmaxM: bmax } : null;
+}
+
+/* ------------------------------------------------------------------ */
+/* Station-subset configurations (e.g. e-MERLIN with/without Lovell)   */
+/* ------------------------------------------------------------------ */
+
+export const CUSTOM_CONFIG_ID = "__custom__";
+
+/** Match the current station flags against a telescope's named configurations.
+ * Returns the matching configuration's `id`, `CUSTOM_CONFIG_ID` when the flags do not
+ * match any configuration (e.g. manual flagging in the Array tab), or `null` when the
+ * telescope defines no configurations. */
+export function matchTelescopeConfiguration(
+  configs: readonly TelescopeConfiguration[] | null | undefined,
+  flaggedStations: readonly number[],
+): string | null {
+  if (!configs || !configs.length) return null;
+  const current = [...new Set(flaggedStations)].sort((a, b) => a - b);
+  for (const cfg of configs) {
+    const target = [...new Set(cfg.flagged_stations)].sort((a, b) => a - b);
+    if (
+      target.length === current.length &&
+      target.every((v, idx) => v === current[idx])
+    ) {
+      return cfg.id;
+    }
+  }
+  return CUSTOM_CONFIG_ID;
+}
+
+/** Active station count and longest baseline (m) for a named station-subset configuration. */
+export function configurationStats(
+  tel: TelescopeInfo,
+  cfg: TelescopeConfiguration,
+): { activeCount: number; bmaxM: number | null } {
+  const flagged = new Set(cfg.flagged_stations);
+  const activeCount = tel.e.length > 0
+    ? tel.e.reduce((acc, _, i) => acc + (flagged.has(i) ? 0 : 1), 0)
+    : Math.max(0, tel.n_stations - flagged.size);
+  const range = tel.has_layout === false ? null : activeBaselineRange(tel, (i) => flagged.has(i));
+  return { activeCount, bmaxM: range?.bmaxM ?? null };
 }
 
 /* ------------------------------------------------------------------ */

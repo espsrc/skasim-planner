@@ -1,6 +1,7 @@
 """Registry, noise, and imaging regressions through the backend entry points."""
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -11,7 +12,17 @@ from skasim_planner.cli import main
 from skasim_planner.estimate import estimate_observation
 from skasim_planner.estimate.weighting import visibility_natural_weights
 from skasim_planner.provenance import Provenance
-from skasim_planner.registry import _arrays, get_array, station_sefds
+from skasim_planner.registry import (
+    STATION_SUBSETS,
+    StationSubset,
+    _arrays,
+    array_configurations,
+    emerlin_out_of_band_sefd_note,
+    get_array,
+    resolve_station_subset,
+    station_index,
+    station_sefds,
+)
 from skasim_planner.skasim_adapter import export_skasim_config, resolve_run
 
 
@@ -463,3 +474,152 @@ def test_model_intrinsic_center_and_fov(client):
     ).json()["model"]
     assert min(wrap["center_ra_deg"], 360.0 - wrap["center_ra_deg"]) < 1e-3
     assert wrap["model_fov_deg"] == pytest.approx(0.4, rel=0.02)
+
+
+def test_emerlin_station_subsets_and_error_paths():
+    em = get_array("e-MERLIN")
+    subsets = STATION_SUBSETS["e-MERLIN"]
+    assert len(subsets) == 1
+    no_lovell = subsets[0]
+    assert no_lovell.id == "no-lovell"
+    assert no_lovell.label == "without Lovell"
+    assert resolve_station_subset(em, no_lovell) == (5,)
+
+    configs = array_configurations(em)
+    assert [(c.id, c.label, c.flagged_stations) for c in configs] == [
+        ("all", "with Lovell", ()),
+        ("no-lovell", "without Lovell", (5,)),
+    ]
+    assert array_configurations(get_array("VLA:a")) == ()
+    assert array_configurations(get_array("MeerKAT")) == ()
+    assert array_configurations(get_array("SKA-MID-AAstar")) == ()
+
+    # Error paths: missing antenna name, station count mismatch, missing SEFD / antenna_names.
+    with pytest.raises(ValueError, match="not found"):
+        resolve_station_subset(em, StationSubset(id="bad", label="bad", exclude=("MissingDish",)))
+    with pytest.raises(ValueError, match="stations"):
+        resolve_station_subset(replace(em, n_stations=6), no_lovell)
+    with pytest.raises(ValueError, match="no bundled SEFD table"):
+        resolve_station_subset(get_array("LOFAR"), no_lovell)
+    with pytest.raises(ValueError, match="no antenna_names"):
+        resolve_station_subset(get_array("VLA:a"), no_lovell)
+    assert station_index(em, "Lovell") == 5
+    assert station_index(em, "Defford") == 0
+    with pytest.raises(ValueError, match="not found"):
+        station_index(em, "MissingDish")
+    # The C/K-band placeholder note is built in one place, with and without Lovell.
+    assert "including Lovell 40 Jy" in emerlin_out_of_band_sefd_note()
+    assert "Lovell 40 Jy excluded here" in emerlin_out_of_band_sefd_note(lovell_included=False)
+
+
+def test_emerlin_configurations_api_run_and_export(client):
+    tels = {a["key"]: a for a in client.get("/api/telescopes").json()["telescopes"]}
+    assert tels["e-MERLIN"]["configurations"] == [
+        {"id": "all", "label": "with Lovell", "flagged_stations": []},
+        {"id": "no-lovell", "label": "without Lovell", "flagged_stations": [5]},
+    ]
+    assert tels["VLA:a"]["configurations"] == []
+    assert tels["MeerKAT"]["configurations"] == []
+    assert tels["SKA-MID-AAstar"]["configurations"] == []
+
+    em = get_array("e-MERLIN")
+    no_lovell_flags = array_configurations(em)[1].flagged_stations
+    assert no_lovell_flags == (5,)
+
+    cfg = {
+        "telescope": "e-MERLIN",
+        "center": "12h00m00s +50d00m00s",
+        "observation": {
+            "frequency_mhz": 1510.0,
+            "bandwidth_mhz": 512.0,
+            "n_channels": 64,
+            "observation_time_s": 3600,
+        },
+        "noise_injection": {"enabled": True, "sefd_file": em.default_sefd_file, "eta_c": 0.88},
+        "imaging": [
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "fov_deg": 0.05,
+                "pixels": 4096,
+                "robust": 0.0,
+            }
+        ],
+    }
+    run_with = resolve_run(cfg, beam_model="physical")
+    run_without = resolve_run(cfg, flagged_stations=no_lovell_flags, beam_model="physical")
+
+    assert run_with.array.n_stations == 7
+    assert run_without.array.n_stations == 6
+    assert run_with.sefd is not None and run_without.sefd is not None
+    assert "Lovell" in (run_with.sefd.antenna_names or ())
+    assert "Lovell" not in (run_without.sefd.antenna_names or ())
+    assert 40.0 not in run_without.sefd.value.tolist()
+    assert run_without.sefd.value.tolist() == [350.0, 175.0, 400.0, 450.0, 400.0, 400.0]
+
+    # Exact natural-weighting sensitivity ratio from per-station SEFDs.
+    sefd_all = np.array([350.0, 175.0, 400.0, 450.0, 400.0, 40.0, 400.0])
+    sefd_no_lo = np.array([350.0, 175.0, 400.0, 450.0, 400.0, 400.0])
+    i7, j7 = np.triu_indices(7, 1)
+    i6, j6 = np.triu_indices(6, 1)
+    expected_ratio = float(
+        np.sqrt(
+            np.sum(1.0 / (sefd_all[i7] * sefd_all[j7]))
+            / np.sum(1.0 / (sefd_no_lo[i6] * sefd_no_lo[j6]))
+        )
+    )
+    est_with = estimate_observation(run_with)
+    est_without = estimate_observation(run_without)
+    assert est_without.natural_rms_jy / est_with.natural_rms_jy == pytest.approx(
+        expected_ratio, rel=1e-6
+    )
+    assert est_without.pb_fwhm_deg > est_with.pb_fwhm_deg * 1.2
+    assert all("LOVELL" not in k for k in est_without.class_weights)
+
+    # Diagnostic stays present when Lovell is flagged, while exported SKASim JSON is identical.
+    flag_chk = next(c for c in run_without.checks if c.code == "flagged_stations")
+    assert "SKASim simulates the full array" in flag_chk.message
+    assert export_skasim_config(run_with) == export_skasim_config(run_without)
+
+    # C-band SEFD note and K-band diagnostic adapt cleanly when Lovell is flagged.
+    cfg_c = {**cfg, "observation": {**cfg["observation"], "frequency_mhz": 5000.0}}
+    run_c_with = resolve_run(cfg_c)
+    run_c_without = resolve_run(cfg_c, flagged_stations=(5,))
+    assert "including Lovell 40 Jy" in run_c_with.sefd.note
+    assert "Lovell 40 Jy excluded here" in run_c_without.sefd.note
+    assert "including Lovell" not in run_c_without.sefd.note
+
+    cfg_k = {**cfg, "observation": {**cfg["observation"], "frequency_mhz": 22000.0}}
+    k_none = next(c for c in resolve_run(cfg_k).checks if c.code == "emerlin_kband_antennas")
+    k_lovell = next(
+        c
+        for c in resolve_run(cfg_k, flagged_stations=(5,)).checks
+        if c.code == "emerlin_kband_antennas"
+    )
+    k_defford = next(
+        c
+        for c in resolve_run(cfg_k, flagged_stations=(0,)).checks
+        if c.code == "emerlin_kband_antennas"
+    )
+    k_both = next(
+        c
+        for c in resolve_run(cfg_k, flagged_stations=(0, 5)).checks
+        if c.code == "emerlin_kband_antennas"
+    )
+    assert "exclude them in the Array tab" in k_none.message
+    assert "Lovell is already excluded" in k_lovell.message
+    assert "Defford is already excluded" in k_defford.message
+    assert "both are excluded" in k_both.message
+
+    # Saved session preserves flagged_stations=[5] on round-trip.
+    exported_session = client.post(
+        "/api/session/export",
+        json={"state": {"config": cfg, "flagged_stations": [5], "active_tag": "cont"}},
+    )
+    assert exported_session.status_code == 200
+    imported_session = client.post(
+        "/api/session/import", json={"raw_json": exported_session.json()["json"]}
+    )
+    assert imported_session.status_code == 200
+    assert imported_session.json()["state"]["flagged_stations"] == [5]
+    assert imported_session.json()["state"]["config"]["telescope"] == "e-MERLIN"

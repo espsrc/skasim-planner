@@ -189,6 +189,105 @@ PRIMARY_VERSIONS = {
 }
 
 
+@dataclass(frozen=True)
+class StationSubset:
+    id: str
+    label: str
+    exclude: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ArrayConfiguration:
+    id: str
+    label: str
+    flagged_stations: tuple[int, ...]
+
+
+FULL_CONFIGURATION_LABELS: dict[str, str] = {
+    "e-MERLIN": "with Lovell",
+}
+
+STATION_SUBSETS: dict[str, tuple[StationSubset, ...]] = {
+    "e-MERLIN": (StationSubset(id="no-lovell", label="without Lovell", exclude=("Lovell",)),),
+}
+
+
+def _antenna_indices(array: TelescopeArray, context: str) -> dict[str, int]:
+    """Map SKASim antenna names (from the array's bundled SEFD table) to 0-based station indices."""
+    file = array.default_sefd_file
+    if file is None:
+        raise ValueError(f"{context}: no bundled SEFD table with antenna names for {array.name}.")
+    table = skasim_metadata()["sefd_tables"].get(file)
+    if table is None:
+        raise ValueError(f"{context}: SEFD table {file!r} is missing from SKASim metadata.")
+    names = table.get("antenna_names")
+    if not names:
+        raise ValueError(f"{context}: SEFD table {file!r} for {array.name} has no antenna_names.")
+    if table["n_stations"] != array.n_stations or len(names) != array.n_stations:
+        raise ValueError(
+            f"{context}: SEFD table {file!r} lists "
+            f"{len(names)} antennas (n_stations={table['n_stations']}), "
+            f"but layout {array.key} has {array.n_stations} stations."
+        )
+    name_to_index: dict[str, int] = {}
+    for idx, name in enumerate(names):
+        if name in name_to_index:
+            raise ValueError(f"{context}: duplicate antenna name {name!r} in {file!r}.")
+        name_to_index[name] = idx
+    return name_to_index
+
+
+def station_index(array: TelescopeArray, name: str) -> int:
+    """0-based station index of a named antenna (SKASim antenna names), or ValueError."""
+    indices = _antenna_indices(array, f"Cannot find antenna {name!r}")
+    if name not in indices:
+        raise ValueError(
+            f"Antenna {name!r} not found in {array.name} antenna_names ({', '.join(indices)})."
+        )
+    return indices[name]
+
+
+def resolve_station_subset(array: TelescopeArray, subset: StationSubset) -> tuple[int, ...]:
+    """Resolve a named station subset to sorted 0-based station indices by antenna name."""
+    name_to_index = _antenna_indices(array, f"Cannot resolve station subset {subset.id!r}")
+    indices: list[int] = []
+    for name in subset.exclude:
+        if name not in name_to_index:
+            raise ValueError(
+                f"Antenna {name!r} in subset {subset.id!r} not found in "
+                f"{array.default_sefd_file!r} antenna_names ({', '.join(name_to_index)})."
+            )
+        indices.append(name_to_index[name])
+    return tuple(sorted(set(indices)))
+
+
+def emerlin_out_of_band_sefd_note(lovell_included: bool = True) -> str:
+    """Placeholder note for e-MERLIN outside L-band (SKASim bundles only the L-band table)."""
+    lovell = "including Lovell 40 Jy" if lovell_included else "Lovell 40 Jy excluded here"
+    return (
+        f"SKASim bundles an L-band 7-station e-MERLIN SEFD table ({lovell}); treat C/K-band "
+        "sensitivity as approximate unless a band-specific SEFD file is supplied."
+    )
+
+
+def array_configurations(array: TelescopeArray) -> tuple[ArrayConfiguration, ...]:
+    """Return selectable station-subset configurations for an array (empty if none)."""
+    subsets = STATION_SUBSETS.get(array.name)
+    if not subsets:
+        return ()
+    full_label = FULL_CONFIGURATION_LABELS.get(array.name, "full array")
+    configs = [ArrayConfiguration(id="all", label=full_label, flagged_stations=())]
+    for subset in subsets:
+        configs.append(
+            ArrayConfiguration(
+                id=subset.id,
+                label=subset.label,
+                flagged_stations=resolve_station_subset(array, subset),
+            )
+        )
+    return tuple(configs)
+
+
 @cache
 def skasim_metadata():
     return json.loads(_data_file("skasim_sefd.json"))
@@ -437,11 +536,7 @@ def station_sefds(
                 )
         elif array.name == "e-MERLIN" and not 1200 <= freq_mhz <= 1800:
             provenance = Provenance.PLACEHOLDER
-            note = (
-                "SKASim bundles an L-band 7-station e-MERLIN SEFD table "
-                "(including Lovell 40 Jy); treat C/K-band sensitivity as approximate "
-                "unless a band-specific SEFD file is supplied."
-            )
+            note = emerlin_out_of_band_sefd_note()
         return StationSEFDs(
             value=values,
             antenna_names=tuple(names),

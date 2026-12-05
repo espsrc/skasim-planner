@@ -884,8 +884,11 @@ export function App() {
   }, [updateState, bands]);
 
   const setFlaggedStations = useCallback((next: number[]) => {
-    setFlagState((prev) => ({ telescope: prev.telescope, stations: next.length ? next : NO_FLAGS }));
-  }, []);
+    setFlagState((prev) => ({
+      telescope: prev.telescope ?? telescopeName,
+      stations: next.length ? next : NO_FLAGS,
+    }));
+  }, [telescopeName]);
 
   /** Update (or strip) -minuv-l / -maxuv-l of the active pass, keeping every other WSClean flag. */
   const setUvCut = useCallback((minUvLambda: number | null, maxUvLambda: number | null) => {
@@ -1748,6 +1751,8 @@ export function App() {
           onOpenBuilder={handleOpenBuilder}
           onApplyQuickPreset={applyQuickPreset}
           onRecenterSky={handleRecenterSky}
+          flaggedStations={flaggedStations}
+          onFlaggedChange={setFlaggedStations}
           activeStations={activeStations}
           bandExcludedCount={bandExcludedStations.length}
           uvRange={uvRange}
