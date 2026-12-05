@@ -241,7 +241,7 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
   <figcaption>Receiver coverage compared between multi-band <strong>SKA-MID AA*</strong> and wide-band <strong>SKA-LOW AA*</strong>.</figcaption>
 </figure>
 
-1. **SKA-MID AA\* (worked example)** — Bands 1–5b spanning `0.35–15.4 GHz`, observing `25 MHz` at `1.393 GHz` in Band 2.
+1. **SKA-MID AA\* (worked example)** — Bands 1–5b spanning `0.35–15.4 GHz`, observing the Band 2 continuum setup (`810 MHz` at `1.355 GHz`).
 2. **SKA-LOW AA\*** — single `50–350 MHz` aperture-array band, observing `75 MHz` at `150 MHz`.
 
 ---

@@ -18,8 +18,8 @@
 - **Smearing**: headline bandwidth and time-average smearing check, and 2-D anisotropic smearing in the preview (experimental).
 - **Calibration errors and CLEAN residuals**: scalar antenna amplitude/phase errors with predicted and measured dynamic range, and residual sidelobes from sources inside and outside the field (experimental).
 - **Sky models**: FITS and CASA images, spectral-index maps, cubes, and JSON/CSV component catalogues.
-  - **Demo field**: an FR II radio galaxy, a 160-component field catalogue and an HI disc at z = 0.0195, placed at RA 150° and a declination of your choice.
-  - **Background sources**: 100, 300 or 1000 galaxies drawn from the Matthews et al. (2021) 1.4 GHz counts, with optional **extended radio galaxies** (FR I, FR II, bent tails; on by default) that have flat cores and steep arms.
+  - **Demo field**: an FR II radio galaxy, a 160-component field catalogue and an HI disc at z = 0.0195, placed at the current phase centre.
+  - **Background sources**: galaxies drawn from the Matthews et al. (2021) 1.4 GHz counts by surface density (10–30,000 deg⁻², capped at 30,000 hosts) over a field in % of the primary beam (10–200%) or degrees, with optional **extended radio galaxies** (FR I, FR II, bent tails; on by default) that have flat cores and steep arms.
   - **Move model to phase centre**: re-centres any model by an exact spherical rotation (catalogues) or a WCS re-reference (images and cubes). Files on disk are not modified, and the move can be undone.
 - **SKASim export**: import and edit SKASim JSON live, check it against SKASim's rules, and export a `.zip` run bundle, Markdown/JSON summaries or a planner session. `skasim-planner validate` and `estimate` do the same from the command line.
 - **Provenance labels**: every value is labelled **SKASim rule**, **Estimate**, **Placeholder** or **Full simulation needed**, so you can see what comes from SKASim, from the planner's calculations, from provisional inputs, or needs a full simulation.
@@ -81,7 +81,7 @@ skasim-planner serve --port 8080 --no-browser    # fixed port
 skasim-planner serve --threads 4                 # cap BLAS/FFT threads (default: min(8, CPU count))
 ```
 
-The planner opens on a worked example: SKA-MID AA\* in Band 2 (1393.24 MHz) with the demo field loaded. Change the telescope, band and duration on the left, inspect the **Sky**, **Array & PSF** and **Beam & track** tabs, check the diagnostics on the right, and use **Export → Run bundle (.zip)** to write a SKASim run directory.
+The planner opens on a worked example: SKA-MID AA\* in Band 2 continuum (1355 MHz, 810 MHz bandwidth) with the demo field loaded. Change the telescope, band and duration on the left, inspect the **Sky**, **Array & PSF** and **Beam & track** tabs, check the diagnostics on the right, and use **Export → Run bundle (.zip)** to write a SKASim run directory.
 
 To serve from a remote machine, bind to another interface (`--host 0.0.0.0`) and connect through an SSH tunnel or proxy. Loading models from the server's disk is only enabled on loopback hosts (disable it everywhere with `--disable-local-paths`).
 

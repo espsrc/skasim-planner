@@ -58,12 +58,12 @@ def test_h7_followup_warning_post_taper_maxuv_and_5pct_threshold():
     """H7 follow-up: nyquist warning uses post-taper/maxuv drop > 5%; penalty unchanged."""
     import math
 
-    from skasim_planner.api.routes import _default_worked_example
+    from skasim_planner.api.routes import _hi_worked_example
     from skasim_planner.estimate.uv import compute_uv_samples
     from skasim_planner.estimate.weighting import compute_weights
 
     # 1. Three default plans (mid_cont 1.24%, mid_hi 1.64% tapered, low_cont 3.08%): none warn
-    mid_state = _default_worked_example()
+    mid_state = _hi_worked_example()
     e_mid_cont = estimate_observation(
         mid_state["config"], tag="cont", extra_flags=mid_state["extra_flags"]
     )
@@ -296,9 +296,9 @@ def test_m2_followup_out_of_ref_fallback_all_weight_modes():
 
 def test_f05_followup_matching_band_preserves_per_dish_sefd_note():
     """F-05 follow-up: matching bundled SEFD table keeps the per-dish SEFD note."""
-    from skasim_planner.api.routes import _default_worked_example
+    from skasim_planner.api.routes import _hi_worked_example
 
-    mid_state = _default_worked_example()
+    mid_state = _hi_worked_example()
     run_match = resolve_run(mid_state["config"], extra_flags=mid_state["extra_flags"])
     assert run_match.sefd is not None
     assert "Band 2 uses" in run_match.sefd.note

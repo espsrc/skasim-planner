@@ -14,13 +14,13 @@ All built-in models are generated in memory and are deterministic. Each preview,
 | Field component catalogue | `component_sky_model` | 1.4 GHz | 160 points and Gaussians, four spectral classes, out to 1.85° | Primary-beam attenuation, far sidelobes, spectral diversity |
 | FR II radio galaxy | `continuum_i_alpha` (Stokes I + α FITS) | 1.4 GHz | 85 mJy core–jet–lobe–hotspot image with a spectral-index map | Resolution, largest angular scale, surface brightness |
 | HI disc galaxy | `spectral_cube` | 1393.24 MHz (HI at $z = 0.0195$) | 128-channel rotating disc, 2 Jy km s⁻¹ | Spectral-line sensitivity, channel noise, velocity resolution |
-| Synthetic background | `component_sky_model` | observing frequency | 100–1000 galaxies from Matthews et al. (2021) counts | Confusion, CLEAN residuals, calibration scatter, wide-field sidelobes |
+| Synthetic background | `component_sky_model` | observing frequency | Density-selected galaxies (`10`–`30,000 deg⁻²`, up to 30,000 hosts) from Matthews et al. (2021) counts | Confusion, CLEAN residuals, calibration scatter, wide-field sidelobes |
 
 ---
 
 ## 1. The demo field
 
-The planner starts with the three demo models centred on RA $= 150^\circ$, Dec $= -30^\circ$. **Add demo field** places them again at RA $= 150^\circ$ and a chosen declination between $+90^\circ$ and $-90^\circ$ in $10^\circ$ steps (listed north first). The default is the multiple of $10^\circ$ nearest the telescope latitude that still reaches at least $30^\circ$ elevation at transit. The FR II galaxy is offset $(+5', +3')$ (east, north) from the demo centre and the HI disc $(-5', -4')$; the catalogue is centred on it. Re-adding the demo field replaces the previous demo models and leaves uploads and the synthetic background untouched.
+The planner starts with the three demo models centred on RA $= 150^\circ$, Dec $= -30^\circ$. **Add demo field** always places them at the current **Phase centre** (`config.center`; to put them elsewhere, change **Phase centre** first). If **Phase centre** is empty, it uses the current derived phase centre, or falls back to RA $= 150^\circ$, Dec $= -30^\circ$ with a status note. The FR II galaxy keeps its offset of $(+5', +3')$ (east, north) from the demo centre and the HI disc $(-5', -4')$; the catalogue is centred on it. Re-adding the demo field replaces the previous demo models and leaves uploads and the synthetic background untouched.
 
 The demo models are synthetic test objects. They are not drawn from a survey and are not meant to represent a typical patch of sky.
 
@@ -89,7 +89,7 @@ The hotspots are $56''$ apart and the emission spans about $60''$. Use the model
 
 ### 1.3 HI disc galaxy
 
-The HI model (`models/hi_disc_cube.fits`) is a $128 \times 64 \times 64$ cube at $3''$ per pixel ($3.2' \times 3.2'$). It represents a rotating, inclined disc at $z = 0.0195$. The line centre is $\nu_0 = 1420.405752\,\mathrm{MHz}/(1 + z) = 1393.238\,\mathrm{MHz}$, the default SKA-MID tuning. Channels are 25 kHz wide (5.38 km s⁻¹ at $\nu_0$), so the cube covers $\pm 1.6$ MHz ($\pm 344$ km s⁻¹). The header declares `SPECSYS = BARYCENT`; the planner evaluates cubes in the topocentric frame (see [Assumptions & Limitations](assumptions.md)).
+The HI model (`models/hi_disc_cube.fits`) is a $128 \times 64 \times 64$ cube at $3''$ per pixel ($3.2' \times 3.2'$). It represents a rotating, inclined disc at $z = 0.0195$. The line centre is $\nu_0 = 1420.405752\,\mathrm{MHz}/(1 + z) = 1393.238\,\mathrm{MHz}$, the tuning of the **MID AA\* HI** quick setup. Channels are 25 kHz wide (5.38 km s⁻¹ at $\nu_0$), so the cube covers $\pm 1.6$ MHz ($\pm 344$ km s⁻¹). The header declares `SPECSYS = BARYCENT`; the planner evaluates cubes in the topocentric frame (see [Assumptions & Limitations](assumptions.md)).
 
 In the disc frame (pixel axes rotated by $30^\circ$, inclination $i = 60^\circ$) the deprojected radius is $r = \sqrt{x^2 + (y/\cos i)^2}$ and
 
@@ -134,7 +134,7 @@ where $B$ is the local (east, north, radial) basis at the original centre $(\alp
 
 ### 2.1 Field, sampling and controls
 
-Galaxy centres are uniform within a circular spherical cap of diameter $d = f_{\rm PB}\,\mathrm{FWHM}_{\rm PB}(\nu)$ around the phase centre, with solid angle
+Galaxy centres are uniform within a circular spherical cap around the phase centre, of diameter $d = f_{\rm PB}\,\mathrm{FWHM}_{\rm PB}(\nu)$ (in `% PB` mode) or an explicit diameter $d$ in degrees (`Degrees…` mode), with solid angle
 
 $$
 \Omega = 2\pi\left[1 - \cos(d/2)\right].
@@ -142,14 +142,14 @@ $$
 
 | Control | UI values | API range |
 | --- | --- | --- |
-| Field diameter $f_{\rm PB}$ | 10% (default), 25%, 50%, 100% of the primary-beam FWHM | $(0, 200\%]$, at most $179^\circ$ |
-| Requested galaxies $N_{\rm req}$ | 100, 300 (default), 1000 | 1–5000 |
+| Field diameter | `10%`, `25%`, `50%`, `100%`, `120%`, `150%`, `200%` (default) of PB FWHM, or `Degrees…` (`0.01°`–`10°`) | `pb_fraction` $\in (0, 2.0]$ or `field_diameter_deg` $\in (0, 179^\circ]$ |
+| Source density $d_{\rm src}$ | `10`, `30`, `100`, `300`, `1,000` (default), `3,000`, `10,000`, `30,000 deg⁻²` | `density_per_deg2` $> 0$ (capped at $76{,}702\,\mathrm{deg}^{-2}$ floor and `30,000` hosts); legacy `n_sources` $\in [1, 30000]$ also accepted |
 | Seed | 1–5 | 1–1,000,000 |
 | Include extended radio galaxies | on (default) / off | `extended_agn` |
 
 The same inputs and seed always give the same catalogue. Positions, 1.4 GHz fluxes, single-Gaussian spectral indices and sizes are drawn before the population classes. Switching extended galaxies off therefore gives the same galaxies at the same positions and fluxes, all as single Gaussians, for a like-for-like comparison.
 
-Each component is stored with its own spectral index at `ref_freq` equal to the observing frequency. If you change frequency afterwards, the same sources are rescaled correctly. Regenerating at a new frequency with the same $f_{\rm PB}$ changes the field diameter (the primary beam scales roughly as $1/\nu$), and therefore $S_{\min}$ and the population mix.
+Each component is stored with its own spectral index at `ref_freq` equal to the observing frequency. If you change frequency afterwards, the same sources are rescaled correctly. Regenerating at a new frequency with the same $f_{\rm PB}$ changes the field diameter (the primary beam scales roughly as $1/\nu$) and therefore the host count $N = \mathrm{round}(d_{\rm src}\,\Omega)$ (while $S_{\min}$ stays fixed at the chosen surface density unless the 30,000-host cap binds). Using `Degrees…` keeps both field area and $S_{\min}$ fixed across frequencies.
 
 ### 2.2 Source counts (Matthews et al. 2021)
 
@@ -186,24 +186,28 @@ Resulting cumulative surface densities (all below 1 Jy):
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | $N$ (deg⁻²) | 76,702 | 39,077 | 15,832 | 973 | 81.9 | 16.8 | 1.7 |
 
-The faint limit $S_{\min}$ is chosen so that the field contains $N_{\rm req}$ galaxies on average:
+In density mode, the requested surface density $d_{\rm src}$ (deg⁻²) sets the 1.4 GHz faint flux limit $S_{\min}$ via $N(S_{\min} < S < 1\,\mathrm{Jy}) = d_{\rm src}$, clamped at the $1\,\mu$Jy floor ($N(>1\,\mu\mathrm{Jy}) = 76{,}702\,\mathrm{deg}^{-2}$), and draws Poisson-free $N = \mathrm{round}(d_{\rm eff}\,\Omega)$ hosts:
 
 $$
-S_{\min} = \max\left(S_{\rm floor},\ S_{\rm req}\right), \qquad N(S_{\rm req} < S < 1\,\mathrm{Jy})\,\Omega = N_{\rm req}.
+d_{\rm eff} = \min\!\left(d_{\rm src},\ N(>S_{\rm floor})\right), \qquad N = \min\!\left(N_{\max},\ \mathrm{round}(d_{\rm eff}\,\Omega)\right), \qquad N_{\max} = 30{,}000.
 $$
 
-If the floor binds, only $\mathrm{round}[N(>S_{\rm floor})\,\Omega]$ galaxies are drawn (at least 1 if this is $\ge 0.5$, otherwise none), and the status line says so. Fluxes are then drawn by inverse-CDF sampling on $[S_{\min}, 1\,\mathrm{Jy}]$. The faint limit therefore depends on the field size and the requested number:
+If $N$ hits the hard cap $N_{\max} = 30{,}000$ (chosen so catalogue generation plus a $512^2$ restored preview stays under $\sim 3\,$s), $S_{\min}$ is raised to solve $N(>S_{\min}, <1\,\mathrm{Jy}) = N_{\max}/\Omega$ and the status line warns that the catalogue was capped. If $d_{\rm src}$ exceeds $76{,}702\,\mathrm{deg}^{-2}$, the density is capped at the $1\,\mu$Jy floor and the status line says so. (Legacy API callers passing an explicit `n_sources` instead of `density_per_deg2` solve $N(>S_{\min})\,\Omega = N_{\rm req}$ clamped at $S_{\rm floor}$.) Fluxes are then drawn by exact inverse-CDF sampling on $[S_{\min}, 1\,\mathrm{Jy}]$.
 
-| Field diameter | $N_{\rm req} = 100$ | 300 | 1000 |
-| --- | ---: | ---: | ---: |
-| $0.05^\circ$ | 1.98 µJy | floor (151 drawn) | floor (151 drawn) |
-| $0.1^\circ$ | 12.6 µJy | 3.11 µJy | floor (602 drawn) |
-| $0.25^\circ$ | 58.2 µJy | 24.8 µJy | 7.42 µJy |
-| $0.5^\circ$ | 162 µJy | 71.7 µJy | 28.9 µJy |
-| $1^\circ$ | 597 µJy | 202 µJy | 82 µJy |
-| $2^\circ$ | 4.15 mJy | 825 µJy | 235 µJy |
+Resulting 1.4 GHz flux limits and host counts across the UI density options:
 
-The status line under the controls reports the $S_{\min}$ actually used.
+| Density (deg⁻²) | $S_{\min}$ (1.4 GHz) | $d = 0.1^\circ$ | $0.25^\circ$ | $0.5^\circ$ | $1^\circ$ | $2^\circ$ | $5^\circ$ |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10 | 18.6 mJy | 0 | 0 | 2 | 8 | 31 | 196 |
+| 30 | 4.52 mJy | 0 | 1 | 6 | 24 | 94 | 589 |
+| 100 | 782 µJy | 1 | 5 | 20 | 79 | 314 | 1,963 |
+| 300 | 247 µJy | 2 | 15 | 59 | 236 | 942 | 5,890 |
+| **1,000** | **98 µJy** | 8 | 49 | 196 | 785 | 3,142 | 19,632 |
+| 3,000 | 44 µJy | 24 | 147 | 589 | 2,356 | 9,425 | cap (30,000) |
+| 10,000 | 16 µJy | 79 | 491 | 1,963 | 7,854 | cap (30,000) | cap (30,000) |
+| 30,000 | 4.42 µJy | 236 | 1,473 | 5,890 | 23,562 | cap (30,000) | cap (30,000) |
+
+The status line under the controls reports the generated host count, effective density, and $S_{\min}$ actually used.
 
 ### 2.3 Single Gaussians: spectra
 
@@ -247,15 +251,15 @@ An AGN is then assigned a subclass:
 | Compact, flat spectrum | 10% | $\alpha \sim \mathcal{U}(-0.3, 0)$; major-axis FWHM log-normal around $0.25''$ ($\sigma_{\ln} = 0.45$, clipped to $[0.05'', 1'']$); same axis ratio and PA draws |
 | Extended | 14% | Core plus two arms (Section 2.6) |
 
-Among extended AGN, 57% are FR I-like, 35% FR II-like and 8% bent tails, independently of luminosity.
+Among extended AGN, **45%** are FR I-like, **47%** FR II-like and **8%** bent tails, independently of luminosity.
 
 !!! note "Star-forming galaxies and compact steep AGN are identical in the output"
     The SFG and compact-steep-AGN labels are internal. Both get the same single Gaussian, size relation and $\alpha \sim \mathcal{N}(-0.7, 0.2)$, and the label is not exported. Only flat-spectrum and extended AGN change the catalogue.
 
-The fraction of all galaxies that are extended is $0.14\,P(\mathrm{AGN})$: 1.4% at ≤ 10 µJy, 5.6% at 100 µJy, 10.5% at 1 mJy and 13.3% at ≥ 10 mJy. Flat-spectrum compact AGN are $0.10\,P(\mathrm{AGN})$, from 1.0% to 9.5%. As a check, a 5000-galaxy draw over a $5^\circ$ field ($S_{\min} = 287$ µJy, seed 7) gave 30% SFG, 53% compact steep AGN, 7% flat-spectrum AGN and 10% extended (285 FR I, 179 FR II, 36 bent). With the UI defaults on a $0.1^\circ$ field (300 galaxies, $S_{\min} = 3.1$ µJy, seed 1), 7 galaxies were extended, giving 328 catalogue components.
+The fraction of all galaxies that are extended is $0.14\,P(\mathrm{AGN})$: 1.4% at ≤ 10 µJy, 5.6% at 100 µJy, 10.5% at 1 mJy and 13.3% at ≥ 10 mJy. Flat-spectrum compact AGN are $0.10\,P(\mathrm{AGN})$, from 1.0% to 9.5%. As a check, a $5^\circ$ draw at $300\,\mathrm{deg}^{-2}$ ($5{,}890$ galaxies, $S_{\min} = 247\,\mu$Jy, seed 1) gave 33% SFG (1,927), 51% compact steep AGN (3,013), 7% flat-spectrum AGN (401) and 9% extended (549: 242 FR I, 259 FR II, 48 bent). With the UI defaults on the default SKA-MID Band 2 continuum setup ($200\%$ of the $0.961^\circ$ PB at $1355\,\mathrm{MHz}$, i.e. a $1.92^\circ$ field, $1{,}000\,\mathrm{deg}^{-2}$, $S_{\min} = 98\,\mu$Jy, seed 1), 2,899 galaxies were drawn, of which 198 were extended, giving 3,727 catalogue components.
 
 !!! warning "Illustrative priors"
-    The research note behind the generator states that "these angular sizes, probabilities and component shares are illustrative choices for a fast planner. The surveys do not measure this particular joint distribution." Of the subtype fractions, only the bent-tail fraction follows a measured number (459 of 5,805 extended LoTSS sources, 7.9%; Mingo et al. 2019). The other fractions and the angular scales are described as illustrative. Use the background to explore resolution, crowding and surface brightness, not to forecast survey completeness or population fractions.
+    The research note behind the generator states that "these angular sizes, probabilities and component shares are illustrative choices for a fast planner. The surveys do not measure this particular joint distribution." Of the subtype fractions, the bent-tail share follows the LoTSS DR1 measurement (459 of 5,805 extended sources, 7.9%; Mingo et al. 2019). In that same 144 MHz, $6''$-resolution sample, Mingo et al. (2019) classified 1,256 clean FR I, 423 clean FR II and 427 hybrid systems while demonstrating a large population of low-luminosity FR II ("FRII-low") overlapping FR I across luminosity; the raw 144 MHz clean-sample FR I/FR II ratio is sensitive to $6''$ beam blending of compact doubles and low-frequency surface-brightness selection. The planner therefore adopts a nearly balanced planning prior weighted slightly toward FR II (45% FR I, 47% FR II, 8% bent) so edge-brightened doubles and their compact terminal hotspots are well represented in high-resolution planning previews. Use the background to explore resolution, crowding and surface brightness, not to forecast survey completeness or population fractions.
 
 ### 2.6 Extended radio galaxies
 
@@ -294,9 +298,9 @@ $$
 
 | Morphology (share of extended) | Component, inner → outer | $t$ | FWHM major × minor ($\times D$) | Share of arm flux | Nominal $\alpha$ |
 | --- | --- | ---: | --- | ---: | ---: |
-| FR I-like (57%) | Bright inner jet | 0.26 | 0.27 × 0.055 | 0.62 | −0.83 |
+| FR I-like (45%) | Bright inner jet | 0.26 | 0.27 × 0.055 | 0.62 | −0.83 |
 |  | Broad outer plume | 0.73 | 0.49 × 0.18 | 0.38 | −1.02 |
-| FR II-like (35%) | Diffuse lobe | 0.68 | 0.36 × 0.16 | 0.70 | −1.00 |
+| FR II-like (47%) | Diffuse lobe | 0.68 | 0.36 × 0.16 | 0.70 | −1.00 |
 |  | Compact terminal hotspot | 1.00 | 0.055 × 0.035 | 0.30 | −0.80 |
 | Bent tail (8%) | Inner tail | 0.24 | 0.24 × 0.060 | 0.42 | −0.80 |
 |  | Middle tail | 0.61 | 0.36 × 0.095 | 0.34 | −0.95 |
@@ -356,7 +360,7 @@ The generator is a fast planning prior, not a sky simulation. Its choices draw o
 - **SDC1 / T-RECS.** T-RECS draws steep-spectrum radio AGN, flat-spectrum quasars and BL Lacs from evolving luminosity functions, and star-forming galaxies from the evolving star-formation rate. Radio-loud AGN dominate above about 1 mJy at 1.4 GHz. It projects intrinsic AGN sizes at $0$–$5^\circ$ for flat and $5$–$90^\circ$ for steep sources, separates FR I and FR II by a luminosity-dependent hotspot separation, and starts from spectral slopes of $-0.8$ (steep) and $-0.1$ (flat). SKA Science Data Challenge 1 rendered sources smaller than three pixels as Gaussians. For resolved sources it used exponential SFG discs, Gaussian-plus-point flat AGN, and real radio images rescaled, rotated and reflected for steep AGN (Bonaldi et al. 2019, 2021). The planner keeps the flux-dependent mix and the flat-core/steep-lobe contrast, and replaces luminosity functions and image templates with a few Gaussians.
 - **VLA-COSMOS.** At the faint end of the 3 GHz survey, clean SFGs contribute about 60% and the two AGN host classes about 20% each; some AGN hosts are radio-bright because of star formation (Smolčić et al. 2017). This is a check on how the mix changes with flux. The host classification includes multiwavelength information and depends on the selection frequency, so it is not directly the planner's $P(\mathrm{AGN})$, which controls radio morphology.
 - **e-MERGE.** Combining e-MERLIN and VLA at 1.5 GHz, Muxlow et al. (2020) measure median radio Petrosian radii of 6.74 and 7.73 kpc for the low- and high-luminosity halves of their size sample (median $z = 1.08$). At 5.5 GHz, roughly 80% of the radio-selected sample was AGN-dominated, with median angular sizes around $0.2$–$0.3''$ for AGN and $0.8''$ for SFGs (Guidetti et al. 2017). The planner takes the size contrast (flat AGN at $0.25''$ against the $\sim 1''$ SFG floor); high-frequency, $0.5''$-resolution selection favours compact cores, so the flux trend comes from COSMOS and SDC1 instead.
-- **LoTSS.** Hardcastle et al. (2019) selected 23,344 radio-loud AGN in LoTSS DR1 at 144 MHz. Mingo et al. (2019) studied 5,805 extended systems and identified 459 bent sources (7.9%), and found that the luminosities of the two FR classes overlap. The planner uses the bent fraction as a guide and assigns FR class independently of luminosity. That sample's surface-brightness and angular-size cuts make the bent fraction specific to resolved, bright objects.
+- **LoTSS.** Hardcastle et al. (2019) selected 23,344 radio-loud AGN in LoTSS DR1 at 144 MHz. Mingo et al. (2019) studied 5,805 extended systems, identifying 459 bent sources (7.9%), 1,256 clean FR I, 423 clean FR II and 427 hybrids, and discovered an abundant low-luminosity FR II population overlapping FR I in luminosity. The planner uses the ~8% bent fraction as a guide, assigns FR class independently of luminosity, and adopts a nearly balanced 45% FR I / 47% FR II / 8% bent planning prior so edge-brightened doubles and hotspots are well represented in high-resolution previews (since the raw 144 MHz clean-sample FR I excess reflects $6''$ beam blending of smaller FR IIs and low-frequency surface-brightness cuts).
 
 ### 2.9 Limitations
 

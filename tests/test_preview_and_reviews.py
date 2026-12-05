@@ -609,7 +609,7 @@ def test_dirty_channel_scrub_reuses_narrowband_grid(monkeypatch):
     monkeypatch.setattr(residuals_mod, "grid_visibilities", sidelobes)
 
     with TestClient(create_app()) as client:
-        default = client.get("/api/presets").json()["default_state"]
+        default = client.get("/api/presets").json()["hi_state"]
         cfg = default["config"]
         cfg["observation"]["observation_time_s"] = 64
         base = {

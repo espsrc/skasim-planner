@@ -16,13 +16,13 @@
   },
   {
     "n": 4,
-    "label": "Demo field: declination and Add demo field",
+    "label": "Demo field: Add demo field at the current phase centre",
     "selector": "section[data-section=\"models\"] button:has-text(\"Add demo field\")"
   },
   {
     "n": 5,
-    "label": "Background sources: field diameter and number",
-    "selector": "[aria-label=\"Number of background sources\"]"
+    "label": "Background field diameter (% PB or degrees) and source density",
+    "selector": "[aria-label=\"Background source density\"]"
   },
   {
     "n": 6,

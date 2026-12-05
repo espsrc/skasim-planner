@@ -133,7 +133,7 @@ See [HTTP API & CLI Reference](../reference/api-cli.md) for the complete list of
 
 ## Your first plan in 5 minutes
 
-When you open `skasim-planner`, it boots into a complete worked example: **SKA-MID AA\*** observing the built-in demo field at Band 2 (`1393.24 MHz`), loaded with three demo models (a 160-component field catalogue, an FR II radio galaxy with a spectral-index map, and an HI disc galaxy at $z = 0.0195$).
+When you open `skasim-planner`, it boots into a complete worked example: **SKA-MID AA\*** observing the built-in demo field in Band 2 continuum (`1355 MHz` centre, `810 MHz` bandwidth, 64 channels), loaded with three demo models (a 160-component field catalogue, an FR II radio galaxy with a spectral-index map, and an HI disc galaxy at $z = 0.0195$).
 
 Use **Quick setup…** at the top of the left setup panel to load one of five ready-made starter plans:
 

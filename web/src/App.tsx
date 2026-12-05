@@ -1444,7 +1444,7 @@ export function App() {
     if (!pre) return;
     setFlaggedStations(NO_FLAGS);
     if (kind === "mid_hi") {
-      setState(pre.default_state);
+      setState(pre.hi_state ?? pre.default_state);
       setChannel(null);
       setZoom(1);
       setCenterL(0);
@@ -1689,29 +1689,46 @@ export function App() {
   }, [showError]);
 
   const handleOpenBuilder = useCallback((m?: StoredModelInfo) => setBuilderTarget(m ?? "new"), []);
-  const handleAddDemoField = useCallback(async (decDeg: number) => {
-    const ra = DEMO_CENTER[0];
-    const res = await api.loadDemos(cbDepsRef.current.sessionId, ra, decDeg);
+  const handleAddDemoField = useCallback(async (center: string | null): Promise<string | null> => {
+    const { sessionId: sid, state: curState } = cbDepsRef.current;
+    const centerStr = center?.trim();
+    // An empty Phase centre is resolved by the backend from the current config (centre of the
+    // non-demo models), never from a possibly stale estimate of an earlier target.
+    const res = centerStr
+      ? await api.loadDemos(sid, undefined, undefined, centerStr)
+      : await api.loadDemos(sid, undefined, undefined, null, curState ? { ...curState.config, center: null } : undefined);
+    const note = res.fallback_center
+      ? "Phase centre is empty — placed demo field at RA 150°, Dec −30°."
+      : null;
     setSessionId(res.session_id);
     setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
-    setDemoCenter([ra, decDeg]);
+    setDemoCenter([res.center_ra_deg, res.center_dec_deg]);
+    return note;
   }, []);
   const handleAddBackgroundSources = useCallback(
     async (opts: {
       extended_agn: boolean;
-      pb_fraction: number;
-      n_sources: number;
+      pb_fraction?: number;
+      field_diameter_deg?: number;
+      density_per_deg2: number;
       seed: number;
+      center?: string | null;
     }): Promise<BackgroundSourcesSummary | null> => {
       const { sessionId: sid, state: curState, flaggedStations: flags } = cbDepsRef.current;
       if (!curState) return null;
+      const cfg =
+        opts.center !== undefined
+          ? { ...curState.config, center: opts.center }
+          : curState.config;
       const res = await api.generateBackgroundSources({
         session_id: sid,
-        pb_fraction: opts.pb_fraction,
-        n_sources: opts.n_sources,
+        ...(opts.field_diameter_deg != null
+          ? { field_diameter_deg: opts.field_diameter_deg }
+          : { pb_fraction: opts.pb_fraction ?? 2.0 }),
+        density_per_deg2: opts.density_per_deg2,
         seed: opts.seed,
         extended_agn: opts.extended_agn,
-        config: curState.config,
+        config: cfg,
         track_mode: curState.track_mode,
         beam_model: curState.beam_model ?? "physical",
         flagged_stations: flags,
@@ -1973,6 +1990,7 @@ export function App() {
               <SpectrumTab
                 estimate={estimate}
                 bands={displayBandsFor(currentTel, bands)}
+                instrument={currentTel?.instrument ?? skaInstrumentOf(state.config.telescope) ?? null}
                 freqRange={currentTel
                   ? currentTel.freq_range_mhz
                   : skaInstrumentOf(state.config.telescope) === "LOW" ? [50, 350]

@@ -25,7 +25,7 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 
 | Code | Severity | Meaning & how to resolve |
 | --- | --- | --- |
-| `never_rises` | Error | Target transit elevation $90^\circ - |\phi - \delta_0| \le 0^\circ$ from the array site. Choose a reachable declination or another observatory. |
+| `never_rises` | Error | Target transit elevation $90^\circ - \lvert\phi - \delta_0\rvert \le 0^\circ$ from the array site. Choose a reachable declination or another observatory. |
 | `low_elevation` | Warning | Part of the track falls below **Min elevation (°)** (default `15°`). Shorten the track, adjust **Start time (UTC)**, or check the **Beam & track** plot. |
 | `centred_track` | Warning | Without `observation.start_time`, the planner centres the track on transit while SKASim 0.5 starts *at* transit. Set an explicit UTC **Start time** in **Beam & track** to align both tools. |
 | `custom_dump_time` | Info | `Dump τ` is outside `[7.5, 8.5] s`; SKASim 0.5's pipeline hardcodes `7.997 s` dumps. |

@@ -70,6 +70,13 @@ REF_FREQ_HZ = 1.4e9
 # about one decade); deeper counts are not constrained.
 S_FLOOR_JY = 1e-6
 S_MAX_JY = 1.0
+# Hard cap on generated host galaxies so generation + 512^2 preview stays responsive (< ~3 s).
+MAX_BACKGROUND_HOSTS = 30_000
+DEFAULT_DENSITY_PER_DEG2 = 1000.0
+DEFAULT_PB_FRACTION = 2.0
+# Extended AGN morphology split (FR I, FR II, bent tail): keeps Mingo et al. (2019) ~8% bent
+# share and weights FR II slightly above FR I as an illustrative planning prior.
+EXTENDED_MORPHOLOGY_PROBS: tuple[float, float, float] = (0.45, 0.47, 0.08)
 ALPHA_MEAN = -0.7
 ALPHA_STD = 0.2
 
@@ -243,6 +250,13 @@ def flux_limit_for_density_sr(density_per_sr: float, s_max_jy: float = S_MAX_JY)
     return float(_invert_cum_to_1jy_sr(np.array([target], dtype=np.float64))[0])
 
 
+def flux_limit_for_density_deg2(density_per_deg2: float, s_max_jy: float = S_MAX_JY) -> float:
+    """Solve ``N(S_min < S < s_max_jy) = density_per_deg2`` (deg^-2) for ``S_min`` (Jy, 1.4 GHz)."""
+    if not math.isfinite(density_per_deg2) or density_per_deg2 <= 0:
+        raise ValueError("Target surface density must be finite and positive.")
+    return flux_limit_for_density_sr(density_per_deg2 * DEG2_PER_SR, s_max_jy=s_max_jy)
+
+
 def median_angular_size_arcsec(s_14_jy: NDArray[np.float64] | float) -> NDArray[np.float64]:
     """Median major-axis FWHM (arcsec) vs 1.4 GHz flux density (Jy).
 
@@ -292,6 +306,14 @@ def _fmt_angle_deg(deg: float) -> str:
     return f"{arcsec:.3g}″"
 
 
+def _fmt_density(deg2: float) -> str:
+    if deg2 >= 100.0:
+        return f"{deg2:,.0f} deg⁻²"
+    if deg2 >= 10.0:
+        return f"{deg2:.3g} deg⁻²"
+    return f"{deg2:.2g} deg⁻²"
+
+
 # Conditional probabilities are planning priors. See docs/physics/models.md §9.
 def _draw_populations(flux_jy: NDArray[np.float64], rng: np.random.Generator) -> NDArray[np.str_]:
     p_agn = np.interp(np.log10(flux_jy), [-5, -4, -3, -2], [0.10, 0.40, 0.75, 0.95])
@@ -299,7 +321,9 @@ def _draw_populations(flux_jy: NDArray[np.float64], rng: np.random.Generator) ->
     # Conditional on an AGN: 10% flat singles, 14% extended, the rest compact.
     subtype = rng.random(flux_jy.size)
     extended = is_agn & (subtype >= 0.10) & (subtype < 0.24)
-    morphology = rng.choice(["fr_i", "fr_ii", "bent"], size=flux_jy.size, p=[0.57, 0.35, 0.08])
+    morphology = rng.choice(
+        ["fr_i", "fr_ii", "bent"], size=flux_jy.size, p=list(EXTENDED_MORPHOLOGY_PROBS)
+    )
     return np.select(
         [extended, is_agn & (subtype < 0.10), is_agn],
         [morphology, "flat", "compact"],
@@ -408,16 +432,21 @@ class BackgroundCatalogueResult:
     solid_angle_deg2: float
     pb_fwhm_deg: float
     pb_fraction: float
+    field_size_mode: str
     frequency_mhz: float
     n_sources: int
     galaxy_types: tuple[str, ...]
     n_extended: int
     n_requested: int
+    density_per_deg2: float
+    requested_density_per_deg2: float | None
     seed: int
     s_min_1400_jy: float
     s_floor_1400_jy: float
     s_max_1400_jy: float
     floor_hit: bool
+    cap_hit: bool
+    max_hosts: int
     expected_at_floor: float
     message: str
     brightest_obs_jy: float
@@ -431,70 +460,154 @@ def generate_background_catalogue(
     center_ra_deg: float,
     center_dec_deg: float,
     frequency_mhz: float,
-    pb_fwhm_deg: float,
-    pb_fraction: float = 0.1,
-    n_sources: int = 300,
+    pb_fwhm_deg: float | None = None,
+    pb_fraction: float | None = None,
+    field_diameter_deg: float | None = None,
+    n_sources: int | None = None,
+    density_per_deg2: float | None = None,
     seed: int = 1,
     extended_agn: bool = True,
     s_floor_jy: float = S_FLOOR_JY,
     s_max_jy: float = S_MAX_JY,
+    max_hosts: int = MAX_BACKGROUND_HOSTS,
 ) -> BackgroundCatalogueResult:
     """Generate a synthetic extragalactic radio background component catalogue.
 
-    Positions are uniform over a circular spherical cap of diameter
-    ``pb_fraction * pb_fwhm_deg`` centred on ``(center_ra_deg, center_dec_deg)``.
-    1.4 GHz fluxes are drawn from Matthews et al. (2021) truncated on
-    ``[S_min, s_max_jy]`` where ``S_min = max(s_floor_jy, S_min_req)`` and
-    ``S_min_req`` gives expected count ``n_sources`` in the field. When the
-    ``s_floor_jy`` flux floor (default ``1 uJy`` at 1.4 GHz, ~1 decade below
-    the faintest Matthews+2021 bin at ``~12 uJy``) binds, only
-    ``round(N(>s_floor_jy) * area)`` sources are generated (at least 1 if
-    expected count ``>= 0.5``, else 0). Fluxes are scaled to ``frequency_mhz``
-    with individual component spectral indices and stored at
+    Positions are uniform over a circular spherical cap centred on
+    ``(center_ra_deg, center_dec_deg)`` of diameter ``field_diameter_deg`` (if
+    given) or ``pb_fraction * pb_fwhm_deg`` (default ``pb_fraction = 2.0``).
+
+    Source abundance can be specified either as a surface density
+    ``density_per_deg2`` (default ``1000 deg^-2`` when neither is given) or, for
+    backward compatibility, as an explicit host count ``n_sources``.
+
+    In density mode, ``S_min`` solves ``N(S_min < S < s_max_jy) = d``, clamped
+    at the ``s_floor_jy`` flux floor (default ``1 uJy`` at 1.4 GHz,
+    ``N(>1 uJy) = 76,702 deg^-2``), and ``N = round(d_eff * Omega)`` hosts are
+    drawn Poisson-free. If ``N`` would exceed ``max_hosts`` (default ``30,000``),
+    the catalogue is capped at ``max_hosts`` and ``S_min`` is raised to match
+    ``max_hosts / Omega``. Fluxes are scaled to ``frequency_mhz`` with
+    individual component spectral indices and stored at
     ``ref_freq = frequency_mhz``.
     """
     if not (-90.0 <= center_dec_deg <= 90.0 and math.isfinite(center_ra_deg)):
         raise ValueError("Invalid phase centre coordinates.")
     if not (math.isfinite(frequency_mhz) and frequency_mhz > 0.0):
         raise ValueError("frequency_mhz must be finite and positive.")
-    if not (math.isfinite(pb_fwhm_deg) and pb_fwhm_deg > 0.0):
-        raise ValueError("pb_fwhm_deg must be finite and positive.")
-    if not (math.isfinite(pb_fraction) and 0.0 < pb_fraction <= 2.0):
-        raise ValueError("pb_fraction must be in (0, 2].")
-    if isinstance(n_sources, bool) or not (
-        isinstance(n_sources, (int, np.integer)) and 1 <= int(n_sources) <= 5000
-    ):
-        raise ValueError("n_sources must be an integer in [1, 5000].")
     if isinstance(seed, bool) or not (isinstance(seed, (int, np.integer)) and int(seed) >= 0):
         raise ValueError("seed must be a non-negative integer.")
+    if isinstance(max_hosts, bool) or not (
+        isinstance(max_hosts, (int, np.integer)) and int(max_hosts) >= 1
+    ):
+        raise ValueError("max_hosts must be a positive integer.")
     if not (math.isfinite(s_floor_jy) and 0.0 < s_floor_jy < s_max_jy <= S_MAX_JY):
         raise ValueError(f"s_floor_jy must satisfy 0 < s_floor_jy < s_max_jy <= {S_MAX_JY:g}.")
 
-    n_requested = int(n_sources)
+    if field_diameter_deg is not None and pb_fraction is not None:
+        raise ValueError("Specify either pb_fraction or field_diameter_deg, not both.")
+    if field_diameter_deg is not None:
+        if isinstance(field_diameter_deg, bool) or not (
+            math.isfinite(field_diameter_deg) and 0.0 < float(field_diameter_deg) <= 179.0
+        ):
+            raise ValueError("field_diameter_deg must be in (0, 179].")
+        field_size_mode = "deg"
+        eff_diameter_deg = float(field_diameter_deg)
+        if pb_fwhm_deg is not None:
+            if not (math.isfinite(pb_fwhm_deg) and pb_fwhm_deg > 0.0):
+                raise ValueError("pb_fwhm_deg must be finite and positive.")
+            eff_pb_fwhm_deg = float(pb_fwhm_deg)
+            eff_pb_fraction = eff_diameter_deg / eff_pb_fwhm_deg
+        else:
+            eff_pb_fwhm_deg = 0.0
+            eff_pb_fraction = 0.0
+    else:
+        if pb_fwhm_deg is None or not (math.isfinite(pb_fwhm_deg) and pb_fwhm_deg > 0.0):
+            raise ValueError("pb_fwhm_deg must be finite and positive.")
+        eff_pb_fraction = DEFAULT_PB_FRACTION if pb_fraction is None else float(pb_fraction)
+        if isinstance(pb_fraction, bool) or not (
+            math.isfinite(eff_pb_fraction) and 0.0 < eff_pb_fraction <= 2.0
+        ):
+            raise ValueError("pb_fraction must be in (0, 2].")
+        field_size_mode = "pb"
+        eff_pb_fwhm_deg = float(pb_fwhm_deg)
+        eff_diameter_deg = min(eff_pb_fraction * eff_pb_fwhm_deg, 179.0)
+
+    if density_per_deg2 is not None and n_sources is not None:
+        raise ValueError("Specify either density_per_deg2 or n_sources, not both.")
+
+    max_hosts_int = int(max_hosts)
     seed = int(seed)
-    field_diameter_deg = min(pb_fraction * pb_fwhm_deg, 179.0)
-    radius_rad = math.radians(field_diameter_deg / 2.0)
+    radius_rad = math.radians(eff_diameter_deg / 2.0)
     cos_r = math.cos(radius_rad)
     omega_sr = 2.0 * math.pi * (1.0 - cos_r)
     solid_angle_deg2 = omega_sr * DEG2_PER_SR
 
     density_at_floor_sr = integral_counts_per_sr(s_floor_jy, s_max_jy)
+    density_at_floor_deg2 = density_at_floor_sr / DEG2_PER_SR
     expected_at_floor = density_at_floor_sr * omega_sr
-    s_min_unconstrained = flux_limit_for_density_sr(n_requested / omega_sr, s_max_jy=s_max_jy)
 
-    if s_min_unconstrained < s_floor_jy:
-        floor_hit = True
-        s_min_1400_jy = s_floor_jy
-        sampling_density_sr = density_at_floor_sr
-        if expected_at_floor >= 0.5:
-            actual_n = max(1, min(n_requested, int(math.floor(expected_at_floor + 0.5))))
+    density_mode = n_sources is None
+    requested_density_deg2: float | None = None
+    expected_unclamped = 0.0
+    if density_mode:
+        raw_density = DEFAULT_DENSITY_PER_DEG2 if density_per_deg2 is None else density_per_deg2
+        if isinstance(raw_density, bool) or not (
+            math.isfinite(raw_density) and float(raw_density) > 0.0
+        ):
+            raise ValueError("density_per_deg2 must be finite and positive.")
+        requested_density_deg2 = float(raw_density)
+        floor_requested = requested_density_deg2 > density_at_floor_deg2
+        floor_clamped_density_sr = (
+            density_at_floor_sr if floor_requested else requested_density_deg2 * DEG2_PER_SR
+        )
+        expected_unclamped = floor_clamped_density_sr * omega_sr
+        unclamped_n = int(math.floor(expected_unclamped + 0.5))
+        n_requested = int(math.floor(requested_density_deg2 * solid_angle_deg2 + 0.5))
+        if unclamped_n > max_hosts_int:
+            cap_hit = True
+            actual_n = max_hosts_int
+            cap_density_sr = actual_n / omega_sr
+            if cap_density_sr >= density_at_floor_sr:
+                floor_hit = True
+                sampling_density_sr = density_at_floor_sr
+                s_min_1400_jy = s_floor_jy
+            else:
+                floor_hit = False
+                sampling_density_sr = cap_density_sr
+                s_min_1400_jy = flux_limit_for_density_sr(sampling_density_sr, s_max_jy=s_max_jy)
         else:
-            actual_n = 0
+            cap_hit = False
+            floor_hit = floor_requested
+            actual_n = unclamped_n
+            sampling_density_sr = floor_clamped_density_sr
+            s_min_1400_jy = (
+                s_floor_jy
+                if floor_hit
+                else flux_limit_for_density_sr(sampling_density_sr, s_max_jy=s_max_jy)
+            )
     else:
-        floor_hit = False
-        s_min_1400_jy = s_min_unconstrained
-        sampling_density_sr = n_requested / omega_sr
-        actual_n = n_requested
+        if isinstance(n_sources, bool) or not (
+            isinstance(n_sources, (int, np.integer)) and 1 <= int(n_sources) <= max_hosts_int
+        ):
+            raise ValueError(f"n_sources must be an integer in [1, {max_hosts_int}].")
+        n_requested = int(n_sources)
+        cap_hit = False
+        s_min_unconstrained = flux_limit_for_density_sr(n_requested / omega_sr, s_max_jy=s_max_jy)
+        if s_min_unconstrained < s_floor_jy:
+            floor_hit = True
+            s_min_1400_jy = s_floor_jy
+            sampling_density_sr = density_at_floor_sr
+            if expected_at_floor >= 0.5:
+                actual_n = max(1, min(n_requested, int(math.floor(expected_at_floor + 0.5))))
+            else:
+                actual_n = 0
+        else:
+            floor_hit = False
+            s_min_1400_jy = s_min_unconstrained
+            sampling_density_sr = n_requested / omega_sr
+            actual_n = n_requested
+
+    eff_density_deg2 = sampling_density_sr / DEG2_PER_SR
 
     obs_freq_hz = frequency_mhz * 1e6
     galaxy_types = ()
@@ -577,7 +690,36 @@ def generate_background_catalogue(
         frac_below_1p0_arcsec = 0.0
 
     src_word = "source" if actual_n == 1 else "sources"
-    if floor_hit:
+    if density_mode:
+        if cap_hit:
+            message = (
+                f"Capped at {actual_n:,} {src_word}: "
+                f"S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)} "
+                f"({_fmt_density(eff_density_deg2)}; requested ~{n_requested:,})"
+            )
+        elif floor_hit:
+            if actual_n == 0:
+                message = (
+                    f"0 sources (density capped at {density_at_floor_deg2:,.0f} deg⁻² by "
+                    f"{_fmt_flux(s_floor_jy)} flux floor; expected {expected_at_floor:.2g} "
+                    f"in field)"
+                )
+            else:
+                message = (
+                    f"{actual_n:,} {src_word} (density capped at "
+                    f"{density_at_floor_deg2:,.0f} deg⁻² by {_fmt_flux(s_floor_jy)} flux floor)"
+                )
+        elif actual_n == 0:
+            message = (
+                f"0 sources (expected {expected_unclamped:.2g} in field at "
+                f"{_fmt_density(eff_density_deg2)}, S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)})"
+            )
+        else:
+            message = (
+                f"{actual_n:,} {src_word} ({_fmt_density(eff_density_deg2)}, "
+                f"S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)})"
+            )
+    elif floor_hit:
         if actual_n == 0:
             message = (
                 f"0 sources (flux floor {_fmt_flux(s_floor_jy)} reached; "
@@ -594,16 +736,25 @@ def generate_background_catalogue(
         message = f"{actual_n} {src_word} (S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)})"
 
     if actual_n and extended_agn:
-        message += f" · {n_extended} extended · {len(sources)} components"
-    pb_pct = int(round(pb_fraction * 100))
+        message += f" · {n_extended:,} extended · {len(sources):,} components"
     freq_label = (
         f"{frequency_mhz / 1e3:.3g} GHz" if frequency_mhz >= 1000.0 else f"{frequency_mhz:.4g} MHz"
     )
-    floor_note = (
-        f"; flux floor {_fmt_flux(s_floor_jy)} reached, field too small for {n_requested}"
-        if floor_hit and actual_n < n_requested
-        else (f"; flux floor {_fmt_flux(s_floor_jy)} reached" if floor_hit else "")
-    )
+    if cap_hit:
+        limit_note = f"; capped at {actual_n:,} hosts (requested ~{n_requested:,})"
+    elif floor_hit and density_mode:
+        limit_note = (
+            f"; density capped at {density_at_floor_deg2:,.0f} deg⁻² by "
+            f"{_fmt_flux(s_floor_jy)} flux floor"
+        )
+    elif floor_hit and actual_n < n_requested:
+        limit_note = (
+            f"; flux floor {_fmt_flux(s_floor_jy)} reached, field too small for {n_requested}"
+        )
+    elif floor_hit:
+        limit_note = f"; flux floor {_fmt_flux(s_floor_jy)} reached"
+    else:
+        limit_note = ""
     if extended_agn:
         model_note = (
             f"single-Gaussian sizes: {SIZE_REFERENCE}; {n_extended} extended radio galaxies, "
@@ -613,10 +764,17 @@ def generate_background_catalogue(
         model_note = (
             f"sizes: {SIZE_REFERENCE}; α ~ N({ALPHA_MEAN:g}, {ALPHA_STD:g}), uniform positions"
         )
+    if eff_pb_fwhm_deg > 0.0:
+        pb_pct = int(round(eff_pb_fraction * 100))
+        field_note = (
+            f"Field ⌀ {_fmt_angle_deg(eff_diameter_deg)} "
+            f"({pb_pct}% of {_fmt_angle_deg(eff_pb_fwhm_deg)} PB)"
+        )
+    else:
+        field_note = f"Field ⌀ {_fmt_angle_deg(eff_diameter_deg)}"
     description = (
         f"Synthetic extragalactic background (counts: {COUNTS_REFERENCE}; {model_note}). "
-        f"Field ⌀ {_fmt_angle_deg(field_diameter_deg)} ({pb_pct}% of "
-        f"{_fmt_angle_deg(pb_fwhm_deg)} PB), {actual_n} {src_word}{floor_note}, "
+        f"{field_note}, {actual_n} {src_word} ({_fmt_density(eff_density_deg2)}){limit_note}, "
         f"S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)} (S_max = {_fmt_flux(s_max_jy)}), "
         f"ν = {freq_label}, seed {seed}."
     )
@@ -630,20 +788,25 @@ def generate_background_catalogue(
     )
     return BackgroundCatalogueResult(
         descriptor=descriptor,
-        field_diameter_deg=field_diameter_deg,
+        field_diameter_deg=eff_diameter_deg,
         solid_angle_deg2=solid_angle_deg2,
-        pb_fwhm_deg=pb_fwhm_deg,
-        pb_fraction=pb_fraction,
+        pb_fwhm_deg=eff_pb_fwhm_deg,
+        pb_fraction=eff_pb_fraction,
+        field_size_mode=field_size_mode,
         frequency_mhz=frequency_mhz,
         n_sources=actual_n,
         galaxy_types=galaxy_types,
         n_extended=n_extended,
         n_requested=n_requested,
+        density_per_deg2=eff_density_deg2,
+        requested_density_per_deg2=requested_density_deg2,
         seed=seed,
         s_min_1400_jy=s_min_1400_jy,
         s_floor_1400_jy=s_floor_jy,
         s_max_1400_jy=s_max_jy,
         floor_hit=floor_hit,
+        cap_hit=cap_hit,
+        max_hosts=max_hosts_int,
         expected_at_floor=expected_at_floor,
         message=message,
         brightest_obs_jy=brightest_obs_jy,

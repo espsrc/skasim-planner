@@ -142,6 +142,7 @@ export interface BackgroundSourcesSummary {
   solid_angle_deg2: number;
   pb_fwhm_deg: number;
   pb_fraction: number;
+  field_size_mode: "pb" | "deg";
   frequency_mhz: number;
   /** Host galaxies (kept for compatibility; same as n_galaxies). The model record's n_sources counts catalogue rows. */
   n_sources: number;
@@ -153,11 +154,17 @@ export interface BackgroundSourcesSummary {
   n_components: number;
   /** Host galaxies split into several components. */
   n_extended: number;
+  /** Effective host surface density used (deg⁻²). */
+  density_per_deg2: number;
+  /** Requested surface density (deg⁻²), or null when generated in legacy n_sources mode. */
+  requested_density_per_deg2: number | null;
   seed: number;
   s_min_1400_jy: number;
   s_floor_1400_jy: number;
   s_max_1400_jy: number;
   floor_hit: boolean;
+  cap_hit: boolean;
+  max_hosts: number;
   expected_at_floor: number;
   message: string;
   /** Largest integrated host flux. */
@@ -258,6 +265,8 @@ export interface PresetsResponse {
   channel_widths_khz: number[];
   targets: Array<{ name: string; aliases: string[]; center: string }>;
   default_state: PlannerState;
+  /** HI worked example used by Quick setup "MID AA* HI". */
+  hi_state?: PlannerState;
 }
 
 export interface EstimateResponse {
@@ -635,22 +644,43 @@ export const api = {
       formatted?: string;
     }>(`/api/resolve-name?q=${encodeURIComponent(q)}&online=${online}`),
 
-  loadDemos: (sessionId: string | null, centerRa = 150, centerDec = -30) =>
-    jsonReq<{ session_id: string; models: StoredModelInfo[] }>("/api/models/demos", {
+  loadDemos: (
+    sessionId: string | null,
+    centerRa?: number,
+    centerDec?: number,
+    center?: string | null,
+    config?: unknown,
+  ) =>
+    jsonReq<{
+      session_id: string;
+      center_ra_deg: number;
+      center_dec_deg: number;
+      /** True when no phase centre or non-demo model fixed the centre (RA 150°, Dec −30° used). */
+      fallback_center?: boolean;
+      models: StoredModelInfo[];
+    }>("/api/models/demos", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        session_id: sessionId,
-        center_ra_deg: centerRa,
-        center_dec_deg: centerDec,
-      }),
+      body: JSON.stringify(
+        center?.trim()
+          ? { session_id: sessionId, center: center.trim() }
+          : config !== undefined
+            ? { session_id: sessionId, config }
+            : {
+                session_id: sessionId,
+                center_ra_deg: centerRa ?? 150,
+                center_dec_deg: centerDec ?? -30,
+              },
+      ),
     }),
 
   generateBackgroundSources: (body: {
     extended_agn?: boolean;
     session_id: string | null;
-    pb_fraction: number;
-    n_sources: number;
+    pb_fraction?: number;
+    field_diameter_deg?: number;
+    n_sources?: number;
+    density_per_deg2?: number;
     seed: number;
     config?: SimConfigPayload;
     track_mode?: PlannerState["track_mode"];

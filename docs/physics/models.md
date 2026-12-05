@@ -183,7 +183,7 @@ For angular offset $\theta = \arcsin\sqrt{l^2 + m^2}$ and normalised radius $t =
 | Shape | Signed voltage $V(t)$ | Power $P(t)$ | 1st null / FWHM | 1st sidelobe |
 | --- | --- | --- | ---: | ---: |
 | `gaussian` | $\exp(-2\ln 2\, t^2)$ | $\exp(-4\ln 2\, t^2)$ | — | — |
-| `cosine_taper` (Mauch et al. 2020) | $\dfrac{\cos(\pi a t)}{1 - 4 a^2 t^2} = \dfrac{\pi}{4}\,\dfrac{\mathrm{sinc}(a|t| - \frac{1}{2})}{a|t| + \frac{1}{2}}$, $a = 1.1889647809$ | $V(t)^2$ | $1.2616$ | $-23.0\ \mathrm{dB}$ |
+| `cosine_taper` (Mauch et al. 2020) | $\dfrac{\cos(\pi a t)}{1 - 4 a^2 t^2} = \dfrac{\pi}{4}\,\dfrac{\mathrm{sinc}(a\lvert t\rvert - \frac{1}{2})}{a\lvert t\rvert + \frac{1}{2}}$, $a = 1.1889647809$ | $V(t)^2$ | $1.2616$ | $-23.0\ \mathrm{dB}$ |
 | `airy` | $\dfrac{2 J_1(x)}{x}$, $x = 2 \times 1.6163399483\,t$ | $V(t)^2$ | $1.1853$ | $-17.6\ \mathrm{dB}$ |
 
 Specialised empirical polynomials are used for **VLA** ($P(x) = \sum_k A_k x^{2k}$, $x = r_{\mathrm{arcmin}}\nu_{\mathrm{GHz}}$, 236 rows from Perley 2016 / EVLA Memo 195) and **ATCA** ($P(x) = 1 / \sum_k c_k x^{2k}$, J. Stevens CABB 16 cm fits & Wieringa & Kesteven 1992).
@@ -252,7 +252,7 @@ $$
 R_{\mathrm{bw}}(\beta) = \min\!\left(1,\ \frac{1.0645\,\mathrm{erf}(0.8326\,\beta)}{\beta}\right)
 $$
 
-- **Time-averaging smearing** (`headline_time_smearing`): averages the per-sample `SmearingModel` time-only peak retention over $N_{\mathrm{PA}} = 72$ uniformly spaced position angles $\mathrm{PA}_j = 2\pi j / N_{\mathrm{PA}}$ on $[0, 2\pi)$ at offsets $(l_j, m_j) = (r\sin\mathrm{PA}_j,\, r\cos\mathrm{PA}_j)$ (with $r, l_j, m_j$ in radians), using OSKAR's effective dump interval $\tau_{\mathrm{eff}} = T / N_t$ and whitening each time-streak branch $\Delta\boldsymbol{\ell}_{t,k} = (\Delta l_{t,k}, \Delta m_{t,k})$ (in radians, defined below with weights $w_k$ summing to $1$) by the elliptical PSF $(\theta_{\mathrm{maj}}, \theta_{\mathrm{min}}, \mathrm{PA})$:
+- **Time-averaging smearing** (`headline_time_smearing`): averages the per-sample `SmearingModel` time-only peak retention over $N_{\mathrm{PA}} = 72$ uniformly spaced position angles $\mathrm{PA}_j = 2\pi j / N_{\mathrm{PA}}$ on $[0, 2\pi)$ at offsets $(l_j, m_j) = (r\sin\mathrm{PA}_j,\, r\cos\mathrm{PA}_j)$ (with $r, l_j, m_j$ in radians), using OSKAR's effective dump interval $\tau_{\mathrm{eff}} = T / N_t$ and whitening each time-streak branch $\Delta\vec{\ell}_{t,k} = (\Delta l_{t,k}, \Delta m_{t,k})$ (in radians, defined below with weights $w_k$ summing to $1$) by the elliptical PSF $(\theta_{\mathrm{maj}}, \theta_{\mathrm{min}}, \mathrm{PA})$:
 
 $$
 \mathbf{u}_{t,k}(l, m) = \left(\frac{\Delta l_{t,k}\sin\mathrm{PA} + \Delta m_{t,k}\cos\mathrm{PA}}{\sigma_{\mathrm{maj}}},\; \frac{\Delta l_{t,k}\cos\mathrm{PA} - \Delta m_{t,k}\sin\mathrm{PA}}{\sigma_{\mathrm{min}}}\right), \qquad
@@ -273,15 +273,15 @@ $$
 
 When **Realistic smearing** is enabled, uniform rectangular channel and dump averages at sky offset $(l, m)$ (in radians) give:
 
-1. **Radial bandwidth streak:** $\Delta\boldsymbol{\ell}_{\mathrm{bw}} = (\Delta\nu / \bar{\nu})(l, m)$ with Fourier response $K_{\mathrm{bw}}(\mathbf{k}) = \mathrm{sinc}(\mathbf{k}\cdot\Delta\boldsymbol{\ell}_{\mathrm{bw}})$.
+1. **Radial bandwidth streak:** $\Delta\vec{\ell}_{\mathrm{bw}} = (\Delta\nu / \bar{\nu})(l, m)$ with Fourier response $K_{\mathrm{bw}}(\mathbf{k}) = \mathrm{sinc}(\mathbf{k}\cdot\Delta\vec{\ell}_{\mathrm{bw}})$.
 2. **2-branch UV-track time streak:** exact hour-angle baseline derivatives satisfy $\mathrm{d}u/\mathrm{d}H = (\cos H\,\Delta X - \sin H\,\Delta Y)/\lambda$ and $\mathrm{d}v/\mathrm{d}H = \sin\delta_0\,u$. Weighted least-squares regression $\mathrm{d}u/\mathrm{d}H \approx a_{uu} u + a_{uv} v$ over up to 4,096 baselines and 16 hour angles gives the mean drift vector $\mathbf{d}_0(l, m) = (a_{uu} l + \sin\delta_0\,m,\; a_{uv} l)$ and leaves residual variance $R^2 \ge 0$, decomposed into two symmetric $\Sigma_{uv}$-orthogonal branches $\mathbf{d}_0(l, m) \pm \mathbf{c}(l, m)$ preserving both mean drift and full-track second moment $\mathbb{E}_w\!\left[\left(\frac{\mathrm{d}u}{\mathrm{d}H}\,l + \frac{\mathrm{d}v}{\mathrm{d}H}\,m\right)^2\right]$:
 
 $$
-\Delta\boldsymbol{\ell}_{t,\pm} = (\omega_E \tau_{\mathrm{eff}})\bigl(\mathbf{d}_0(l, m) \pm \mathbf{c}(l, m)\bigr), \qquad
-K_t(\mathbf{k}) = \frac{1}{2}\mathrm{sinc}(\mathbf{k}\cdot\Delta\boldsymbol{\ell}_{t,+}) + \frac{1}{2}\mathrm{sinc}(\mathbf{k}\cdot\Delta\boldsymbol{\ell}_{t,-})
+\Delta\vec{\ell}_{t,\pm} = (\omega_E \tau_{\mathrm{eff}})\bigl(\mathbf{d}_0(l, m) \pm \mathbf{c}(l, m)\bigr), \qquad
+K_t(\mathbf{k}) = \frac{1}{2}\mathrm{sinc}(\mathbf{k}\cdot\Delta\vec{\ell}_{t,+}) + \frac{1}{2}\mathrm{sinc}(\mathbf{k}\cdot\Delta\vec{\ell}_{t,-})
 $$
 
-(collapsing to the single branch $\Delta\boldsymbol{\ell}_t = (\omega_E \tau_{\mathrm{eff}})\,\mathbf{d}_0(l, m)$ with $w_1 = 1$ when $R^2 = 0$).
+(collapsing to the single branch $\Delta\vec{\ell}_t = (\omega_E \tau_{\mathrm{eff}})\,\mathbf{d}_0(l, m)$ with $w_1 = 1$ when $R^2 = 0$).
 
 Combined peak retention evaluates the exact 2-D parallelogram–Gaussian integral in beam-whitened coordinates (analytical `erf` along the longer streak, 16-point Gauss–Legendre along the shorter).
 
@@ -384,13 +384,15 @@ S^2 n(S) = A_k \left(\frac{S}{S_k}\right)^{\gamma_k}, \qquad
 N(S_{\min} < S < S_{\max}) = \int_{S_{\min}}^{S_{\max}} n(S)\,\mathrm{d}S
 $$
 
-- **Faint-end convergence & $1\,\mu\mathrm{Jy}$ floor:** Below the faintest shifted DEEP2 bin ($S_0 = 11.73\,\mu\mathrm{Jy}$), counts follow Matthews et al. (2021, §4) $P(D)$ convergence $\gamma = +0.5$ ($S^2 n(S) \propto S^{1/2}$, $n(S) \propto S^{-1.5}$, $N(>S) \propto S^{-1/2}$) down to a hard floor $S_{\mathrm{floor}} = 1\,\mu\mathrm{Jy}$. Exact closed-form 1.4 GHz cumulative counts below $1\ \mathrm{Jy}$ are $N(>1\,\mu\mathrm{Jy}) = 76{,}702\ \mathrm{deg}^{-2}$ (`76,701.7 deg⁻²`), $N(>10\,\mu\mathrm{Jy}) = 15{,}832\ \mathrm{deg}^{-2}$, $N(>100\,\mu\mathrm{Jy}) = 973\ \mathrm{deg}^{-2}$, $N(>1\,\mathrm{mJy}) = 81.9\ \mathrm{deg}^{-2}$, and $N(>10\,\mathrm{mJy}) = 16.8\ \mathrm{deg}^{-2}$. For a circular spherical cap of diameter $d = f_{\mathrm{PB}} \cdot \mathrm{FWHM}_{\mathrm{PB}}$ and solid angle $\Omega = 2\pi(1 - \cos(d/2))$ (in $\mathrm{sr}$):
+- **Faint-end convergence, $1\,\mu\mathrm{Jy}$ floor & host cap:** Below the faintest shifted DEEP2 bin ($S_0 = 11.73\,\mu\mathrm{Jy}$), counts follow Matthews et al. (2021, §4) $P(D)$ convergence $\gamma = +0.5$ ($S^2 n(S) \propto S^{1/2}$, $n(S) \propto S^{-1.5}$, $N(>S) \propto S^{-1/2}$) down to a hard floor $S_{\mathrm{floor}} = 1\,\mu\mathrm{Jy}$. Exact closed-form 1.4 GHz cumulative counts below $1\ \mathrm{Jy}$ are $N(>1\,\mu\mathrm{Jy}) = 76{,}702\ \mathrm{deg}^{-2}$ (`76,701.7 deg⁻²`), $N(>10\,\mu\mathrm{Jy}) = 15{,}832\ \mathrm{deg}^{-2}$, $N(>100\,\mu\mathrm{Jy}) = 973\ \mathrm{deg}^{-2}$, $N(>1\,\mathrm{mJy}) = 81.9\ \mathrm{deg}^{-2}$, and $N(>10\,\mathrm{mJy}) = 16.8\ \mathrm{deg}^{-2}$. For a circular spherical cap of diameter $d$ (either $f_{\mathrm{PB}} \cdot \mathrm{FWHM}_{\mathrm{PB}}$ with $f_{\mathrm{PB}} \in (0, 2.0]$, or an explicit `field_diameter_deg`) and solid angle $\Omega = 2\pi(1 - \cos(d/2))$ (in $\mathrm{sr}$), density mode solves $N(>S_{\min}, <1\,\mathrm{Jy}) = d_{\mathrm{eff}}$ and draws Poisson-free $N = \mathrm{round}(d_{\mathrm{eff}} \cdot \Omega)$ hosts:
 
 $$
-S_{\min} = \max\!\left(S_{\mathrm{floor}},\ S_{\min,\mathrm{req}}\right) \quad\text{where } N(>S_{\min,\mathrm{req}}, <1\,\mathrm{Jy}) \cdot \Omega = N_{\mathrm{req}}
+d_{\mathrm{eff}} = \min\!\left(d_{\mathrm{req}},\ N(>S_{\mathrm{floor}})\right), \qquad
+N = \min\!\left(N_{\max},\ \mathrm{round}(d_{\mathrm{eff}} \cdot \Omega)\right), \qquad
+N_{\max} = 30{,}000
 $$
 
-When $S_{\mathrm{floor}}$ binds, only $\mathrm{round}(N(>S_{\mathrm{floor}}) \cdot \Omega)$ sources are drawn (or $0$ if expected count $< 0.5$).
+When $d_{\mathrm{req}} > 76{,}702\,\mathrm{deg}^{-2}$, $S_{\min}$ is clamped at $S_{\mathrm{floor}} = 1\,\mu\mathrm{Jy}$. When the total count hits the hard cap $N_{\max} = 30{,}000$ (keeping catalogue generation and $512^2$ previews responsive), $S_{\min}$ is raised to solve $N(>S_{\min}, <1\,\mathrm{Jy}) = N_{\max} / \Omega$. Legacy API requests passing `n_sources` instead of `density_per_deg2` solve $N(>S_{\min}, <1\,\mathrm{Jy}) \cdot \Omega = N_{\mathrm{req}}$ clamped at $S_{\mathrm{floor}}$.
 
 Star-forming galaxies and most compact AGN draw $\alpha \sim \mathcal{N}(-0.7, 0.2)$ with $S(\nu_{\mathrm{obs}}) = S_{1.4} (\nu_{\mathrm{obs}} / 1.4\,\mathrm{GHz})^\alpha$. Major-axis FWHMs combine **Windhorst, Mathis & Neuschaefer (1990)** in quadrature with a $1.0''$ faint-end median floor (Muxlow et al. 2005; Owen & Morrison 2008), perturbed afterwards by log-normal scatter $\sigma_{\ln} = 0.45$ clipped to $[0.05'', 120'']$ (so individual faint sources can be smaller than $1.0''$):
 
@@ -421,13 +423,13 @@ Here $k=1.6$ for bent tails and 1 otherwise. $D$ sets the separation scale along
 
 | Morphology among extended AGN | Components on each side, ordered outwards | Position $t$ | FWHM / $D$ (major × minor) | Fraction of arm flux | Nominal $\alpha$ |
 |---|---|---|---|---|---|
-| FR I-like (57%) | Bright inner jet and broader outer plume | 0.26, 0.73 | 0.27 × 0.055, 0.49 × 0.18 | 0.62, 0.38 | −0.83, −1.02 |
-| FR II-like (35%) | Diffuse lobe and compact terminal hotspot | 0.68, 1.00 | 0.36 × 0.16, 0.055 × 0.035 | 0.70, 0.30 | −1.00, −0.80 |
+| FR I-like (45%) | Bright inner jet and broader outer plume | 0.26, 0.73 | 0.27 × 0.055, 0.49 × 0.18 | 0.62, 0.38 | −0.83, −1.02 |
+| FR II-like (47%) | Diffuse lobe and compact terminal hotspot | 0.68, 1.00 | 0.36 × 0.16, 0.055 × 0.035 | 0.70, 0.30 | −1.00, −0.80 |
 | Bent tail (8%) | Three overlapping Gaussians oriented along the curved arm | 0.24, 0.61, 1.00 | 0.24 × 0.060, 0.36 × 0.095, 0.48 × 0.140 | 0.42, 0.34, 0.24 | −0.80, −0.95, −1.10 |
 
 Here $t$ is the axial distance from the core as a fraction of that arm's length, and the FWHMs are fractions of the full scale $D$.
 
-Both tails bend to the same side. At fractional arm distance $t$, the downwind displacement is $b t^2$ times the arm length, with $b\sim U(0.55,1.35)$. Each host adds one uniform offset in $[-0.05,0.05]$ to its arm indices. Mingo et al. (2019), working from the LoTSS DR1 radio AGN of Hardcastle et al. (2019), identified 459 bent systems among 5,805 extended LoTSS radio AGN. That sample favours bright, well-resolved objects. The planner uses its bent fraction as a guide and assigns FR class independently of luminosity.
+Both tails bend to the same side. At fractional arm distance $t$, the downwind displacement is $b t^2$ times the arm length, with $b\sim U(0.55,1.35)$. Each host adds one uniform offset in $[-0.05,0.05]$ to its arm indices. Mingo et al. (2019), working from the LoTSS DR1 radio AGN of Hardcastle et al. (2019), studied 5,805 extended LoTSS radio AGN and identified 459 bent systems (7.9%), 1,256 clean FR I, 423 clean FR II and 427 hybrids, showing that low-luminosity FR IIs span the same luminosity range as FR Is while 6″ low-frequency selection blends smaller FR IIs. The planner keeps the ~8% bent-tail share, assigns FR class independently of luminosity, and adopts a nearly balanced 45% FR I / 47% FR II / 8% bent planning prior so edge-brightened doubles and hotspots are well represented in high-resolution previews.
 
 For component $j$ with fraction $w_j$, the catalogue stores $S_j(\nu)=w_j S_{1.4}(\nu/1.4\,\mathrm{GHz})^{\alpha_j}$ at the observing frequency. Since $\sum_j w_j=1$, the original counts apply at 1.4 GHz. For a lobe with $\alpha=-1$ and a core with $\alpha=-0.15$, their flux ratio grows by a factor of 6.7 between 1.4 GHz and 150 MHz. A finer beam can separate the two while diluting the peak of a diffuse lobe. The catalogue contains one, five or seven rows per galaxy. The field boundary and flux floor apply to the host centre and integrated flux. Turning off **Include extended radio galaxies** restores the original single-Gaussian draw for the same seed.
 

@@ -26,7 +26,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 
 **Goal:** Plan an HI emission cube targeting a nearby disc galaxy, matching channel velocity width and cube geometry.
 
-1. Start from the default worked example (or **Quick setup… → MID AA\* HI**), which loads the demo **HI disc galaxy ($z = 0.0195$)** cube.
+1. Choose **Quick setup… → MID AA\* HI** (1393.24 MHz, 25 MHz bandwidth, 0.05 MHz channels, with a `hi` cube pass), which loads the demo **HI disc galaxy ($z = 0.0195$)** cube.
 2. In **Spectral setup**, switch to the **Line** tab, select **HI 21 cm** (`1420.405752 MHz`), and click **Match cube (HI disc galaxy)** (or enter your target **Redshift z** and choose **Grid inputs → Bandwidth + channel width**, e.g. `25 kHz` $\approx 5.4\,\mathrm{km\,s^{-1}}$).
 3. Open **Imaging passes**, select pass `hi` (or set **Mode → Cube** with **Imager → WSClean**). Optionally open **Additional WSClean parameters** and set **Channels out** (e.g. `32`) to bin fine MS channels into wider output slabs without increasing bandwidth smearing.
 4. Open **Target & sky models**, expand the HI cube entry, and click **Fix centre & FoV** (viewfinder icon) so the phase centre and image FoV frame the galaxy.

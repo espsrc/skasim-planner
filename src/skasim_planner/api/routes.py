@@ -641,8 +641,8 @@ def _resolve_from_request(
     return run, stored
 
 
-def _default_worked_example() -> dict[str, Any]:
-    """Default v2.1 worked example: SKA-MID AA*, HI at z=0.0195, 4 h centred."""
+def _hi_worked_example() -> dict[str, Any]:
+    """HI worked example (Quick setup "MID AA* HI"): SKA-MID AA*, HI at z=0.0195, 4 h centred."""
     return {
         "title": "SKA-MID AA* — HI deep field (z = 0.0195)",
         "track_mode": "centred",
@@ -691,6 +691,22 @@ def _default_worked_example() -> dict[str, Any]:
             ],
         },
     }
+
+
+def _default_worked_example() -> dict[str, Any]:
+    """Default start: SKA-MID AA* Band 2 continuum (1355 MHz, 810 MHz, 64 channels), 4 h centred."""
+    state = _hi_worked_example()
+    state["title"] = "SKA-MID AA* — Band 2 continuum"
+    state["extra_flags"] = {"cont": ""}
+    config = state["config"]
+    config["observation"] = {
+        "frequency_mhz": 1355.0,
+        "bandwidth_mhz": 810.0,
+        "n_channels": 64,
+        "observation_time_s": 14400,
+    }
+    config["imaging"] = [p for p in config["imaging"] if p["tag"] == "cont"]
+    return state
 
 
 _SKIP_SCAN_DIRS = frozenset(
@@ -910,6 +926,7 @@ def build_router() -> APIRouter:
                 for name, aliases, center in TARGETS
             ],
             "default_state": _default_worked_example(),
+            "hi_state": _hi_worked_example(),
         }
 
     @router.get("/resolve-name")
@@ -938,20 +955,70 @@ def build_router() -> APIRouter:
     def load_demos(req: DemoLoadRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
         _verify_mutation_origin(request, store)
+        center_ra = req.center_ra_deg
+        center_dec = req.center_dec_deg
+        fallback_center = False
+        if req.center and req.center.strip():
+            try:
+                sc = _config_center(req.center.strip()).icrs
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            center_ra = float(sc.ra.deg % 360.0)
+            center_dec = float(sc.dec.deg)
+        elif (center_ra is None) != (center_dec is None):
+            raise HTTPException(
+                status_code=422,
+                detail="Provide both center_ra_deg and center_dec_deg, or a center string.",
+            )
+        elif center_ra is None and req.config is not None:
+            cfg_center = req.config.get("center")
+            if isinstance(cfg_center, str) and cfg_center.strip():
+                try:
+                    sc = _config_center(cfg_center.strip()).icrs
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                center_ra = float(sc.ra.deg % 360.0)
+                center_dec = float(sc.dec.deg)
+            else:
+                trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
+                # Existing demos are about to be replaced: they must not pull the centre.
+                stored = [
+                    m for m in store.selected_entries(req.session_id, None) if not m.descriptor.demo
+                ]
+                fallback_center = not stored
+                try:
+                    run = resolve_run(
+                        req.config,
+                        models=tuple(m.descriptor for m in stored),
+                        allow_external_paths=trusted_local,
+                    )
+                    center_ra = float(run.center.ra.deg)
+                    center_dec = float(run.center.dec.deg)
+                except (ValidationError, ValueError, KeyError):
+                    center_ra = 150.0
+                    center_dec = -30.0
+                    fallback_center = True
+        if center_ra is None or center_dec is None:
+            center_ra = 150.0
+            center_dec = -30.0
+            fallback_center = True
         try:
             sid, models = store.load_demos(
                 req.session_id,
-                center_ra_deg=req.center_ra_deg,
-                center_dec_deg=req.center_dec_deg,
+                center_ra_deg=float(center_ra),
+                center_dec_deg=float(center_dec),
                 hi_freq_mhz=req.hi_freq_mhz,
             )
         except SessionLimitError as exc:
             raise HTTPException(status_code=413, detail=str(exc)) from exc
         return {
             "session_id": sid,
+            "center_ra_deg": float(center_ra),
+            "center_dec_deg": float(center_dec),
+            "fallback_center": fallback_center,
             "models": [
                 _serialize_stored_model(
-                    m, center_ra_deg=req.center_ra_deg, center_dec_deg=req.center_dec_deg
+                    m, center_ra_deg=float(center_ra), center_dec_deg=float(center_dec)
                 )
                 for m in models
             ],
@@ -967,49 +1034,58 @@ def build_router() -> APIRouter:
         center_dec = req.center_dec_deg
         freq_mhz = req.frequency_mhz
         pb_fwhm_deg = req.pb_fwhm_deg
-        if None in (center_ra, center_dec, freq_mhz, pb_fwhm_deg):
+        need_pb = req.field_diameter_deg is None
+        need_resolve = None in (center_ra, center_dec, freq_mhz) or (
+            pb_fwhm_deg is None and (need_pb or req.config is not None)
+        )
+        if need_resolve:
             if req.config is None:
-                raise HTTPException(
-                    status_code=422,
-                    detail=(
-                        "Provide either config or all of center_ra_deg, center_dec_deg, "
-                        "frequency_mhz, and pb_fwhm_deg."
-                    ),
-                )
-            trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
-            stored = [
-                m
-                for m in store.selected_entries(req.session_id, None)
-                if m.model_id != "synthetic_background"
-            ]
-            try:
-                run = resolve_run(
-                    req.config,
-                    track_mode=req.track_mode,
-                    flagged_stations=req.flagged_stations,
-                    low_model=req.low_model,
-                    beam_model=req.beam_model,
-                    models=tuple(m.descriptor for m in stored),
-                    allow_external_paths=trusted_local,
-                )
-            except (ValidationError, ValueError, KeyError) as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
-            if center_ra is None:
-                center_ra = float(run.center.ra.deg)
-            if center_dec is None:
-                center_dec = float(run.center.dec.deg)
-            if freq_mhz is None:
-                freq_mhz = float(run.config.observation.frequency_mhz)
-            if pb_fwhm_deg is None:
-                pb_fwhm_deg = float(resolve_primary_beam(run).fwhm_deg(freq_mhz * 1e6))
+                if None in (center_ra, center_dec, freq_mhz) or (need_pb and pb_fwhm_deg is None):
+                    raise HTTPException(
+                        status_code=422,
+                        detail=(
+                            "Provide either config or all of center_ra_deg, center_dec_deg, "
+                            "frequency_mhz, and pb_fwhm_deg (or field_diameter_deg)."
+                        ),
+                    )
+            else:
+                trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
+                stored = [
+                    m
+                    for m in store.selected_entries(req.session_id, None)
+                    if m.model_id != "synthetic_background"
+                ]
+                try:
+                    run = resolve_run(
+                        req.config,
+                        track_mode=req.track_mode,
+                        flagged_stations=req.flagged_stations,
+                        low_model=req.low_model,
+                        beam_model=req.beam_model,
+                        models=tuple(m.descriptor for m in stored),
+                        allow_external_paths=trusted_local,
+                    )
+                except (ValidationError, ValueError, KeyError) as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                if center_ra is None:
+                    center_ra = float(run.center.ra.deg)
+                if center_dec is None:
+                    center_dec = float(run.center.dec.deg)
+                if freq_mhz is None:
+                    freq_mhz = float(run.config.observation.frequency_mhz)
+                if pb_fwhm_deg is None:
+                    pb_fwhm_deg = float(resolve_primary_beam(run).fwhm_deg(freq_mhz * 1e6))
+        assert center_ra is not None and center_dec is not None and freq_mhz is not None
         try:
             result = generate_background_catalogue(
                 center_ra_deg=float(center_ra),
                 center_dec_deg=float(center_dec),
                 frequency_mhz=float(freq_mhz),
-                pb_fwhm_deg=float(pb_fwhm_deg),
+                pb_fwhm_deg=None if pb_fwhm_deg is None else float(pb_fwhm_deg),
                 pb_fraction=req.pb_fraction,
+                field_diameter_deg=req.field_diameter_deg,
                 n_sources=req.n_sources,
+                density_per_deg2=req.density_per_deg2,
                 extended_agn=req.extended_agn,
                 seed=req.seed,
             )
@@ -1035,6 +1111,7 @@ def build_router() -> APIRouter:
                 "solid_angle_deg2": result.solid_angle_deg2,
                 "pb_fwhm_deg": result.pb_fwhm_deg,
                 "pb_fraction": result.pb_fraction,
+                "field_size_mode": result.field_size_mode,
                 "frequency_mhz": result.frequency_mhz,
                 # Host galaxies. n_sources is the compatibility alias of n_galaxies;
                 # model.n_sources counts catalogue rows (= n_components).
@@ -1043,11 +1120,15 @@ def build_router() -> APIRouter:
                 "n_requested": result.n_requested,
                 "n_extended": result.n_extended,
                 "n_components": len(result.descriptor.sources),
+                "density_per_deg2": result.density_per_deg2,
+                "requested_density_per_deg2": result.requested_density_per_deg2,
                 "seed": result.seed,
                 "s_min_1400_jy": result.s_min_1400_jy,
                 "s_floor_1400_jy": result.s_floor_1400_jy,
                 "s_max_1400_jy": result.s_max_1400_jy,
                 "floor_hit": result.floor_hit,
+                "cap_hit": result.cap_hit,
+                "max_hosts": result.max_hosts,
                 "expected_at_floor": result.expected_at_floor,
                 "message": result.message,
                 "brightest_obs_jy": result.brightest_obs_jy,

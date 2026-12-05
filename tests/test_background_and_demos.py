@@ -16,9 +16,12 @@ from fastapi.testclient import TestClient
 from skasim_planner.api import create_app
 from skasim_planner.estimate.primary_beam import resolve_primary_beam
 from skasim_planner.models import (
+    EXTENDED_MORPHOLOGY_PROBS,
+    MAX_BACKGROUND_HOSTS,
     S_FLOOR_JY,
     S_MAX_JY,
     differential_counts_per_sr,
+    flux_limit_for_density_deg2,
     flux_limit_for_density_sr,
     generate_background_catalogue,
     integral_counts_per_deg2,
@@ -300,6 +303,18 @@ def test_agn_incidence_increases_with_flux():
     np.testing.assert_allclose((classes != "sfg").mean(axis=1), [0.10, 0.40, 0.75, 0.95], atol=0.02)
     extended = np.isin(classes, ["fr_i", "fr_ii", "bent"])
     assert extended.sum() / (classes != "sfg").sum() == pytest.approx(0.14, abs=0.01)
+
+    # Extended AGN morphology split: FR II slightly more common than FR I, bent ~8%.
+    ext_classes = classes[extended]
+    n_ext = ext_classes.size
+    frac_fri = float((ext_classes == "fr_i").sum() / n_ext)
+    frac_frii = float((ext_classes == "fr_ii").sum() / n_ext)
+    frac_bent = float((ext_classes == "bent").sum() / n_ext)
+    assert EXTENDED_MORPHOLOGY_PROBS == (0.45, 0.47, 0.08)
+    assert frac_fri == pytest.approx(0.45, abs=0.025)
+    assert frac_frii == pytest.approx(0.47, abs=0.025)
+    assert frac_bent == pytest.approx(0.08, abs=0.015)
+    assert frac_frii > frac_fri
 
 
 def test_background_generation_performance():
@@ -770,3 +785,358 @@ def test_api_background_blank_center_follows_moved_target():
         assert bg3.status_code == 200, bg3.text
         assert abs(bg3.json()["model"]["center_ra_deg"] - 210.0) < 0.2
         assert abs(bg3.json()["model"]["center_dec_deg"] - 15.0) < 0.2
+
+
+def test_demo_field_follows_phase_center_and_preserves_offsets():
+    """POST /api/models/demos places demos at config.center (south & north) keeping offsets."""
+    app = create_app(allow_local_paths=False)
+    with TestClient(app) as client:
+        default_cfg = client.get("/api/presets").json()["default_state"]["config"]
+
+        for center_str, exp_ra, exp_dec in (
+            ("10h00m00.00s -30d00m00.0s", 150.0, -30.0),
+            ("12h30m00.00s +55d00m00.0s", 187.5, 55.0),
+            ("23h40m00.00s +02d12m21.0s", 355.0, 2.2058333),
+        ):
+            r = client.post("/api/models/demos", json={"center": center_str})
+            assert r.status_code == 200, r.text
+            body = r.json()
+            assert body["center_ra_deg"] == pytest.approx(exp_ra, abs=1e-4)
+            assert body["center_dec_deg"] == pytest.approx(exp_dec, abs=1e-4)
+            by_id = {m["model_id"]: m for m in body["models"]}
+            assert set(by_id) == {"demo_catalogue", "demo_frii", "demo_hi"}
+            # Relative offsets: FR II (+5', +3'), HI (-5', -4').
+            cos_d = math.cos(math.radians(exp_dec))
+            frii = by_id["demo_frii"]
+            hi = by_id["demo_hi"]
+            assert frii["center_dec_deg"] == pytest.approx(exp_dec + 3.0 / 60.0, abs=1e-3)
+            assert (frii["center_ra_deg"] - exp_ra) % 360.0 == pytest.approx(
+                (5.0 / 60.0) / cos_d, abs=5e-3
+            )
+            assert hi["center_dec_deg"] == pytest.approx(exp_dec - 4.0 / 60.0, abs=1e-3)
+            assert (exp_ra - hi["center_ra_deg"]) % 360.0 == pytest.approx(
+                (5.0 / 60.0) / cos_d, abs=5e-3
+            )
+
+        # Config with explicit northern center resolves identically.
+        r_cfg = client.post(
+            "/api/models/demos",
+            json={"config": {**default_cfg, "center": "06h00m00.0s +45d00m00.0s"}},
+        )
+        assert r_cfg.status_code == 200, r_cfg.text
+        assert r_cfg.json()["center_ra_deg"] == pytest.approx(90.0, abs=1e-4)
+        assert r_cfg.json()["center_dec_deg"] == pytest.approx(45.0, abs=1e-4)
+
+        # Config with empty center and no models falls back to RA 150, Dec -30.
+        r_empty = client.post(
+            "/api/models/demos",
+            json={"config": {**default_cfg, "center": None}},
+        )
+        assert r_empty.status_code == 200, r_empty.text
+        assert r_empty.json()["center_ra_deg"] == pytest.approx(150.0)
+        assert r_empty.json()["center_dec_deg"] == pytest.approx(-30.0)
+        assert r_empty.json()["fallback_center"] is True
+        assert r_cfg.json()["fallback_center"] is False
+
+        # Empty center with a non-demo model: demos go to that model's centre, and demos
+        # already in the session (here at Dec -30) do not pull the derived centre.
+        sid = r_empty.json()["session_id"]
+        r_bg = client.post(
+            "/api/models/background",
+            json={
+                "session_id": sid,
+                "config": {**default_cfg, "center": "06h00m00.0s +45d00m00.0s"},
+                "pb_fraction": 0.1,
+                "density_per_deg2": 1000,
+            },
+        )
+        assert r_bg.status_code == 200, r_bg.text
+        r_derived = client.post(
+            "/api/models/demos",
+            json={"session_id": sid, "config": {**default_cfg, "center": None}},
+        )
+        assert r_derived.status_code == 200, r_derived.text
+        assert r_derived.json()["fallback_center"] is False
+        assert r_derived.json()["center_ra_deg"] == pytest.approx(90.0, abs=0.05)
+        assert r_derived.json()["center_dec_deg"] == pytest.approx(45.0, abs=0.05)
+
+        # Invalid center or half-specified coordinates return 422.
+        assert client.post("/api/models/demos", json={"center": "not-a-coord"}).status_code == 422
+        assert client.post("/api/models/demos", json={"center_ra_deg": 150.0}).status_code == 422
+
+
+@pytest.mark.parametrize("pb_frac", [0.1, 0.25, 0.5, 1.0, 1.2, 1.5, 2.0])
+def test_background_field_size_pb_up_to_200_percent(pb_frac):
+    res = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        pb_fwhm_deg=1.0,
+        pb_fraction=pb_frac,
+        density_per_deg2=100.0,
+        seed=1,
+    )
+    assert res.field_size_mode == "pb"
+    assert res.pb_fraction == pytest.approx(pb_frac)
+    assert res.field_diameter_deg == pytest.approx(pb_frac)
+    expected_n = int(math.floor(100.0 * res.solid_angle_deg2 + 0.5))
+    assert res.n_sources == expected_n
+
+
+@pytest.mark.parametrize("diam_deg", [0.01, 0.25, 1.5, 10.0])
+def test_background_field_size_degrees_mode(diam_deg):
+    res = generate_background_catalogue(
+        center_ra_deg=180.0,
+        center_dec_deg=25.0,
+        frequency_mhz=1400.0,
+        field_diameter_deg=diam_deg,
+        density_per_deg2=100.0,
+        seed=2,
+    )
+    assert res.field_size_mode == "deg"
+    assert res.field_diameter_deg == pytest.approx(diam_deg)
+    assert res.pb_fwhm_deg == 0.0
+    if res.n_sources > 0:
+        center = SkyCoord(180.0, 25.0, unit="deg")
+        hosts = [rows[0] for _, rows in _galaxies(res)]
+        coords = SkyCoord([s.ra for s in hosts], [s.dec for s in hosts], unit="deg")
+        assert float(center.separation(coords).deg.max()) <= diam_deg / 2.0 + 1e-9
+
+    with pytest.raises(ValueError, match="not both"):
+        generate_background_catalogue(
+            center_ra_deg=150.0,
+            center_dec_deg=-30.0,
+            frequency_mhz=1400.0,
+            pb_fwhm_deg=1.0,
+            pb_fraction=0.5,
+            field_diameter_deg=1.0,
+            density_per_deg2=100.0,
+        )
+    for bad_diam in (0.0, -1.0, 180.0):
+        with pytest.raises(ValueError, match="field_diameter_deg"):
+            generate_background_catalogue(
+                center_ra_deg=150.0,
+                center_dec_deg=-30.0,
+                frequency_mhz=1400.0,
+                field_diameter_deg=bad_diam,
+                density_per_deg2=100.0,
+            )
+
+
+def test_background_density_mode_counts_s_min_and_determinism():
+    # Verify density -> S_min mapping across all UI options.
+    assert flux_limit_for_density_deg2(1000.0) == pytest.approx(98e-6, rel=0.02)
+    assert flux_limit_for_density_deg2(10000.0) == pytest.approx(16e-6, rel=0.02)
+    for d in (10, 30, 100, 300, 1000, 3000, 10000, 30000):
+        s_min = flux_limit_for_density_deg2(float(d))
+        assert integral_counts_per_deg2(s_min) == pytest.approx(float(d), rel=1e-9)
+
+    # Poisson-free N = round(d * Omega) and exact S_min on a 0.5 deg field.
+    r1 = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        pb_fwhm_deg=1.0,
+        pb_fraction=0.5,
+        density_per_deg2=1000.0,
+        seed=3,
+    )
+    r1_dup = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        pb_fwhm_deg=1.0,
+        pb_fraction=0.5,
+        density_per_deg2=1000.0,
+        seed=3,
+    )
+    r2 = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        pb_fwhm_deg=1.0,
+        pb_fraction=0.5,
+        density_per_deg2=1000.0,
+        seed=4,
+    )
+    expected_n = int(math.floor(1000.0 * r1.solid_angle_deg2 + 0.5))
+    assert r1.n_sources == expected_n
+    assert r1.floor_hit is False
+    assert r1.cap_hit is False
+    assert integral_counts_per_deg2(r1.s_min_1400_jy) == pytest.approx(1000.0, rel=1e-9)
+    assert r1.descriptor.catalogue_json() == r1_dup.descriptor.catalogue_json()
+    assert r1.descriptor.catalogue_json() != r2.descriptor.catalogue_json()
+    assert r1.s_min_1400_jy == pytest.approx(r2.s_min_1400_jy, rel=1e-12)
+    for _, rows in _galaxies(r1):
+        assert r1.s_min_1400_jy * (1 - 1e-4) <= sum(s.I for s in rows) <= S_MAX_JY
+
+    # Tiny field with low density -> expected < 0.5 -> 0 sources cleanly.
+    r_zero = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        field_diameter_deg=0.01,
+        density_per_deg2=10.0,
+        seed=1,
+    )
+    assert r_zero.n_sources == 0
+    assert r_zero.floor_hit is False
+    assert r_zero.cap_hit is False
+    assert "0 sources" in r_zero.message
+
+
+def test_background_density_floor_cap_and_total_host_cap():
+    # 1. Density exceeding N(>1 uJy) = 76,702 deg^-2 is capped by the 1 uJy flux floor.
+    d_floor = integral_counts_per_deg2(S_FLOOR_JY)
+    assert d_floor == pytest.approx(76_701.7, rel=1e-3)
+    res_floor = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        field_diameter_deg=0.1,
+        density_per_deg2=100_000.0,
+        seed=1,
+    )
+    assert res_floor.floor_hit is True
+    assert res_floor.cap_hit is False
+    assert res_floor.s_min_1400_jy == pytest.approx(S_FLOOR_JY, rel=1e-12)
+    assert res_floor.density_per_deg2 == pytest.approx(d_floor, rel=1e-9)
+    assert res_floor.n_sources == int(math.floor(d_floor * res_floor.solid_angle_deg2 + 0.5))
+    assert "density capped" in res_floor.message
+    assert "1 µJy flux floor" in res_floor.message
+
+    # 2. Hard cap binds on a wide dense field, raising S_min accordingly.
+    res_cap = generate_background_catalogue(
+        center_ra_deg=150.0,
+        center_dec_deg=-30.0,
+        frequency_mhz=1400.0,
+        field_diameter_deg=2.0,
+        density_per_deg2=1000.0,
+        max_hosts=500,
+        seed=2,
+    )
+    assert res_cap.cap_hit is True
+    assert res_cap.floor_hit is False
+    assert res_cap.n_sources == 500
+    assert res_cap.max_hosts == 500
+    assert res_cap.n_requested > 500
+    assert res_cap.s_min_1400_jy > flux_limit_for_density_deg2(1000.0)
+    assert integral_counts_per_deg2(res_cap.s_min_1400_jy) * res_cap.solid_angle_deg2 == (
+        pytest.approx(500.0, rel=1e-9)
+    )
+    assert "Capped at 500 sources" in res_cap.message
+    assert "S_min(1.4 GHz) =" in res_cap.message
+
+
+def test_background_api_density_degrees_cap_and_backward_compat():
+    app = create_app(allow_local_paths=False)
+    with TestClient(app) as client:
+        default_cfg = client.get("/api/presets").json()["default_state"]["config"]
+
+        # 1. New density + 200% PB mode.
+        r_pb200 = client.post(
+            "/api/models/background",
+            json={
+                "pb_fraction": 2.0,
+                "density_per_deg2": 300.0,
+                "seed": 1,
+                "config": default_cfg,
+            },
+        )
+        assert r_pb200.status_code == 200, r_pb200.text
+        s_pb200 = r_pb200.json()["summary"]
+        sid = r_pb200.json()["session_id"]
+        assert s_pb200["field_size_mode"] == "pb"
+        assert s_pb200["pb_fraction"] == pytest.approx(2.0)
+        assert s_pb200["requested_density_per_deg2"] == pytest.approx(300.0)
+        assert s_pb200["cap_hit"] is False
+        assert s_pb200["max_hosts"] == MAX_BACKGROUND_HOSTS
+        assert integral_counts_per_deg2(s_pb200["s_min_1400_jy"]) == pytest.approx(300.0, rel=1e-9)
+
+        # 2. Degrees mode without pb_fwhm_deg or config.
+        r_deg = client.post(
+            "/api/models/background",
+            json={
+                "session_id": sid,
+                "center_ra_deg": 150.0,
+                "center_dec_deg": -30.0,
+                "frequency_mhz": 1400.0,
+                "field_diameter_deg": 0.5,
+                "density_per_deg2": 1000.0,
+                "seed": 1,
+            },
+        )
+        assert r_deg.status_code == 200, r_deg.text
+        s_deg = r_deg.json()["summary"]
+        assert s_deg["field_size_mode"] == "deg"
+        assert s_deg["field_diameter_deg"] == pytest.approx(0.5)
+        assert s_deg["n_sources"] == int(math.floor(1000.0 * s_deg["solid_angle_deg2"] + 0.5))
+
+        # 3. Default request with only config uses 200% PB and 1000 deg^-2.
+        r_def = client.post(
+            "/api/models/background",
+            json={"session_id": sid, "config": default_cfg},
+        )
+        assert r_def.status_code == 200, r_def.text
+        s_def = r_def.json()["summary"]
+        assert s_def["pb_fraction"] == pytest.approx(2.0)
+        assert s_def["requested_density_per_deg2"] == pytest.approx(1000.0)
+
+        # 4. Backward-compatible n_sources + pb_fraction request.
+        r_legacy = client.post(
+            "/api/models/background",
+            json={
+                "session_id": sid,
+                "pb_fraction": 0.25,
+                "n_sources": 200,
+                "seed": 2,
+                "config": default_cfg,
+            },
+        )
+        assert r_legacy.status_code == 200, r_legacy.text
+        s_legacy = r_legacy.json()["summary"]
+        assert s_legacy["n_sources"] == 200
+        assert s_legacy["requested_density_per_deg2"] is None
+        assert s_legacy["cap_hit"] is False
+
+        # 5. Production hard cap via API (5 deg field at 10,000 deg^-2 -> capped).
+        r_cap = client.post(
+            "/api/models/background",
+            json={
+                "session_id": sid,
+                "center_ra_deg": 150.0,
+                "center_dec_deg": -30.0,
+                "frequency_mhz": 1400.0,
+                "field_diameter_deg": 5.0,
+                "density_per_deg2": 10_000.0,
+                "extended_agn": False,
+                "seed": 1,
+            },
+        )
+        assert r_cap.status_code == 200, r_cap.text
+        s_cap = r_cap.json()["summary"]
+        assert s_cap["cap_hit"] is True
+        assert s_cap["n_sources"] == MAX_BACKGROUND_HOSTS
+        assert f"Capped at {MAX_BACKGROUND_HOSTS:,} sources" in s_cap["message"]
+
+        # 6. Conflicting parameters return 422.
+        r_both_size = client.post(
+            "/api/models/background",
+            json={
+                "config": default_cfg,
+                "pb_fraction": 0.5,
+                "field_diameter_deg": 1.0,
+                "density_per_deg2": 100.0,
+            },
+        )
+        assert r_both_size.status_code == 422
+        r_both_ab = client.post(
+            "/api/models/background",
+            json={
+                "config": default_cfg,
+                "pb_fraction": 0.5,
+                "n_sources": 100,
+                "density_per_deg2": 100.0,
+            },
+        )
+        assert r_both_ab.status_code == 422

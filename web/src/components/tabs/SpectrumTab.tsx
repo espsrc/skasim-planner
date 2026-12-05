@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { EstimateResponse, PresetsResponse, ReceiverBand } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { fmtFreq, fmtJy } from "../../utils/format";
-import { formatReceiverBandName, receiverBand } from "../../utils/planner";
+import { continuumPresetForBand, formatReceiverBandName, receiverBand } from "../../utils/planner";
 import {
   assignLabelRows,
   crisp,
@@ -31,6 +31,8 @@ const C_KMS = 299792.458;
 interface Props {
   estimate: EstimateResponse | null;
   bands: ReceiverBand[];
+  /** Instrument key of the active array ("MID", "LOW", "VLA", "ALMA", ...): selects its continuum presets. */
+  instrument?: string | null;
   freqRange: [number, number] | null;
   presets: PresetsResponse | null;
   frequencyMhz: number;
@@ -206,6 +208,7 @@ function drawLineMarkers(
 export function SpectrumTab({
   estimate,
   bands,
+  instrument,
   freqRange,
   presets,
   frequencyMhz,
@@ -370,7 +373,7 @@ export function SpectrumTab({
       const fullText =
         b.id === "LOW"
           ? `${b.lo_mhz}–${b.hi_mhz} MHz`
-          : formatReceiverBandName(isSkaMidStrip ? "MID" : null, b.id, b.hi_mhz);
+          : formatReceiverBandName(instrument ?? (isSkaMidStrip ? "MID" : null), b.id, b.hi_mhz);
       const shortText = isSkaMidStrip ? `B${b.id}` : b.id;
       ctx.fillStyle = th.ink;
       ctx.font = font(10, isCurrent ? 700 : 500);
@@ -517,7 +520,7 @@ export function SpectrumTab({
       ctx.fillText(label, lx + 14, 11);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topW, topLayout, th, bands, prepared, threshold, dispFreq, obsBw, hoverZone, dragTip, presets, lineName, showOH, redshift, fMin, fMax]);
+  }, [topW, topLayout, th, bands, prepared, threshold, dispFreq, obsBw, hoverZone, dragTip, presets, lineName, showOH, redshift, fMin, fMax, instrument]);
 
   /** Which part of the observed band (if any) is under canvas x. */
   const zoneAt = (x: number): BandZone | null => {
@@ -567,25 +570,8 @@ export function SpectrumTab({
   };
 
   const receiverPresetFor = (b: ReceiverBand): { freq: number; bw: number } => {
-    const c = presets?.continuum;
-    if (c) {
-      const inst = bands.some((rb) => rb.id === "5a")
-        ? "MID"
-        : bands.some((rb) => rb.id === "LOW")
-          ? "LOW"
-          : bands.some((rb) => rb.id === "Ku")
-            ? "VLA"
-            : bands.some((rb) => rb.id === "UHF")
-              ? "MeerKAT"
-              : bands.some((rb) => rb.id === "LBA")
-                ? "LOFAR"
-                : bands.length === 3 && bands[0]?.id === "L" && bands[1]?.id === "C"
-                  ? "e-MERLIN"
-                  : null;
-      const table = inst ? c[inst] : undefined;
-      const entry = table?.[b.id] ?? (b.id === "LOW" ? table?.full : b.id === "S" && inst === "MeerKAT" ? table?.S2 : undefined);
-      if (entry) return { freq: entry.freq_mhz, bw: entry.bandwidth_mhz };
-    }
+    const entry = continuumPresetForBand(instrument ? presets?.continuum[instrument] : undefined, b);
+    if (entry) return { freq: entry.freq_mhz, bw: entry.bandwidth_mhz };
     return { freq: b.center_mhz, bw: Math.max(MIN_BW_MHZ, b.hi_mhz - b.lo_mhz) };
   };
 
@@ -697,7 +683,7 @@ export function SpectrumTab({
     if (hitBand) {
       const preset = receiverPresetFor(hitBand);
       const isSkaMidStrip = bands.some((rb) => rb.id === "5a");
-      const name = formatReceiverBandName(isSkaMidStrip ? "MID" : null, hitBand.id, hitBand.hi_mhz);
+      const name = formatReceiverBandName(instrument ?? (isSkaMidStrip ? "MID" : null), hitBand.id, hitBand.hi_mhz);
       setDragTip({
         x,
         text: `${name} (${fmtFreq(hitBand.lo_mhz)}–${fmtFreq(hitBand.hi_mhz)}) · click for ${fmtFreq(preset.freq)} · ${preset.bw} MHz`,

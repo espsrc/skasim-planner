@@ -482,6 +482,12 @@ def wait_idle(
         raise ShotError(f"error banner: {banner.first.inner_text()}")
 
 
+def load_hi_example(page) -> None:
+    """Switch a fresh page to Quick setup "MID AA* HI" (the multi-pass HI worked example)."""
+    page.locator('[aria-label="Quick setup"]').select_option("mid_hi")
+    wait_idle(page, pre_ms=600, extra_ms=600)
+
+
 def section(page: Page, name: str, want_open: bool = True) -> Locator:
     sec = page.locator(f'section[data-section="{name}"]')
     head = sec.locator("button.section-head")
@@ -900,6 +906,7 @@ def shot_setup_telescope(r: Runner, shot: Shot) -> None:
 
 def shot_setup_spectral(r: Runner, shot: Shot) -> None:
     page = r.fresh()
+    load_hi_example(page)
     s = 'section[data-section="observation"]'
     callouts = [
         C("Spectral mode: Continuum, Zoom or Line", f'{s} .seg:has(button:text-is("Zoom"))'),
@@ -949,10 +956,13 @@ def shot_setup_models(r: Runner, shot: Shot) -> None:
         C("Phase centre (RA / Dec)", '[aria-label="Phase centre (RA / Dec)"]'),
         C("Drop zone: upload FITS images, cubes or catalogues", f"{s} .dropzone"),
         C("Read a model from a path on the server disk", f'{s} button:text-is("Add")'),
-        C("Demo field: declination and Add demo field", f'{s} button:has-text("Add demo field")'),
         C(
-            "Background sources: field diameter and number",
-            '[aria-label="Number of background sources"]',
+            "Demo field: Add demo field at the current phase centre",
+            f'{s} button:has-text("Add demo field")',
+        ),
+        C(
+            "Background field diameter (% PB or degrees) and source density",
+            '[aria-label="Background source density"]',
         ),
         C("Seed and Add background sources", f'{s} button:has-text("Add background sources")'),
         C(
@@ -992,6 +1002,7 @@ def shot_setup_models(r: Runner, shot: Shot) -> None:
 
 def shot_setup_imaging(r: Runner, shot: Shot) -> None:
     page = r.fresh()
+    load_hi_example(page)
     s = 'section[data-section="imaging"]'
     callouts = [
         C("Imaging passes: select a pass", f'{s} button.chip:text-is("cont")', "left"),
@@ -1061,6 +1072,7 @@ CANVAS = ".sky-overlay-canvas"
 
 def shot_sky_toolbar(r: Runner, shot: Shot) -> None:
     page = r.fresh()
+    load_hi_example(page)
     t = ".sky-toolbar"
     callouts = [
         C("Imaging pass shown", f'{t} [aria-label="Imaging pass"]', "top"),
@@ -1193,6 +1205,7 @@ def shot_sky_display_overlays(r: Runner, shot: Shot) -> None:
 
 def shot_results_rail(r: Runner, shot: Shot) -> None:
     page = r.fresh()
+    load_hi_example(page)
     rl = ".results-rail"
     callouts = [
         C("Imaging pass the results refer to", f'{rl} [aria-label="Imaging pass"]', "right"),
@@ -1658,7 +1671,7 @@ def shot_compare_spectrum(r: Runner, shot: Shot) -> None:
         [
             (
                 "SKA-MID AA* (worked example)",
-                "Bands 1–5b, observing 25 MHz at 1.393 GHz in Band 2",
+                "Bands 1–5b, observing 810 MHz at 1.355 GHz in Band 2",
                 a,
                 card("Receiver coverage"),
                 "default worked example",
@@ -1809,12 +1822,10 @@ def shot_compare_extended(r: Runner, shot: Shot) -> None:
     ).click()
     wait_idle(page, pre_ms=800, extra_ms=800)
 
-    # Generate 150 MHz background sources with extended radio galaxies ON (seed 5 has a 31" AGN).
+    # Generate 150 MHz background sources with extended radio galaxies ON.
     sec_m = section(page, "models")
-    sec_m.locator(
-        '[aria-label="Background field diameter (fraction of primary-beam FWHM)"]'
-    ).select_option("0.1")
-    sec_m.locator('[aria-label="Number of background sources"]').select_option("300")
+    sec_m.locator('[aria-label="Background field diameter"]').select_option("0.1")
+    sec_m.locator('[aria-label="Background source density"]').select_option("1000")
     sec_m.locator('[aria-label="Background realization seed"]').select_option("5")
     ext_cb = sec_m.locator(
         'label:has-text("Include extended radio galaxies") input[type="checkbox"]'
@@ -1855,10 +1866,12 @@ def shot_compare_extended(r: Runner, shot: Shot) -> None:
         [
             (
                 "Without extended radio galaxies",
-                "SKA-LOW AA* · 150 MHz · Briggs −0.5 · 300 sources, seed 5 · single Gaussians",
+                "SKA-LOW AA* · 150 MHz · Briggs −0.5 · 10% PB, 1,000 deg⁻², seed 5 · "
+                "single Gaussians",
                 without_ext,
                 PLOT,
-                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 300 sources, seed 5, extended off, zoom 64",
+                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 10% PB, 1,000 deg⁻², seed 5, "
+                "extended off, zoom 64",
             ),
             (
                 "With extended radio galaxies",
@@ -1866,7 +1879,8 @@ def shot_compare_extended(r: Runner, shot: Shot) -> None:
                 "zoom 64×",
                 with_ext,
                 PLOT,
-                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 300 sources, seed 5, extended on, zoom 64",
+                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 10% PB, 1,000 deg⁻², seed 5, "
+                "extended on, zoom 64",
             ),
         ],
         cols=2,

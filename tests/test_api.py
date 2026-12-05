@@ -14,7 +14,7 @@ from skasim_planner.api import create_app
 
 def _default_payload(client: TestClient) -> dict:
     presets = client.get("/api/presets").json()
-    default = presets["default_state"]
+    default = presets["hi_state"]  # HI worked example: cont + hi passes
     # Use a shorter duration in unit tests so all endpoints complete in <0.5s.
     default["config"]["observation"]["observation_time_s"] = 1800
     return default
@@ -37,6 +37,13 @@ def test_health_telescopes_presets_and_name_resolution():
         p = client.get("/api/presets")
         assert p.status_code == 200
         assert "default_state" in p.json()
+        # The planner starts on a wideband continuum setup, not the narrow HI example.
+        start_obs = p.json()["default_state"]["config"]["observation"]
+        assert start_obs["frequency_mhz"] == 1355.0
+        assert start_obs["bandwidth_mhz"] == 810.0
+        assert start_obs["n_channels"] == 64
+        assert [im["tag"] for im in p.json()["default_state"]["config"]["imaging"]] == ["cont"]
+        assert p.json()["hi_state"]["config"]["observation"]["bandwidth_mhz"] == 25.0
         assert len(p.json()["targets"]) > 10
 
         r = client.get("/api/resolve-name", params={"q": "M87", "online": "false"})

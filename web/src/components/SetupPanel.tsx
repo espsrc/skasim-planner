@@ -19,13 +19,15 @@ import type {
 import { downloadTextFile } from "../utils/canvasExport";
 import {
   ALL_MANAGED_KEYS,
+  BG_DENSITY_OPTIONS,
+  BG_FIELD_DEG_MAX,
+  BG_FIELD_DEG_MIN,
+  BG_PB_FRACTION_OPTIONS,
   CORE_OBSERVATORIES,
   CUSTOM_CONFIG_ID,
-  DEMO_DEC_OPTIONS,
   combinedModelBounds,
   configurationStats,
   defaultConfigFor,
-  defaultDemoDecDeg,
   defaultSefdFor,
   findTelescope,
   formatReceiverBandName,
@@ -252,12 +254,14 @@ interface Props {
   onMoveModel: (modelId: string, center: string | null) => Promise<void>;
   onRestoreModel: (modelId: string) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
-  onAddDemoField: (decDeg: number) => Promise<void>;
+  onAddDemoField: (center: string | null) => Promise<string | null>;
   onAddBackgroundSources: (opts: {
     extended_agn: boolean;
-    pb_fraction: number;
-    n_sources: number;
+    pb_fraction?: number;
+    field_diameter_deg?: number;
+    density_per_deg2: number;
     seed: number;
+    center?: string | null;
   }) => Promise<BackgroundSourcesSummary | null>;
   onOpenBuilder: (editModel?: StoredModelInfo) => void;
   onApplyQuickPreset: (kind: QuickPresetKind) => void;
@@ -380,10 +384,12 @@ export const SetupPanel = memo(function SetupPanel({
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
   const [movingModelId, setMovingModelId] = useState<string | null>(null);
-  const [demoDecOverride, setDemoDecOverride] = useState<number | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
-  const [bgPbFraction, setBgPbFraction] = useState(0.1);
-  const [bgCount, setBgCount] = useState(300);
+  const [demoNotice, setDemoNotice] = useState<string | null>(null);
+  const [bgSizeMode, setBgSizeMode] = useState<string>("2");
+  const [bgDiameterDeg, setBgDiameterDeg] = useState<number>(1.0);
+  const bgDiameterDegRef = useRef<number>(1.0);
+  const [bgDensity, setBgDensity] = useState<number>(1000);
   const [bgExtended, setBgExtended] = useState(true);
   const [bgSeed, setBgSeed] = useState(1);
   const [bgBusy, setBgBusy] = useState(false);
@@ -404,6 +410,7 @@ export const SetupPanel = memo(function SetupPanel({
   useEffect(() => {
     if (prevSessionIdRef.current !== null && prevSessionIdRef.current !== sessionId) {
       setBgNotice(null);
+      setDemoNotice(null);
     }
     prevSessionIdRef.current = sessionId;
   }, [sessionId]);
@@ -412,6 +419,7 @@ export const SetupPanel = memo(function SetupPanel({
   useEffect(() => {
     setTargetInput(state.config.center ?? "");
     setTargetMsg(null);
+    if (state.config.center?.trim()) setDemoNotice(null);
   }, [state.config.center]);
 
   const toggle = (k: SetupSection) => setOpen((o) => ({ ...o, [k]: !o[k] }));
@@ -623,8 +631,9 @@ export const SetupPanel = memo(function SetupPanel({
     : null;
   const trimmedFovAtFix = underSampled && refBeamArcsec ? cellFixGeometry(refBeamArcsec).fov : null;
 
-  // Switching observatory selects its default configuration, retunes the receiver when
-  // the current frequency is outside its coverage and picks the noise model (bundled
+  // Switching observatory selects its default configuration, resets the bandwidth to the
+  // continuum preset of the band holding the current frequency (or retunes when the
+  // frequency is outside its coverage) and picks the noise model (bundled
   // SKASim SEFD table, or visibility rms when SKASim bundles none). It NEVER touches the
   // user's imaging passes, FoV, pixels or WSClean flags; a non-intrusive hint in the
   // Imaging section offers "Suggest FoV & pixels" when the FoV no longer matches the beam.
@@ -633,7 +642,9 @@ export const SetupPanel = memo(function SetupPanel({
     const group = groups.find((g) => g.observatory === next);
     if (!group) return;
     const arr = defaultConfigFor(next, group.arrays);
-    onReceiverChange((prev) => switchObservatory(prev, next, arr));
+    const continuum = presets?.continuum[arr?.instrument ?? ""] ?? presets?.continuum[next];
+    const instBands = bands[arr?.instrument ?? ""] ?? [];
+    onReceiverChange((prev) => switchObservatory(prev, next, arr, continuum, instBands));
   };
 
   // FoV sanity relative to the primary beam (only when the estimate matches this pass).
@@ -888,17 +899,20 @@ export const SetupPanel = memo(function SetupPanel({
     }
   };
 
-  const defaultDemoDec = defaultDemoDecDeg(
-    currentTel && currentTel.has_layout !== false ? currentTel.lat_deg : -30,
-  );
-  const demoDecDeg = demoDecOverride ?? defaultDemoDec;
-  const demoDecLabel = demoDecDeg > 0 ? `+${demoDecDeg}°` : demoDecDeg < 0 ? `−${Math.abs(demoDecDeg)}°` : "0°";
-
   const addDemoField = async () => {
     setModelError(null);
+    setDemoNotice(null);
     setDemoBusy(true);
     try {
-      await onAddDemoField(demoDecDeg);
+      let center: string | null;
+      try {
+        center = await resolveTargetInput();
+      } catch (e) {
+        const why = e instanceof Error ? e.message : String(e);
+        throw new Error(`Demo field not added: the Phase centre did not resolve. ${why}`);
+      }
+      const note = await onAddDemoField(center);
+      setDemoNotice(note);
     } catch (e) {
       setModelError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -911,16 +925,38 @@ export const SetupPanel = memo(function SetupPanel({
     setBgNotice(null);
     setBgBusy(true);
     try {
+      let center: string | null | undefined;
+      if (targetInput.trim() !== (state.config.center ?? "").trim()) {
+        try {
+          center = await resolveTargetInput();
+        } catch (e) {
+          const why = e instanceof Error ? e.message : String(e);
+          throw new Error(`Background sources not added: the Phase centre did not resolve. ${why}`);
+        }
+      }
+      let sizeOpts: { pb_fraction?: number; field_diameter_deg?: number };
+      if (bgSizeMode === "deg") {
+        const diam = bgDiameterDegRef.current;
+        if (!Number.isFinite(diam) || diam < BG_FIELD_DEG_MIN || diam > BG_FIELD_DEG_MAX) {
+          throw new Error(
+            `Field diameter must be between ${BG_FIELD_DEG_MIN}° and ${BG_FIELD_DEG_MAX}°.`,
+          );
+        }
+        sizeOpts = { field_diameter_deg: diam };
+      } else {
+        sizeOpts = { pb_fraction: Number(bgSizeMode) };
+      }
       const summary = await onAddBackgroundSources({
-        pb_fraction: bgPbFraction,
-        n_sources: bgCount,
+        ...sizeOpts,
+        density_per_deg2: bgDensity,
         seed: bgSeed,
         extended_agn: bgExtended,
+        ...(center !== undefined ? { center } : {}),
       });
       if (summary?.message) {
         setBgNotice({
           text: summary.message,
-          warn: summary.floor_hit,
+          warn: summary.floor_hit || summary.cap_hit || summary.n_sources === 0,
           hasModel: summary.n_sources > 0,
         });
       }
@@ -1740,33 +1776,25 @@ export const SetupPanel = memo(function SetupPanel({
 
             <Prop
               label="Demo field"
-              title="Add the three built-in demo sky models at RA 150° and the selected declination"
+              title="Add the three demo models at the current phase centre"
             >
               <div className="inline-fields">
-                <select
-                  aria-label="Demo field declination"
-                  value={demoDecDeg}
-                  onChange={(e) => setDemoDecOverride(Number(e.target.value))}
-                  title="Declination for the demo field (RA 150°); defaults to near-zenith for the selected telescope (≥ 30° transit elevation)"
-                  style={{ width: 72, flex: "none" }}
-                >
-                  {DEMO_DEC_OPTIONS.map((dec) => (
-                    <option key={dec} value={dec}>
-                      {dec > 0 ? `+${dec}°` : dec < 0 ? `−${Math.abs(dec)}°` : "0°"}
-                    </option>
-                  ))}
-                </select>
                 <button
                   type="button"
                   className="btn btn-sm"
                   style={{ flex: 1 }}
                   disabled={demoBusy}
-                  title={`Add the three demo models at RA 150°, Dec ${demoDecLabel}: FR II radio galaxy, field component catalogue, and HI disc galaxy (z = 0.0195)`}
+                  title="Add the three demo models at the current phase centre"
                   onClick={() => void addDemoField()}
                 >
                   {demoBusy ? "Adding…" : "Add demo field"}
                 </button>
               </div>
+              {demoNotice && (
+                <div role="status" className="field-note">
+                  {demoNotice}
+                </div>
+              )}
             </Prop>
 
             <Prop
@@ -1775,27 +1803,49 @@ export const SetupPanel = memo(function SetupPanel({
             >
               <div className="inline-fields">
                 <select
-                  aria-label="Background field diameter (fraction of primary-beam FWHM)"
-                  value={bgPbFraction}
-                  onChange={(e) => setBgPbFraction(Number(e.target.value))}
-                  title="Field diameter as a fraction of the primary-beam FWHM at the observing frequency"
+                  aria-label="Background field diameter"
+                  value={bgSizeMode}
+                  onChange={(e) => setBgSizeMode(e.target.value)}
+                  title="Field diameter as a percentage of the primary-beam FWHM (10–200%) or an explicit diameter in degrees"
                   style={{ flex: 1, minWidth: 0 }}
                 >
-                  <option value={0.1}>10% PB</option>
-                  <option value={0.25}>25% PB</option>
-                  <option value={0.5}>50% PB</option>
-                  <option value={1.0}>100% PB</option>
+                  {BG_PB_FRACTION_OPTIONS.map((f) => (
+                    <option key={f} value={String(f)}>
+                      {Math.round(f * 100)}% PB
+                    </option>
+                  ))}
+                  <option value="deg">Degrees…</option>
                 </select>
+                {bgSizeMode === "deg" && (
+                  <Unit unit="°" width={88}>
+                    <BufferedNumberInput
+                      aria-label="Background field diameter in degrees"
+                      title={`Circular field diameter in degrees (${BG_FIELD_DEG_MIN}–${BG_FIELD_DEG_MAX}°)`}
+                      min={BG_FIELD_DEG_MIN}
+                      max={BG_FIELD_DEG_MAX}
+                      step={0.1}
+                      value={bgDiameterDeg}
+                      onCommit={(v) => {
+                        bgDiameterDegRef.current = v;
+                        setBgDiameterDeg(v);
+                      }}
+                    />
+                  </Unit>
+                )}
+              </div>
+              <div className="inline-fields">
                 <select
-                  aria-label="Number of background sources"
-                  value={bgCount}
-                  onChange={(e) => setBgCount(Number(e.target.value))}
-                  title="Number of synthetic sources (faint limit S_min adjusts to match expected sky counts)"
+                  aria-label="Background source density"
+                  value={bgDensity}
+                  onChange={(e) => setBgDensity(Number(e.target.value))}
+                  title="Host surface density in sources/deg² and equivalent 1.4 GHz flux limit S_min from Matthews et al. (2021) counts (1 µJy floor; capped at 30,000 hosts)"
                   style={{ flex: 1, minWidth: 0 }}
                 >
-                  <option value={100}>100 src</option>
-                  <option value={300}>300 src</option>
-                  <option value={1000}>1000 src</option>
+                  {BG_DENSITY_OPTIONS.map((opt) => (
+                    <option key={opt.density} value={opt.density}>
+                      {opt.label} /deg² (S₁.₄ &gt; {opt.fluxLimitLabel})
+                    </option>
+                  ))}
                 </select>
               </div>
               <div className="inline-fields">
@@ -1817,7 +1867,7 @@ export const SetupPanel = memo(function SetupPanel({
                   className="btn btn-sm"
                   style={{ flex: 1 }}
                   disabled={bgBusy}
-                  title="Generate a synthetic extragalactic radio-source catalogue around the current phase centre (counts: Matthews et al. 2021; 1 µJy flux floor at 1.4 GHz)"
+                  title="Generate a synthetic extragalactic radio-source catalogue around the current phase centre (counts: Matthews et al. 2021; 1 µJy flux floor at 1.4 GHz; hard cap 30,000 hosts)"
                   onClick={() => void addBackgroundSources()}
                 >
                   {bgBusy ? "Generating…" : "Add background sources"}

@@ -88,12 +88,18 @@ export function receiverBand(bands: ReceiverBand[], frequency: number) {
   )[0]?.id;
 }
 
-/** Human-readable receiver band label across SKA, VLA, e-MERLIN, MeerKAT, and LOFAR. */
+/** Human-readable receiver band label across SKA, VLA, e-MERLIN, MeerKAT, LOFAR, ATCA, ALMA, SMA and CARMA. */
 export function formatReceiverBandName(instrument: string | null | undefined, bandId: string, hiMhz?: number): string {
   if (bandId === "LOW") return "LOW";
-  if (instrument === "MID" || (hiMhz != null && hiMhz > 200 && /^[1-5][ab]?$/.test(bandId))) {
+  if (
+    instrument === "MID" ||
+    instrument === "ALMA" ||
+    (hiMhz != null && hiMhz > 200 && /^(?:[1-9]|10)[ab]?$/.test(bandId))
+  ) {
     return `Band ${bandId}`;
   }
+  if (instrument === "SMA" || /^(?:230|345)$/.test(bandId)) return `${bandId} GHz`;
+  if (/^\d+(?:cm|mm)$/.test(bandId)) return `${bandId} band`;
   if (bandId === "UHF" || bandId === "LBA" || bandId.startsWith("HBA") || /^S[0-4]$/.test(bandId)) {
     return bandId;
   }
@@ -204,28 +210,27 @@ export function findTelescope(
 /** Observatories shown as prominent pills (in this order) when present in /api/telescopes. */
 export const CORE_OBSERVATORIES = ["SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN", "LOFAR"] as const;
 
-/** Allowed demo-field declinations (+90° to −90° in 10° steps, north first). */
-export const DEMO_DEC_OPTIONS = [
-  90, 80, 70, 60, 50, 40, 30, 20, 10, 0, -10, -20, -30, -40, -50, -60, -70, -80, -90,
-] as const;
+/** Background field diameter options as fractions of the primary-beam FWHM. */
+export const BG_PB_FRACTION_OPTIONS = [0.1, 0.25, 0.5, 1.0, 1.2, 1.5, 2.0] as const;
+export const BG_FIELD_DEG_MIN = 0.01;
+export const BG_FIELD_DEG_MAX = 10;
 
-/** Default demo-field declination for a telescope latitude: nearest multiple of 10°,
- * clipped to [-90°, +90°] and declinations that reach at least 30° elevation at transit. */
-export function defaultDemoDecDeg(latDeg: number): number {
-  if (!Number.isFinite(latDeg)) return -30;
-  const valid = DEMO_DEC_OPTIONS.filter((d) => 90 - Math.abs(latDeg - d) >= 30);
-  const pool = valid.length > 0 ? valid : DEMO_DEC_OPTIONS;
-  let best: number = pool[0];
-  let bestDist = Math.abs(best - latDeg);
-  for (const d of pool) {
-    const dist = Math.abs(d - latDeg);
-    if (dist < bestDist || (dist === bestDist && Math.abs(d) < Math.abs(best))) {
-      best = d;
-      bestDist = dist;
-    }
-  }
-  return best;
-}
+/** Background surface-density options (sources/deg²) with equivalent 1.4 GHz flux limits
+ * from Matthews et al. (2021) integral counts (N(S_min < S < 1 Jy) = density). */
+export const BG_DENSITY_OPTIONS: ReadonlyArray<{
+  density: number;
+  label: string;
+  fluxLimitLabel: string;
+}> = [
+  { density: 10, label: "10", fluxLimitLabel: "18.6 mJy" },
+  { density: 30, label: "30", fluxLimitLabel: "4.52 mJy" },
+  { density: 100, label: "100", fluxLimitLabel: "782 µJy" },
+  { density: 300, label: "300", fluxLimitLabel: "247 µJy" },
+  { density: 1000, label: "1,000", fluxLimitLabel: "98 µJy" },
+  { density: 3000, label: "3,000", fluxLimitLabel: "44 µJy" },
+  { density: 10000, label: "10,000", fluxLimitLabel: "16 µJy" },
+  { density: 30000, label: "30,000", fluxLimitLabel: "4.4 µJy" },
+];
 
 /** Group configurations by observatory: core observatories first, then the rest alphabetically. */
 export function groupByObservatory(telescopes: TelescopeInfo[]): Array<{ observatory: string; arrays: TelescopeInfo[] }> {
@@ -294,14 +299,21 @@ interface ExampleTuning {
   width?: number;
 }
 
-/** Observation tunings taken directly from SKASim's own example configs (`configs/`) and LoTSS HBA defaults. */
+/** Fallback observation tunings used when no continuum preset of the new observatory covers the
+ * current frequency: SKA-MID band 2 continuum, SKA-Low full band, SKASim example configs (`configs/`)
+ * for MeerKAT, VLA and e-MERLIN, LoTSS HBA defaults for LOFAR and the band-3 / 230 GHz /
+ * 16 cm continuum presets for ALMA, SMA, CARMA and ATCA. */
 const SKASIM_EXAMPLE_TUNING: Record<string, ExampleTuning> = {
-  "SKA-MID": { freq: 1393.24, bw: 25, width: 0.05 },
+  "SKA-MID": { freq: 1355, bw: 810 },
   "SKA-LOW": { freq: 200, bw: 300 },
   MeerKAT: { freq: 1284, bw: 856 },
   VLA: { freq: 1500, bw: 1000 },
   "e-MERLIN": { freq: 1510, bw: 512 },
   LOFAR: { freq: 144, bw: 48 },
+  ATCA: { freq: 2100, bw: 2048 },
+  ALMA: { freq: 97500, bw: 7500 },
+  SMA: { freq: 230000, bw: 12000 },
+  CARMA: { freq: 100000, bw: 4000 },
 };
 
 /** Default configuration of an observatory group. */
@@ -326,8 +338,62 @@ export function defaultSefdFor(t: TelescopeInfo | undefined, observatory: string
  * SKA-Low/LOFAR <=350 MHz and GHz-band SKASim examples) and pick the SKASim noise model
  * (bundled SEFD table, or visibility rms when SKASim bundles none). Imaging passes, FoV,
  * pixels and WSClean flags are never touched. */
-export function switchObservatory(prev: PlannerState, observatory: string, arr: TelescopeInfo | undefined): PlannerState {
+export type ContinuumPresetTable = Record<string, { freq_mhz: number; bandwidth_mhz: number }>;
+
+/** Continuum preset of `table` for receiver band `band`: the entry with the band's id (SKA-Low
+ * `LOW` -> `full`), else the widest preset that fits inside the band, ties broken by the
+ * preset nearest the band centre (e.g. MeerKAT `S` -> `S2`). Undefined when none fits. */
+export function continuumPresetForBand(
+  table: ContinuumPresetTable | undefined,
+  band: ReceiverBand,
+): { freq_mhz: number; bandwidth_mhz: number } | undefined {
+  if (!table) return undefined;
+  const direct = table[band.id] ?? (band.id === "LOW" ? table.full : undefined);
+  if (direct) return direct;
+  const inside = Object.values(table)
+    .filter((p) => p.freq_mhz - p.bandwidth_mhz / 2 >= band.lo_mhz - 1e-6 && p.freq_mhz + p.bandwidth_mhz / 2 <= band.hi_mhz + 1e-6)
+    .sort((a, b) =>
+      b.bandwidth_mhz - a.bandwidth_mhz ||
+      Math.abs(a.freq_mhz - band.center_mhz) - Math.abs(b.freq_mhz - band.center_mhz));
+  return inside[0];
+}
+
+/** Continuum preset of `table` for `frequency` (MHz): the widest preset whose `freq ± bw/2`
+ * contains it (ties: nearest centre); otherwise the preset of the receiver band in `instBands`
+ * that holds the frequency (RF coverage can be wider than the preset's IF window). */
+export function continuumPresetCovering(
+  table: ContinuumPresetTable | undefined,
+  frequency: number,
+  instBands: ReceiverBand[] = [],
+): { freq_mhz: number; bandwidth_mhz: number } | null {
+  if (!table) return null;
+  const hits = Object.values(table)
+    .filter((b) => Math.abs(frequency - b.freq_mhz) <= b.bandwidth_mhz / 2 + 1e-9)
+    .sort((a, b) =>
+      b.bandwidth_mhz - a.bandwidth_mhz || Math.abs(frequency - a.freq_mhz) - Math.abs(frequency - b.freq_mhz));
+  if (hits.length) return hits[0];
+  const holding = instBands
+    .filter((b) => b.lo_mhz <= frequency && frequency <= b.hi_mhz)
+    .sort((a, b) => Math.abs(frequency - a.center_mhz) - Math.abs(frequency - b.center_mhz));
+  for (const band of holding) {
+    const preset = continuumPresetForBand(table, band);
+    if (preset) return preset;
+  }
+  return null;
+}
+
+export function switchObservatory(
+  prev: PlannerState,
+  observatory: string,
+  arr: TelescopeInfo | undefined,
+  continuum?: ContinuumPresetTable,
+  instBands: ReceiverBand[] = [],
+): PlannerState {
   const obs = prev.config.observation;
+  // Every observatory switch resets the bandwidth to the new observatory's continuum preset for
+  // the band that holds the current frequency, so a narrow setup (e.g. the 25 MHz SKASim HI
+  // example) never carries over to another telescope's wideband receiver.
+  const covering = continuumPresetCovering(continuum, obs.frequency_mhz, instBands);
   const rule = SKASIM_EXAMPLE_TUNING[observatory];
   const range = arr?.freq_range_mhz ?? null;
   const outOfRange = range != null && (obs.frequency_mhz < range[0] || obs.frequency_mhz > range[1]);
@@ -337,8 +403,17 @@ export function switchObservatory(prev: PlannerState, observatory: string, arr: 
   const lofarInLba = obs.frequency_mhz >= 10 && obs.frequency_mhz <= 90 && (obs.bandwidth_mhz == null || obs.bandwidth_mhz <= 80);
   const lofarInHba = obs.frequency_mhz >= 110 && obs.frequency_mhz <= 250 && (obs.bandwidth_mhz == null || obs.bandwidth_mhz <= 96);
   const lofarOutOfBand = observatory === "LOFAR" && !(lofarInLba || lofarInHba);
-  const retune = rule != null && (outOfRange || crossRegime || lofarOutOfBand);
-  const observation = retune
+  const noPresetCovers = continuum != null && Object.keys(continuum).length > 0 && covering == null;
+  const retune = rule != null && (outOfRange || crossRegime || lofarOutOfBand || noPresetCovers);
+  const observation = covering && !outOfRange
+    ? {
+        ...obs,
+        frequency_mhz: covering.freq_mhz,
+        bandwidth_mhz: covering.bandwidth_mhz,
+        n_channels: 64,
+        channel_width_mhz: null,
+      }
+    : retune
     ? {
         ...obs,
         frequency_mhz: rule.freq,

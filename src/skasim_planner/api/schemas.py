@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..models import InlineSourceInput
+from ..models import MAX_BACKGROUND_HOSTS, InlineSourceInput
 from ..skasim_adapter import DUMP_TIME_S, BeamModel
 
 
@@ -84,16 +84,20 @@ class InlineBuilderRequest(BaseModel):
 
 class DemoLoadRequest(BaseModel):
     session_id: str | None = None
-    center_ra_deg: float = Field(default=150.0, allow_inf_nan=False)
-    center_dec_deg: float = Field(default=-30.0, ge=-90.0, le=90.0, allow_inf_nan=False)
+    center: str | None = None
+    center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    config: dict[str, Any] | None = None
     hi_freq_mhz: float = Field(default=1393.24, gt=0.0, allow_inf_nan=False)
 
 
 class BackgroundSourcesRequest(BaseModel):
     extended_agn: bool = True
     session_id: str | None = None
-    pb_fraction: float = Field(default=0.1, gt=0.0, le=2.0, allow_inf_nan=False)
-    n_sources: int = Field(default=300, ge=1, le=5000)
+    pb_fraction: float | None = Field(default=None, gt=0.0, le=2.0, allow_inf_nan=False)
+    field_diameter_deg: float | None = Field(default=None, gt=0.0, le=179.0, allow_inf_nan=False)
+    n_sources: int | None = Field(default=None, ge=1, le=MAX_BACKGROUND_HOSTS)
+    density_per_deg2: float | None = Field(default=None, gt=0.0, le=1e7, allow_inf_nan=False)
     seed: int = Field(default=1, ge=1, le=1_000_000)
     center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
     center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)

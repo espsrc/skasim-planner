@@ -34,7 +34,7 @@ The six core observatories (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-
 4. **Assembly / configuration** — selects the station subset or configuration, showing station count and maximum baseline.
 
 !!! note "Switching observatories preserves your imaging passes"
-    Switching observatory selects its default configuration, retunes the receiver only if your current frequency falls outside its coverage, and picks an appropriate noise mode. It never overwrites your imaging passes, FoV, pixel count, or WSClean flags — use **Imaging passes → Suggest** if you want to resize the image to the new primary beam and PSF.
+    Switching observatory selects its default configuration, resets the spectral setup to the new observatory's continuum preset for the receiver band that holds your current frequency (e.g. VLA L-band `1500 MHz` / `1000 MHz`, e-MERLIN L-band `1510 MHz` / `512 MHz`; it retunes to a default band when no band holds the frequency), and picks an appropriate noise mode. It never overwrites your imaging passes, FoV, pixel count, or WSClean flags — use **Imaging passes → Suggest** if you want to resize the image to the new primary beam and PSF.
 
 ---
 
@@ -73,7 +73,7 @@ Open the **Array & PSF** tab (`3`) to flag or unflag individual stations directl
 
 ## Receiver bands
 
-`skasim-planner` defines official receiver bands for six observatories (displayed both in **Spectral setup → Continuum** and on the **Spectrum** tab's top receiver strip):
+`skasim-planner` defines official receiver bands for ten observatories (displayed both in **Spectral setup → Continuum** and on the **Spectrum** tab's top receiver strip):
 
 | Observatory | Defined receiver bands (MHz) |
 | --- | --- |
@@ -83,6 +83,10 @@ Open the **Array & PSF** tab (`3`) to flag or unflag individual stations directl
 | **VLA** | 4 (`54–86`), P (`224–480`), L (`1000–2000`), S (`2000–4000`), C (`4000–8000`), X (`8000–12000`), Ku (`12000–18000`), K (`18000–26500`), Ka (`26500–40000`), Q (`40000–50000`) |
 | **e-MERLIN** | L (`1250–1770`), C (`4300–7500`), K (`19000–25000`; 5 antennas, no Defford/Lovell) |
 | **LOFAR** | LBA (`10–90`), HBA Low (`110–190`), HBA Mid (`170–230`), HBA High (`210–250`) |
+| **ATCA** | 16cm (`1076–3124`), 4cm (`3900–11000`), 15mm (`16000–25000`), 7mm (`30000–50000`), 3mm (`83000–105000`); continuum presets are one `2048 MHz` CABB IF |
+| **ALMA** | Band 1 (`35000–50000`), Band 3 (`84000–116000`), Band 4 (`125000–163000`), Band 5 (`163000–211000`), Band 6 (`211000–275000`), Band 7 (`275000–373000`), Band 8 (`385000–500000`), Band 9 (`602000–720000`), Band 10 (`787000–950000`); continuum presets are the standard tunings with the `7.5 GHz` aggregate as one contiguous band |
+| **SMA** | 230 (`180000–280000`), 345 (`280000–420000`); continuum presets are one `12 GHz` sideband |
+| **CARMA** | 1cm (`27000–35000`), 3mm (`85000–116000`), 1mm (`215000–270000`); continuum presets are one `4 GHz` sideband |
 
 In SKA-MID band overlap regions (e.g. `950–1050 MHz`), bands with a bundled SKASim SEFD table take precedence, followed by nearest band centre. Straddling two SKA-MID receiver bands triggers a `receiver_band_straddle` warning.
 

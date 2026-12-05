@@ -90,7 +90,7 @@ When the same flag appears more than once, **the last occurrence wins**.
 
 | Flag | Example | Effect in `skasim-planner` |
 | --- | --- | --- |
-| `-weight` | `-weight briggs -0.5`, `-weight natural`, `-weight uniform` | Overrides pass `robust` in weighting, PSF, sensitivity, and preview (supports any finite Briggs $R$, including $|R| > 2$: $R \ge 150 \to$ natural, $R \le -150 \to$ uniform). Emits `managed_wsclean_flag` warning because SKASim appends `-weight` after `wsclean_command`. |
+| `-weight` | `-weight briggs -0.5`, `-weight natural`, `-weight uniform` | Overrides pass `robust` in weighting, PSF, sensitivity, and preview (supports any finite Briggs $R$, including $\lvert R\rvert > 2$: $R \ge 150 \to$ natural, $R \le -150 \to$ uniform). Emits `managed_wsclean_flag` warning because SKASim appends `-weight` after `wsclean_command`. |
 | `-taper-gaussian` | `-taper-gaussian 6asec` (accepts `mas`, `asec`, `arcsec`, `amin`, `arcmin`, `deg`, `"`, `'`) | Applies a Gaussian uv taper in true channel wavelengths; refits per-channel PSF and FITS `BEAMS` across band anchors; updates noise penalty $F_{\mathrm{wt}}$. |
 | `-minuv-l`, `-maxuv-l` | `-minuv-l 100 -maxuv-l 50000` | Applies radial uv cuts (in wavelengths) after Briggs `FinishGridding()`, updating PSF, LAS, sensitivity, uv plots, and previews. |
 | `-channels-out` | `-channels-out 32` | Maps to `channels_out` (bins cube channels when `< n_channels`). Also emits `managed_wsclean_flag` if placed in extra flags instead of the field. |

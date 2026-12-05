@@ -40,12 +40,11 @@ Inline point/Gaussian component models can be created programmatically via [`POS
 2. **FR II radio galaxy** (`models/frii_stokes_i.fits` + `models/frii_alpha.fits`): $160 \times 160$ pixel ($0.5''/\mathrm{px}$) continuum + spectral-index map offset $(+5', +3')$ from the demo centre, with a flat-spectrum core ($\alpha = +0.25$) and steep-spectrum lobes/hotspots (total flux `85 mJy` at `1.4 GHz`).
 3. **HI disc galaxy ($z = 0.0195$)** (`models/hi_disc_cube.fits`): $128 \times 64 \times 64$ spectral cube ($25\,\mathrm{kHz}$ channels, $3''/\mathrm{px}$) offset $(-5', -4')$ from the demo centre, modelling a rotating inclined disc ($i = 60^\circ$, $v_{\max} = 180\,\mathrm{km\,s^{-1}}$, integrated flux $2.0\,\mathrm{Jy\,km\,s^{-1}}$).
 
-### Demo field with declination selector
+### Demo field at the current phase centre
 
-In **Target & sky models**, the **Demo field** row lets you (re-)add all three demo models at any declination:
+In **Target & sky models**, the **Demo field** row lets you (re-)add all three demo models at the active phase centre:
 
-- **Declination selector (`+90°` to `−90°` in `10°` steps, north first):** defaults automatically to the nearest multiple of `10°` to the active telescope's site latitude that reaches $\ge 30^\circ$ transit elevation (e.g. `−30°` for SKA-MID/SKA-LOW/MeerKAT, `+30°` for VLA, `+50°` for e-MERLIN/LOFAR, `−20°` for ALMA, `+20°` for SMA, `+40°` for CARMA). Switching telescopes updates this default unless you manually pick a declination.
-- **Add demo field** button: places all three demo models at $\mathrm{RA} = 150^\circ$ and the chosen declination, replacing any previous demo models while keeping your uploaded models intact. Clicking it does **not** overwrite your phase centre — use a demo model's crosshair icon (`Fix centre`) or clear **Phase centre** to auto-centre on the demos.
+- **Add demo field** button: places all three demo models at the current **Phase centre** (`config.center`), keeping their relative offsets (`(+5′, +3′)` for the FR II galaxy and `(−5′, −4′)` for the HI disc), and replacing any previous demo models while leaving your uploaded models and synthetic background intact. To place the demo field elsewhere, change **Phase centre** first. If **Phase centre** is empty, the planner uses the current derived phase centre, or falls back to $\mathrm{RA} = 150^\circ, \mathrm{Dec} = -30^\circ$ with a status note.
 
 ---
 
@@ -63,18 +62,18 @@ The **Background** row generates a realistic extragalactic radio source catalogu
 
 ### Controls
 
-- **Field diameter (fraction of primary-beam FWHM):** `10% PB` (default), `25% PB`, `50% PB`, or `100% PB`.
-- **Source count:** `100 src`, `300 src` (default), or `1000 src`.
+- **Field diameter:** percentage of the primary-beam FWHM (`10%`, `25%`, `50%`, `100%`, `120%`, `150%`, `200% PB` default), or **Degrees…** to enter an explicit circular diameter in degrees (`0.01°`–`10°`).
+- **Source density:** `10`, `30`, `100`, `300`, `1,000` (default), `3,000`, `10,000`, or `30,000 /deg²`. Each option displays its equivalent 1.4 GHz flux limit $S_{\min}$ from the Matthews et al. (2021) integral counts (for example, `1,000 /deg²` $\approx 98\,\mu\mathrm{Jy}$ and `10,000 /deg²` $\approx 16\,\mu\mathrm{Jy}$).
 - **Realization seed:** `Seed 1` – `Seed 5` (deterministic: identical inputs and seed yield the exact same catalogue).
 - **Include extended radio galaxies** is on by default. Clear it and regenerate with the same seed to compare the same galaxies and their 1.4 GHz fluxes as single Gaussians.
 - **Add background sources** button: creates or updates a single model named **`Synthetic background (counts: Matthews+2021)`** (`models/synthetic_background.json`). Regenerating with new options replaces the previous synthetic background in place without touching demos or user uploads.
 
-### Physical model & $1\,\mu\mathrm{Jy}$ flux floor
+### Physical model, $1\,\mu\mathrm{Jy}$ flux floor & host cap
 
 - **Source counts:** 1.4 GHz piecewise power-law differential counts $n(S)$ from **Matthews, Condon, Cotton & Mauch (2021)** (MeerKAT DEEP2 Table 5 + NVSS Table 6, bright cap $S_{\max} = 1\,\mathrm{Jy}$), with exact inverse-CDF sampling.
-- **Flux cutoff & $1\,\mu\mathrm{Jy}$ floor:** The faint flux limit $S_{\min}(1.4\,\mathrm{GHz})$ is solved analytically so $N(>S_{\min}, <1\,\mathrm{Jy}) \cdot \Omega_{\mathrm{cap}} = N_{\mathrm{req}}$, clamped at a **$1\,\mu\mathrm{Jy}$ floor** ($S_{\mathrm{floor}} = 10^{-6}\,\mathrm{Jy}$, ~1 decade below the faintest direct DEEP2 bin at $11.73\,\mu\mathrm{Jy}$, using Matthews et al. §4's $P(D)$ slope $S^2 n(S) \propto S^{1/2}$). On very narrow fields where reaching $N_{\mathrm{req}}$ would require dipping below $1\,\mu\mathrm{Jy}$ (for example, `10% PB` on e-MERLIN L-band, where $N(>1\,\mu\mathrm{Jy}) \cdot \Omega \approx 37$), the generator clamps $S_{\min} = 1\,\mu\mathrm{Jy}$, emits only $\mathrm{round}(N(>1\,\mu\mathrm{Jy}) \cdot \Omega)$ sources, and displays an amber notice beneath the controls (e.g. *`37 sources (flux floor 1 µJy reached; field too small for 300)`*).
+- **Density, $1\,\mu\mathrm{Jy}$ floor & 30,000-host cap:** A chosen surface density $d$ sets the 1.4 GHz flux limit $S_{\min}$ via $N(S_{\min} < S < 1\,\mathrm{Jy}) = d$, and the generator draws Poisson-free $N = \mathrm{round}(d\,\Omega_{\mathrm{cap}})$ hosts. Densities above the **$1\,\mu\mathrm{Jy}$ flux floor** ($N(>1\,\mu\mathrm{Jy}) = 76{,}702\,\mathrm{deg}^{-2}$, ~1 decade below the faintest direct DEEP2 bin at $11.73\,\mu\mathrm{Jy}$) are capped at $1\,\mu\mathrm{Jy}$ with an amber notice. To keep generation and $512^2$ previews responsive, total host count is capped at **30,000 hosts**: when $d\,\Omega_{\mathrm{cap}} > 30{,}000$, the generator emits 30,000 hosts, raises $S_{\min}$ to match $30{,}000 / \Omega_{\mathrm{cap}}$, and shows an amber notice beneath the controls (e.g. *`Capped at 30,000 sources: S_min(1.4 GHz) = …`*).
 
-Most galaxies are single elliptical Gaussians with a faint-end median size near 1″. A small population has two lobes, bright inner jets, or bent tails. The status beneath the generator gives the number of extended systems and the number of catalogue components. An extended galaxy counts once toward the requested source count and contributes five or seven rows to the SKASim export.
+Most galaxies are single elliptical Gaussians with a faint-end median size near 1″. A small population has two lobes, bright inner jets, or bent tails. The status beneath the generator gives the number of hosts, effective $S_{\min}(1.4\,\mathrm{GHz})$, extended systems, and catalogue components. An extended galaxy counts once toward the host count and contributes five or seven rows to the SKASim export.
 
 At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a bright source with LOFAR international baselines to separate compact knots. A taper blends nearby components and increases sensitivity per beam to diffuse emission. At subarcsecond resolution many ordinary galaxies spread over several beams and can fall below the noise. [Population and spectral model](../physics/models.md#extended-radio-galaxies)
 
@@ -90,8 +89,8 @@ At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a 
 1. **Phase centre (RA / Dec)** — target coordinates, offline target alias, or online Sesame lookup.
 2. **Drop zone** — drag and drop or browse FITS images, spectral cubes, CASA folders, or JSON/CSV catalogues.
 3. **Server path** — read a sky model directly from a path on the server disk (localhost only).
-4. **Demo field** — pick a declination (`+90°` to `−90°`) and click **Add demo field**.
-5. **Background field & count** — field diameter as a fraction of primary-beam FWHM and requested galaxy count.
+4. **Demo field** — click **Add demo field** to place the three demo models at the current phase centre.
+5. **Background field & density** — field diameter (`10%`–`200% PB` or `Degrees…`) and host surface density (`10`–`30,000 /deg²` with equivalent $S_{\min}(1.4\,\mathrm{GHz})$).
 6. **Seed & Add background sources** — reproducible realization seed (`1`–`5`) and generator button.
 7. **Include extended radio galaxies** — toggles multi-component FR I, FR II, and bent-tail radio galaxies in the synthetic background.
 8. **Footprint colour** — colour swatch matching the model's outline in the Sky viewer and curve in Spectrum.

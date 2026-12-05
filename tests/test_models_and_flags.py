@@ -449,3 +449,18 @@ def test_4d_degenerate_fits_comp_image_and_ra0_wrap():
     )
     ra_resolved = float(run_ra0.center.ra.deg) % 360.0
     assert min(ra_resolved, 360.0 - ra_resolved) < 0.05
+
+
+def test_every_continuum_preset_fits_inside_a_receiver_band():
+    from skasim_planner.registry import BANDS
+
+    assert set(CONT) <= set(BANDS)
+    for inst, table in CONT.items():
+        for band_id, (freq, bw) in table.items():
+            lo, hi = freq - bw / 2, freq + bw / 2
+            assert any(b.lo_mhz <= lo and hi <= b.hi_mhz for b in BANDS[inst]), (inst, band_id)
+    # Wideband continuum defaults, not narrow line setups (VLA L must be the full 1 GHz).
+    assert CONT["VLA"]["L"] == (1500, 1000)
+    assert CONT["e-MERLIN"]["L"] == (1510, 512)
+    for inst in ("ATCA", "ALMA", "SMA", "CARMA"):
+        assert min(bw for _, bw in CONT[inst].values()) >= 2000

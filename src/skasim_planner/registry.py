@@ -71,6 +71,36 @@ BANDS: dict[str, tuple[ReceiverBand, ...]] = {
         ReceiverBand("L", 856, 1712),
         ReceiverBand("S", 1750, 3500),
     ),
+    # ATCA CABB receivers (two 2048 MHz IFs per band).
+    "ATCA": (
+        ReceiverBand("16cm", 1076, 3124),
+        ReceiverBand("4cm", 3900, 11000),
+        ReceiverBand("15mm", 16000, 25000),
+        ReceiverBand("7mm", 30000, 50000),
+        ReceiverBand("3mm", 83000, 105000),
+    ),
+    # ALMA front-end bands 1 and 3-10 (band 2 omitted).
+    "ALMA": (
+        ReceiverBand("1", 35000, 50000),
+        ReceiverBand("3", 84000, 116000),
+        ReceiverBand("4", 125000, 163000),
+        ReceiverBand("5", 163000, 211000),
+        ReceiverBand("6", 211000, 275000),
+        ReceiverBand("7", 275000, 373000),
+        ReceiverBand("8", 385000, 500000),
+        ReceiverBand("9", 602000, 720000),
+        ReceiverBand("10", 787000, 950000),
+    ),
+    "SMA": (
+        ReceiverBand("230", 180000, 280000),
+        ReceiverBand("345", 280000, 420000),
+    ),
+    # CARMA (decommissioned 2015) receivers.
+    "CARMA": (
+        ReceiverBand("1cm", 27000, 35000),
+        ReceiverBand("3mm", 85000, 116000),
+        ReceiverBand("1mm", 215000, 270000),
+    ),
     "LOFAR": (
         ReceiverBand("LBA", 10, 90),
         ReceiverBand("HBA Low", 110, 190),

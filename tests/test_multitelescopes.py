@@ -371,7 +371,11 @@ def test_standard_receiver_bands_and_continuum_presets(client):
     assert [b["id"] for b in bands["LOFAR"]] == ["LBA", "HBA Low", "HBA Mid", "HBA High"]
 
     # Every standard continuum preset lies inside an official receiver band of its observatory.
-    for inst in ("e-MERLIN", "VLA", "MeerKAT", "LOFAR"):
+    assert [b["id"] for b in bands["ATCA"]] == ["16cm", "4cm", "15mm", "7mm", "3mm"]
+    assert [b["id"] for b in bands["ALMA"]] == ["1", "3", "4", "5", "6", "7", "8", "9", "10"]
+    assert [b["id"] for b in bands["SMA"]] == ["230", "345"]
+    assert [b["id"] for b in bands["CARMA"]] == ["1cm", "3mm", "1mm"]
+    for inst in ("e-MERLIN", "VLA", "MeerKAT", "LOFAR", "ATCA", "ALMA", "SMA", "CARMA"):
         inst_bands = bands[inst]
         for preset_id, setup in presets[inst].items():
             f0 = setup["freq_mhz"]
