@@ -1098,7 +1098,7 @@ def test_moved_copy_never_collides_with_unmoved_file_of_same_name(tmp_path: Path
 
 def test_moved_casa_taylor_terms_exports_moved_fits_without_original_path(tmp_path: Path):
     """A moved CASA .tt0/.tt1 model must export moved FITS copies and never reference disk dirs."""
-    from tests.test_casa_image import write_synthetic_casa_image
+    from test_casa_image import write_synthetic_casa_image
 
     img_tt0 = np.zeros((16, 16), dtype=np.float32)
     img_tt0[8, 8] = 1.0

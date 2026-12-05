@@ -46,7 +46,7 @@ def scattered(args, params, **opts):
 
 @pytest.mark.parametrize(
     "view,smearing,residuals",
-    itertools.product(("dirty", "restored"), (False, True), (False, True)),
+    list(itertools.product(("dirty", "restored"), (False, True), (False, True))),
 )
 def test_off_and_zero_are_bit_identical(compact_array, view, smearing, residuals):
     sky = [catalogue((1, 180, 90), (0.25, 1900, 100))]
@@ -469,8 +469,10 @@ _PARITY_FILE = Path(__file__).parent / "data" / "calerrors_parity.json"
 
 @pytest.mark.parametrize(
     "zoom,view,smearing,residuals",
-    itertools.product(
-        (1, 4), ("model", "apparent", "restored", "dirty"), (False, True), (False, True)
+    list(
+        itertools.product(
+            (1, 4), ("model", "apparent", "restored", "dirty"), (False, True), (False, True)
+        )
     ),
 )
 def test_calibration_off_zoom_lt_8_byte_parity(
