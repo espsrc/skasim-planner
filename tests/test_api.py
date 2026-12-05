@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from skasim_planner.api import create_app
+from skasim_planner.registry import C_M_S
 
 
 def _default_payload(client: TestClient) -> dict:
@@ -399,6 +400,41 @@ def test_custom_dump_time_affects_smearing_and_ms_size():
 
         bad = client.post("/api/estimate", json={**req, "dump_time_s": 0.0})
         assert bad.status_code == 422
+
+
+@pytest.mark.parametrize(
+    "telescope, version, dec_deg, freq_mhz, bw_mhz",
+    [
+        ("VLA", "a", 35, 1500, 1000),
+        ("e-MERLIN", None, 53, 1510, 512),
+        ("SKA-MID-AAstar", None, -31, 1355, 810),
+    ],
+)
+def test_wideband_uv_samples_fit_max_baseline_circle(telescope, version, dec_deg, freq_mhz, bw_mhz):
+    with TestClient(create_app()) as client:
+        cfg = {
+            "telescope": telescope,
+            "center": f"180 {dec_deg}",
+            "observation": {
+                "frequency_mhz": freq_mhz,
+                "bandwidth_mhz": bw_mhz,
+                "n_channels": 64,
+                "observation_time_s": 14400,
+            },
+            "imaging": [{"tag": "cont", "pixels": 256, "cell_size_arcsec": 0.1}],
+        }
+        if version is not None:
+            cfg["telescope_version"] = version
+        response = client.post("/api/uv", json={"config": cfg})
+        assert response.status_code == 200, response.text
+        uv = response.json()
+        max_freq_mhz = max(uv["subband_freqs_mhz"])
+        assert freq_mhz < max_freq_mhz <= freq_mhz + bw_mhz / 2
+        radius = uv["bmax_m"] * max_freq_mhz * 1e6 / C_M_S
+        # qmax_lambda also covers samples omitted from the scatter payload. Allow float32 rounding.
+        assert max(uv["qmax_lambda"], np.hypot(uv["u"], uv["v"]).max()) <= radius * (1 + 2e-7)
+        # Wideband samples do exceed the old band-centre circle that the plot used to draw.
+        assert uv["qmax_lambda"] > uv["bmax_m"] * freq_mhz * 1e6 / C_M_S
 
 
 @pytest.mark.parametrize("frequency", [6550, 11850])

@@ -3,7 +3,7 @@ import type { EstimateResponse, PsfResponse, TelescopeInfo, UvResponse } from ".
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { INFERNO_LUT, lutIndex, renderWithTransfer } from "../../utils/colormaps";
 import { contourPath, strokeWithHalo } from "../../utils/contours";
-import { fmtAngleArcsec, fmtLambda, fmtLength } from "../../utils/format";
+import { fmtAngleArcsec, fmtFreq, fmtLambda, fmtLength } from "../../utils/format";
 import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun, type UvCut } from "../../utils/planner";
 import { UvRangeSlider } from "../UvRangeSlider";
 import type { UvRange } from "../../utils/uvRange";
@@ -213,6 +213,7 @@ export function ArrayPsfTab({
   const freqMhz = estimate?.grid.mean_freq_mhz ?? (uv?.subband_freqs_mhz.length
     ? uv.subband_freqs_mhz.reduce((a, b) => a + b, 0) / uv.subband_freqs_mhz.length
     : 0);
+  const maxUvFreqMhz = Math.max(0, ...(uv?.subband_freqs_mhz ?? []));
   const psfImg = useMemo(() => (psf ? decodePsf(psf) : null), [psf]);
   const nStations = telescope?.e.length ?? telescope?.n_stations ?? 0;
   const flaggedSet = useMemo(
@@ -243,8 +244,7 @@ export function ArrayPsfTab({
   const mixedMeerKat = !!telescope && observatoryOf(telescope) === "SKA-MID" && meerkatIdx.length > 0 &&
     meerkatIdx.length < (telescope.e.length || 0);
 
-  // Exact shortest / longest baseline of the ACTIVE array (manual flags and receiver-band
-  // exclusions removed), so the B_max/λ circle and header follow every click instantly.
+  // Exact shortest / longest baseline of the active array for the station-layout header.
   // N ≤ 512 stations → ≤ 130k pairs: well under a millisecond.
   const activeBaselines = useMemo<{ bminM: number; bmaxM: number } | null>(
     () => activeBaselineRange(telescope, (i) => flaggedSet.has(i) || bandSet.has(i)),
@@ -252,6 +252,8 @@ export function ArrayPsfTab({
   );
   const activeBmaxM = activeBaselines?.bmaxM ?? uv?.bmax_m ?? telescope?.bmax_m ?? 0;
   const activeBminM = activeBaselines?.bminM ?? uv?.bmin_m ?? telescope?.bmin_m ?? 0;
+  // Match the baseline and frequency to the samples on screen, including while flags reload.
+  const uvCircleLam = uv ? ((uv.bmax_m ?? activeBmaxM) * maxUvFreqMhz * 1e6) / C_M_S : 0;
   const fullBmaxM = useMemo(
     () => activeBaselineRange(telescope, () => false)?.bmaxM ?? telescope?.bmax_m ?? 0,
     [telescope],
@@ -297,12 +299,12 @@ export function ArrayPsfTab({
   const [uvSpan, setUvSpan] = useState<"full" | number>("full");
   useEffect(() => {
     setUvSpan("full");
-  }, [telescope?.name, telescope?.telescope_version, Math.round(freqMhz)]);
+  }, [telescope?.name, telescope?.telescope_version, estimate?.grid.band_edges_mhz?.join("|") ?? Math.round(freqMhz)]);
   const fullUvLam = useMemo(() => {
-    const raw = Math.max(uv?.umax_lambda ?? 0, freqMhz > 0 ? (activeBmaxM * freqMhz * 1e6) / C_M_S : 0, 1) * 1.06;
+    const raw = Math.max(uv?.umax_lambda ?? 0, uvCircleLam, 1) * 1.06;
     const step = niceStep(raw, 4);
     return Math.ceil(raw / step) * step;
-  }, [uv?.umax_lambda, activeBmaxM, freqMhz]);
+  }, [uv?.umax_lambda, uvCircleLam]);
   const minUvSpanLam = Math.max(10, fullUvLam / 256);
   const currentUvLam = uvSpan === "full" ? fullUvLam : Math.min(fullUvLam, Math.max(minUvSpanLam, uvSpan));
   const zoomUv = (factor: number) => {
@@ -571,7 +573,7 @@ export function ArrayPsfTab({
       uvId = nextUvIdRef.current++;
       uvIdMapRef.current.set(uv, uvId);
     }
-    const cacheKey = `${uvId}|${W}|${H}|${dpr}|${limLam}|${theme}|${activeBmaxM}|${freqMhz}`;
+    const cacheKey = `${uvId}|${W}|${H}|${dpr}|${limLam}|${theme}|${uvCircleLam}`;
     let cached = uvScatterCacheRef.current;
     if (!cached || cached.key !== cacheKey) {
       const off = cached?.canvas ?? document.createElement("canvas");
@@ -604,14 +606,12 @@ export function ArrayPsfTab({
           octx.fillRect(cx + dx - sz / 2, cy - dy - sz / 2, sz, sz);
           octx.fillRect(cx - dx - sz / 2, cy + dy - sz / 2, sz, sz);
         }
-        // B_max / λ reference circle of the active (post-flagging) array
-        if (activeBmaxM > 0 && freqMhz > 0) {
-          const rLam = activeBmaxM / (C_M_S / (freqMhz * 1e6));
+        if (uvCircleLam > 0) {
           octx.strokeStyle = th.red;
           octx.lineWidth = 1.2;
           octx.setLineDash([6, 4]);
           octx.beginPath();
-          octx.arc(cx, cy, rLam * scale, 0, Math.PI * 2);
+          octx.arc(cx, cy, uvCircleLam * scale, 0, Math.PI * 2);
           octx.stroke();
           octx.setLineDash([]);
         }
@@ -672,7 +672,12 @@ export function ArrayPsfTab({
       box,
       [
         { label: "uv samples (± conjugates)", color: th.primary, kind: "marker" },
-        ...(activeBmaxM > 0 && freqMhz > 0 ? [{ label: `B_max/λ = ${(activeBmaxM / (C_M_S / (freqMhz * 1e6)) / 1000).toPrecision(3)} kλ`, color: th.red, kind: "dash" as const }] : []),
+        ...(uvCircleLam > 0 ? [{
+          // Radius at the highest sampled sub-band (the plotted samples' outer limit), not the band edge.
+          label: `B_max/λ = ${fmtLambda(uvCircleLam)} (at ${fmtFreq(maxUvFreqMhz)})`,
+          color: th.red,
+          kind: "dash" as const,
+        }] : []),
         ...(cutLabel ? [{ label: cutLabel, color: th.amber, kind: "dash" as const }] : []),
       ],
       th,
@@ -685,7 +690,7 @@ export function ArrayPsfTab({
       ctx.textAlign = "right";
       ctx.fillText(`${cached.outsideUv.toLocaleString()} outside view`, box.x + box.w - 6, box.y + box.h - 5);
     }
-  }, [uv, uvSize, currentUvLam, th, theme, activeBmaxM, freqMhz, uvCut]);
+  }, [uv, uvSize, currentUvLam, th, theme, uvCircleLam, maxUvFreqMhz, uvCut]);
 
   // 3. Synthesised PSF with colour bar, 50% contour and fitted FWHM ellipse
   useEffect(() => {
