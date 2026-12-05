@@ -103,6 +103,10 @@ def spectral_plane(model, f_hz, width_hz):
 
 
 def primary_beam(run, east, north, f_hz):
+    if getattr(run, "beam_model", "skasim") == "physical":
+        from .primary_beam import evaluate_run_primary_beam
+
+        return evaluate_run_primary_beam(run, east, north, f_hz, beam_model="physical")
     # SIN offsets are direction cosines expressed in degrees.
     radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
     return np.exp(-np.where(np.isfinite(radius2), radius2, np.inf) / run.beam.sigma_rad(f_hz) ** 2)

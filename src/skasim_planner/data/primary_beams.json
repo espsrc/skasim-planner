@@ -1,0 +1,5191 @@
+{
+ "schema": "skasim-planner/primary-beam-models",
+ "schema_version": "0.1.0",
+ "generated": "2026-12-04",
+ "status": "Shipped cited parametric primary-beam models for skasim-planner (provenance: Estimate). SKASim 0.5 parity mode has provenance SKASim rule.",
+ "provenance_tags": {
+  "P": "Printed in the cited primary source.",
+  "C": "Computed offline from cited data or code (FEKO patterns, katbeam tables, or as-built layouts).",
+  "S": "Secondary source, not checked against the original."
+ },
+ "licence_notices": {
+  "katbeam": "MeerKAT UHF/L/S Stokes-I FWHM tables are derived from SARAO katbeam JimBeam (BSD-3-Clause, Copyright (c) 2020 South African Radio Astronomy Observatory / SARAO)."
+ },
+ "conventions": {
+  "power_beam": "P is the Stokes-I power response normalised to 1 at the pointing centre. theta is the angular distance from the pointing centre in radians; on a SIN image use theta = asin(sqrt(l^2+m^2)).",
+  "fwhm_coeff": "Power-pattern FWHM in units of lambda/D (radians): FWHM = fwhm_coeff * (c/nu)/D, with D = diameter_m of that station type.",
+  "t": "t = theta / FWHM(nu) is the argument of the normalised shape functions.",
+  "baseline_beam": {
+   "voltage_product": "P_ij = V_i V_j with V = signed voltage pattern (shape 'voltage_of_t'). For Gaussians: 1/FWHM_ij^2 = (1/FWHM_i^2 + 1/FWHM_j^2)/2.",
+   "identical_stations": "P_ij = P"
+  },
+  "effective_beam": "P_eff(l,m) = sum_c W_c P_c(l,m) / sum_c W_c over baseline classes c (type pairs), with W_c = sum of imaging weights (natural, uniform or Briggs) of class c, averaged over time samples (planar arrays) and sub-bands. This is the dirty-image response to a point source and equals WSClean's 'weighting identical to the imager' average beam.",
+  "projection": {
+   "dish": "circularly symmetric in theta, independent of elevation",
+   "planar": "aperture array: evaluate in horizontal-plane direction cosines (see SKA-LOW projection_rule); time-average over the track"
+  },
+  "frequency_units": "MHz unless stated; 'arcmin_ghz' means arcmin x GHz (FWHM_arcmin = value / nu_GHz)"
+ },
+ "shapes": {
+  "gaussian": {
+   "voltage_of_t": "exp(-2 ln2 t^2)",
+   "power_of_t": "exp(-4 ln2 t^2)",
+   "r10_over_fwhm": 0.9113,
+   "first_null_over_fwhm": null,
+   "first_sidelobe_db": null
+  },
+  "cosine_taper": {
+   "voltage_of_t": "cos(pi*a*t)/(1-4*a^2*t^2), a = 1.1889647809329453 (removable singularity at a*t = 0.5: value pi/4)",
+   "power_of_t": "voltage^2",
+   "r10_over_fwhm": 0.8573,
+   "first_null_over_fwhm": 1.2616,
+   "first_sidelobe_db": -23.0,
+   "source": [
+    "mauch2020",
+    "katbeam"
+   ],
+   "validation": "Fits the azimuthal-mean Stokes-I power of the SKA-Mid FEKO (365, 765, 1360, 12179 MHz) and MeerKAT (1360 MHz) EM models to |dP| <= 0.004 for P >= 0.05 once scaled to the measured FWHM; a Gaussian of equal FWHM is off by up to 0.035 (+0.03 at the 10% level). Computed by this study."
+  },
+  "airy": {
+   "voltage_of_t": "[A(x) - eps^2 A(eps x)]/(1 - eps^2), A(x) = 2 J1(x)/x, x = 3.2326 t for eps=0 (Airy half-power at x = 1.6163)",
+   "power_of_t": "voltage^2",
+   "note": "With a blockage ratio eps = d/D, define x = pi*D*sin(theta)/lambda directly instead of via t.",
+   "r10_over_fwhm": 0.8449,
+   "first_null_over_fwhm": 1.1853,
+   "first_sidelobe_db": -17.6
+  }
+ },
+ "model_kinds": {
+  "shaped_fwhm": "Normalised shape (gaussian | cosine_taper | airy) times a width law (fwhm_coeff | fwhm_coeff_table | fwhm_table | fwhm_arcmin_ghz | fwhm_arcmin_at_ref | fwhm_deg_at_ref)",
+  "aperture_array": "Airy shape with planar projection (foreshortening) and an optional element/tile beam",
+  "vla_polynomial": "Perley (2016) even polynomial in r*nu, clipped at r_clip",
+  "inverse_polynomial": "ATCA/MIRIAD reciprocal even polynomial in r*nu",
+  "tapered_aperture": "Numerical Hankel transform of an illumination g(rho). Reference only: fit offline into shaped_fwhm.",
+  "skasim_parity": "SKASim 0.5: Gaussian voltage beam with FWHM F = max(1.25 lambda/D_registry, imaging FoV), P = exp(-sin^2(theta)/s^2), s = sin(F nu_ref/nu)/(2 sqrt(2 ln 2)); power FWHM = 0.884 lambda/D at the minimum field"
+ },
+ "pb_correction": {
+  "default_cutoff": 0.2,
+  "rationale": "CASA tclean pblimit default (0.2) masks below it; noise grows by <= 5x",
+  "presets": {
+   "casa_pblimit": 0.2,
+   "ten_percent": 0.1,
+   "miriad_like": 0.05,
+   "model_validity_floor": 0.05,
+   "wsclean_default": 0.005
+  },
+  "display": "Show image/P_eff where P_eff >= cutoff, NaN elsewhere. Also offer the noise map sigma_0/P_eff and contours of P_eff at 0.5 and at the cutoff.",
+  "source": [
+   "casa_tclean",
+   "wsclean_pb",
+   "miriad_pb",
+   "perley2016"
+  ]
+ },
+ "telescopes": {
+  "SKA-MID": {
+   "registry_keys": [
+    "SKA-MID-AA0.5",
+    "SKA-MID-AA1",
+    "SKA-MID-AA2",
+    "SKA-MID-AAstar",
+    "SKA-MID-AA4",
+    "SKA1MID"
+   ],
+   "station_type_assignment": {
+    "method": "registry_types_string",
+    "map": {
+     "S": "SKA15",
+     "M": "MeerKAT13.5"
+    }
+   },
+   "station_types": {
+    "SKA15": {
+     "name": "SKA-Mid 15 m dish (offset Gregorian, feed-down, shaped)",
+     "diameter_m": 15.0,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff_table",
+       "interp": "linear in log(freq), clamp outside",
+       "table": [
+        {
+         "freq_mhz": 365,
+         "fwhm_coeff": 1.129,
+         "fwhm_coeff_x": 1.118,
+         "fwhm_coeff_y": 1.14
+        },
+        {
+         "freq_mhz": 765,
+         "fwhm_coeff": 1.124,
+         "fwhm_coeff_x": 1.116,
+         "fwhm_coeff_y": 1.131
+        },
+        {
+         "freq_mhz": 1360,
+         "fwhm_coeff": 1.089,
+         "fwhm_coeff_x": 1.084,
+         "fwhm_coeff_y": 1.093
+        },
+        {
+         "freq_mhz": 12179,
+         "fwhm_coeff": 1.119,
+         "fwhm_coeff_x": 1.13,
+         "fwhm_coeff_y": 1.109
+        }
+       ],
+       "default_fwhm_coeff": 1.11
+      },
+      "valid_freq_mhz": [
+       350,
+       15400
+      ],
+      "valid_down_to_power": 0.05
+     },
+     "first_null_lambda_over_d": [
+      1.3,
+      1.4
+     ],
+     "first_sidelobe_db": [
+      -20.5,
+      -18.1
+     ],
+     "alternatives": [
+      {
+       "kind": "tapered_aperture",
+       "illumination": "1 - 0.67 r^2 (10 dB edge)",
+       "fwhm_coeff_stated": 1.152,
+       "fwhm_coeff_stated_note": "'66 (lambda/D) degrees'; numerical integration by this study gives 1.134",
+       "first_sidelobe_db_stated": -23,
+       "source": [
+        "skao_645"
+       ]
+      }
+     ],
+     "source": [
+      "rascil_feko",
+      "skao_645",
+      "braun2019"
+     ],
+     "confidence": "medium"
+    },
+    "MeerKAT13.5": {
+     "ref": "MeerKAT.station_types.MeerKAT13.5",
+     "band_note": "MeerKAT receivers cover UHF 544-1088, L 856-1712 and S 1750-3500 MHz only; SKA Bands 3-5b have no MeerKAT data (registry MID_SEFD already gives 'M' dishes no weight there)."
+    }
+   },
+   "baseline_beam": "voltage_product",
+   "projection": "dish",
+   "bands_mhz": {
+    "1": [
+     350,
+     1050
+    ],
+    "2": [
+     950,
+     1760
+    ],
+    "5a": [
+     4600,
+     8500
+    ],
+    "5b": [
+     8300,
+     15400
+    ]
+   }
+  },
+  "MeerKAT": {
+   "registry_keys": [
+    "MeerKAT"
+   ],
+   "station_type_assignment": {
+    "method": "uniform",
+    "type": "MeerKAT13.5"
+   },
+   "station_types": {
+    "MeerKAT13.5": {
+     "name": "MeerKAT 13.5 m dish (offset Gregorian)",
+     "diameter_m": 13.5,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_table",
+       "note": "Stokes-I = 0.5(|H|^2+|V|^2) FWHM along x (l) and y (m), derived by this study from the JimBeam H/V tables (squint ignored); fwhm_coeff = mean/(lambda/13.5 m)",
+       "tables": {
+        "UHF": [
+         {
+          "freq_mhz": 550.0,
+          "fwhm_x_arcmin": 158.37,
+          "fwhm_y_arcmin": 165.46,
+          "fwhm_coeff": 1.1665
+         },
+         {
+          "freq_mhz": 600.0,
+          "fwhm_x_arcmin": 147.15,
+          "fwhm_y_arcmin": 154.41,
+          "fwhm_coeff": 1.185
+         },
+         {
+          "freq_mhz": 650.0,
+          "fwhm_x_arcmin": 134.69,
+          "fwhm_y_arcmin": 140.78,
+          "fwhm_coeff": 1.1727
+         },
+         {
+          "freq_mhz": 700.0,
+          "fwhm_x_arcmin": 123.82,
+          "fwhm_y_arcmin": 129.53,
+          "fwhm_coeff": 1.1615
+         },
+         {
+          "freq_mhz": 750.0,
+          "fwhm_x_arcmin": 114.23,
+          "fwhm_y_arcmin": 119.5,
+          "fwhm_coeff": 1.1481
+         },
+         {
+          "freq_mhz": 800.0,
+          "fwhm_x_arcmin": 106.16,
+          "fwhm_y_arcmin": 111.05,
+          "fwhm_coeff": 1.1381
+         },
+         {
+          "freq_mhz": 850.0,
+          "fwhm_x_arcmin": 99.31,
+          "fwhm_y_arcmin": 103.56,
+          "fwhm_coeff": 1.1294
+         },
+         {
+          "freq_mhz": 900.0,
+          "fwhm_x_arcmin": 93.7,
+          "fwhm_y_arcmin": 97.77,
+          "fwhm_coeff": 1.1286
+         },
+         {
+          "freq_mhz": 950.0,
+          "fwhm_x_arcmin": 89.55,
+          "fwhm_y_arcmin": 93.3,
+          "fwhm_coeff": 1.1378
+         },
+         {
+          "freq_mhz": 1000.0,
+          "fwhm_x_arcmin": 86.45,
+          "fwhm_y_arcmin": 89.84,
+          "fwhm_coeff": 1.1546
+         },
+         {
+          "freq_mhz": 1050.0,
+          "fwhm_x_arcmin": 84.17,
+          "fwhm_y_arcmin": 86.63,
+          "fwhm_coeff": 1.1745
+         }
+        ],
+        "L": [
+         {
+          "freq_mhz": 856.0,
+          "fwhm_x_arcmin": 100.78,
+          "fwhm_y_arcmin": 105.0,
+          "fwhm_coeff": 1.1536
+         },
+         {
+          "freq_mhz": 900.0,
+          "fwhm_x_arcmin": 97.18,
+          "fwhm_y_arcmin": 101.12,
+          "fwhm_coeff": 1.1689
+         },
+         {
+          "freq_mhz": 950.0,
+          "fwhm_x_arcmin": 91.64,
+          "fwhm_y_arcmin": 95.47,
+          "fwhm_coeff": 1.1642
+         },
+         {
+          "freq_mhz": 1000.0,
+          "fwhm_x_arcmin": 86.72,
+          "fwhm_y_arcmin": 90.5,
+          "fwhm_coeff": 1.1607
+         },
+         {
+          "freq_mhz": 1050.0,
+          "fwhm_x_arcmin": 82.15,
+          "fwhm_y_arcmin": 85.74,
+          "fwhm_coeff": 1.1546
+         },
+         {
+          "freq_mhz": 1100.0,
+          "fwhm_x_arcmin": 77.9,
+          "fwhm_y_arcmin": 81.14,
+          "fwhm_coeff": 1.1458
+         },
+         {
+          "freq_mhz": 1150.0,
+          "fwhm_x_arcmin": 73.84,
+          "fwhm_y_arcmin": 77.1,
+          "fwhm_coeff": 1.1369
+         },
+         {
+          "freq_mhz": 1200.0,
+          "fwhm_x_arcmin": 70.25,
+          "fwhm_y_arcmin": 73.31,
+          "fwhm_coeff": 1.1283
+         },
+         {
+          "freq_mhz": 1250.0,
+          "fwhm_x_arcmin": 67.04,
+          "fwhm_y_arcmin": 69.99,
+          "fwhm_coeff": 1.1219
+         },
+         {
+          "freq_mhz": 1300.0,
+          "fwhm_x_arcmin": 64.24,
+          "fwhm_y_arcmin": 67.14,
+          "fwhm_coeff": 1.1187
+         },
+         {
+          "freq_mhz": 1350.0,
+          "fwhm_x_arcmin": 61.9,
+          "fwhm_y_arcmin": 64.55,
+          "fwhm_coeff": 1.1181
+         },
+         {
+          "freq_mhz": 1400.0,
+          "fwhm_x_arcmin": 59.84,
+          "fwhm_y_arcmin": 62.47,
+          "fwhm_coeff": 1.1215
+         },
+         {
+          "freq_mhz": 1450.0,
+          "fwhm_x_arcmin": 58.11,
+          "fwhm_y_arcmin": 60.61,
+          "fwhm_coeff": 1.1275
+         },
+         {
+          "freq_mhz": 1500.0,
+          "fwhm_x_arcmin": 56.75,
+          "fwhm_y_arcmin": 59.06,
+          "fwhm_coeff": 1.1378
+         },
+         {
+          "freq_mhz": 1550.0,
+          "fwhm_x_arcmin": 55.45,
+          "fwhm_y_arcmin": 57.65,
+          "fwhm_coeff": 1.1481
+         },
+         {
+          "freq_mhz": 1600.0,
+          "fwhm_x_arcmin": 54.24,
+          "fwhm_y_arcmin": 56.32,
+          "fwhm_coeff": 1.1586
+         },
+         {
+          "freq_mhz": 1650.0,
+          "fwhm_x_arcmin": 53.34,
+          "fwhm_y_arcmin": 55.16,
+          "fwhm_coeff": 1.1726
+         },
+         {
+          "freq_mhz": 1670.0,
+          "fwhm_x_arcmin": 52.66,
+          "fwhm_y_arcmin": 55.13,
+          "fwhm_coeff": 1.1789
+         },
+         {
+          "freq_mhz": 1712.0,
+          "fwhm_x_arcmin": 51.06,
+          "fwhm_y_arcmin": 53.96,
+          "fwhm_coeff": 1.1776
+         }
+        ],
+        "S": [
+         {
+          "freq_mhz": 1750.0,
+          "fwhm_x_arcmin": 53.82,
+          "fwhm_y_arcmin": 55.69,
+          "fwhm_coeff": 1.2552
+         },
+         {
+          "freq_mhz": 1800.0,
+          "fwhm_x_arcmin": 52.78,
+          "fwhm_y_arcmin": 54.56,
+          "fwhm_coeff": 1.2655
+         },
+         {
+          "freq_mhz": 1850.0,
+          "fwhm_x_arcmin": 51.4,
+          "fwhm_y_arcmin": 53.14,
+          "fwhm_coeff": 1.2667
+         },
+         {
+          "freq_mhz": 1900.0,
+          "fwhm_x_arcmin": 50.14,
+          "fwhm_y_arcmin": 51.84,
+          "fwhm_coeff": 1.269
+         },
+         {
+          "freq_mhz": 1950.0,
+          "fwhm_x_arcmin": 48.95,
+          "fwhm_y_arcmin": 50.59,
+          "fwhm_coeff": 1.2712
+         },
+         {
+          "freq_mhz": 2000.0,
+          "fwhm_x_arcmin": 47.8,
+          "fwhm_y_arcmin": 49.45,
+          "fwhm_coeff": 1.2739
+         },
+         {
+          "freq_mhz": 2050.0,
+          "fwhm_x_arcmin": 46.7,
+          "fwhm_y_arcmin": 48.32,
+          "fwhm_coeff": 1.2758
+         },
+         {
+          "freq_mhz": 2100.0,
+          "fwhm_x_arcmin": 45.7,
+          "fwhm_y_arcmin": 47.23,
+          "fwhm_coeff": 1.2782
+         },
+         {
+          "freq_mhz": 2150.0,
+          "fwhm_x_arcmin": 44.72,
+          "fwhm_y_arcmin": 46.2,
+          "fwhm_coeff": 1.2803
+         },
+         {
+          "freq_mhz": 2200.0,
+          "fwhm_x_arcmin": 43.45,
+          "fwhm_y_arcmin": 44.85,
+          "fwhm_coeff": 1.2723
+         },
+         {
+          "freq_mhz": 2250.0,
+          "fwhm_x_arcmin": 42.83,
+          "fwhm_y_arcmin": 44.16,
+          "fwhm_coeff": 1.2818
+         },
+         {
+          "freq_mhz": 2300.0,
+          "fwhm_x_arcmin": 41.99,
+          "fwhm_y_arcmin": 43.32,
+          "fwhm_coeff": 1.2851
+         },
+         {
+          "freq_mhz": 2350.0,
+          "fwhm_x_arcmin": 41.2,
+          "fwhm_y_arcmin": 42.46,
+          "fwhm_coeff": 1.2877
+         },
+         {
+          "freq_mhz": 2400.0,
+          "fwhm_x_arcmin": 40.42,
+          "fwhm_y_arcmin": 41.67,
+          "fwhm_coeff": 1.2904
+         },
+         {
+          "freq_mhz": 2450.0,
+          "fwhm_x_arcmin": 39.67,
+          "fwhm_y_arcmin": 40.86,
+          "fwhm_coeff": 1.2923
+         },
+         {
+          "freq_mhz": 2500.0,
+          "fwhm_x_arcmin": 38.89,
+          "fwhm_y_arcmin": 40.06,
+          "fwhm_coeff": 1.2928
+         },
+         {
+          "freq_mhz": 2550.0,
+          "fwhm_x_arcmin": 38.14,
+          "fwhm_y_arcmin": 39.27,
+          "fwhm_coeff": 1.2929
+         },
+         {
+          "freq_mhz": 2600.0,
+          "fwhm_x_arcmin": 37.36,
+          "fwhm_y_arcmin": 38.45,
+          "fwhm_coeff": 1.2911
+         },
+         {
+          "freq_mhz": 2650.0,
+          "fwhm_x_arcmin": 36.43,
+          "fwhm_y_arcmin": 37.63,
+          "fwhm_coeff": 1.2854
+         },
+         {
+          "freq_mhz": 2700.0,
+          "fwhm_x_arcmin": 35.66,
+          "fwhm_y_arcmin": 36.81,
+          "fwhm_coeff": 1.2817
+         },
+         {
+          "freq_mhz": 2750.0,
+          "fwhm_x_arcmin": 34.92,
+          "fwhm_y_arcmin": 36.04,
+          "fwhm_coeff": 1.2781
+         },
+         {
+          "freq_mhz": 2800.0,
+          "fwhm_x_arcmin": 34.23,
+          "fwhm_y_arcmin": 35.33,
+          "fwhm_coeff": 1.2756
+         },
+         {
+          "freq_mhz": 2850.0,
+          "fwhm_x_arcmin": 33.62,
+          "fwhm_y_arcmin": 34.66,
+          "fwhm_coeff": 1.2746
+         },
+         {
+          "freq_mhz": 2900.0,
+          "fwhm_x_arcmin": 33.03,
+          "fwhm_y_arcmin": 34.05,
+          "fwhm_coeff": 1.2742
+         },
+         {
+          "freq_mhz": 2950.0,
+          "fwhm_x_arcmin": 32.41,
+          "fwhm_y_arcmin": 33.41,
+          "fwhm_coeff": 1.2718
+         },
+         {
+          "freq_mhz": 3000.0,
+          "fwhm_x_arcmin": 31.71,
+          "fwhm_y_arcmin": 32.71,
+          "fwhm_coeff": 1.2657
+         },
+         {
+          "freq_mhz": 3050.0,
+          "fwhm_x_arcmin": 32.16,
+          "fwhm_y_arcmin": 33.07,
+          "fwhm_coeff": 1.3029
+         },
+         {
+          "freq_mhz": 3100.0,
+          "fwhm_x_arcmin": 30.86,
+          "fwhm_y_arcmin": 31.71,
+          "fwhm_coeff": 1.2704
+         },
+         {
+          "freq_mhz": 3150.0,
+          "fwhm_x_arcmin": 29.62,
+          "fwhm_y_arcmin": 30.55,
+          "fwhm_coeff": 1.2413
+         },
+         {
+          "freq_mhz": 3200.0,
+          "fwhm_x_arcmin": 29.96,
+          "fwhm_y_arcmin": 30.85,
+          "fwhm_coeff": 1.2746
+         },
+         {
+          "freq_mhz": 3250.0,
+          "fwhm_x_arcmin": 30.55,
+          "fwhm_y_arcmin": 31.23,
+          "fwhm_coeff": 1.3149
+         },
+         {
+          "freq_mhz": 3300.0,
+          "fwhm_x_arcmin": 27.8,
+          "fwhm_y_arcmin": 28.65,
+          "fwhm_coeff": 1.22
+         },
+         {
+          "freq_mhz": 3350.0,
+          "fwhm_x_arcmin": 28.04,
+          "fwhm_y_arcmin": 28.89,
+          "fwhm_coeff": 1.2491
+         },
+         {
+          "freq_mhz": 3400.0,
+          "fwhm_x_arcmin": 29.37,
+          "fwhm_y_arcmin": 30.02,
+          "fwhm_coeff": 1.3225
+         },
+         {
+          "freq_mhz": 3450.0,
+          "fwhm_x_arcmin": 26.73,
+          "fwhm_y_arcmin": 27.43,
+          "fwhm_coeff": 1.224
+         }
+        ]
+       },
+       "interp": "linear in frequency within a band table; below 550 MHz hold the 550 MHz fwhm_coeff (extrapolation, flag it)"
+      },
+      "valid_freq_mhz": [
+       544,
+       3500
+      ],
+      "valid_down_to_power": 0.05
+     },
+     "simple_alternative": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_arcmin_at_ref",
+       "fwhm_arcmin": 57.5,
+       "ref_freq_mhz": 1500,
+       "scaling": "1/freq"
+      },
+      "source": [
+       "mauch2020"
+      ],
+      "note": "Horizontal cut; vertical is ~4% wider (Table 1). Equals 1.13 lambda/D."
+     },
+     "first_null_over_fwhm": 1.2616,
+     "first_sidelobe_db": -23.0,
+     "source": [
+      "katbeam",
+      "mauch2020"
+     ],
+     "licence_note": "katbeam is BSD-3-Clause; keep its copyright notice if the raw JimBeam tables are copied",
+     "confidence": "high (UHF, L), medium (S)"
+    }
+   },
+   "baseline_beam": "voltage_product",
+   "projection": "dish"
+  },
+  "SKA-LOW": {
+   "registry_keys": [
+    "SKA-LOW-AA0.5",
+    "SKA-LOW-AA1",
+    "SKA-LOW-AA2",
+    "SKA-LOW-AAstar",
+    "SKA-LOW-AA4",
+    "SKA1LOW"
+   ],
+   "station_type_assignment": {
+    "method": "uniform",
+    "type": "LOW38"
+   },
+   "station_types": {
+    "LOW38": {
+     "name": "SKA-Low station, 256 SKALA4.1 log-periodic antennas, 38 m nominal",
+     "diameter_m": 38.0,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "effective_diameter_m": 38.3,
+      "effective_diameter_note": "Airy with D_eff = 38.3 m reproduces the computed zenith array factor (1.019-1.025 lambda/38 m) to |dP| < 0.001 in the main lobe",
+      "projection": "planar",
+      "projection_rule": "evaluate the Airy pattern of the horizontal-plane direction-cosine offset |(l_h,m_h) - (l_h0,m_h0)| with l_h = cos(el) sin(az), m_h = cos(el) cos(az); this is exact for a planar array with identical elements. It gives FWHM_el ~ FWHM_zenith/sin(el) (within 1% for el >= 45 deg; at el 30 deg 2-3% wider at >= 110 MHz and ~5% wider at 50 MHz), with FWHM_az unchanged",
+      "valid_freq_mhz": [
+       50,
+       350
+      ],
+      "valid_down_to_power": 0.05
+     },
+     "element_beam": {
+      "optional": true,
+      "note": "Isolated SKALA4.1 HPBW ~64 deg (E-plane) x 82 deg (H-plane), band mean; matters only for fields > ~10 deg or low elevation",
+      "source": [
+       "mckay2025"
+      ]
+     },
+     "derived_values": {
+      "zenith_fwhm_coeff_range": [
+       1.019,
+       1.025
+      ],
+      "first_null_lambda_over_d": 1.21,
+      "first_sidelobe_db": -17.7,
+      "el45_el_axis_coeff": [
+       1.441,
+       1.459
+      ],
+      "el30_el_axis_coeff": [
+       2.039,
+       2.151
+      ],
+      "az_axis_coeff_any_el": [
+       1.02,
+       1.024
+      ],
+      "note": "Computed by this study from as-built layouts s8-1, s9-2, s10-3, s16-1 with uniform weights and isotropic elements; outermost antenna centres lie 19.73-19.77 m from the centroid"
+     },
+     "discrepancy": "Bolli et al. 2022 (AAVS2, as quoted) give 1.2 deg at 350 MHz; the as-built AA layouts here give 1.32 deg and an Airy of 38 m gives 1.33 deg. Unresolved: the full paper was not retrieved and AAVS2 used a different layout.",
+     "source": [
+      "ska_low_tmdata",
+      "sdp_low_test_vp",
+      "bolli2022"
+     ],
+     "confidence": "medium-high (array factor); element pattern omitted"
+    }
+   },
+   "baseline_beam": "identical_stations",
+   "projection": "planar"
+  },
+  "LOFAR": {
+   "registry_keys": [
+    "LOFAR:dutch",
+    "LOFAR:ilt"
+   ],
+   "station_type_assignment": {
+    "method": "index_ranges",
+    "by_mode": {
+     "HBA": [
+      {
+       "indices": [
+        0,
+        47
+       ],
+       "type": "HBA_DUTCH_24TILE",
+       "what": "24 core stations x HBA0/HBA1"
+      },
+      {
+       "indices": [
+        48,
+        61
+       ],
+       "type": "HBA_DUTCH_24TILE",
+       "what": "14 remote stations, inner 24 tiles"
+      },
+      {
+       "indices": [
+        62,
+        75
+       ],
+       "type": "HBA_INTL_96TILE",
+       "what": "14 international stations (LOFAR:ilt only)"
+      }
+     ],
+     "LBA": [
+      {
+       "indices": [
+        0,
+        61
+       ],
+       "type": "LBA_OUTER",
+       "what": "Dutch stations (approximate; registry layout is HBA sub-station positions)"
+      },
+      {
+       "indices": [
+        62,
+        75
+       ],
+       "type": "LBA_INTL",
+       "what": "14 international stations (LOFAR:ilt only; approximate)"
+      }
+     ]
+    },
+    "check": "Identified from the layout: indices 62-75 lie 224-1076 km from the array centre",
+    "lba_note": "Registry layouts are HBA sub-station positions (core stations split in two); no LBA layout exists. Use LBA_OUTER for Dutch and LBA_INTL for international stations, and treat this as approximate."
+   },
+   "station_types": {
+    "HBA_DUTCH_24TILE": {
+     "name": "LOFAR HBA Dutch station in HBA_DUAL_INNER (core sub-station or remote inner 24 tiles)",
+     "diameter_m": 30.75,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.02
+      },
+      "projection": "planar",
+      "valid_freq_mhz": [
+       110,
+       250
+      ],
+      "valid_down_to_power": 0.1
+     },
+     "source": [
+      "vanhaarlem2013",
+      "shimwell2017"
+     ],
+     "confidence": "high (main lobe)"
+    },
+    "HBA_REMOTE_48TILE": {
+     "name": "LOFAR HBA remote station, all 48 tiles (HBA_DUAL / HBA_JOINED; not used by LoTSS)",
+     "diameter_m": 41.05,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.02
+      },
+      "projection": "planar",
+      "valid_freq_mhz": [
+       110,
+       250
+      ]
+     },
+     "source": [
+      "vanhaarlem2013"
+     ],
+     "confidence": "medium"
+    },
+    "HBA_INTL_96TILE": {
+     "name": "LOFAR HBA international station, 96 tiles",
+     "diameter_m": 56.5,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.02
+      },
+      "projection": "planar",
+      "valid_freq_mhz": [
+       110,
+       250
+      ]
+     },
+     "source": [
+      "vanhaarlem2013",
+      "morabito2025"
+     ],
+     "confidence": "medium (alpha measured only for core stations)"
+    },
+    "LBA_OUTER": {
+     "name": "LOFAR LBA Dutch station, LBA_OUTER (48 outer dipoles)",
+     "diameter_m": 81.34,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.1
+      },
+      "projection": "planar",
+      "valid_freq_mhz": [
+       10,
+       90
+      ]
+     },
+     "alternative": {
+      "effective_diameter_m": 84.0,
+      "fwhm_coeff_vs_84m": 1.0,
+      "fwhm_deg_at_54mhz": 3.8,
+      "source": [
+       "degasperin2021"
+      ],
+      "note": "Implies 0.97 lambda/81.34 m, about 12% narrower than van Haarlem's alpha = 1.1"
+     },
+     "source": [
+      "vanhaarlem2013"
+     ],
+     "confidence": "low-medium"
+    },
+    "LBA_INNER": {
+     "name": "LOFAR LBA Dutch station, LBA_INNER",
+     "diameter_m": 32.25,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.1
+      },
+      "projection": "planar",
+      "valid_freq_mhz": [
+       10,
+       90
+      ]
+     },
+     "source": [
+      "vanhaarlem2013"
+     ],
+     "confidence": "medium (alpha = 1.10 +/- 0.02 measured)"
+    },
+    "LBA_INTL": {
+     "name": "LOFAR LBA international station, 96 dipoles",
+     "diameter_m": 65.0,
+     "model": {
+      "kind": "aperture_array",
+      "shape": "airy",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.1
+      },
+      "projection": "planar",
+      "valid_freq_mhz": [
+       10,
+       90
+      ]
+     },
+     "source": [
+      "vanhaarlem2013"
+     ],
+     "confidence": "low-medium"
+    }
+   },
+   "tile_beam": {
+    "optional": true,
+    "applies_to": "HBA",
+    "model": "array factor of a 4x4 grid at 1.25 m spacing (5 m tile), pointed at the phase centre; FWHM 22.5 deg at 140 MHz (isotropic elements, computed); ~20 deg quoted",
+    "source": [
+     "vanhaarlem2013",
+     "shimwell2017"
+    ]
+   },
+   "baseline_beam": "voltage_product",
+   "projection": "planar"
+  },
+  "VLA": {
+   "registry_keys": [
+    "VLA:a",
+    "VLA:b",
+    "VLA:c",
+    "VLA:d",
+    "VLA:bna",
+    "VLA:cnb",
+    "VLA:dnc"
+   ],
+   "station_type_assignment": {
+    "method": "uniform",
+    "type": "VLA25"
+   },
+   "station_types": {
+    "VLA25": {
+     "name": "VLA 25 m (Cassegrain L-Q; prime-focus P and 4)",
+     "diameter_m": 25.0,
+     "model": {
+      "kind": "vla_polynomial",
+      "form": "P(r) = sum_k a_k (r_arcmin * nu_GHz)^(2k), k = 0..3 (P band: 0..4)",
+      "evaluation": "Use the row nearest in frequency within the band (CASA PBMath1DEVLA rule) and scale by nu. Set P = 0 beyond r_clip_arcmin_ghz, where the fit reaches its first minimum or zero. Fits use data down to the 5% power level.",
+      "table_notes": "Memo 195 lists 10052 MHz twice. The second entry is stored here as 11052 (it falls in the 11 GHz slot). CASA PBMath1DEVLA keeps only the second 10052 entry, because a std::map overwrites duplicates. Rows 6148 and 37820 break the 128 MHz pattern but match both the memo and CASA, so they are kept as published. 1616 and 2308 MHz have no fit (RFI).",
+      "bands": {
+       "P": {
+        "freq_range_mhz": [
+         224,
+         480
+        ],
+        "rows": [
+         {
+          "freq_mhz": 232,
+          "coeffs": [
+           1.0,
+           -0.001137,
+           5.19e-07,
+           -1.04e-10,
+           7.1e-15
+          ],
+          "hwhm_arcmin_ghz": 23.9,
+          "fwhm_arcmin_ghz": 47.88,
+          "r_p05_arcmin_ghz": 50.74,
+          "r_clip_arcmin_ghz": 57.86,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 246,
+          "coeffs": [
+           1.0,
+           -0.00113,
+           5.04e-07,
+           -1.02e-10,
+           7.7e-15
+          ],
+          "hwhm_arcmin_ghz": 23.9,
+          "fwhm_arcmin_ghz": 47.85,
+          "r_p05_arcmin_ghz": 46.53,
+          "r_clip_arcmin_ghz": 59.51,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 281,
+          "coeffs": [
+           1.0,
+           -0.001106,
+           5.11e-07,
+           -1.1e-10,
+           9.1e-15
+          ],
+          "hwhm_arcmin_ghz": 24.4,
+          "fwhm_arcmin_ghz": 48.84,
+          "r_p05_arcmin_ghz": 54.15,
+          "r_clip_arcmin_ghz": 60.66,
+          "p_at_clip": 0.037
+         },
+         {
+          "freq_mhz": 296,
+          "coeffs": [
+           1.0,
+           -0.001125,
+           5.27e-07,
+           -1.14e-10,
+           9.6e-15
+          ],
+          "hwhm_arcmin_ghz": 24.2,
+          "fwhm_arcmin_ghz": 48.41,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 55.73,
+          "p_at_clip": 0.0674
+         },
+         {
+          "freq_mhz": 312,
+          "coeffs": [
+           1.0,
+           -0.00103,
+           4.44e-07,
+           -8.9e-11,
+           6.8e-15
+          ],
+          "hwhm_arcmin_ghz": 25.3,
+          "fwhm_arcmin_ghz": 50.63,
+          "r_p05_arcmin_ghz": 55.8,
+          "r_clip_arcmin_ghz": 64.33,
+          "p_at_clip": 0.0281
+         },
+         {
+          "freq_mhz": 328,
+          "coeffs": [
+           1.0,
+           -0.00098,
+           4.25e-07,
+           -8.7e-11,
+           6.9e-15
+          ],
+          "hwhm_arcmin_ghz": 26.3,
+          "fwhm_arcmin_ghz": 52.47,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 62.18,
+          "p_at_clip": 0.0777
+         },
+         {
+          "freq_mhz": 344,
+          "coeffs": [
+           1.0,
+           -0.000974,
+           4.09e-07,
+           -7.6e-11,
+           5.3e-15
+          ],
+          "hwhm_arcmin_ghz": 26.2,
+          "fwhm_arcmin_ghz": 52.45,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 54.62,
+          "p_at_clip": 0.1363
+         },
+         {
+          "freq_mhz": 357,
+          "coeffs": [
+           1.0,
+           -0.000996,
+           4.23e-07,
+           -7.9e-11,
+           5.1e-15
+          ],
+          "hwhm_arcmin_ghz": 25.9,
+          "fwhm_arcmin_ghz": 51.76,
+          "r_p05_arcmin_ghz": 61.82,
+          "r_clip_arcmin_ghz": 65.64,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 382,
+          "coeffs": [
+           1.0,
+           -0.001002,
+           4.39e-07,
+           -8.8e-11,
+           6.4e-15
+          ],
+          "hwhm_arcmin_ghz": 25.9,
+          "fwhm_arcmin_ghz": 51.81,
+          "r_p05_arcmin_ghz": 60.18,
+          "r_clip_arcmin_ghz": 65.57,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 392,
+          "coeffs": [
+           1.0,
+           -0.001067,
+           5.13e-07,
+           -1.12e-10,
+           9e-15
+          ],
+          "hwhm_arcmin_ghz": 25.3,
+          "fwhm_arcmin_ghz": 50.55,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 65.88,
+          "p_at_clip": 0.0693
+         },
+         {
+          "freq_mhz": 403,
+          "coeffs": [
+           1.0,
+           -0.001057,
+           4.9e-07,
+           -1.06e-10,
+           8.7e-15
+          ],
+          "hwhm_arcmin_ghz": 25.2,
+          "fwhm_arcmin_ghz": 50.45,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 63.08,
+          "p_at_clip": 0.0552
+         },
+         {
+          "freq_mhz": 421,
+          "coeffs": [
+           1.0,
+           -0.001154,
+           5.85e-07,
+           -1.33e-10,
+           1.08e-14
+          ],
+          "hwhm_arcmin_ghz": 24.2,
+          "fwhm_arcmin_ghz": 48.36,
+          "r_p05_arcmin_ghz": 58.76,
+          "r_clip_arcmin_ghz": 62.98,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 458,
+          "coeffs": [
+           1.0,
+           -0.000993,
+           4.67e-07,
+           -1.04e-10,
+           8.8e-15
+          ],
+          "hwhm_arcmin_ghz": 26.5,
+          "fwhm_arcmin_ghz": 52.93,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 63.0,
+          "p_at_clip": 0.0967
+         },
+         {
+          "freq_mhz": 470,
+          "coeffs": [
+           1.0,
+           -0.00101,
+           4.85e-07,
+           -1.07e-10,
+           8.6e-15
+          ],
+          "hwhm_arcmin_ghz": 26.3,
+          "fwhm_arcmin_ghz": 52.6,
+          "r_p05_arcmin_ghz": null,
+          "r_clip_arcmin_ghz": 67.52,
+          "p_at_clip": 0.0521
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 50.5
+       },
+       "L": {
+        "freq_range_mhz": [
+         1000,
+         2003
+        ],
+        "rows": [
+         {
+          "freq_mhz": 1040,
+          "coeffs": [
+           1.0,
+           -0.001529,
+           8.69e-07,
+           -1.88e-10
+          ],
+          "hwhm_arcmin_ghz": 20.4,
+          "fwhm_arcmin_ghz": 40.83,
+          "r_p05_arcmin_ghz": 37.2,
+          "r_clip_arcmin_ghz": 40.52,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1104,
+          "coeffs": [
+           1.0,
+           -0.001486,
+           8.15e-07,
+           -1.68e-10
+          ],
+          "hwhm_arcmin_ghz": 20.69,
+          "fwhm_arcmin_ghz": 41.38,
+          "r_p05_arcmin_ghz": 37.84,
+          "r_clip_arcmin_ghz": 41.49,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1168,
+          "coeffs": [
+           1.0,
+           -0.001439,
+           7.53e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 20.98,
+          "fwhm_arcmin_ghz": 41.97,
+          "r_p05_arcmin_ghz": 38.44,
+          "r_clip_arcmin_ghz": 42.76,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1232,
+          "coeffs": [
+           1.0,
+           -0.00145,
+           7.87e-07,
+           -1.63e-10
+          ],
+          "hwhm_arcmin_ghz": 20.99,
+          "fwhm_arcmin_ghz": 41.98,
+          "r_p05_arcmin_ghz": 38.43,
+          "r_clip_arcmin_ghz": 41.78,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1296,
+          "coeffs": [
+           1.0,
+           -0.001428,
+           7.62e-07,
+           -1.54e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.3,
+          "r_p05_arcmin_ghz": 38.93,
+          "r_clip_arcmin_ghz": 42.45,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1360,
+          "coeffs": [
+           1.0,
+           -0.001449,
+           8.02e-07,
+           -1.74e-10
+          ],
+          "hwhm_arcmin_ghz": 21.06,
+          "fwhm_arcmin_ghz": 42.12,
+          "r_p05_arcmin_ghz": 38.36,
+          "r_clip_arcmin_ghz": 41.21,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1424,
+          "coeffs": [
+           1.0,
+           -0.001462,
+           8.23e-07,
+           -1.83e-10
+          ],
+          "hwhm_arcmin_ghz": 21.0,
+          "fwhm_arcmin_ghz": 41.98,
+          "r_p05_arcmin_ghz": 38.23,
+          "r_clip_arcmin_ghz": 40.94,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1488,
+          "coeffs": [
+           1.0,
+           -0.001455,
+           7.92e-07,
+           -1.63e-10
+          ],
+          "hwhm_arcmin_ghz": 20.95,
+          "fwhm_arcmin_ghz": 41.91,
+          "r_p05_arcmin_ghz": 38.68,
+          "r_clip_arcmin_ghz": 42.2,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1552,
+          "coeffs": [
+           1.0,
+           -0.001435,
+           7.54e-07,
+           -1.49e-10
+          ],
+          "hwhm_arcmin_ghz": 20.03,
+          "fwhm_arcmin_ghz": 42.06,
+          "r_p05_arcmin_ghz": 38.1,
+          "r_clip_arcmin_ghz": 41.79,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1680,
+          "coeffs": [
+           1.0,
+           -0.001443,
+           7.74e-07,
+           -1.57e-10
+          ],
+          "hwhm_arcmin_ghz": 20.02,
+          "fwhm_arcmin_ghz": 42.04,
+          "r_p05_arcmin_ghz": 38.53,
+          "r_clip_arcmin_ghz": 42.08,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1744,
+          "coeffs": [
+           1.0,
+           -0.001462,
+           8.02e-07,
+           -1.69e-10
+          ],
+          "hwhm_arcmin_ghz": 20.91,
+          "fwhm_arcmin_ghz": 41.82,
+          "r_p05_arcmin_ghz": 38.15,
+          "r_clip_arcmin_ghz": 41.36,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1808,
+          "coeffs": [
+           1.0,
+           -0.001488,
+           8.38e-07,
+           -1.83e-10
+          ],
+          "hwhm_arcmin_ghz": 20.76,
+          "fwhm_arcmin_ghz": 41.5,
+          "r_p05_arcmin_ghz": 37.86,
+          "r_clip_arcmin_ghz": 40.86,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1872,
+          "coeffs": [
+           1.0,
+           -0.001486,
+           8.26e-07,
+           -1.75e-10
+          ],
+          "hwhm_arcmin_ghz": 20.73,
+          "fwhm_arcmin_ghz": 41.46,
+          "r_p05_arcmin_ghz": 37.97,
+          "r_clip_arcmin_ghz": 41.3,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 1936,
+          "coeffs": [
+           1.0,
+           -0.001459,
+           7.93e-07,
+           -1.62e-10
+          ],
+          "hwhm_arcmin_ghz": 20.92,
+          "fwhm_arcmin_ghz": 41.83,
+          "r_p05_arcmin_ghz": 38.66,
+          "r_clip_arcmin_ghz": 42.32,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2000,
+          "coeffs": [
+           1.0,
+           -0.001508,
+           8.31e-07,
+           -1.68e-10
+          ],
+          "hwhm_arcmin_ghz": 20.51,
+          "fwhm_arcmin_ghz": 41.03,
+          "r_p05_arcmin_ghz": 37.95,
+          "r_clip_arcmin_ghz": 42.29,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 41.75
+       },
+       "S": {
+        "freq_range_mhz": [
+         2001,
+         4001
+        ],
+        "rows": [
+         {
+          "freq_mhz": 2052,
+          "coeffs": [
+           1.0,
+           -0.001429,
+           7.52e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 21.1,
+          "fwhm_arcmin_ghz": 42.19,
+          "r_p05_arcmin_ghz": 38.92,
+          "r_clip_arcmin_ghz": 42.96,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2180,
+          "coeffs": [
+           1.0,
+           -0.001389,
+           7.06e-07,
+           -1.33e-10
+          ],
+          "hwhm_arcmin_ghz": 21.38,
+          "fwhm_arcmin_ghz": 42.75,
+          "r_p05_arcmin_ghz": 39.21,
+          "r_clip_arcmin_ghz": 43.38,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2436,
+          "coeffs": [
+           1.0,
+           -0.001377,
+           6.9e-07,
+           -1.27e-10
+          ],
+          "hwhm_arcmin_ghz": 21.45,
+          "fwhm_arcmin_ghz": 42.91,
+          "r_p05_arcmin_ghz": 39.41,
+          "r_clip_arcmin_ghz": 43.9,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2564,
+          "coeffs": [
+           1.0,
+           -0.001381,
+           6.92e-07,
+           -1.26e-10
+          ],
+          "hwhm_arcmin_ghz": 21.42,
+          "fwhm_arcmin_ghz": 42.83,
+          "r_p05_arcmin_ghz": 39.62,
+          "r_clip_arcmin_ghz": 44.54,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2692,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.23e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.29,
+          "fwhm_arcmin_ghz": 42.58,
+          "r_p05_arcmin_ghz": 38.82,
+          "r_clip_arcmin_ghz": 42.61,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2820,
+          "coeffs": [
+           1.0,
+           -0.001433,
+           7.62e-07,
+           -1.54e-10
+          ],
+          "hwhm_arcmin_ghz": 21.09,
+          "fwhm_arcmin_ghz": 42.17,
+          "r_p05_arcmin_ghz": 38.4,
+          "r_clip_arcmin_ghz": 41.87,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 2948,
+          "coeffs": [
+           1.0,
+           -0.001433,
+           7.46e-07,
+           -1.42e-10
+          ],
+          "hwhm_arcmin_ghz": 21.03,
+          "fwhm_arcmin_ghz": 42.05,
+          "r_p05_arcmin_ghz": 38.71,
+          "r_clip_arcmin_ghz": 43.28,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3052,
+          "coeffs": [
+           1.0,
+           -0.001467,
+           8.05e-07,
+           -1.7e-10
+          ],
+          "hwhm_arcmin_ghz": 20.87,
+          "fwhm_arcmin_ghz": 41.72,
+          "r_p05_arcmin_ghz": 37.89,
+          "r_clip_arcmin_ghz": 41.07,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3180,
+          "coeffs": [
+           1.0,
+           -0.001497,
+           8.38e-07,
+           -1.8e-10
+          ],
+          "hwhm_arcmin_ghz": 20.66,
+          "fwhm_arcmin_ghz": 41.3,
+          "r_p05_arcmin_ghz": 37.59,
+          "r_clip_arcmin_ghz": 40.79,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3308,
+          "coeffs": [
+           1.0,
+           -0.001504,
+           8.37e-07,
+           -1.77e-10
+          ],
+          "hwhm_arcmin_ghz": 20.58,
+          "fwhm_arcmin_ghz": 41.14,
+          "r_p05_arcmin_ghz": 37.37,
+          "r_clip_arcmin_ghz": 40.75,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3436,
+          "coeffs": [
+           1.0,
+           -0.001521,
+           8.63e-07,
+           -1.88e-10
+          ],
+          "hwhm_arcmin_ghz": 20.49,
+          "fwhm_arcmin_ghz": 40.96,
+          "r_p05_arcmin_ghz": 37.18,
+          "r_clip_arcmin_ghz": 40.34,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3564,
+          "coeffs": [
+           1.0,
+           -0.001505,
+           8.37e-07,
+           -1.75e-10
+          ],
+          "hwhm_arcmin_ghz": 20.57,
+          "fwhm_arcmin_ghz": 41.13,
+          "r_p05_arcmin_ghz": 37.65,
+          "r_clip_arcmin_ghz": 41.28,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3692,
+          "coeffs": [
+           1.0,
+           -0.001521,
+           8.51e-07,
+           -1.79e-10
+          ],
+          "hwhm_arcmin_ghz": 20.44,
+          "fwhm_arcmin_ghz": 40.88,
+          "r_p05_arcmin_ghz": 37.23,
+          "r_clip_arcmin_ghz": 40.84,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3820,
+          "coeffs": [
+           1.0,
+           -0.001534,
+           8.57e-07,
+           -1.77e-10
+          ],
+          "hwhm_arcmin_ghz": 20.33,
+          "fwhm_arcmin_ghz": 40.65,
+          "r_p05_arcmin_ghz": 37.15,
+          "r_clip_arcmin_ghz": 41.18,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 3948,
+          "coeffs": [
+           1.0,
+           -0.001516,
+           8.3e-07,
+           -1.66e-10
+          ],
+          "hwhm_arcmin_ghz": 20.43,
+          "fwhm_arcmin_ghz": 40.85,
+          "r_p05_arcmin_ghz": 37.33,
+          "r_clip_arcmin_ghz": 41.77,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 41.74
+       },
+       "C": {
+        "freq_range_mhz": [
+         4000,
+         8001
+        ],
+        "rows": [
+         {
+          "freq_mhz": 4052,
+          "coeffs": [
+           1.0,
+           -0.001406,
+           7.41e-07,
+           -1.48e-10
+          ],
+          "hwhm_arcmin_ghz": 21.32,
+          "fwhm_arcmin_ghz": 42.65,
+          "r_p05_arcmin_ghz": 39.36,
+          "r_clip_arcmin_ghz": 42.88,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4180,
+          "coeffs": [
+           1.0,
+           -0.001385,
+           7.09e-07,
+           -1.36e-10
+          ],
+          "hwhm_arcmin_ghz": 21.44,
+          "fwhm_arcmin_ghz": 42.88,
+          "r_p05_arcmin_ghz": 39.38,
+          "r_clip_arcmin_ghz": 43.24,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4308,
+          "coeffs": [
+           1.0,
+           -0.00138,
+           7.08e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.5,
+          "fwhm_arcmin_ghz": 42.99,
+          "r_p05_arcmin_ghz": 39.5,
+          "r_clip_arcmin_ghz": 43.2,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4436,
+          "coeffs": [
+           1.0,
+           -0.001362,
+           6.95e-07,
+           -1.35e-10
+          ],
+          "hwhm_arcmin_ghz": 21.65,
+          "fwhm_arcmin_ghz": 43.32,
+          "r_p05_arcmin_ghz": 39.79,
+          "r_clip_arcmin_ghz": 43.28,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4564,
+          "coeffs": [
+           1.0,
+           -0.001365,
+           6.92e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.62,
+          "fwhm_arcmin_ghz": 43.23,
+          "r_p05_arcmin_ghz": 40.08,
+          "r_clip_arcmin_ghz": 44.03,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4692,
+          "coeffs": [
+           1.0,
+           -0.001339,
+           6.56e-07,
+           -1.17e-10
+          ],
+          "hwhm_arcmin_ghz": 21.78,
+          "fwhm_arcmin_ghz": 43.56,
+          "r_p05_arcmin_ghz": 40.72,
+          "r_clip_arcmin_ghz": 45.62,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4820,
+          "coeffs": [
+           1.0,
+           -0.001371,
+           7.06e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.6,
+          "fwhm_arcmin_ghz": 43.19,
+          "r_p05_arcmin_ghz": 39.35,
+          "r_clip_arcmin_ghz": 42.62,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 4948,
+          "coeffs": [
+           1.0,
+           -0.001358,
+           6.91e-07,
+           -1.34e-10
+          ],
+          "hwhm_arcmin_ghz": 21.7,
+          "fwhm_arcmin_ghz": 43.39,
+          "r_p05_arcmin_ghz": 39.81,
+          "r_clip_arcmin_ghz": 43.29,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5052,
+          "coeffs": [
+           1.0,
+           -0.00136,
+           6.91e-07,
+           -1.33e-10
+          ],
+          "hwhm_arcmin_ghz": 21.68,
+          "fwhm_arcmin_ghz": 43.34,
+          "r_p05_arcmin_ghz": 39.87,
+          "r_clip_arcmin_ghz": 43.48,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5180,
+          "coeffs": [
+           1.0,
+           -0.001353,
+           6.74e-07,
+           -1.25e-10
+          ],
+          "hwhm_arcmin_ghz": 21.7,
+          "fwhm_arcmin_ghz": 43.36,
+          "r_p05_arcmin_ghz": 39.89,
+          "r_clip_arcmin_ghz": 43.98,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5308,
+          "coeffs": [
+           1.0,
+           -0.001359,
+           6.82e-07,
+           -1.27e-10
+          ],
+          "hwhm_arcmin_ghz": 21.64,
+          "fwhm_arcmin_ghz": 43.29,
+          "r_p05_arcmin_ghz": 40.11,
+          "r_clip_arcmin_ghz": 44.28,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5436,
+          "coeffs": [
+           1.0,
+           -0.00138,
+           7.05e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.51,
+          "fwhm_arcmin_ghz": 42.95,
+          "r_p05_arcmin_ghz": 39.0,
+          "r_clip_arcmin_ghz": 42.51,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5564,
+          "coeffs": [
+           1.0,
+           -0.001376,
+           6.99e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.51,
+          "fwhm_arcmin_ghz": 43.02,
+          "r_p05_arcmin_ghz": 40.11,
+          "r_clip_arcmin_ghz": 44.42,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5692,
+          "coeffs": [
+           1.0,
+           -0.001405,
+           7.39e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 21.33,
+          "fwhm_arcmin_ghz": 42.65,
+          "r_p05_arcmin_ghz": 39.39,
+          "r_clip_arcmin_ghz": 42.96,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5820,
+          "coeffs": [
+           1.0,
+           -0.001394,
+           7.29e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.42,
+          "fwhm_arcmin_ghz": 42.83,
+          "r_p05_arcmin_ghz": 39.42,
+          "r_clip_arcmin_ghz": 42.89,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 5948,
+          "coeffs": [
+           1.0,
+           -0.001428,
+           7.57e-07,
+           -1.57e-10
+          ],
+          "hwhm_arcmin_ghz": 21.16,
+          "fwhm_arcmin_ghz": 42.22,
+          "r_p05_arcmin_ghz": 37.63,
+          "r_clip_arcmin_ghz": 40.59,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6052,
+          "coeffs": [
+           1.0,
+           -0.001445,
+           7.68e-07,
+           -1.5e-10
+          ],
+          "hwhm_arcmin_ghz": 20.98,
+          "fwhm_arcmin_ghz": 41.96,
+          "r_p05_arcmin_ghz": 39.09,
+          "r_clip_arcmin_ghz": 43.45,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6148,
+          "coeffs": [
+           1.0,
+           -0.001422,
+           7.38e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.13,
+          "fwhm_arcmin_ghz": 42.26,
+          "r_p05_arcmin_ghz": 39.88,
+          "r_clip_arcmin_ghz": 45.07,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6308,
+          "coeffs": [
+           1.0,
+           -0.001463,
+           7.94e-07,
+           -1.62e-10
+          ],
+          "hwhm_arcmin_ghz": 20.88,
+          "fwhm_arcmin_ghz": 41.74,
+          "r_p05_arcmin_ghz": 38.38,
+          "r_clip_arcmin_ghz": 42.05,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6436,
+          "coeffs": [
+           1.0,
+           -0.001478,
+           8.22e-07,
+           -1.74e-10
+          ],
+          "hwhm_arcmin_ghz": 20.82,
+          "fwhm_arcmin_ghz": 41.62,
+          "r_p05_arcmin_ghz": 38.4,
+          "r_clip_arcmin_ghz": 41.73,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6564,
+          "coeffs": [
+           1.0,
+           -0.001473,
+           8e-07,
+           -1.62e-10
+          ],
+          "hwhm_arcmin_ghz": 20.79,
+          "fwhm_arcmin_ghz": 41.56,
+          "r_p05_arcmin_ghz": 38.25,
+          "r_clip_arcmin_ghz": 42.13,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6692,
+          "coeffs": [
+           1.0,
+           -0.001455,
+           7.76e-07,
+           -1.53e-10
+          ],
+          "hwhm_arcmin_ghz": 20.91,
+          "fwhm_arcmin_ghz": 41.79,
+          "r_p05_arcmin_ghz": 38.5,
+          "r_clip_arcmin_ghz": 42.66,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6820,
+          "coeffs": [
+           1.0,
+           -0.001487,
+           8.22e-07,
+           -1.72e-10
+          ],
+          "hwhm_arcmin_ghz": 20.71,
+          "fwhm_arcmin_ghz": 41.41,
+          "r_p05_arcmin_ghz": 37.92,
+          "r_clip_arcmin_ghz": 41.41,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 6948,
+          "coeffs": [
+           1.0,
+           -0.001472,
+           8.05e-07,
+           -1.67e-10
+          ],
+          "hwhm_arcmin_ghz": 20.82,
+          "fwhm_arcmin_ghz": 41.62,
+          "r_p05_arcmin_ghz": 38.01,
+          "r_clip_arcmin_ghz": 41.47,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7052,
+          "coeffs": [
+           1.0,
+           -0.00147,
+           8.01e-07,
+           -1.64e-10
+          ],
+          "hwhm_arcmin_ghz": 20.8,
+          "fwhm_arcmin_ghz": 41.64,
+          "r_p05_arcmin_ghz": 38.27,
+          "r_clip_arcmin_ghz": 41.95,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7180,
+          "coeffs": [
+           1.0,
+           -0.001503,
+           8.5e-07,
+           -1.84e-10
+          ],
+          "hwhm_arcmin_ghz": 20.64,
+          "fwhm_arcmin_ghz": 41.27,
+          "r_p05_arcmin_ghz": 37.87,
+          "r_clip_arcmin_ghz": 41.08,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7308,
+          "coeffs": [
+           1.0,
+           -0.001482,
+           8.19e-07,
+           -1.72e-10
+          ],
+          "hwhm_arcmin_ghz": 20.76,
+          "fwhm_arcmin_ghz": 41.5,
+          "r_p05_arcmin_ghz": 37.99,
+          "r_clip_arcmin_ghz": 41.39,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7436,
+          "coeffs": [
+           1.0,
+           -0.001498,
+           8.22e-07,
+           -1.66e-10
+          ],
+          "hwhm_arcmin_ghz": 20.6,
+          "fwhm_arcmin_ghz": 41.18,
+          "r_p05_arcmin_ghz": 38.09,
+          "r_clip_arcmin_ghz": 42.33,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7564,
+          "coeffs": [
+           1.0,
+           -0.00149,
+           8.18e-07,
+           -1.66e-10
+          ],
+          "hwhm_arcmin_ghz": 20.67,
+          "fwhm_arcmin_ghz": 41.33,
+          "r_p05_arcmin_ghz": 38.34,
+          "r_clip_arcmin_ghz": 42.44,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7692,
+          "coeffs": [
+           1.0,
+           -0.001481,
+           7.98e-07,
+           -1.56e-10
+          ],
+          "hwhm_arcmin_ghz": 20.69,
+          "fwhm_arcmin_ghz": 41.38,
+          "r_p05_arcmin_ghz": 38.5,
+          "r_clip_arcmin_ghz": 43.33,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7820,
+          "coeffs": [
+           1.0,
+           -0.001474,
+           7.94e-07,
+           -1.57e-10
+          ],
+          "hwhm_arcmin_ghz": 20.75,
+          "fwhm_arcmin_ghz": 41.5,
+          "r_p05_arcmin_ghz": 38.36,
+          "r_clip_arcmin_ghz": 42.73,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 7948,
+          "coeffs": [
+           1.0,
+           -0.001448,
+           7.69e-07,
+           -1.51e-10
+          ],
+          "hwhm_arcmin_ghz": 20.95,
+          "fwhm_arcmin_ghz": 41.89,
+          "r_p05_arcmin_ghz": 38.62,
+          "r_clip_arcmin_ghz": 42.78,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 42.33
+       },
+       "X": {
+        "freq_range_mhz": [
+         8000,
+         12001
+        ],
+        "rows": [
+         {
+          "freq_mhz": 8052,
+          "coeffs": [
+           1.0,
+           -0.001403,
+           7.21e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.28,
+          "fwhm_arcmin_ghz": 42.55,
+          "r_p05_arcmin_ghz": 39.16,
+          "r_clip_arcmin_ghz": 43.39,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8180,
+          "coeffs": [
+           1.0,
+           -0.001398,
+           7.1e-07,
+           -1.32e-10
+          ],
+          "hwhm_arcmin_ghz": 21.29,
+          "fwhm_arcmin_ghz": 42.58,
+          "r_p05_arcmin_ghz": 39.14,
+          "r_clip_arcmin_ghz": 43.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8308,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.16e-07,
+           -1.35e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.53,
+          "r_p05_arcmin_ghz": 38.92,
+          "r_clip_arcmin_ghz": 43.18,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8436,
+          "coeffs": [
+           1.0,
+           -0.0014,
+           7.12e-07,
+           -1.32e-10
+          ],
+          "hwhm_arcmin_ghz": 21.28,
+          "fwhm_arcmin_ghz": 42.55,
+          "r_p05_arcmin_ghz": 39.28,
+          "r_clip_arcmin_ghz": 44.04,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8564,
+          "coeffs": [
+           1.0,
+           -0.001391,
+           6.95e-07,
+           -1.25e-10
+          ],
+          "hwhm_arcmin_ghz": 21.31,
+          "fwhm_arcmin_ghz": 42.62,
+          "r_p05_arcmin_ghz": 39.21,
+          "r_clip_arcmin_ghz": 44.52,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8692,
+          "coeffs": [
+           1.0,
+           -0.001409,
+           7.34e-07,
+           -1.49e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.48,
+          "r_p05_arcmin_ghz": 37.84,
+          "r_clip_arcmin_ghz": 40.87,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8820,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.36e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.25,
+          "fwhm_arcmin_ghz": 42.5,
+          "r_p05_arcmin_ghz": 38.85,
+          "r_clip_arcmin_ghz": 42.5,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 8948,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.34e-07,
+           -1.43e-10
+          ],
+          "hwhm_arcmin_ghz": 21.25,
+          "fwhm_arcmin_ghz": 42.49,
+          "r_p05_arcmin_ghz": 39.02,
+          "r_clip_arcmin_ghz": 42.88,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9052,
+          "coeffs": [
+           1.0,
+           -0.001403,
+           7.2e-07,
+           -1.36e-10
+          ],
+          "hwhm_arcmin_ghz": 21.27,
+          "fwhm_arcmin_ghz": 42.54,
+          "r_p05_arcmin_ghz": 39.26,
+          "r_clip_arcmin_ghz": 43.65,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9180,
+          "coeffs": [
+           1.0,
+           -0.001396,
+           7.09e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.31,
+          "fwhm_arcmin_ghz": 42.62,
+          "r_p05_arcmin_ghz": 39.53,
+          "r_clip_arcmin_ghz": 44.38,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9308,
+          "coeffs": [
+           1.0,
+           -0.001432,
+           7.68e-07,
+           -1.55e-10
+          ],
+          "hwhm_arcmin_ghz": 21.13,
+          "fwhm_arcmin_ghz": 42.26,
+          "r_p05_arcmin_ghz": 39.24,
+          "r_clip_arcmin_ghz": 42.88,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9436,
+          "coeffs": [
+           1.0,
+           -0.001414,
+           7.43e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 21.24,
+          "fwhm_arcmin_ghz": 42.47,
+          "r_p05_arcmin_ghz": 39.07,
+          "r_clip_arcmin_ghz": 42.76,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9564,
+          "coeffs": [
+           1.0,
+           -0.001416,
+           7.45e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.44,
+          "r_p05_arcmin_ghz": 39.19,
+          "r_clip_arcmin_ghz": 42.97,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9692,
+          "coeffs": [
+           1.0,
+           -0.001406,
+           7.26e-07,
+           -1.39e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.52,
+          "r_p05_arcmin_ghz": 39.15,
+          "r_clip_arcmin_ghz": 43.29,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9820,
+          "coeffs": [
+           1.0,
+           -0.001412,
+           7.36e-07,
+           -1.43e-10
+          ],
+          "hwhm_arcmin_ghz": 21.24,
+          "fwhm_arcmin_ghz": 42.46,
+          "r_p05_arcmin_ghz": 39.14,
+          "r_clip_arcmin_ghz": 43.11,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 9948,
+          "coeffs": [
+           1.0,
+           -0.001409,
+           7.29e-07,
+           -1.39e-10
+          ],
+          "hwhm_arcmin_ghz": 21.24,
+          "fwhm_arcmin_ghz": 42.48,
+          "r_p05_arcmin_ghz": 39.36,
+          "r_clip_arcmin_ghz": 43.68,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10052,
+          "coeffs": [
+           1.0,
+           -0.001421,
+           7.46e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.17,
+          "fwhm_arcmin_ghz": 42.34,
+          "r_p05_arcmin_ghz": 39.35,
+          "r_clip_arcmin_ghz": 43.49,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10180,
+          "coeffs": [
+           1.0,
+           -0.001409,
+           7.25e-07,
+           -1.36e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.45,
+          "r_p05_arcmin_ghz": 39.5,
+          "r_clip_arcmin_ghz": 44.23,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10308,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.13e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.51,
+          "r_p05_arcmin_ghz": 39.56,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10436,
+          "coeffs": [
+           1.0,
+           -0.001399,
+           7.09e-07,
+           -1.29e-10
+          ],
+          "hwhm_arcmin_ghz": 21.27,
+          "fwhm_arcmin_ghz": 42.55,
+          "r_p05_arcmin_ghz": 39.82,
+          "r_clip_arcmin_ghz": 45.3,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10564,
+          "coeffs": [
+           1.0,
+           -0.001413,
+           7.37e-07,
+           -1.43e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.45,
+          "r_p05_arcmin_ghz": 39.21,
+          "r_clip_arcmin_ghz": 43.23,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10692,
+          "coeffs": [
+           1.0,
+           -0.001412,
+           7.34e-07,
+           -1.41e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.45,
+          "r_p05_arcmin_ghz": 39.35,
+          "r_clip_arcmin_ghz": 43.58,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10820,
+          "coeffs": [
+           1.0,
+           -0.001401,
+           7.12e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.27,
+          "fwhm_arcmin_ghz": 42.53,
+          "r_p05_arcmin_ghz": 39.48,
+          "r_clip_arcmin_ghz": 44.54,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 10948,
+          "coeffs": [
+           1.0,
+           -0.001401,
+           7.12e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.53,
+          "r_p05_arcmin_ghz": 39.48,
+          "r_clip_arcmin_ghz": 44.54,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11052,
+          "coeffs": [
+           1.0,
+           -0.001401,
+           7.12e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "note": "Memo 195 Table 6 lists 10052 MHz twice; this second row lies between 10948 and 11180 MHz and is assumed to be 11052 MHz (CASA PBMath1DEVLA overwrites its 10052 entry with it).",
+          "fwhm_arcmin_ghz": 42.53,
+          "r_p05_arcmin_ghz": 39.48,
+          "r_clip_arcmin_ghz": 44.54,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11180,
+          "coeffs": [
+           1.0,
+           -0.001394,
+           6.99e-07,
+           -1.24e-10
+          ],
+          "hwhm_arcmin_ghz": 21.3,
+          "fwhm_arcmin_ghz": 42.59,
+          "r_p05_arcmin_ghz": 40.13,
+          "r_clip_arcmin_ghz": 46.53,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11308,
+          "coeffs": [
+           1.0,
+           -0.001394,
+           7.01e-07,
+           -1.26e-10
+          ],
+          "hwhm_arcmin_ghz": 21.3,
+          "fwhm_arcmin_ghz": 42.6,
+          "r_p05_arcmin_ghz": 39.8,
+          "r_clip_arcmin_ghz": 45.55,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11436,
+          "coeffs": [
+           1.0,
+           -0.001391,
+           6.94e-07,
+           -1.22e-10
+          ],
+          "hwhm_arcmin_ghz": 21.31,
+          "fwhm_arcmin_ghz": 42.62,
+          "r_p05_arcmin_ghz": 40.16,
+          "r_clip_arcmin_ghz": 46.88,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11564,
+          "coeffs": [
+           1.0,
+           -0.001389,
+           6.92e-07,
+           -1.22e-10
+          ],
+          "hwhm_arcmin_ghz": 21.33,
+          "fwhm_arcmin_ghz": 42.65,
+          "r_p05_arcmin_ghz": 39.93,
+          "r_clip_arcmin_ghz": 46.36,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11692,
+          "coeffs": [
+           1.0,
+           -0.001386,
+           6.8e-07,
+           -1.15e-10
+          ],
+          "hwhm_arcmin_ghz": 21.31,
+          "fwhm_arcmin_ghz": 42.62,
+          "r_p05_arcmin_ghz": 40.3,
+          "r_clip_arcmin_ghz": 49.05,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11820,
+          "coeffs": [
+           1.0,
+           -0.001391,
+           6.88e-07,
+           -1.19e-10
+          ],
+          "hwhm_arcmin_ghz": 21.28,
+          "fwhm_arcmin_ghz": 42.57,
+          "r_p05_arcmin_ghz": 39.79,
+          "r_clip_arcmin_ghz": 47.2,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 11948,
+          "coeffs": [
+           1.0,
+           -0.001399,
+           6.97e-07,
+           -1.22e-10
+          ],
+          "hwhm_arcmin_ghz": 21.23,
+          "fwhm_arcmin_ghz": 42.45,
+          "r_p05_arcmin_ghz": 39.57,
+          "r_clip_arcmin_ghz": 46.54,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 42.52
+       },
+       "Ku": {
+        "freq_range_mhz": [
+         12000,
+         18000
+        ],
+        "rows": [
+         {
+          "freq_mhz": 12052,
+          "coeffs": [
+           1.0,
+           -0.001399,
+           7.17e-07,
+           -1.34e-10
+          ],
+          "hwhm_arcmin_ghz": 21.32,
+          "fwhm_arcmin_ghz": 42.62,
+          "r_p05_arcmin_ghz": 39.84,
+          "r_clip_arcmin_ghz": 44.56,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12180,
+          "coeffs": [
+           1.0,
+           -0.001392,
+           7.07e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.35,
+          "fwhm_arcmin_ghz": 42.7,
+          "r_p05_arcmin_ghz": 39.65,
+          "r_clip_arcmin_ghz": 44.39,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12308,
+          "coeffs": [
+           1.0,
+           -0.001393,
+           7.19e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.39,
+          "fwhm_arcmin_ghz": 42.78,
+          "r_p05_arcmin_ghz": 39.72,
+          "r_clip_arcmin_ghz": 43.76,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12436,
+          "coeffs": [
+           1.0,
+           -0.001393,
+           7.2e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.39,
+          "fwhm_arcmin_ghz": 42.78,
+          "r_p05_arcmin_ghz": 39.32,
+          "r_clip_arcmin_ghz": 43.06,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12564,
+          "coeffs": [
+           1.0,
+           -0.001395,
+           7.19e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.36,
+          "fwhm_arcmin_ghz": 42.73,
+          "r_p05_arcmin_ghz": 39.47,
+          "r_clip_arcmin_ghz": 43.48,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12692,
+          "coeffs": [
+           1.0,
+           -0.001397,
+           7.2e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.35,
+          "fwhm_arcmin_ghz": 42.69,
+          "r_p05_arcmin_ghz": 39.73,
+          "r_clip_arcmin_ghz": 43.99,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12820,
+          "coeffs": [
+           1.0,
+           -0.001388,
+           7.06e-07,
+           -1.32e-10
+          ],
+          "hwhm_arcmin_ghz": 21.39,
+          "fwhm_arcmin_ghz": 42.79,
+          "r_p05_arcmin_ghz": 39.64,
+          "r_clip_arcmin_ghz": 44.09,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 12948,
+          "coeffs": [
+           1.0,
+           -0.001397,
+           7.18e-07,
+           -1.36e-10
+          ],
+          "hwhm_arcmin_ghz": 21.34,
+          "fwhm_arcmin_ghz": 42.67,
+          "r_p05_arcmin_ghz": 39.64,
+          "r_clip_arcmin_ghz": 43.98,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13052,
+          "coeffs": [
+           1.0,
+           -0.0014,
+           7.27e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.34,
+          "fwhm_arcmin_ghz": 42.68,
+          "r_p05_arcmin_ghz": 39.81,
+          "r_clip_arcmin_ghz": 43.9,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13180,
+          "coeffs": [
+           1.0,
+           -0.001406,
+           7.44e-07,
+           -1.5e-10
+          ],
+          "hwhm_arcmin_ghz": 21.34,
+          "fwhm_arcmin_ghz": 42.67,
+          "r_p05_arcmin_ghz": 39.34,
+          "r_clip_arcmin_ghz": 42.74,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13308,
+          "coeffs": [
+           1.0,
+           -0.001403,
+           7.37e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 21.34,
+          "fwhm_arcmin_ghz": 42.68,
+          "r_p05_arcmin_ghz": 39.27,
+          "r_clip_arcmin_ghz": 42.76,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13436,
+          "coeffs": [
+           1.0,
+           -0.001392,
+           7.08e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.36,
+          "fwhm_arcmin_ghz": 42.71,
+          "r_p05_arcmin_ghz": 39.88,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13564,
+          "coeffs": [
+           1.0,
+           -0.001384,
+           6.94e-07,
+           -1.24e-10
+          ],
+          "hwhm_arcmin_ghz": 21.4,
+          "fwhm_arcmin_ghz": 42.79,
+          "r_p05_arcmin_ghz": 40.48,
+          "r_clip_arcmin_ghz": 46.37,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13692,
+          "coeffs": [
+           1.0,
+           -0.001382,
+           6.95e-07,
+           -1.25e-10
+          ],
+          "hwhm_arcmin_ghz": 21.42,
+          "fwhm_arcmin_ghz": 42.85,
+          "r_p05_arcmin_ghz": 40.66,
+          "r_clip_arcmin_ghz": 46.29,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13820,
+          "coeffs": [
+           1.0,
+           -0.001376,
+           6.88e-07,
+           -1.24e-10
+          ],
+          "hwhm_arcmin_ghz": 21.46,
+          "fwhm_arcmin_ghz": 42.93,
+          "r_p05_arcmin_ghz": 40.18,
+          "r_clip_arcmin_ghz": 45.48,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 13948,
+          "coeffs": [
+           1.0,
+           -0.001384,
+           6.98e-07,
+           -1.28e-10
+          ],
+          "hwhm_arcmin_ghz": 21.41,
+          "fwhm_arcmin_ghz": 42.82,
+          "r_p05_arcmin_ghz": 39.83,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14052,
+          "coeffs": [
+           1.0,
+           -0.0014,
+           7.36e-07,
+           -1.48e-10
+          ],
+          "hwhm_arcmin_ghz": 21.37,
+          "fwhm_arcmin_ghz": 42.74,
+          "r_p05_arcmin_ghz": 39.17,
+          "r_clip_arcmin_ghz": 42.52,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14180,
+          "coeffs": [
+           1.0,
+           -0.001397,
+           7.29e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.38,
+          "fwhm_arcmin_ghz": 42.75,
+          "r_p05_arcmin_ghz": 39.1,
+          "r_clip_arcmin_ghz": 42.54,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14308,
+          "coeffs": [
+           1.0,
+           -0.001399,
+           7.32e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.36,
+          "fwhm_arcmin_ghz": 42.74,
+          "r_p05_arcmin_ghz": 39.39,
+          "r_clip_arcmin_ghz": 42.95,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14436,
+          "coeffs": [
+           1.0,
+           -0.001396,
+           7.25e-07,
+           -1.42e-10
+          ],
+          "hwhm_arcmin_ghz": 21.38,
+          "fwhm_arcmin_ghz": 42.75,
+          "r_p05_arcmin_ghz": 39.31,
+          "r_clip_arcmin_ghz": 42.99,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14564,
+          "coeffs": [
+           1.0,
+           -0.001393,
+           7.2e-07,
+           -1.39e-10
+          ],
+          "hwhm_arcmin_ghz": 21.39,
+          "fwhm_arcmin_ghz": 42.78,
+          "r_p05_arcmin_ghz": 39.61,
+          "r_clip_arcmin_ghz": 43.53,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14692,
+          "coeffs": [
+           1.0,
+           -0.001384,
+           7.03e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.43,
+          "fwhm_arcmin_ghz": 42.86,
+          "r_p05_arcmin_ghz": 39.89,
+          "r_clip_arcmin_ghz": 44.41,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14820,
+          "coeffs": [
+           1.0,
+           -0.001388,
+           7.06e-07,
+           -1.32e-10
+          ],
+          "hwhm_arcmin_ghz": 21.39,
+          "fwhm_arcmin_ghz": 42.79,
+          "r_p05_arcmin_ghz": 39.64,
+          "r_clip_arcmin_ghz": 44.09,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 14948,
+          "coeffs": [
+           1.0,
+           -0.001393,
+           7.16e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.37,
+          "fwhm_arcmin_ghz": 42.75,
+          "r_p05_arcmin_ghz": 39.44,
+          "r_clip_arcmin_ghz": 43.47,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15052,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.38e-07,
+           -1.48e-10
+          ],
+          "hwhm_arcmin_ghz": 21.35,
+          "fwhm_arcmin_ghz": 42.71,
+          "r_p05_arcmin_ghz": 39.29,
+          "r_clip_arcmin_ghz": 42.7,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15180,
+          "coeffs": [
+           1.0,
+           -0.001407,
+           7.47e-07,
+           -1.53e-10
+          ],
+          "hwhm_arcmin_ghz": 21.34,
+          "fwhm_arcmin_ghz": 42.66,
+          "r_p05_arcmin_ghz": 38.98,
+          "r_clip_arcmin_ghz": 42.16,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15308,
+          "coeffs": [
+           1.0,
+           -0.001406,
+           7.41e-07,
+           -1.48e-10
+          ],
+          "hwhm_arcmin_ghz": 21.32,
+          "fwhm_arcmin_ghz": 42.65,
+          "r_p05_arcmin_ghz": 39.36,
+          "r_clip_arcmin_ghz": 42.88,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15436,
+          "coeffs": [
+           1.0,
+           -0.001399,
+           7.31e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.36,
+          "fwhm_arcmin_ghz": 42.73,
+          "r_p05_arcmin_ghz": 39.48,
+          "r_clip_arcmin_ghz": 43.14,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15564,
+          "coeffs": [
+           1.0,
+           -0.001397,
+           7.28e-07,
+           -1.43e-10
+          ],
+          "hwhm_arcmin_ghz": 21.38,
+          "fwhm_arcmin_ghz": 42.75,
+          "r_p05_arcmin_ghz": 39.46,
+          "r_clip_arcmin_ghz": 43.13,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15692,
+          "coeffs": [
+           1.0,
+           -0.001401,
+           7.35e-07,
+           -1.46e-10
+          ],
+          "hwhm_arcmin_ghz": 21.36,
+          "fwhm_arcmin_ghz": 42.72,
+          "r_p05_arcmin_ghz": 39.41,
+          "r_clip_arcmin_ghz": 42.97,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15820,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.34e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.34,
+          "fwhm_arcmin_ghz": 42.68,
+          "r_p05_arcmin_ghz": 39.4,
+          "r_clip_arcmin_ghz": 43.03,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 15948,
+          "coeffs": [
+           1.0,
+           -0.001399,
+           7.3e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.36,
+          "fwhm_arcmin_ghz": 42.72,
+          "r_p05_arcmin_ghz": 39.31,
+          "r_clip_arcmin_ghz": 42.91,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16052,
+          "coeffs": [
+           1.0,
+           -0.001419,
+           7.59e-07,
+           -1.54e-10
+          ],
+          "hwhm_arcmin_ghz": 21.24,
+          "fwhm_arcmin_ghz": 42.49,
+          "r_p05_arcmin_ghz": 39.41,
+          "r_clip_arcmin_ghz": 42.86,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16180,
+          "coeffs": [
+           1.0,
+           -0.001419,
+           7.59e-07,
+           -1.52e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.5,
+          "r_p05_arcmin_ghz": 40.0,
+          "r_clip_arcmin_ghz": 43.67,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16308,
+          "coeffs": [
+           1.0,
+           -0.001412,
+           7.4e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.25,
+          "fwhm_arcmin_ghz": 42.5,
+          "r_p05_arcmin_ghz": 39.62,
+          "r_clip_arcmin_ghz": 43.65,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16436,
+          "coeffs": [
+           1.0,
+           -0.001407,
+           7.32e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.28,
+          "fwhm_arcmin_ghz": 42.56,
+          "r_p05_arcmin_ghz": 39.94,
+          "r_clip_arcmin_ghz": 44.29,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16564,
+          "coeffs": [
+           1.0,
+           -0.001408,
+           7.32e-07,
+           -1.41e-10
+          ],
+          "hwhm_arcmin_ghz": 21.27,
+          "fwhm_arcmin_ghz": 42.53,
+          "r_p05_arcmin_ghz": 39.47,
+          "r_clip_arcmin_ghz": 43.61,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16692,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.34e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.25,
+          "fwhm_arcmin_ghz": 42.5,
+          "r_p05_arcmin_ghz": 39.96,
+          "r_clip_arcmin_ghz": 44.43,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16820,
+          "coeffs": [
+           1.0,
+           -0.001407,
+           7.27e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.51,
+          "r_p05_arcmin_ghz": 39.53,
+          "r_clip_arcmin_ghz": 43.96,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 16948,
+          "coeffs": [
+           1.0,
+           -0.001423,
+           7.63e-07,
+           -1.55e-10
+          ],
+          "hwhm_arcmin_ghz": 21.21,
+          "fwhm_arcmin_ghz": 42.43,
+          "r_p05_arcmin_ghz": 39.39,
+          "r_clip_arcmin_ghz": 42.85,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17052,
+          "coeffs": [
+           1.0,
+           -0.001437,
+           7.87e-07,
+           -1.66e-10
+          ],
+          "hwhm_arcmin_ghz": 21.14,
+          "fwhm_arcmin_ghz": 42.29,
+          "r_p05_arcmin_ghz": 39.06,
+          "r_clip_arcmin_ghz": 42.16,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17180,
+          "coeffs": [
+           1.0,
+           -0.001438,
+           7.84e-07,
+           -1.64e-10
+          ],
+          "hwhm_arcmin_ghz": 21.12,
+          "fwhm_arcmin_ghz": 42.24,
+          "r_p05_arcmin_ghz": 38.96,
+          "r_clip_arcmin_ghz": 42.16,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17308,
+          "coeffs": [
+           1.0,
+           -0.001445,
+           7.98e-07,
+           -1.71e-10
+          ],
+          "hwhm_arcmin_ghz": 21.09,
+          "fwhm_arcmin_ghz": 42.19,
+          "r_p05_arcmin_ghz": 38.78,
+          "r_clip_arcmin_ghz": 41.76,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17436,
+          "coeffs": [
+           1.0,
+           -0.001452,
+           8.1e-07,
+           -1.77e-10
+          ],
+          "hwhm_arcmin_ghz": 21.06,
+          "fwhm_arcmin_ghz": 42.11,
+          "r_p05_arcmin_ghz": 38.56,
+          "r_clip_arcmin_ghz": 41.38,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17564,
+          "coeffs": [
+           1.0,
+           -0.001458,
+           8.13e-07,
+           -1.7e-10
+          ],
+          "hwhm_arcmin_ghz": 21.02,
+          "fwhm_arcmin_ghz": 42.03,
+          "r_p05_arcmin_ghz": 40.17,
+          "r_clip_arcmin_ghz": 43.52,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17692,
+          "coeffs": [
+           1.0,
+           -0.001456,
+           8.06e-07,
+           -1.72e-10
+          ],
+          "hwhm_arcmin_ghz": 21.0,
+          "fwhm_arcmin_ghz": 41.99,
+          "r_p05_arcmin_ghz": 38.66,
+          "r_clip_arcmin_ghz": 41.75,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17820,
+          "coeffs": [
+           1.0,
+           -0.001453,
+           8e-07,
+           -1.68e-10
+          ],
+          "hwhm_arcmin_ghz": 21.01,
+          "fwhm_arcmin_ghz": 42.02,
+          "r_p05_arcmin_ghz": 38.97,
+          "r_clip_arcmin_ghz": 42.24,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 17948,
+          "coeffs": [
+           1.0,
+           -0.001452,
+           7.99e-07,
+           -1.69e-10
+          ],
+          "hwhm_arcmin_ghz": 21.02,
+          "fwhm_arcmin_ghz": 42.03,
+          "r_p05_arcmin_ghz": 38.69,
+          "r_clip_arcmin_ghz": 41.84,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 42.6
+       },
+       "K": {
+        "freq_range_mhz": [
+         19000,
+         26000
+        ],
+        "rows": [
+         {
+          "freq_mhz": 19052,
+          "coeffs": [
+           1.0,
+           -0.001419,
+           7.56e-07,
+           -1.53e-10
+          ],
+          "hwhm_arcmin_ghz": 21.23,
+          "fwhm_arcmin_ghz": 42.46,
+          "r_p05_arcmin_ghz": 39.16,
+          "r_clip_arcmin_ghz": 42.61,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19180,
+          "coeffs": [
+           1.0,
+           -0.001426,
+           7.7e-07,
+           -1.59e-10
+          ],
+          "hwhm_arcmin_ghz": 21.21,
+          "fwhm_arcmin_ghz": 42.41,
+          "r_p05_arcmin_ghz": 39.2,
+          "r_clip_arcmin_ghz": 42.47,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19308,
+          "coeffs": [
+           1.0,
+           -0.001433,
+           7.82e-07,
+           -1.64e-10
+          ],
+          "hwhm_arcmin_ghz": 21.17,
+          "fwhm_arcmin_ghz": 42.34,
+          "r_p05_arcmin_ghz": 39.16,
+          "r_clip_arcmin_ghz": 42.31,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19436,
+          "coeffs": [
+           1.0,
+           -0.001429,
+           7.73e-07,
+           -1.6e-10
+          ],
+          "hwhm_arcmin_ghz": 21.18,
+          "fwhm_arcmin_ghz": 42.36,
+          "r_p05_arcmin_ghz": 39.12,
+          "r_clip_arcmin_ghz": 42.38,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19564,
+          "coeffs": [
+           1.0,
+           -0.001427,
+           7.7e-07,
+           -1.59e-10
+          ],
+          "hwhm_arcmin_ghz": 21.2,
+          "fwhm_arcmin_ghz": 42.39,
+          "r_p05_arcmin_ghz": 39.1,
+          "r_clip_arcmin_ghz": 42.36,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19692,
+          "coeffs": [
+           1.0,
+           -0.001425,
+           7.65e-07,
+           -1.56e-10
+          ],
+          "hwhm_arcmin_ghz": 21.2,
+          "fwhm_arcmin_ghz": 42.4,
+          "r_p05_arcmin_ghz": 39.24,
+          "r_clip_arcmin_ghz": 42.66,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19820,
+          "coeffs": [
+           1.0,
+           -0.00143,
+           7.76e-07,
+           -1.62e-10
+          ],
+          "hwhm_arcmin_ghz": 21.19,
+          "fwhm_arcmin_ghz": 42.36,
+          "r_p05_arcmin_ghz": 39.01,
+          "r_clip_arcmin_ghz": 42.17,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 19948,
+          "coeffs": [
+           1.0,
+           -0.001434,
+           7.81e-07,
+           -1.63e-10
+          ],
+          "hwhm_arcmin_ghz": 21.16,
+          "fwhm_arcmin_ghz": 42.31,
+          "r_p05_arcmin_ghz": 39.14,
+          "r_clip_arcmin_ghz": 42.35,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21052,
+          "coeffs": [
+           1.0,
+           -0.001448,
+           8.05e-07,
+           -1.73e-10
+          ],
+          "hwhm_arcmin_ghz": 21.09,
+          "fwhm_arcmin_ghz": 42.18,
+          "r_p05_arcmin_ghz": 39.07,
+          "r_clip_arcmin_ghz": 42.06,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21180,
+          "coeffs": [
+           1.0,
+           -0.001436,
+           7.84e-07,
+           -1.63e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.3,
+          "r_p05_arcmin_ghz": 39.42,
+          "r_clip_arcmin_ghz": 42.7,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21308,
+          "coeffs": [
+           1.0,
+           -0.001441,
+           7.94e-07,
+           -1.68e-10
+          ],
+          "hwhm_arcmin_ghz": 21.13,
+          "fwhm_arcmin_ghz": 42.26,
+          "r_p05_arcmin_ghz": 39.26,
+          "r_clip_arcmin_ghz": 42.37,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21436,
+          "coeffs": [
+           1.0,
+           -0.001439,
+           7.89e-07,
+           -1.66e-10
+          ],
+          "hwhm_arcmin_ghz": 21.13,
+          "fwhm_arcmin_ghz": 42.26,
+          "r_p05_arcmin_ghz": 39.17,
+          "r_clip_arcmin_ghz": 42.32,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21564,
+          "coeffs": [
+           1.0,
+           -0.001442,
+           7.96e-07,
+           -1.69e-10
+          ],
+          "hwhm_arcmin_ghz": 21.12,
+          "fwhm_arcmin_ghz": 42.25,
+          "r_p05_arcmin_ghz": 39.23,
+          "r_clip_arcmin_ghz": 42.31,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21692,
+          "coeffs": [
+           1.0,
+           -0.001435,
+           7.81e-07,
+           -1.61e-10
+          ],
+          "hwhm_arcmin_ghz": 21.14,
+          "fwhm_arcmin_ghz": 42.3,
+          "r_p05_arcmin_ghz": 39.56,
+          "r_clip_arcmin_ghz": 42.94,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21820,
+          "coeffs": [
+           1.0,
+           -0.001442,
+           7.92e-07,
+           -1.66e-10
+          ],
+          "hwhm_arcmin_ghz": 21.11,
+          "fwhm_arcmin_ghz": 42.22,
+          "r_p05_arcmin_ghz": 39.34,
+          "r_clip_arcmin_ghz": 42.56,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 21948,
+          "coeffs": [
+           1.0,
+           -0.001439,
+           7.82e-07,
+           -1.61e-10
+          ],
+          "hwhm_arcmin_ghz": 21.11,
+          "fwhm_arcmin_ghz": 42.21,
+          "r_p05_arcmin_ghz": 39.28,
+          "r_clip_arcmin_ghz": 42.71,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23052,
+          "coeffs": [
+           1.0,
+           -0.001401,
+           7.21e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.3,
+          "fwhm_arcmin_ghz": 42.6,
+          "r_p05_arcmin_ghz": 39.41,
+          "r_clip_arcmin_ghz": 43.69,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23180,
+          "coeffs": [
+           1.0,
+           -0.001408,
+           7.31e-07,
+           -1.41e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.52,
+          "r_p05_arcmin_ghz": 39.27,
+          "r_clip_arcmin_ghz": 43.34,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23308,
+          "coeffs": [
+           1.0,
+           -0.001407,
+           7.28e-07,
+           -1.39e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.52,
+          "r_p05_arcmin_ghz": 39.42,
+          "r_clip_arcmin_ghz": 43.7,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23436,
+          "coeffs": [
+           1.0,
+           -0.001407,
+           7.31e-07,
+           -1.41e-10
+          ],
+          "hwhm_arcmin_ghz": 21.27,
+          "fwhm_arcmin_ghz": 42.54,
+          "r_p05_arcmin_ghz": 39.4,
+          "r_clip_arcmin_ghz": 43.48,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23564,
+          "coeffs": [
+           1.0,
+           -0.001419,
+           7.47e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 21.2,
+          "fwhm_arcmin_ghz": 42.39,
+          "r_p05_arcmin_ghz": 39.2,
+          "r_clip_arcmin_ghz": 43.06,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23692,
+          "coeffs": [
+           1.0,
+           -0.001395,
+           7.1e-07,
+           -1.33e-10
+          ],
+          "hwhm_arcmin_ghz": 21.33,
+          "fwhm_arcmin_ghz": 42.65,
+          "r_p05_arcmin_ghz": 39.23,
+          "r_clip_arcmin_ghz": 43.62,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23820,
+          "coeffs": [
+           1.0,
+           -0.001413,
+           7.36e-07,
+           -1.42e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.44,
+          "r_p05_arcmin_ghz": 39.31,
+          "r_clip_arcmin_ghz": 43.46,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 23948,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.21e-07,
+           -1.36e-10
+          ],
+          "hwhm_arcmin_ghz": 21.29,
+          "fwhm_arcmin_ghz": 42.58,
+          "r_p05_arcmin_ghz": 39.6,
+          "r_clip_arcmin_ghz": 44.1,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25052,
+          "coeffs": [
+           1.0,
+           -0.001402,
+           7.17e-07,
+           -1.31e-10
+          ],
+          "hwhm_arcmin_ghz": 21.28,
+          "fwhm_arcmin_ghz": 42.56,
+          "r_p05_arcmin_ghz": 40.65,
+          "r_clip_arcmin_ghz": 46.22,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25180,
+          "coeffs": [
+           1.0,
+           -0.001432,
+           7.73e-07,
+           -1.58e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.3,
+          "r_p05_arcmin_ghz": 39.31,
+          "r_clip_arcmin_ghz": 42.77,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25308,
+          "coeffs": [
+           1.0,
+           -0.001407,
+           7.22e-07,
+           -1.33e-10
+          ],
+          "hwhm_arcmin_ghz": 21.24,
+          "fwhm_arcmin_ghz": 42.48,
+          "r_p05_arcmin_ghz": 40.25,
+          "r_clip_arcmin_ghz": 45.63,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25436,
+          "coeffs": [
+           1.0,
+           -0.001417,
+           7.43e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.2,
+          "fwhm_arcmin_ghz": 42.4,
+          "r_p05_arcmin_ghz": 39.27,
+          "r_clip_arcmin_ghz": 43.26,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25564,
+          "coeffs": [
+           1.0,
+           -0.001422,
+           7.52e-07,
+           -1.48e-10
+          ],
+          "hwhm_arcmin_ghz": 21.18,
+          "fwhm_arcmin_ghz": 42.36,
+          "r_p05_arcmin_ghz": 39.49,
+          "r_clip_arcmin_ghz": 43.44,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25692,
+          "coeffs": [
+           1.0,
+           -0.001427,
+           7.59e-07,
+           -1.52e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.3,
+          "r_p05_arcmin_ghz": 39.04,
+          "r_clip_arcmin_ghz": 42.7,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25820,
+          "coeffs": [
+           1.0,
+           -0.001416,
+           7.42e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.21,
+          "fwhm_arcmin_ghz": 42.42,
+          "r_p05_arcmin_ghz": 39.5,
+          "r_clip_arcmin_ghz": 43.63,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 25948,
+          "coeffs": [
+           1.0,
+           -0.001422,
+           7.46e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.16,
+          "fwhm_arcmin_ghz": 42.31,
+          "r_p05_arcmin_ghz": 39.22,
+          "r_clip_arcmin_ghz": 43.35,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 42.39
+       },
+       "Ka": {
+        "freq_range_mhz": [
+         28000,
+         38100
+        ],
+        "rows": [
+         {
+          "freq_mhz": 28052,
+          "coeffs": [
+           1.0,
+           -0.001444,
+           7.61e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 20.97,
+          "fwhm_arcmin_ghz": 41.94,
+          "r_p05_arcmin_ghz": 39.78,
+          "r_clip_arcmin_ghz": 45.06,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28180,
+          "coeffs": [
+           1.0,
+           -0.001439,
+           7.54e-07,
+           -1.42e-10
+          ],
+          "hwhm_arcmin_ghz": 20.99,
+          "fwhm_arcmin_ghz": 41.99,
+          "r_p05_arcmin_ghz": 39.6,
+          "r_clip_arcmin_ghz": 44.9,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28308,
+          "coeffs": [
+           1.0,
+           -0.001457,
+           7.87e-07,
+           -1.58e-10
+          ],
+          "hwhm_arcmin_ghz": 20.92,
+          "fwhm_arcmin_ghz": 41.83,
+          "r_p05_arcmin_ghz": 38.89,
+          "r_clip_arcmin_ghz": 42.85,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28436,
+          "coeffs": [
+           1.0,
+           -0.001457,
+           7.9e-07,
+           -1.6e-10
+          ],
+          "hwhm_arcmin_ghz": 20.93,
+          "fwhm_arcmin_ghz": 41.85,
+          "r_p05_arcmin_ghz": 38.88,
+          "r_clip_arcmin_ghz": 42.7,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28564,
+          "coeffs": [
+           1.0,
+           -0.001455,
+           7.87e-07,
+           -1.59e-10
+          ],
+          "hwhm_arcmin_ghz": 20.94,
+          "fwhm_arcmin_ghz": 41.88,
+          "r_p05_arcmin_ghz": 38.86,
+          "r_clip_arcmin_ghz": 42.68,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28692,
+          "coeffs": [
+           1.0,
+           -0.001458,
+           7.88e-07,
+           -1.58e-10
+          ],
+          "hwhm_arcmin_ghz": 20.91,
+          "fwhm_arcmin_ghz": 41.82,
+          "r_p05_arcmin_ghz": 38.95,
+          "r_clip_arcmin_ghz": 42.96,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28820,
+          "coeffs": [
+           1.0,
+           -0.001453,
+           7.81e-07,
+           -1.56e-10
+          ],
+          "hwhm_arcmin_ghz": 20.94,
+          "fwhm_arcmin_ghz": 41.87,
+          "r_p05_arcmin_ghz": 38.83,
+          "r_clip_arcmin_ghz": 42.81,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 28948,
+          "coeffs": [
+           1.0,
+           -0.00146,
+           7.98e-07,
+           -1.64e-10
+          ],
+          "hwhm_arcmin_ghz": 20.93,
+          "fwhm_arcmin_ghz": 41.85,
+          "r_p05_arcmin_ghz": 38.88,
+          "r_clip_arcmin_ghz": 42.5,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31052,
+          "coeffs": [
+           1.0,
+           -0.001415,
+           7.44e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.23,
+          "fwhm_arcmin_ghz": 42.47,
+          "r_p05_arcmin_ghz": 40.07,
+          "r_clip_arcmin_ghz": 44.31,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31180,
+          "coeffs": [
+           1.0,
+           -0.001408,
+           7.26e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.25,
+          "fwhm_arcmin_ghz": 42.48,
+          "r_p05_arcmin_ghz": 39.51,
+          "r_clip_arcmin_ghz": 44.09,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31308,
+          "coeffs": [
+           1.0,
+           -0.001413,
+           7.28e-07,
+           -1.36e-10
+          ],
+          "hwhm_arcmin_ghz": 21.19,
+          "fwhm_arcmin_ghz": 42.38,
+          "r_p05_arcmin_ghz": 39.6,
+          "r_clip_arcmin_ghz": 44.55,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31436,
+          "coeffs": [
+           1.0,
+           -0.001394,
+           7.07e-07,
+           -1.3e-10
+          ],
+          "hwhm_arcmin_ghz": 21.32,
+          "fwhm_arcmin_ghz": 42.65,
+          "r_p05_arcmin_ghz": 39.72,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31564,
+          "coeffs": [
+           1.0,
+           -0.001404,
+           7.23e-07,
+           -1.37e-10
+          ],
+          "hwhm_arcmin_ghz": 21.28,
+          "fwhm_arcmin_ghz": 42.55,
+          "r_p05_arcmin_ghz": 39.42,
+          "r_clip_arcmin_ghz": 43.81,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31692,
+          "coeffs": [
+           1.0,
+           -0.001427,
+           7.48e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.11,
+          "fwhm_arcmin_ghz": 42.21,
+          "r_p05_arcmin_ghz": 39.28,
+          "r_clip_arcmin_ghz": 43.69,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31820,
+          "coeffs": [
+           1.0,
+           -0.001418,
+           7.48e-07,
+           -1.48e-10
+          ],
+          "hwhm_arcmin_ghz": 21.21,
+          "fwhm_arcmin_ghz": 42.42,
+          "r_p05_arcmin_ghz": 39.22,
+          "r_clip_arcmin_ghz": 42.99,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 31948,
+          "coeffs": [
+           1.0,
+           -0.001413,
+           7.37e-07,
+           -1.42e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.45,
+          "r_p05_arcmin_ghz": 39.51,
+          "r_clip_arcmin_ghz": 43.73,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34052,
+          "coeffs": [
+           1.0,
+           -0.00142,
+           7.28e-07,
+           -1.34e-10
+          ],
+          "hwhm_arcmin_ghz": 21.08,
+          "fwhm_arcmin_ghz": 42.22,
+          "r_p05_arcmin_ghz": 39.27,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34180,
+          "coeffs": [
+           1.0,
+           -0.00146,
+           7.77e-07,
+           -1.53e-10
+          ],
+          "hwhm_arcmin_ghz": 20.89,
+          "fwhm_arcmin_ghz": 41.68,
+          "r_p05_arcmin_ghz": 38.09,
+          "r_clip_arcmin_ghz": 42.2,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34308,
+          "coeffs": [
+           1.0,
+           -0.00142,
+           7.41e-07,
+           -1.42e-10
+          ],
+          "hwhm_arcmin_ghz": 21.09,
+          "fwhm_arcmin_ghz": 42.32,
+          "r_p05_arcmin_ghz": 39.41,
+          "r_clip_arcmin_ghz": 43.83,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34436,
+          "coeffs": [
+           1.0,
+           -0.00142,
+           7.36e-07,
+           -1.39e-10
+          ],
+          "hwhm_arcmin_ghz": 21.1,
+          "fwhm_arcmin_ghz": 42.28,
+          "r_p05_arcmin_ghz": 39.34,
+          "r_clip_arcmin_ghz": 44.07,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34564,
+          "coeffs": [
+           1.0,
+           -0.00146,
+           7.76e-07,
+           -1.52e-10
+          ],
+          "hwhm_arcmin_ghz": 20.87,
+          "fwhm_arcmin_ghz": 41.67,
+          "r_p05_arcmin_ghz": 38.17,
+          "r_clip_arcmin_ghz": 42.41,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34692,
+          "coeffs": [
+           1.0,
+           -0.00142,
+           7.34e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.08,
+          "fwhm_arcmin_ghz": 42.26,
+          "r_p05_arcmin_ghz": 39.24,
+          "r_clip_arcmin_ghz": 44.05,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34820,
+          "coeffs": [
+           1.0,
+           -0.00142,
+           7.34e-07,
+           -1.39e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.26,
+          "r_p05_arcmin_ghz": 38.93,
+          "r_clip_arcmin_ghz": 43.45,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 34948,
+          "coeffs": [
+           1.0,
+           -0.00145,
+           7.68e-07,
+           -1.49e-10
+          ],
+          "hwhm_arcmin_ghz": 20.9,
+          "fwhm_arcmin_ghz": 41.84,
+          "r_p05_arcmin_ghz": 38.74,
+          "r_clip_arcmin_ghz": 43.23,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37152,
+          "coeffs": [
+           1.0,
+           -0.00142,
+           7.47e-07,
+           -1.44e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.38,
+          "r_p05_arcmin_ghz": 40.05,
+          "r_clip_arcmin_ghz": 44.44,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37280,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.35e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.21,
+          "fwhm_arcmin_ghz": 42.52,
+          "r_p05_arcmin_ghz": 40.2,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37408,
+          "coeffs": [
+           1.0,
+           -0.00145,
+           7.65e-07,
+           -1.46e-10
+          ],
+          "hwhm_arcmin_ghz": 20.94,
+          "fwhm_arcmin_ghz": 41.82,
+          "r_p05_arcmin_ghz": 39.06,
+          "r_clip_arcmin_ghz": 44.06,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37536,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.13e-07,
+           -1.29e-10
+          ],
+          "hwhm_arcmin_ghz": 21.22,
+          "fwhm_arcmin_ghz": 42.32,
+          "r_p05_arcmin_ghz": 39.09,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37664,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.3e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.26,
+          "fwhm_arcmin_ghz": 42.47,
+          "r_p05_arcmin_ghz": 39.77,
+          "r_clip_arcmin_ghz": 44.41,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37792,
+          "coeffs": [
+           1.0,
+           -0.00145,
+           7.75e-07,
+           -1.5e-10
+          ],
+          "hwhm_arcmin_ghz": 20.92,
+          "fwhm_arcmin_ghz": 41.91,
+          "r_p05_arcmin_ghz": 39.96,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 37820,
+          "coeffs": [
+           1.0,
+           -0.00145,
+           7.68e-07,
+           -1.49e-10
+          ],
+          "hwhm_arcmin_ghz": 20.99,
+          "fwhm_arcmin_ghz": 41.84,
+          "r_p05_arcmin_ghz": 38.74,
+          "r_clip_arcmin_ghz": 43.23,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 38048,
+          "coeffs": [
+           1.0,
+           -0.00141,
+           7.38e-07,
+           -1.43e-10
+          ],
+          "hwhm_arcmin_ghz": 21.27,
+          "fwhm_arcmin_ghz": 42.53,
+          "r_p05_arcmin_ghz": 39.79,
+          "r_clip_arcmin_ghz": 43.91,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 42.16
+       },
+       "Q": {
+        "freq_range_mhz": [
+         41000,
+         50000
+        ],
+        "rows": [
+         {
+          "freq_mhz": 41052,
+          "coeffs": [
+           1.0,
+           -0.001453,
+           7.69e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 20.89,
+          "fwhm_arcmin_ghz": 41.79,
+          "r_p05_arcmin_ghz": 39.17,
+          "r_clip_arcmin_ghz": 44.23,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41180,
+          "coeffs": [
+           1.0,
+           -0.001479,
+           8.03e-07,
+           -1.61e-10
+          ],
+          "hwhm_arcmin_ghz": 20.73,
+          "fwhm_arcmin_ghz": 41.46,
+          "r_p05_arcmin_ghz": 38.31,
+          "r_clip_arcmin_ghz": 42.47,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41308,
+          "coeffs": [
+           1.0,
+           -0.001475,
+           7.97e-07,
+           -1.58e-10
+          ],
+          "hwhm_arcmin_ghz": 20.75,
+          "fwhm_arcmin_ghz": 41.5,
+          "r_p05_arcmin_ghz": 38.52,
+          "r_clip_arcmin_ghz": 42.9,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41436,
+          "coeffs": [
+           1.0,
+           -0.001451,
+           7.73e-07,
+           -1.51e-10
+          ],
+          "hwhm_arcmin_ghz": 20.93,
+          "fwhm_arcmin_ghz": 41.86,
+          "r_p05_arcmin_ghz": 39.0,
+          "r_clip_arcmin_ghz": 43.43,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41564,
+          "coeffs": [
+           1.0,
+           -0.00145,
+           7.71e-07,
+           -1.51e-10
+          ],
+          "hwhm_arcmin_ghz": 20.93,
+          "fwhm_arcmin_ghz": 41.86,
+          "r_p05_arcmin_ghz": 38.74,
+          "r_clip_arcmin_ghz": 43.03,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41692,
+          "coeffs": [
+           1.0,
+           -0.001465,
+           7.79e-07,
+           -1.49e-10
+          ],
+          "hwhm_arcmin_ghz": 20.8,
+          "fwhm_arcmin_ghz": 41.6,
+          "r_p05_arcmin_ghz": 38.96,
+          "r_clip_arcmin_ghz": 44.21,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41820,
+          "coeffs": [
+           1.0,
+           -0.00146,
+           7.73e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 20.83,
+          "fwhm_arcmin_ghz": 41.66,
+          "r_p05_arcmin_ghz": 39.04,
+          "r_clip_arcmin_ghz": 44.37,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 41948,
+          "coeffs": [
+           1.0,
+           -0.001434,
+           7.47e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.02,
+          "fwhm_arcmin_ghz": 42.05,
+          "r_p05_arcmin_ghz": 39.43,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43052,
+          "coeffs": [
+           1.0,
+           -0.001428,
+           7.4e-07,
+           -1.38e-10
+          ],
+          "hwhm_arcmin_ghz": 21.07,
+          "fwhm_arcmin_ghz": 42.13,
+          "r_p05_arcmin_ghz": 39.43,
+          "r_clip_arcmin_ghz": 44.72,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43180,
+          "coeffs": [
+           1.0,
+           -0.001418,
+           7.29e-07,
+           -1.34e-10
+          ],
+          "hwhm_arcmin_ghz": 21.14,
+          "fwhm_arcmin_ghz": 42.28,
+          "r_p05_arcmin_ghz": 39.85,
+          "r_clip_arcmin_ghz": 45.49,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43308,
+          "coeffs": [
+           1.0,
+           -0.001433,
+           7.49e-07,
+           -1.43e-10
+          ],
+          "hwhm_arcmin_ghz": 21.04,
+          "fwhm_arcmin_ghz": 42.08,
+          "r_p05_arcmin_ghz": 39.0,
+          "r_clip_arcmin_ghz": 43.62,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43436,
+          "coeffs": [
+           1.0,
+           -0.001438,
+           7.55e-07,
+           -1.45e-10
+          ],
+          "hwhm_arcmin_ghz": 21.01,
+          "fwhm_arcmin_ghz": 42.01,
+          "r_p05_arcmin_ghz": 38.93,
+          "r_clip_arcmin_ghz": 43.49,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43564,
+          "coeffs": [
+           1.0,
+           -0.001419,
+           7.36e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.15,
+          "fwhm_arcmin_ghz": 42.3,
+          "r_p05_arcmin_ghz": 39.15,
+          "r_clip_arcmin_ghz": 43.64,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43692,
+          "coeffs": [
+           1.0,
+           -0.001397,
+           7.13e-07,
+           -1.33e-10
+          ],
+          "hwhm_arcmin_ghz": 21.32,
+          "fwhm_arcmin_ghz": 42.63,
+          "r_p05_arcmin_ghz": 39.58,
+          "r_clip_arcmin_ghz": 44.23,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43820,
+          "coeffs": [
+           1.0,
+           -0.001423,
+           7.39e-07,
+           -1.4e-10
+          ],
+          "hwhm_arcmin_ghz": 21.12,
+          "fwhm_arcmin_ghz": 42.23,
+          "r_p05_arcmin_ghz": 39.23,
+          "r_clip_arcmin_ghz": 43.92,
+          "p_at_clip": 0.0
+         },
+         {
+          "freq_mhz": 43948,
+          "coeffs": [
+           1.0,
+           -0.001452,
+           7.68e-07,
+           -1.47e-10
+          ],
+          "hwhm_arcmin_ghz": 20.9,
+          "fwhm_arcmin_ghz": 41.8,
+          "r_p05_arcmin_ghz": 39.09,
+          "r_clip_arcmin_ghz": 44.07,
+          "p_at_clip": 0.0
+         }
+        ],
+        "mean_fwhm_arcmin_ghz": 41.95
+       }
+      },
+      "band_4": {
+       "freq_range_mhz": [
+        54,
+        86
+       ],
+       "kind": "shaped_fwhm",
+       "shape": "gaussian",
+       "width": {
+        "law": "fwhm_deg_at_ref",
+        "fwhm_deg": 11.9,
+        "ref_freq_mhz": 74,
+        "scaling": "1/freq"
+       },
+       "source": [
+        "cohen2007"
+       ],
+       "confidence": "low"
+      }
+     },
+     "summary_fwhm": "42'/nu_GHz for L-Q (1.01-1.03 lambda/D), 50'/nu_GHz for P (1.22 lambda/D)",
+     "first_sidelobe": "about 4% power (20% voltage) at L-band (memo 195 Sect. 4.2)",
+     "source": [
+      "perley2016",
+      "casa_pbmath",
+      "vla_oss_fov"
+     ],
+     "confidence": "high (L-Q), medium (P), low (4)"
+    }
+   },
+   "baseline_beam": "identical_stations",
+   "projection": "dish"
+  },
+  "e-MERLIN": {
+   "registry_keys": [
+    "e-MERLIN"
+   ],
+   "station_type_assignment": {
+    "method": "index_list",
+    "order_source": "registry order = SKASim emerlin-sefd.json antenna_names (verified from positions)",
+    "list": [
+     [
+      "Defford",
+      "EM25"
+     ],
+     [
+      "Cambridge",
+      "CAMBRIDGE32"
+     ],
+     [
+      "Knockin",
+      "EM25"
+     ],
+     [
+      "Darnhall",
+      "EM25"
+     ],
+     [
+      "Mark2",
+      "MK2"
+     ],
+     [
+      "Lovell",
+      "LOVELL76"
+     ],
+     [
+      "Pickmere",
+      "EM25"
+     ]
+    ]
+   },
+   "station_types": {
+    "LOVELL76": {
+     "name": "Lovell Telescope (76.2 m)",
+     "diameter_m": 76.2,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.13
+      },
+      "valid_freq_mhz": [
+       1250,
+       7500
+      ]
+     },
+     "notes": "No published interferometric beam model was found. The coefficient is the generic tapered-dish value. The single-dish value of 12.0' at 1.4 GHz (HI, multibeam receiver) would imply 1.24-1.26 lambda/D. Lovell is not used at K band.",
+     "source": [
+      "emerlin_dishes",
+      "lovell_hi"
+     ],
+     "confidence": "low"
+    },
+    "MK2": {
+     "name": "Mark II (elliptical 38.1 x 25.4 m)",
+     "diameter_m": 31.1,
+     "diameter_major_m": 38.1,
+     "diameter_minor_m": 25.4,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.13
+      },
+      "valid_freq_mhz": [
+       1250,
+       25000
+      ]
+     },
+     "notes": "Modelled as a circular dish of the geometric-mean diameter sqrt(38.1 x 25.4) = 31.1 m, which gives the same beam solid angle. e-MERGE counts it among the five 25 m antennas. An elliptical model would use 38.1 m and 25.4 m on the two axes, rotating with parallactic angle (alt-az). The Lovell-Mk2 baseline is flagged by default in eMCP.",
+     "source": [
+      "emerlin_dishes"
+     ],
+     "confidence": "low"
+    },
+    "CAMBRIDGE32": {
+     "name": "Cambridge 32 m",
+     "diameter_m": 32.0,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.13
+      },
+      "valid_freq_mhz": [
+       1250,
+       25000
+      ]
+     },
+     "source": [
+      "emerlin_dishes"
+     ],
+     "confidence": "low-medium"
+    },
+    "EM25": {
+     "name": "25 m dishes (Defford; Knockin, Darnhall, Pickmere of VLA design)",
+     "diameter_m": 25.0,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.09
+      },
+      "valid_freq_mhz": [
+       1250,
+       25000
+      ]
+     },
+     "notes": "1.09 comes from the e-MERLIN technical page ('Field of View 30 arcmin at 1.5 GHz: FWHM of 25-m dishes'). The same table's 7' at 5 GHz and 2.0' at 22 GHz imply 0.85 and 1.07, so its values are rounded. For the VLA-design dishes at C band, the VLA memo-195 shape (1.03) is an alternative.",
+     "source": [
+      "emerlin_tech"
+     ],
+     "confidence": "low-medium"
+    }
+   },
+   "baseline_beam": "voltage_product",
+   "projection": "dish",
+   "method_source": [
+    "muxlow2020",
+    "emerlin_tech"
+   ],
+   "check": "Lovell 'reduces the field of view to approximately 20/(freq/1.4GHz) arcmin, depending on the data-weighting' (e-MERLIN tech page). This model gives 16.1' at 1.42 GHz (natural weights, SKASim L-band SEFDs, Lovell-Mk2 flagged) and 29.4' without Lovell."
+  },
+  "ALMA": {
+   "registry_keys": [
+    "ALMA:cycle11.1",
+    "ALMA:cycle11.2",
+    "ALMA:cycle11.3",
+    "ALMA:cycle11.4",
+    "ALMA:cycle11.5",
+    "ALMA:cycle11.6",
+    "ALMA:cycle11.7",
+    "ALMA:cycle11.8",
+    "ALMA:cycle11.9",
+    "ALMA:cycle11.10"
+   ],
+   "station_type_assignment": {
+    "method": "uniform",
+    "type": "ALMA12"
+   },
+   "station_types": {
+    "ALMA12": {
+     "name": "ALMA 12 m",
+     "diameter_m": 12.0,
+     "registry_diameter_m_is_wrong": 25.0,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.13
+      },
+      "valid_freq_mhz": [
+       35000,
+       950000
+      ]
+     },
+     "notes": "-12 dB edge taper, 0.75 m blockage (handbook). CASA uses an Airy pattern for a 10.7 m dish with 0.75 m blockage; this study evaluates the coded formula to FWHM = 1.162 lambda/12 m. ACA 7 m dishes: also 1.13 (CASA: Airy 6.25 m / 0.75 m).",
+     "source": [
+      "alma_th13",
+      "casa_pbmath"
+     ],
+     "confidence": "high"
+    }
+   },
+   "baseline_beam": "identical_stations",
+   "projection": "dish"
+  },
+  "ATCA": {
+   "registry_keys": [
+    "ATCA:1.5a",
+    "ATCA:1.5b",
+    "ATCA:1.5c",
+    "ATCA:1.5d",
+    "ATCA:6a",
+    "ATCA:6b",
+    "ATCA:6c",
+    "ATCA:6d",
+    "ATCA:750a",
+    "ATCA:750b",
+    "ATCA:750c",
+    "ATCA:750d",
+    "ATCA:ew367",
+    "ATCA:h75",
+    "ATCA:h168",
+    "ATCA:h214"
+   ],
+   "station_type_assignment": {
+    "method": "uniform",
+    "type": "ATCA22"
+   },
+   "station_types": {
+    "ATCA22": {
+     "name": "ATCA 22 m",
+     "diameter_m": 22.0,
+     "model": {
+      "kind": "inverse_polynomial",
+      "form": "P(r) = 1 / sum_k c_k (r_arcmin * nu_GHz)^(2k)",
+      "monotonic": true,
+      "rows": [
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 1332,
+        "freq_range_mhz": [
+         1100,
+         1460
+        ],
+        "coeffs": [
+         1.0,
+         0.00106274,
+         1.32342e-06,
+         -8.72013e-10,
+         1.0802e-12
+        ],
+        "fwhm_arcmin_ghz": 47.94,
+        "cutoff": 0.06
+       },
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 1588,
+        "freq_range_mhz": [
+         1460,
+         1716
+        ],
+        "coeffs": [
+         1.0,
+         0.000980817,
+         1.17898e-06,
+         -7.8316e-10,
+         8.66199e-13
+        ],
+        "fwhm_arcmin_ghz": 49.75,
+        "cutoff": 0.06
+       },
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 1844,
+        "freq_range_mhz": [
+         1716,
+         1972
+        ],
+        "coeffs": [
+         1.0,
+         0.000953553,
+         9.33233e-07,
+         -4.26759e-10,
+         5.63667e-13
+        ],
+        "fwhm_arcmin_ghz": 51.03,
+        "cutoff": 0.06
+       },
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 2100,
+        "freq_range_mhz": [
+         1972,
+         2228
+        ],
+        "coeffs": [
+         1.0,
+         0.000978268,
+         6.63231e-07,
+         4.18235e-11,
+         2.62297e-13
+        ],
+        "fwhm_arcmin_ghz": 51.45,
+        "cutoff": 0.06
+       },
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 2356,
+        "freq_range_mhz": [
+         2228,
+         2484
+        ],
+        "coeffs": [
+         1.0,
+         0.00102424,
+         6.12726e-07,
+         2.25733e-10,
+         2.04834e-13
+        ],
+        "fwhm_arcmin_ghz": 50.6,
+        "cutoff": 0.06
+       },
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 2612,
+        "freq_range_mhz": [
+         2484,
+         2740
+        ],
+        "coeffs": [
+         1.0,
+         0.00105818,
+         5.37473e-07,
+         4.22386e-10,
+         1.1753e-13
+        ],
+        "fwhm_arcmin_ghz": 50.13,
+        "cutoff": 0.06
+       },
+       {
+        "band": "16cm (CABB)",
+        "freq_mhz": 2868,
+        "freq_range_mhz": [
+         2740,
+         3100
+        ],
+        "coeffs": [
+         1.0,
+         0.0011065,
+         5.11574e-07,
+         5.89732e-10,
+         8.13628e-14
+        ],
+        "fwhm_arcmin_ghz": 49.22,
+        "cutoff": 0.06
+       },
+       {
+        "band": "C",
+        "freq_range_mhz": [
+         4000,
+         7000
+        ],
+        "coeffs": [
+         1.0,
+         0.00108,
+         1.31e-06,
+         -1.17e-09,
+         1.07e-12
+        ],
+        "fwhm_arcmin_ghz": 48.89
+       },
+       {
+        "band": "X",
+        "freq_range_mhz": [
+         7000,
+         12500
+        ],
+        "coeffs": [
+         1.0,
+         0.00104,
+         8.36e-07,
+         -4.68e-10,
+         5.5e-13
+        ],
+        "fwhm_arcmin_ghz": 51.01,
+        "note": "MIRIAD validity 6.9-9.9 GHz; CASA uses it for 7-12.5 GHz"
+       },
+       {
+        "band": "K",
+        "freq_range_mhz": [
+         15000,
+         26000
+        ],
+        "coeffs": [
+         1.0,
+         0.0009832,
+         1.081e-06,
+         -4.676e-10,
+         6.65e-13
+        ],
+        "fwhm_arcmin_ghz": 49.6
+       },
+       {
+        "band": "Q",
+        "freq_range_mhz": [
+         30000,
+         50000
+        ],
+        "coeffs": [
+         1.0,
+         0.0009832,
+         1.081e-06,
+         -4.676e-10,
+         6.65e-13
+        ],
+        "fwhm_arcmin_ghz": 49.6,
+        "note": "MIRIAD: 'Assume the ATCA 7mm response is the same as the 12mm response'"
+       },
+       {
+        "band": "W",
+        "freq_range_mhz": [
+         80000,
+         120000
+        ],
+        "coeffs": [
+         1.0,
+         0.001271,
+         -3.04e-07,
+         1.41e-09
+        ],
+        "fwhm_arcmin_ghz": 49.68
+       }
+      ],
+      "selection": "CASA whichCommonPBtoUse: 16cm table for 1-3.5 GHz, C 4-7, X 7-12.5, K 15-26, Q 30-50, W 80-120; otherwise legacy L1. MIRIAD ATCA16 picks the bin containing the frequency (and interpolates between bins since 2013).",
+      "legacy_S_2100_2600": {
+       "coeffs": [
+        1.0,
+        0.00102,
+        9.48e-07,
+        -3.68e-10,
+        4.88e-13
+       ],
+       "fwhm_arcmin_ghz": 50.13
+      },
+      "legacy_L_1992": {
+       "freq_range_mhz": [
+        1150,
+        1880
+       ],
+       "coeffs": [
+        1.0,
+        0.000899,
+        2.15e-06,
+        -2.23e-09,
+        1.56e-12
+       ],
+       "fwhm_arcmin_ghz": 48.41,
+       "source": [
+        "wieringa1992"
+       ]
+      },
+      "cutoff": 0.03,
+      "cutoff_source": "MIRIAD pb.for (0.06 for the 16cm CABB fits, whose first null only reaches 0.055 near 2 GHz)"
+     },
+     "summary_fwhm": "1.02-1.10 lambda/D (48-51.5 arcmin.GHz)",
+     "source": [
+      "miriad_pb",
+      "casa_pbmath",
+      "wieringa1992",
+      "stevens_16cm"
+     ],
+     "confidence": "medium-high"
+    }
+   },
+   "baseline_beam": "identical_stations",
+   "projection": "dish"
+  },
+  "CARMA": {
+   "registry_keys": [
+    "CARMA:a",
+    "CARMA:b",
+    "CARMA:c",
+    "CARMA:d",
+    "CARMA:e"
+   ],
+   "station_type_assignment": {
+    "method": "index_ranges",
+    "ranges": [
+     {
+      "indices": [
+       0,
+       5
+      ],
+      "type": "OVRO10.4"
+     },
+     {
+      "indices": [
+       6,
+       14
+      ],
+      "type": "BIMA6.1"
+     }
+    ],
+    "check": "The registry rows map to the CASA carma.{a..e}.cfg rows in the same order (affine fit residual < 1 mm). The cfg lists the diameters. The registry layouts have one axis compressed by 0.6051 = sin(37.24 deg); see the data sheet."
+   },
+   "station_types": {
+    "OVRO10.4": {
+     "name": "OVRO 10.4 m",
+     "diameter_m": 10.4,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "gaussian",
+      "width": {
+       "law": "fwhm_arcmin_ghz",
+       "value": 121.0
+      },
+      "valid_freq_mhz": [
+       85000,
+       270000
+      ],
+      "cutoff": 0.05
+     },
+     "measured": "1.20 +/- 0.02' at 100 GHz (1.21 lambda/D); 0.55' az / 0.50' el at 230 GHz",
+     "source": [
+      "carma_memo52",
+      "miriad_pb"
+     ],
+     "confidence": "medium"
+    },
+    "BIMA6.1": {
+     "name": "BIMA 6.1 m",
+     "diameter_m": 6.1,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "gaussian",
+      "width": {
+       "law": "fwhm_arcmin_ghz",
+       "value": 198.0
+      },
+      "valid_freq_mhz": [
+       85000,
+       270000
+      ],
+      "cutoff": 0.05
+     },
+     "measured": "1.98 +/- 0.03' at 100 GHz (1.17 lambda/D); MIRIAD still uses 194.5'.GHz (1.15)",
+     "source": [
+      "carma_memo52",
+      "miriad_pb"
+     ],
+     "confidence": "medium"
+    },
+    "SZA3.5": {
+     "name": "SZA 3.5 m (not in registry layouts)",
+     "diameter_m": 3.5,
+     "model": null,
+     "confidence": "gap"
+    }
+   },
+   "baseline_beam": "voltage_product",
+   "projection": "dish",
+   "cross_check": "CARMA Memo 43 Table 1 (100 GHz Gaussians): 64\" (10.4x10.4), 83\" (10.4x6.1), 115\" (6.1x6.1)",
+   "cross_check_source": [
+    "carma_memo43",
+    "wright_spie"
+   ]
+  },
+  "SMA": {
+   "registry_keys": [
+    "SMA:subcompact",
+    "SMA:compact",
+    "SMA:compact.n",
+    "SMA:extended",
+    "SMA:vextended"
+   ],
+   "station_type_assignment": {
+    "method": "uniform",
+    "type": "SMA6"
+   },
+   "station_types": {
+    "SMA6": {
+     "name": "SMA 6 m",
+     "diameter_m": 6.0,
+     "registry_diameter_m_is_wrong": 6.5,
+     "model": {
+      "kind": "shaped_fwhm",
+      "shape": "cosine_taper",
+      "width": {
+       "law": "fwhm_coeff",
+       "fwhm_coeff": 1.14
+      },
+      "valid_freq_mhz": [
+       219000,
+       231000
+      ]
+     },
+     "notes": "10 dB J0 edge taper + secondary blockage. FWHM 53.6\" at 218.9 GHz and 50.8\" at 230.9 GHz (1.138 lambda/D). CASA: 52.3\" at 224 GHz (1.137). Pure J0 10 dB taper without blockage gives 1.143 (this study).",
+     "source": [
+      "macgregor2015",
+      "casa_pbmath"
+     ],
+     "confidence": "medium-high"
+    }
+   },
+   "baseline_beam": "identical_stations",
+   "projection": "dish",
+   "registry_issue": "The registry SMA layouts hold 7 stations. CASA sma.*.cfg has 8; pad 1 at (0,0,0) is missing in every registry SMA layout."
+  }
+ },
+ "registry_findings": {
+  "ALMA": "Upstream SKASim DIAMETERS['ALMA'] = 25.0 m should be 12.0 m. Karabo ALMA:cycle11.1-cycle11.4 layouts have a 15.06 m minimum baseline (cycle11.5: 15.08 m), and CASA alma.cycle11.*.cfg lists 12 m.",
+  "SMA": "Upstream SKASim DIAMETERS['SMA'] = 6.5 m should be 6.0 m (CASA cfg; MacGregor 2015). Karabo SMA layouts have 7 of the 8 antennas (pad 1 at (0,0,0) dropped).",
+  "CARMA": "Upstream SKASim DIAMETERS['CARMA'] = 10.4 m; stations 6-14 are 6.1 m BIMA dishes. Karabo CARMA layouts have the north axis compressed by sin(37.2385 deg) = 0.6051 relative to CASA carma.*.cfg (CARMA:e minimum baseline 5.85 m vs 8.33 m).",
+  "e-MERLIN": "Upstream SKASim DIAMETERS['e-MERLIN'] = 25.0 m; Lovell is 76.2 m, Cambridge 32 m, Mk2 38.1x25.4 m. Karabo 0.34.0 does not yet ship e-MERLIN.tm; arrays.json uses a temporarily planner-bundled e-merlin.tm (commit 4f7d706).",
+  "LOFAR:ilt": "Upstream SKASim DIAMETERS['LOFAR'] is 25.0 m and Karabo's unversioned LOFAR.tm mixes LBA/HBA/split HBA0-HBA1 stations with u=0. The LOFAR:dutch and LOFAR:ilt 3D ETRS layouts (diameter_m = 30.75 m) are skasim-planner-curated (arrays.json, commit e022a39); the 14 international stations (indices 62-75) are 56.5 m.",
+  "parity_note": "SKASim-parity mode must keep the registry/SKASim diameters (including the wrong ones) to reproduce SKASim 0.5 exactly."
+ },
+ "test_vectors": [
+  {
+   "telescope": "LOFAR",
+   "type": "HBA_DUTCH_24TILE",
+   "freq_mhz": 144,
+   "fwhm_deg": 3.957,
+   "published": "3.96 deg (Shimwell 2017)"
+  },
+  {
+   "telescope": "LOFAR",
+   "type": "HBA_INTL_96TILE",
+   "freq_mhz": 144,
+   "fwhm_deg": 2.153,
+   "published": "2.1 deg (Morabito 2025)"
+  },
+  {
+   "telescope": "SKA-LOW",
+   "type": "LOW38",
+   "freq_mhz": 110,
+   "elevation_deg": 90,
+   "fwhm_deg": 4.195,
+   "computed_from_layouts": "4.186-4.207 deg"
+  },
+  {
+   "telescope": "SKA-LOW",
+   "type": "LOW38",
+   "freq_mhz": 110,
+   "elevation_deg": 45,
+   "fwhm_el_deg": 5.93,
+   "fwhm_az_deg": 4.195,
+   "note": "planar projection; layouts give el-axis 5.92-5.95 deg"
+  },
+  {
+   "telescope": "SKA-MID",
+   "type": "SKA15",
+   "freq_mhz": 1360,
+   "fwhm_deg": 0.917,
+   "computed_from_feko": "0.913 (x) / 0.920 (y) deg"
+  },
+  {
+   "telescope": "MeerKAT",
+   "type": "MeerKAT13.5",
+   "freq_mhz": 1284,
+   "fwhm_arcmin_mean": 66.57,
+   "published": "Mauch 2020 Fig. 5 fits at 1.28 GHz: 65.3' (horizontal), 67.9' (vertical), mean 66.6'",
+   "fwhm_coeff_interp": 1.1197
+  },
+  {
+   "telescope": "VLA",
+   "type": "VLA25",
+   "freq_mhz": 1488,
+   "fwhm_arcmin": 28.17,
+   "published": "memo 195 HWHM 20.95 arcmin.GHz at 1488 MHz -> 28.16'"
+  },
+  {
+   "telescope": "ALMA",
+   "type": "ALMA12",
+   "freq_mhz": 100000,
+   "fwhm_arcsec": 58.2,
+   "published": "58\" at 100 GHz (handbook)"
+  },
+  {
+   "telescope": "SMA",
+   "type": "SMA6",
+   "freq_mhz": 230900,
+   "fwhm_arcsec": 50.9,
+   "published": "50.8\" (MacGregor 2015)"
+  },
+  {
+   "telescope": "CARMA",
+   "type": "OVRO10.4",
+   "freq_mhz": 100000,
+   "fwhm_arcmin": 1.21,
+   "published": "1.20 +/- 0.02' (memo 52)"
+  },
+  {
+   "telescope": "CARMA",
+   "type": "BIMA6.1",
+   "freq_mhz": 100000,
+   "fwhm_arcmin": 1.98,
+   "published": "1.98 +/- 0.03' (memo 52)"
+  },
+  {
+   "telescope": "ATCA",
+   "type": "ATCA22",
+   "freq_mhz": 2100,
+   "fwhm_arcmin": 24.5,
+   "model": "16cm CABB row 4"
+  }
+ ],
+ "citations": {
+  "skao_645": {
+   "text": "SKAO Science Team et al. 2016, 'Survey Performance Calculations', SKA-TEL-SKO-0000645 rev 01, Sect. 3.3",
+   "url": "https://www.skao.int/sites/default/files/documents/SKA-TEL-SKO-01-0000645-SurveyPerformanceCalculations-part-1-signed.pdf"
+  },
+  "rascil_feko": {
+   "text": "SKA-Mid FEKO voltage patterns MID_FEKO_VP_{B1_45_0365,B1_45_0765,B2_45_1360,Ku_45_12179} (45 deg elevation) shipped with RASCIL and loaded by ska-sdp-func-python create_vp(); FWHM measured by this study (Stokes-I power, azimuthal mean)",
+   "url": "https://gitlab.com/ska-telescope/external/rascil-main/-/tree/master/data/models"
+  },
+  "mauch2020": {
+   "text": "Mauch T. et al. 2020, ApJ 888, 61, 'The 1.28 GHz MeerKAT DEEP2 Image', Sect. 2.2.2, Eq. 3-4, Table 1",
+   "url": "https://arxiv.org/abs/1912.06212"
+  },
+  "katbeam": {
+   "text": "SARAO katbeam JimBeam models MKAT-AA-{UHF,L,S}-JIM-2020 (BSD-3-Clause), commit 019d88a",
+   "url": "https://github.com/ska-sa/katbeam/blob/main/katbeam/jimbeam.py"
+  },
+  "vanhaarlem2013": {
+   "text": "van Haarlem M. P. et al. 2013, A&A 556, A2, 'LOFAR: The LOw-Frequency ARray', Sect. 12.5 and Table B.1",
+   "url": "https://arxiv.org/abs/1305.3550"
+  },
+  "shimwell2017": {
+   "text": "Shimwell T. W. et al. 2017, A&A 598, A104 (LoTSS preliminary release), Sect. 2.2-2.3, Eq. 1",
+   "url": "https://arxiv.org/abs/1611.02700"
+  },
+  "morabito2025": {
+   "text": "Morabito L. K. et al. 2025, 'A decade of sub-arcsecond imaging with the International LOFAR Telescope' (arXiv:2502.06946), 'Mis-matched fields of view'",
+   "url": "https://arxiv.org/abs/2502.06946"
+  },
+  "degasperin2021": {
+   "text": "de Gasperin F. et al. 2021, A&A 648, A104, 'The LOFAR LBA Sky Survey I'",
+   "url": "https://arxiv.org/abs/2102.09238"
+  },
+  "perley2016": {
+   "text": "Perley R. 2016, EVLA Memo 195, 'Jansky Very Large Array Primary Beam Characteristics', Eq. 4 and Tables 2-10",
+   "url": "https://library.nrao.edu/public/memos/evla/EVLAM_195.pdf"
+  },
+  "casa_pbmath": {
+   "text": "CASA casa6 synthesis/TransformMachines PBMath.cc and PBMath1DEVLA.cc (master)",
+   "url": "https://open-bitbucket.nrao.edu/projects/CASA/repos/casa6/browse/casatools/src/code/synthesis/TransformMachines"
+  },
+  "vla_oss_fov": {
+   "text": "NRAO VLA Observational Status Summary, 'Field of View'",
+   "url": "https://science.nrao.edu/facilities/vla/docs/manuals/oss/performance/fov"
+  },
+  "cohen2007": {
+   "text": "Cohen A. S. et al. 2007, AJ 134, 1245 (VLSS): 74 MHz primary beam Gaussian FWHM 11.9 deg",
+   "url": "https://arxiv.org/abs/0706.1191"
+  },
+  "alma_th13": {
+   "text": "ALMA Cycle 13 Technical Handbook (Doc 13.3 v1.0, 2026-03-01), Sect. 3 (Fig. 3.3 text), 7.7, 10.3.1",
+   "url": "https://almascience.eso.org/documents-and-tools/cycle13/alma-technical-handbook"
+  },
+  "miriad_pb": {
+   "text": "MIRIAD src/subs/pb.for (CARMA/astroumd fork): ATCA, OVRO, BIMA beam entries and cutoffs",
+   "url": "https://github.com/astroumd/miriad/blob/master/src/subs/pb.for"
+  },
+  "wieringa1992": {
+   "text": "Wieringa M. H. & Kesteven M. J. 1992, 'Measurements of the ATCA primary beam', AT Memo 39.2/010 (as implemented in MIRIAD/CASA)",
+   "url": "https://www.atnf.csiro.au/resources/observing/technical-memos/"
+  },
+  "stevens_16cm": {
+   "text": "J. Stevens, 'Polarisation purity and beam shapes for the ATCA 16cm receivers' (CABB 16 cm beam fits used as MIRIAD ATCA16 / CASA ATCA_16)",
+   "url": "https://www.narrabri.atnf.csiro.au/people/ste616/beamshapes/beamshape_16cm.html"
+  },
+  "carma_memo52": {
+   "text": "Wright M., MacMahon D., Corder S., Sandell G. 2009, CARMA Memo 52, 'Aperture Efficiency, Pointing and Primary Beam Calibration'",
+   "url": "https://www.astro.umd.edu/~mpound/mmarray.org/memos/carma_memo52.pdf"
+  },
+  "carma_memo43": {
+   "text": "Wright M. & Corder S. 2008, CARMA Memo 43, 'Deconvolving Primary Beam Patterns from Mosaic and Polarization Images', Table 1",
+   "url": "https://pages.astro.umd.edu/~mpound/mmarray.org/memos/carma_memo43.pdf"
+  },
+  "macgregor2015": {
+   "text": "MacGregor M. A. et al. 2015, ApJ 809, 47, Appendix A (SMA primary beam: 10 dB J0 taper + blockage; FWHM 53.6\" at 218.9 GHz, 50.8\" at 230.9 GHz)",
+   "url": "https://arxiv.org/abs/1507.01642"
+  },
+  "muxlow2020": {
+   "text": "Muxlow T. W. B. et al. 2020, MNRAS 495, 1188 (e-MERGE DR1), Sect. 2.5.2, Eq. 1-2",
+   "url": "https://arxiv.org/abs/2005.02407"
+  },
+  "emerlin_tech": {
+   "text": "e-MERLIN technical capabilities page, Table 1 and note (1)",
+   "url": "https://www.e-merlin.ac.uk/tech"
+  },
+  "ska_low_tmdata": {
+   "text": "SKA-Low as-built station antenna offsets (ska-low-tmdata, scripts/data/*/*-antenna-offsets-as-built-topo.csv, commit e25ddf2); station beam FWHM computed by this study",
+   "url": "https://gitlab.com/ska-telescope/ska-low-tmdata"
+  },
+  "sdp_low_test_vp": {
+   "text": "ska-sdp-func-python imaging/primary_beams.py create_low_test_vp(): 38 m uniform Airy scaled by sin(elevation)",
+   "url": "https://gitlab.com/ska-telescope/sdp/ska-sdp-func-python/-/blob/main/src/ska_sdp_func_python/imaging/primary_beams.py"
+  },
+  "mckay2025": {
+   "text": "McKay L. et al. 2025/2026, 'Precise Measurement of the Absolute Sky Brightness at 60-350 MHz' (arXiv:2509.11846), Sect. 3.2: isolated SKALA4.1 on 40 m mesh, mean HPBW 64 deg (EW) x 82 deg (NS)",
+   "url": "https://arxiv.org/abs/2509.11846"
+  },
+  "emerlin_dishes": {
+   "text": "Dish sizes: Lovell 76.2 m (Jodrell Bank facts / Wikipedia 'Lovell Telescope'); Mark II 38.1 x 25.4 m elliptical (125 ft x 83 ft 4 in; Wikipedia 'Mark II (radio telescope)', citing JBO); Cambridge 32 m (Wikipedia 'MERLIN', citing JBO MERLIN page). Secondary sources.",
+   "url": "https://en.wikipedia.org/wiki/Mark_II_(radio_telescope)"
+  },
+  "lovell_hi": {
+   "text": "Lovell Telescope angular resolution 12.0 arcmin at 1.4 GHz (HI; arXiv:2204.03152 citing Lang R. H. et al. 2003, MNRAS 342, 738, HIJASS). Single-dish multibeam value, secondary citation.",
+   "url": "https://arxiv.org/abs/2204.03152"
+  },
+  "wright_spie": {
+   "text": "Wright M. C. H. & Corder S., 'Imaging with heterogeneous arrays' (SPIE; companion to CARMA Memo 43): 10.4x6.1 m pair beam ~ Gaussian of an equivalent 8.0 m dish, within ~1% for a -13 dB truncated Gaussian illumination; mosaic beam models clipped at ~5%",
+   "url": "https://w.astro.berkeley.edu/~wright/carma_memo43/spie.pdf"
+  },
+  "bolli2022": {
+   "text": "Bolli P. et al. 2022, JATIS 8, 011017, 'Computational electromagnetics for the SKA-Low prototype station AAVS2' (zenith HPBW 9.0 deg at 50 MHz to 1.2 deg at 350 MHz, as quoted by secondary sources; full text not retrieved)",
+   "url": "https://doi.org/10.1117/1.JATIS.8.1.011017"
+  },
+  "braun2019": {
+   "text": "Braun R. et al. 2019, 'Anticipated Performance of the Square Kilometre Array - Phase 1 (SKA1)' (arXiv:1912.12699): FoV_eff = 2340 (lambda/D)^2 deg^2 for a 10 dB taper, 1920 for uniform illumination",
+   "url": "https://arxiv.org/abs/1912.12699"
+  },
+  "wsclean_pb": {
+   "text": "WSClean documentation 'Primary beam correction' and main/settings.h (primaryBeamLimit = 0.005), commit a0c2259",
+   "url": "https://wsclean.readthedocs.io/en/latest/primary_beam_correction.html"
+  },
+  "casa_tclean": {
+   "text": "CASA tclean task XML: pblimit default 0.2; impbcor cutoff default -1 (none)",
+   "url": "https://open-bitbucket.nrao.edu/projects/CASA/repos/casa6/browse/casatasks/xml/tclean.xml"
+  }
+ }
+}

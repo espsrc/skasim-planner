@@ -67,6 +67,7 @@ CatalogName = Literal["MIGHTEE", "GLEAM", "SKAMid"]
 SkyFormat = Literal["auto", "fits", "json", "pickle", "random"]
 SpectralMode = Literal["continuum", "cube"]
 TrackMode = Literal["centred", "skasim_culmination_start", "explicit_start"]
+BeamModel = Literal["physical", "skasim"]
 _COLUMN_MAPPING = "0,1,2,3,4,5,6,7,8,9,10,11,12"
 _GENERATED_FIELDS = ("source_flux_jy", "stokes_q_jy", "stokes_u_jy", "stokes_v_jy")
 _LEGACY_SKY_FIELDS = ("sky_file", "catalog", "fits_image")
@@ -583,6 +584,9 @@ class ResolvedRun:
     dump_time_s: float = DUMP_TIME_S
     band_excluded_stations: tuple[int, ...] = ()
     extra_flags: dict[str, str] = field(default_factory=dict)
+    # Phase-1 transitional default keeps existing inline run.beam.sigma_rad call sites consistent;
+    # Phase 2 switches the planner default to "physical" once all call sites dispatch on beam_model.
+    beam_model: BeamModel = "skasim"
 
     def imaging_geometry(self, tag: str) -> ImageGeometry:
         if tag not in self.geometries:
@@ -1089,6 +1093,7 @@ def resolve_run(
     track_mode: Literal["centred", "skasim_culmination_start"] = "centred",
     legacy_half_channel_offset: bool = False,
     low_model: LowModel = "braun2019_anchored",
+    beam_model: BeamModel = "skasim",
     flagged_stations: Sequence[int] = (),
     dump_time_s: float = DUMP_TIME_S,
     models: Sequence[SkyModelDescriptor] = (),
@@ -1112,6 +1117,8 @@ def resolve_run(
         )
     if track_mode not in ("centred", "skasim_culmination_start"):
         raise ValueError(f"Unknown track mode {track_mode!r}.")
+    if beam_model not in ("physical", "skasim"):
+        raise ValueError(f"Unknown beam model {beam_model!r}; expected 'physical' or 'skasim'.")
     _positive("dump_time_s", dump_time_s)
     obs = config.observation
     freq = obs.frequency_mhz
@@ -1441,6 +1448,7 @@ def resolve_run(
         models=loaded,
         low_model=low_model,
         legacy_half_channel_offset=legacy_half_channel_offset,
+        beam_model=beam_model,
         checks=tuple(checks),
     )
 
