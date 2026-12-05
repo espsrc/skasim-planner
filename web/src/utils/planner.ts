@@ -493,6 +493,54 @@ export function withUvCut(flags: string | null | undefined, min: number | null, 
 }
 
 /* ------------------------------------------------------------------ */
+/* Primary-beam cutoff carried as WSClean flag (-primary-beam-limit)  */
+/* ------------------------------------------------------------------ */
+
+export const DEFAULT_PB_CUTOFF = 0.2;
+
+const PB_LIMIT_FLAG_RE = /(^|\s)--?primary-beam-limit(?:\s+(?!--?[a-z])(\S+))?(?=\s|$)/gi;
+
+/** Parse `-primary-beam-limit <0..1>` out of a WSClean flags string (last valid occurrence wins). */
+export function parsePbLimit(flags: string | null | undefined): number | null {
+  if (!flags) return null;
+  let found: number | null = null;
+  for (const m of flags.matchAll(PB_LIMIT_FLAG_RE)) {
+    if (m[2] === undefined) continue;
+    const v = Number(m[2]);
+    if (Number.isFinite(v) && v > 0 && v < 1) found = v;
+  }
+  return found;
+}
+
+/** Replace (or strip) `-primary-beam-limit` tokens, preserving every other flag. */
+export function withPbLimit(flags: string | null | undefined, limit: number | null): string {
+  const rest = (flags ?? "").replace(PB_LIMIT_FLAG_RE, " ").replace(/\s{2,}/g, " ").trim();
+  const parts = [rest];
+  if (limit != null && Number.isFinite(limit) && limit > 0 && limit < 1) {
+    parts.push(`-primary-beam-limit ${Number(limit.toPrecision(4))}`);
+  }
+  return parts.filter(Boolean).join(" ");
+}
+
+/** Resolve the active pass's PB cutoff from its WSClean flags (default 0.2 when absent). */
+export function effectivePassPbCutoff(
+  pass: Pick<ImagingPassConfig, "imager" | "wsclean_command"> | null | undefined,
+  extraFlags: string | null | undefined,
+): { value: number; fromFlag: boolean } {
+  if (!pass || (pass.imager ?? "wsclean") !== "wsclean") {
+    return { value: DEFAULT_PB_CUTOFF, fromFlag: false };
+  }
+  const combined = `${pass.wsclean_command ?? ""} ${extraFlags ?? ""}`.trim();
+  const parsed = parsePbLimit(combined);
+  return parsed != null ? { value: parsed, fromFlag: true } : { value: DEFAULT_PB_CUTOFF, fromFlag: false };
+}
+
+/** Format a fractional PB power level (e.g. 0.2 -> "20%", 0.005 -> "0.5%"). */
+export function fmtPbPct(cutoff: number): string {
+  return `${Number((cutoff * 100).toPrecision(3))}%`;
+}
+
+/* ------------------------------------------------------------------ */
 /* Collision-free sync between structured WSClean fields & extra_flags */
 /* ------------------------------------------------------------------ */
 

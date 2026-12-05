@@ -16,6 +16,7 @@ import {
 import { contourPath, isDarkColor, strokeWithHalo } from "../../utils/contours";
 import { lmToRadec, sinRadiusDeg } from "../../utils/skyProjection";
 import { fmtAngleArcsec, fmtFreq, fmtJy, fmtRaDec, modelColor } from "../../utils/format";
+import { fmtPbPct } from "../../utils/planner";
 import { FONT_FAMILY } from "../../utils/plot";
 import { SkyRasterRenderer } from "../../utils/webglRaster";
 import { Icon } from "../Icons";
@@ -277,20 +278,33 @@ function fmtSigmaK(k: number): string {
   return String(Number(k.toPrecision(3)));
 }
 
-const HIST_BINS = 2048;
-const HIST_SCRATCH = new Uint32Array(HIST_BINS);
-const HIST_BIN_MIN = new Float32Array(HIST_BINS);
-const HIST_BIN_MAX = new Float32Array(HIST_BINS);
-const HIST_SLOT_OF_BIN = new Int8Array(HIST_BINS);
-const MAX_ZOOM_SLOTS = 7;
-const HIST_SLOT_MIN = new Float64Array(MAX_ZOOM_SLOTS);
-const HIST_SLOT_SCALE = new Float64Array(MAX_ZOOM_SLOTS);
-const HIST_FINE = new Uint32Array(MAX_ZOOM_SLOTS * HIST_BINS);
-const HIST_FINE_MIN = new Float32Array(MAX_ZOOM_SLOTS * HIST_BINS);
-const HIST_FINE_MAX = new Float32Array(MAX_ZOOM_SLOTS * HIST_BINS);
-const QUANTILE_FRACS = [0.0025, 0.005, 0.025, 0.975, 0.995, 0.9975, 0.9997] as const;
+const PB_CUTOFF_OPTIONS: Array<{ value: number; label: string }> = [
+  { value: 0, label: "None" },
+  { value: 0.5, label: "50%" },
+  { value: 0.3, label: "30%" },
+  { value: 0.2, label: "20%" },
+  { value: 0.1, label: "10%" },
+  { value: 0.05, label: "5%" },
+  { value: 0.02, label: "2%" },
+  { value: 0.01, label: "1%" },
+  { value: 0.005, label: "0.5%" },
+];
+/** Minimum interpolated PB power used for local SNR contours / hover SNR (avoids beam-null interpolation spikes). */
+const MIN_SIG_PB_GAIN = 0.002;
+/** Minimum PB power used for robust display quantiles when pb_cutoff < 5% (avoids beam-null noise blowup). */
+const ROBUST_STAT_PB_FLOOR = 0.05;
 const PAN_COMMIT_THROTTLE_MS = 90;
 const DRAG_THRESHOLD_PX = 4;
+
+function sortedQuantile(sorted: Float32Array, frac: number): number {
+  const n = sorted.length;
+  if (n === 0) return 0;
+  if (n === 1) return sorted[0];
+  const pos = Math.max(0, Math.min(n - 1, frac * (n - 1)));
+  const lo = Math.floor(pos);
+  const hi = Math.min(n - 1, lo + 1);
+  return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
+}
 
 function passStokesFromFlags(pass: ImagingPassConfig, extra: string | undefined): string | null {
   const combined = `${pass.wsclean_command ?? ""} ${extra ?? ""}`;
@@ -303,9 +317,16 @@ function passStokesFromFlags(pass: ImagingPassConfig, extra: string | undefined)
   return null;
 }
 
-/** Maximum sky-preview zoom (backend /api/preview accepts zoom ≤ 256). */
+/** Minimum & maximum sky-preview zoom (powers of two: 1/16× through 256×). */
+export const MIN_SKY_ZOOM = 1 / 16;
 export const MAX_SKY_ZOOM = 256;
+const MIN_ZOOM_STEP = Math.log2(MIN_SKY_ZOOM);
 const MAX_ZOOM_STEP = Math.log2(MAX_SKY_ZOOM);
+
+function formatZoomLabel(z: number): string {
+  if (!Number.isFinite(z) || z <= 0) return "1×";
+  return z >= 1 ? `${Math.round(z)}×` : `${Number(z.toPrecision(4))}×`;
+}
 const GAIN_MIN = 1e-3;
 const GAIN_MAX = 10 ** 0.7;
 
@@ -322,6 +343,7 @@ interface Props {
   onPbCorrectedChange: (on: boolean) => void;
   pbCutoff: number;
   onPbCutoffChange: (cutoff: number) => void;
+  pbCutoffFromFlag?: boolean;
   channel: number | null;
   nChannels: number;
   onChannelChange: (c: number | null) => void;
@@ -370,8 +392,9 @@ function beamGainAt(profile: PrimaryBeamProfile, lDeg: number, mDeg: number): nu
   return lower + (index - i) * (upper - lower);
 }
 
-function beamCutoffRadius(profile: PrimaryBeamProfile, cutoff: number): number {
-  if (cutoff === profile.cutoff) return profile.cutoff_radius_deg;
+function beamCutoffRadius(profile: PrimaryBeamProfile, cutoff: number): number | null {
+  if (!(cutoff > 0)) return null;
+  if (cutoff === profile.cutoff && profile.cutoff_radius_deg != null) return profile.cutoff_radius_deg;
   const i = profile.power.findIndex((power) => power <= cutoff);
   if (i <= 0) return profile.max_radius_deg;
   const p0 = profile.power[i - 1];
@@ -393,6 +416,7 @@ export function SkyPreviewTab({
   onPbCorrectedChange,
   pbCutoff,
   onPbCutoffChange,
+  pbCutoffFromFlag = false,
   channel,
   nChannels,
   onChannelChange,
@@ -522,7 +546,7 @@ export function SkyPreviewTab({
   }, [zoom, centerL, centerM]);
 
   const commitZoomPan = (nz: number, nl: number, nm: number) => {
-    const cz = Number.isFinite(nz) ? Math.min(MAX_SKY_ZOOM, Math.max(1, nz)) : 1;
+    const cz = Number.isFinite(nz) ? Math.min(MAX_SKY_ZOOM, Math.max(MIN_SKY_ZOOM, nz)) : 1;
     const cl = Number.isFinite(nl) ? nl : 0;
     const cm = Number.isFinite(nm) ? nm : 0;
     setLiveView({ zoom: cz, l: cl, m: cm });
@@ -597,6 +621,8 @@ export function SkyPreviewTab({
     const { meta: m, data } = preview;
     if (!m.pb_corrected) return data;
     // Dividing by the primary beam amplifies signal and local noise equally.
+    // Mask pixels where interpolated PB power is tiny (< 0.2%) so beam-null
+    // interpolation mismatch cannot create spurious contour / SNR spikes.
     const normalized = new Float32Array(data.length);
     const cs = m.cell_arcsec / 3600;
     const mid = Math.floor(m.size / 2);
@@ -605,33 +631,84 @@ export function SkyPreviewTab({
       for (let x = 0; x < m.size; x++) {
         const east = m.center_l_deg - (x - mid) * cs;
         const i = y * m.size + x;
-        normalized[i] = data[i] * beamGainAt(m.pb_profile, east, north);
+        const v = data[i];
+        const gain = beamGainAt(m.pb_profile, east, north);
+        normalized[i] = gain >= MIN_SIG_PB_GAIN && Number.isFinite(v) ? v * gain : NaN;
       }
     }
     return normalized;
   }, [preview]);
 
-  // Zero-allocation O(N) 2048-bin histogram for CARTA/DS9 clip percentiles & O(1) autoLadder.
+  // Exact order-statistic quantiles on finite pixels (with in-beam robust filtering when
+  // PB-corrected with a very low or None cutoff so huge values near beam nulls do not wreck
+  // the colour stretch or contour ladder).
   const histStats = useMemo(() => {
     if (!preview) return null;
     const { data, meta: pm } = preview;
     const sig = referenceSigma(pm, sigmaRefMode);
     const signed = pm.stokes === "Q" || pm.stokes === "U" || pm.stokes === "V";
+    const filterInBeam = Boolean(pm.pb_corrected && pm.pb_profile && pm.pb_cutoff < ROBUST_STAT_PB_FLOOR);
 
+    const allFinite = new Float32Array(data.length);
+    const inBeamFinite = filterInBeam ? new Float32Array(data.length) : null;
+    let nValid = 0;
+    let nInBeam = 0;
     let min = Infinity;
     let peak = -Infinity;
-    let nValid = 0;
+
+    const canCountContours = sig > 0 && (pm.view === "restored" || pm.view === "dirty");
+    const t0 = CONTOUR_LADDERS[0][0] * sig;
+    const t1 = CONTOUR_LADDERS[1][0] * sig;
+    const t2 = CONTOUR_LADDERS[2][0] * sig;
+    const t3 = CONTOUR_LADDERS[3][0] * sig;
+    let nContourValid = 0;
+    let c0 = 0;
+    let c1 = 0;
+    let c2 = 0;
+    let c3 = 0;
+
+    const cs = pm.cell_arcsec / 3600;
+    const mid = Math.floor(pm.size / 2);
     for (let i = 0; i < data.length; i++) {
       const v = data[i];
-      if (v !== v || v === Infinity || v === -Infinity) continue;
+      if (!Number.isFinite(v)) continue;
       if (v < min) min = v;
       if (v > peak) peak = v;
-      nValid++;
+      allFinite[nValid++] = v;
+
+      if (inBeamFinite && pm.pb_profile) {
+        const y = (i / pm.size) | 0;
+        const x = i - y * pm.size;
+        const east = pm.center_l_deg - (x - mid) * cs;
+        const north = pm.center_m_deg - (y - mid) * cs;
+        if (beamGainAt(pm.pb_profile, east, north) >= ROBUST_STAT_PB_FLOOR) {
+          inBeamFinite[nInBeam++] = v;
+        }
+      }
+
+      if (canCountContours) {
+        const contourValue = significanceData?.[i] ?? v;
+        if (Number.isFinite(contourValue)) {
+          nContourValid++;
+          const tv = signed ? Math.abs(contourValue) : contourValue;
+          if (tv >= t0) {
+            c0++;
+            if (tv >= t1) {
+              c1++;
+              if (tv >= t2) {
+                c2++;
+                if (tv >= t3) c3++;
+              }
+            }
+          }
+        }
+      }
     }
 
     if (nValid === 0) {
       return {
         peak: 1e-6,
+        robustPeak: 1e-6,
         min: 0,
         p01: 0,
         p05: 0,
@@ -650,200 +727,38 @@ export function SkyPreviewTab({
       };
     }
 
-    const canCountContours = sig > 0 && (pm.view === "restored" || pm.view === "dirty");
-    if (!(peak > min)) {
-      let ladder = CONTOUR_LADDERS[0];
-      if (canCountContours) {
-        const tv = signed ? Math.abs(min) : min;
-        for (const cand of CONTOUR_LADDERS) {
-          ladder = cand;
-          if (tv < cand[0] * sig) break;
-        }
-      }
-      return {
-        peak,
-        min,
-        p01: min,
-        p05: min,
-        p50: min,
-        p95: min,
-        p99: min,
-        p995: min,
-        p9997: min,
-        q0025: min,
-        q9975: min,
-        q005: min,
-        q995: min,
-        q025: min,
-        q975: min,
-        ladder,
-      };
-    }
-
-    HIST_SCRATCH.fill(0);
-    HIST_BIN_MIN.fill(Infinity);
-    HIST_BIN_MAX.fill(-Infinity);
-    const span = peak - min;
-    const binScale = (HIST_BINS - 1e-7) / span;
-    let c0 = 0;
-    let c1 = 0;
-    let c2 = 0;
-    let c3 = 0;
-
-    if (canCountContours) {
-      const t0 = CONTOUR_LADDERS[0][0] * sig;
-      const t1 = CONTOUR_LADDERS[1][0] * sig;
-      const t2 = CONTOUR_LADDERS[2][0] * sig;
-      const t3 = CONTOUR_LADDERS[3][0] * sig;
-      for (let i = 0; i < data.length; i++) {
-        const v = data[i];
-        if (v !== v || v === Infinity || v === -Infinity) continue;
-        let b = ((v - min) * binScale) | 0;
-        if (b < 0) b = 0;
-        else if (b >= HIST_BINS) b = HIST_BINS - 1;
-        HIST_SCRATCH[b]++;
-        if (v < HIST_BIN_MIN[b]) HIST_BIN_MIN[b] = v;
-        if (v > HIST_BIN_MAX[b]) HIST_BIN_MAX[b] = v;
-        const contourValue = significanceData?.[i] ?? v;
-        const tv = signed ? Math.abs(contourValue) : contourValue;
-        if (tv >= t0) {
-          c0++;
-          if (tv >= t1) {
-            c1++;
-            if (tv >= t2) {
-              c2++;
-              if (tv >= t3) c3++;
-            }
-          }
-        }
-      }
-    } else {
-      for (let i = 0; i < data.length; i++) {
-        const v = data[i];
-        if (v !== v || v === Infinity || v === -Infinity) continue;
-        let b = ((v - min) * binScale) | 0;
-        if (b < 0) b = 0;
-        else if (b >= HIST_BINS) b = HIST_BINS - 1;
-        HIST_SCRATCH[b]++;
-        if (v < HIST_BIN_MIN[b]) HIST_BIN_MIN[b] = v;
-        if (v > HIST_BIN_MAX[b]) HIST_BIN_MAX[b] = v;
-      }
-    }
-
-    // Two-pass O(N) adaptive zoom histogram: refine only the <= 7 coarse bins hit by our
-    // display quantiles into 2048 sub-bins each (4.19M effective bins + exact [min, max] per bin),
-    // preventing quantile smearing on 100,000:1 HDR maps and zero-inflated noiseless models.
-    HIST_SLOT_OF_BIN.fill(-1);
-    const qBins = [0, 0, 0, 0, 0, 0, 0];
-    const qCumBefore = [0, 0, 0, 0, 0, 0, 0];
-    let nSlots = 0;
-
-    for (let qi = 0; qi < QUANTILE_FRACS.length; qi++) {
-      const pos = QUANTILE_FRACS[qi] * Math.max(0, nValid - 1);
-      const targetK = Math.floor(pos);
-      let cum = 0;
-      let hitBin = HIST_BINS - 1;
-      for (let b = 0; b < HIST_BINS; b++) {
-        const count = HIST_SCRATCH[b];
-        if (count > 0 && cum + count > targetK) {
-          hitBin = b;
-          break;
-        }
-        cum += count;
-      }
-      qBins[qi] = hitBin;
-      qCumBefore[qi] = cum;
-      if (
-        HIST_SCRATCH[hitBin] > 1 &&
-        HIST_BIN_MAX[hitBin] > HIST_BIN_MIN[hitBin] &&
-        HIST_SLOT_OF_BIN[hitBin] < 0 &&
-        nSlots < MAX_ZOOM_SLOTS
-      ) {
-        const slot = nSlots++;
-        HIST_SLOT_OF_BIN[hitBin] = slot;
-        const bMin = HIST_BIN_MIN[hitBin];
-        const bMax = HIST_BIN_MAX[hitBin];
-        HIST_SLOT_MIN[slot] = bMin;
-        HIST_SLOT_SCALE[slot] = (HIST_BINS - 1e-7) / (bMax - bMin);
-      }
-    }
-
-    if (nSlots > 0) {
-      const fineLen = nSlots * HIST_BINS;
-      HIST_FINE.fill(0, 0, fineLen);
-      HIST_FINE_MIN.fill(Infinity, 0, fineLen);
-      HIST_FINE_MAX.fill(-Infinity, 0, fineLen);
-      for (let i = 0; i < data.length; i++) {
-        const v = data[i];
-        if (v !== v || v === Infinity || v === -Infinity) continue;
-        let b = ((v - min) * binScale) | 0;
-        if (b < 0) b = 0;
-        else if (b >= HIST_BINS) b = HIST_BINS - 1;
-        const slot = HIST_SLOT_OF_BIN[b];
-        if (slot < 0) continue;
-        let fb = ((v - HIST_SLOT_MIN[slot]) * HIST_SLOT_SCALE[slot]) | 0;
-        if (fb < 0) fb = 0;
-        else if (fb >= HIST_BINS) fb = HIST_BINS - 1;
-        const idx = slot * HIST_BINS + fb;
-        HIST_FINE[idx]++;
-        if (v < HIST_FINE_MIN[idx]) HIST_FINE_MIN[idx] = v;
-        if (v > HIST_FINE_MAX[idx]) HIST_FINE_MAX[idx] = v;
-      }
-    }
-
-    const resolveQuantile = (qi: number): number => {
-      const b = qBins[qi];
-      const bCount = HIST_SCRATCH[b];
-      const bMin = HIST_BIN_MIN[b];
-      const bMax = HIST_BIN_MAX[b];
-      if (bCount <= 1 || !(bMax > bMin)) return Number.isFinite(bMin) ? bMin : min;
-      const pos = QUANTILE_FRACS[qi] * Math.max(0, nValid - 1);
-      const localPos = Math.max(0, Math.min(bCount - 1, pos - qCumBefore[qi]));
-      const slot = HIST_SLOT_OF_BIN[b];
-      if (slot < 0) {
-        return bMin + (localPos / Math.max(1, bCount - 1)) * (bMax - bMin);
-      }
-      const targetLocalK = Math.floor(localPos);
-      const baseOff = slot * HIST_BINS;
-      let fCum = 0;
-      for (let fb = 0; fb < HIST_BINS; fb++) {
-        const idx = baseOff + fb;
-        const fCount = HIST_FINE[idx];
-        if (fCount > 0 && fCum + fCount > targetLocalK) {
-          const fMin = HIST_FINE_MIN[idx];
-          const fMax = HIST_FINE_MAX[idx];
-          if (fCount <= 1 || !(fMax > fMin)) return fMin;
-          const within = Math.max(0, Math.min(1, (localPos - fCum) / fCount));
-          return fMin + within * (fMax - fMin);
-        }
-        fCum += fCount;
-      }
-      return bMax;
-    };
-
     let ladder = CONTOUR_LADDERS[0];
-    if (canCountContours) {
+    if (canCountContours && nContourValid > 0) {
       const counts = [c0, c1, c2, c3];
       for (let k = 0; k < CONTOUR_LADDERS.length; k++) {
         ladder = CONTOUR_LADDERS[k];
-        if (counts[k] / nValid <= 0.12) break;
+        if (counts[k] / nContourValid <= 0.12) break;
       }
     }
 
-    const q0025 = resolveQuantile(0);
-    const q005 = resolveQuantile(1);
-    const q025 = resolveQuantile(2);
-    const q975 = resolveQuantile(3);
-    const q995 = resolveQuantile(4);
-    const q9975 = resolveQuantile(5);
-    const p9997 = resolveQuantile(6);
+    const sample =
+      inBeamFinite && nInBeam >= 16
+        ? inBeamFinite.subarray(0, nInBeam)
+        : allFinite.subarray(0, nValid);
+    sample.sort();
+
+    const q0025 = sortedQuantile(sample, 0.0025);
+    const q005 = sortedQuantile(sample, 0.005);
+    const q025 = sortedQuantile(sample, 0.025);
+    const p50 = sortedQuantile(sample, 0.5);
+    const q975 = sortedQuantile(sample, 0.975);
+    const q995 = sortedQuantile(sample, 0.995);
+    const q9975 = sortedQuantile(sample, 0.9975);
+    const p9997 = sortedQuantile(sample, 0.9997);
+    const robustPeak = sample[sample.length - 1];
 
     return {
       peak,
+      robustPeak,
       min,
       p01: q005,
       p05: q025,
-      p50: 0.5 * (q025 + q975),
+      p50,
       p95: q975,
       p99: q995,
       p995: q995,
@@ -894,7 +809,7 @@ export function SkyPreviewTab({
     }
     const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, meta?.pb_corrected ? stats.q0025 : stats.min);
     let base: number;
-    const robust = sigma > 0 ? Math.min(stats.peak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.peak);
+    const robust = sigma > 0 ? Math.min(stats.robustPeak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.robustPeak);
     if (mode === "faint" && sigma > 0) base = 25 * sigma;
     // Auto: the noise-anchored asinh already compresses bright cores, so it can
     // span to the peak; sqrt/linear need a robust (99.97th percentile) clip.
@@ -1142,15 +1057,25 @@ export function SkyPreviewTab({
       ctx.save();
       ctx.font = "11px sans-serif";
       const th = 11;
-      const rings = [
-        { radius: beam.fwhm_radius_deg, label: "PB FWHM · 50%", dash: [6, 4], width: 1.2 },
+      const rings: Array<{ radius: number; label: string; dash: number[]; width: number }> = [
         {
-          radius: beamCutoffRadius(beam, cutoff),
-          label: `PB cutoff · ${100 * cutoff}%`,
-          dash: [2, 4],
-          width: 1,
+          radius: beam.fwhm_radius_deg,
+          label: Math.abs(cutoff - 0.5) < 1e-9 ? "PB FWHM / cutoff · 50%" : "PB FWHM · 50%",
+          dash: [6, 4],
+          width: 1.2,
         },
       ];
+      if (cutoff > 0 && Math.abs(cutoff - 0.5) >= 1e-9) {
+        const cutRadius = beamCutoffRadius(beam, cutoff);
+        if (cutRadius != null && cutRadius > 0) {
+          rings.push({
+            radius: cutRadius,
+            label: `PB cutoff · ${fmtPbPct(cutoff)}`,
+            dash: [2, 4],
+            width: 1,
+          });
+        }
+      }
       for (const { radius, label, dash, width } of rings) {
         const rSinDeg = sinRadiusDeg(radius);
         if (!(rSinDeg > 0) || rSinDeg >= sinHorizonDeg) continue;
@@ -1313,7 +1238,7 @@ export function SkyPreviewTab({
 
       // Scale bar (bottom-right)
       const targetArcsec = liveFovDeg * 3600 * 0.2;
-      const nice = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800];
+      const nice = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600, 1200, 1800, 3600, 7200, 10800, 18000, 36000, 72000, 108000];
       const barArcsec = nice.reduce((a, b) => (Math.abs(b - targetArcsec) < Math.abs(a - targetArcsec) ? b : a));
       const barPx = (barArcsec / 3600) / degPerPx;
       if (barPx > 15 && barPx < boxPx * 0.45) {
@@ -1524,16 +1449,14 @@ export function SkyPreviewTab({
 
       const curZoom = liveView.zoom;
       const step = Math.round(Math.log2(curZoom)) + dir;
-      const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, step));
+      const nextZoom = 2 ** Math.max(MIN_ZOOM_STEP, Math.min(MAX_ZOOM_STEP, step));
       if (nextZoom === curZoom) return;
       const m = preview?.meta;
       const rZoom = preview?.renderedZoom && preview.renderedZoom > 0 ? preview.renderedZoom : zoom;
       const baseFov = m ? (m.active_fov_deg > 0 ? m.active_fov_deg : m.fov_deg * rZoom) : 0;
       if (!(baseFov > 0)) {
-        const nl = nextZoom <= 1 ? 0 : liveView.l;
-        const nm = nextZoom <= 1 ? 0 : liveView.m;
-        setLiveView({ zoom: nextZoom, l: nl, m: nm });
-        onZoomPan(nextZoom, nl, nm);
+        setLiveView({ zoom: nextZoom, l: liveView.l, m: liveView.m });
+        onZoomPan(nextZoom, liveView.l, liveView.m);
         return;
       }
       const rect = canvas.getBoundingClientRect();
@@ -1704,7 +1627,7 @@ export function SkyPreviewTab({
     ? (() => {
         const rawNeeded = (baseFovDeg * 3600) / ((meta.size * Math.max(meta.psf_min_arcsec, 1e-4)) / 2.5);
         const target = Math.max(liveView.zoom * 2, Number.isFinite(rawNeeded) ? rawNeeded : 0);
-        return Math.min(MAX_SKY_ZOOM, Math.max(1, 2 ** Math.ceil(Math.log2(target))));
+        return Math.min(MAX_SKY_ZOOM, Math.max(MIN_SKY_ZOOM, 2 ** Math.ceil(Math.log2(target))));
       })()
     : liveView.zoom;
   const canZoomToBeam = neededZoom > liveView.zoom + 1e-9;
@@ -1762,7 +1685,11 @@ export function SkyPreviewTab({
             className={`btn btn-sm ${pbCorrected ? "is-on" : ""}`}
             aria-pressed={pbCorrected}
             aria-label="PB-corrected view"
-            title="Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Display sets the mask."
+            title={
+              pbCutoff > 0
+                ? `Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Overlays (${fmtPbPct(pbCutoff)}) sets the mask.`
+                : "Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Overlays is None (all P > 0 pixels kept)."
+            }
             onClick={() => onPbCorrectedChange(!pbCorrected)}
           >
             PB corrected
@@ -1906,18 +1833,18 @@ export function SkyPreviewTab({
                   <button
                     type="button"
                     aria-label="Zoom out"
-                    disabled={liveView.zoom <= 1}
+                    disabled={liveView.zoom <= MIN_SKY_ZOOM + 1e-9}
                     onClick={() =>
                       commitZoomPan(
-                        Math.max(1, liveView.zoom / 2),
-                        liveView.zoom <= 2 ? 0 : liveView.l,
-                        liveView.zoom <= 2 ? 0 : liveView.m,
+                        Math.max(MIN_SKY_ZOOM, liveView.zoom / 2),
+                        liveView.l,
+                        liveView.m,
                       )
                     }
                   >
                     <Icon name="minus" size={15} />
                   </button>
-                  <span className="zoom-readout">{liveView.zoom.toFixed(0)}×</span>
+                  <span className="zoom-readout">{formatZoomLabel(liveView.zoom)}</span>
                   <button
                     type="button"
                     aria-label="Zoom in"
@@ -1931,7 +1858,7 @@ export function SkyPreviewTab({
                     type="button"
                     aria-label="Fit whole field"
                     title="Fit the whole field (1×, phase centre)"
-                    disabled={liveView.zoom <= 1 && atPhaseCentre}
+                    disabled={Math.abs(liveView.zoom - 1) < 1e-9 && atPhaseCentre}
                     onClick={() => commitZoomPan(1, 0, 0)}
                   >
                     <Icon name="fit" size={15} />
@@ -2316,27 +2243,94 @@ export function SkyPreviewTab({
 
             <section className="insp-section">
               <h3>Overlays</h3>
-              <Switch on={display.showPb} onChange={() => set({ showPb: !display.showPb })} label="Primary beam" hint={`50% / ${100 * pbCutoff}%`} title="Primary-beam half-power and cutoff contours" />
-              <label className="insp-field">
-                <span>PB cutoff</span>
-                <select
-                  className="select-sm"
-                  value={pbCutoff}
-                  onChange={(e) => onPbCutoffChange(Number(e.target.value))}
-                  title="Minimum power retained in the PB-corrected view"
+              <div className="chip-row overlay-chips" role="group" aria-label="Sky overlays">
+                <button
+                  type="button"
+                  className={`chip ${display.showPb ? "active" : ""}`}
+                  aria-pressed={display.showPb}
+                  onClick={() => set({ showPb: !display.showPb })}
+                  title={
+                    pbCutoff > 0
+                      ? `Primary-beam 50% and ${fmtPbPct(pbCutoff)} contours`
+                      : "Primary-beam 50% contour"
+                  }
                 >
-                  <option value={0.2}>20% (CASA)</option>
-                  <option value={0.1}>10%</option>
-                  <option value={0.05}>5%</option>
-                </select>
-              </label>
+                  PB
+                </button>
+                <button
+                  type="button"
+                  className={`chip ${display.showFov ? "active" : ""}`}
+                  aria-pressed={display.showFov}
+                  onClick={() => set({ showFov: !display.showFov })}
+                  title="Active imaging-pass field of view"
+                >
+                  FoV
+                </button>
+                <button
+                  type="button"
+                  className={`chip ${display.showFootprints ? "active" : ""}`}
+                  aria-pressed={display.showFootprints}
+                  onClick={() => set({ showFootprints: !display.showFootprints })}
+                  title="Sky-model footprints"
+                >
+                  Footprints
+                </button>
+                <button
+                  type="button"
+                  className={`chip ${display.showBeam ? "active" : ""}`}
+                  aria-pressed={display.showBeam}
+                  onClick={() => set({ showBeam: !display.showBeam })}
+                  title="Synthesised beam, scale bar & N/E compass"
+                >
+                  Beam
+                </button>
+                <button
+                  type="button"
+                  className={`chip ${display.showContours ? "active" : ""}`}
+                  aria-pressed={display.showContours}
+                  onClick={() => set({ showContours: !display.showContours })}
+                  title="Contours in multiples of the selected noise reference, evaluated locally for PB-corrected images"
+                >
+                  σ contours
+                </button>
+              </div>
+              {(() => {
+                const matchedOpt = PB_CUTOFF_OPTIONS.find((o) => Math.abs(o.value - pbCutoff) < 1e-9);
+                const selectedVal = matchedOpt ? matchedOpt.value : pbCutoff;
+                const opts = matchedOpt
+                  ? PB_CUTOFF_OPTIONS
+                  : [
+                      PB_CUTOFF_OPTIONS[0],
+                      ...[...PB_CUTOFF_OPTIONS.slice(1), { value: pbCutoff, label: fmtPbPct(pbCutoff) }]
+                        .sort((a, b) => b.value - a.value),
+                    ];
+                return (
+                  <label className="insp-row overlay-pb-cutoff">
+                    <span>PB cutoff</span>
+                    <select
+                      className="select-sm"
+                      aria-label="PB cutoff"
+                      value={selectedVal}
+                      disabled={pbCutoffFromFlag}
+                      onChange={(e) => onPbCutoffChange(Number(e.target.value))}
+                      title={
+                        pbCutoffFromFlag
+                          ? "set by -primary-beam-limit in the WSClean parameters"
+                          : "Minimum primary-beam power retained in the PB-corrected view (None keeps all P > 0 pixels)"
+                      }
+                    >
+                      {opts.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                );
+              })()}
               {meta?.pb_profile && pbCutoff < meta.pb_profile.valid_down_to_power && (
                 <small className="sky-side-meta">Cutoff below beam model validity</small>
               )}
-              <Switch on={display.showFov} onChange={() => set({ showFov: !display.showFov })} label="Imaging FoV" title="Active imaging-pass field of view" />
-              <Switch on={display.showFootprints} onChange={() => set({ showFootprints: !display.showFootprints })} label="Model footprints" title="Sky-model footprints" />
-              <Switch on={display.showBeam} onChange={() => set({ showBeam: !display.showBeam })} label="Beam, scale, compass" title="Synthesised beam, scale bar & N/E compass" />
-              <Switch on={display.showContours} onChange={() => set({ showContours: !display.showContours })} label="σ contours" title="Contours in multiples of the selected noise reference, evaluated locally for PB-corrected images" />
               {display.showContours && (
                 <div className="insp-sub">
                   <div className="seg seg-full" role="group" aria-label="Contour levels">

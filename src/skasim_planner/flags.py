@@ -43,6 +43,7 @@ class ParsedExtra:
     pol: str = "I"  # Stokes polarization (I, Q, U, V)
     minuv: float = 0.0  # wavelengths
     maxuv: float = 0.0  # wavelengths
+    pb_limit: float | None = None  # WSClean -primary-beam-limit in (0, 1)
     weight_mode: str | None = None  # "briggs", "natural", or "uniform"
     weight_robust: float | None = None  # Briggs R when weight_mode == "briggs"
     unsupported_weight: list[str] = field(default_factory=list)
@@ -187,6 +188,12 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
                     result.minuv = uv
                 else:
                     result.maxuv = uv
+            if flag in {"-primary-beam-limit", "--primary-beam-limit"}:
+                (value,) = args
+                pbl = _number(value)
+                if not 0.0 < pbl < 1.0:
+                    raise ValueError("Expected a primary-beam limit strictly between 0 and 1")
+                result.pb_limit = pbl
         except ValueError:
             result.bad.append(shlex.join([flag, *args]))
             continue

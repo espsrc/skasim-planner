@@ -1125,24 +1125,36 @@ def preview_beam_profile(beam, freqs, shares, cutoff):
         )
 
     if len(frequencies_hz) == 1:
-        circles = beam.circles_deg(frequencies_hz[0], cutoff=cutoff, axis="az")
+        if cutoff > 0.0:
+            circles = beam.circles_deg(frequencies_hz[0], cutoff=cutoff, axis="az")
+        else:
+            circles = {
+                "fwhm_radius_deg": 0.5 * beam.fwhm_deg(frequencies_hz[0], axis="az"),
+                "cutoff_radius_deg": None,
+                "cutoff": 0.0,
+            }
         extent = min(horizon, np.deg2rad(4 * circles["fwhm_radius_deg"]))
     else:
         widest = max(beam.fwhm_deg(f, axis="az") for f in frequencies_hz)
         extent = min(horizon, np.deg2rad(2 * widest))
-        # Find the main-lobe crossing before sizing the sampled profile. A small
-        # API cutoff may extend beyond twice the broadest beam's FWHM.
-        search_extent = extent
-        cutoff_radius = _first_crossing_radius(power, cutoff, search_extent)
-        while cutoff_radius == search_extent and search_extent < horizon:
-            search_extent = min(horizon, 2 * search_extent)
+        if cutoff > 0.0:
+            # Find the main-lobe crossing before sizing the sampled profile. A small
+            # API cutoff may extend beyond twice the broadest beam's FWHM.
+            search_extent = extent
             cutoff_radius = _first_crossing_radius(power, cutoff, search_extent)
+            while cutoff_radius == search_extent and search_extent < horizon:
+                search_extent = min(horizon, 2 * search_extent)
+                cutoff_radius = _first_crossing_radius(power, cutoff, search_extent)
+            cutoff_radius_deg: float | None = float(np.rad2deg(cutoff_radius))
+        else:
+            cutoff_radius_deg = None
         circles = {
-            "fwhm_radius_deg": np.rad2deg(_first_crossing_radius(power, 0.5, extent)),
-            "cutoff_radius_deg": np.rad2deg(cutoff_radius),
-            "cutoff": cutoff,
+            "fwhm_radius_deg": float(np.rad2deg(_first_crossing_radius(power, 0.5, extent))),
+            "cutoff_radius_deg": cutoff_radius_deg,
+            "cutoff": float(cutoff),
         }
-    extent = min(horizon, max(extent, np.deg2rad(1.05 * circles["cutoff_radius_deg"])))
+    if circles["cutoff_radius_deg"] is not None:
+        extent = min(horizon, max(extent, np.deg2rad(1.05 * circles["cutoff_radius_deg"])))
     theta = np.linspace(0.0, extent, 97)
     return {
         **circles,
@@ -1182,7 +1194,7 @@ def render_sky_preview(
     smearing=False,
     calibration=None,
     pb_corrected: bool = False,
-    pb_cutoff: float = DEFAULT_PB_CUTOFF,
+    pb_cutoff: float | None = None,
     effective_beam=None,
 ):
     """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid).
@@ -1197,6 +1209,11 @@ def render_sky_preview(
         raise ValueError("Invalid preview size, zoom or view")
     pflags = pass_imaging_flags(run, tag)
     stokes = pflags.pol
+    resolved_pb_cutoff = (
+        float(pb_cutoff)
+        if pb_cutoff is not None
+        else (pflags.pb_limit if pflags.pb_limit is not None else DEFAULT_PB_CUTOFF)
+    )
     ef = run.geometries[tag].effective_fov_deg
     cs = ef / (size * zoom)
     cl, cm = (np.floor(c / cs + 0.5) * cs for c in (center_l_deg, center_m_deg))
@@ -1433,14 +1450,18 @@ def render_sky_preview(
     corrected_noise = None
     if pb_corrected:
         pb_map = _preview_pb_map(beam, freqs, shares, size, cs, cl, cm)
-        plane = pb_correct(plane, pb_map, cutoff=pb_cutoff)
+        plane = pb_correct(plane, pb_map, cutoff=resolved_pb_cutoff)
         nominal_rms = channel_rms_jy if channel is not None else continuum_rms_jy
         if nominal_rms is None and channel is not None and continuum_rms_jy is not None:
             nominal_rms = continuum_rms_jy * np.sqrt(n_out)
         if nominal_rms is not None:
-            corrected_noise = pb_noise_map(nominal_rms, pb_map, cutoff=pb_cutoff)
+            corrected_noise = pb_noise_map(nominal_rms, pb_map, cutoff=resolved_pb_cutoff)
+    with np.errstate(over="ignore"):
+        img_f4 = plane.astype("f4")
+    if pb_corrected:
+        img_f4 = np.where(np.isfinite(img_f4), img_f4, np.nan).astype("f4", copy=False)
     return SkyPreview(
-        plane.astype("f4"),
+        img_f4,
         sigma,
         expected_sigma,
         observed and eff_min < 2 * cs * 3600,
@@ -1462,7 +1483,7 @@ def render_sky_preview(
         smearing=smear_meta,
         calibration=cal_meta,
         pb_corrected=pb_corrected,
-        pb_cutoff=pb_cutoff,
+        pb_cutoff=resolved_pb_cutoff,
         pb_noise_jy=corrected_noise,
     )
 
@@ -1493,7 +1514,7 @@ def render_sky_preview_fits(
     smearing=False,
     calibration=None,
     pb_corrected: bool = False,
-    pb_cutoff: float = DEFAULT_PB_CUTOFF,
+    pb_cutoff: float | None = None,
     effective_beam=None,
 ) -> tuple[bytes, bool, int]:
     """Render the displayed sky preview viewport as a FITS image (2D) or spectral cube (3D).
@@ -1518,6 +1539,11 @@ def render_sky_preview_fits(
     is_cube = run.spectral_modes.get(tag) == "cube" and n_cube_chan > 1
     pflags = pass_imaging_flags(run, tag)
     stokes = pflags.pol
+    pb_cutoff = (
+        float(pb_cutoff)
+        if pb_cutoff is not None
+        else (pflags.pb_limit if pflags.pb_limit is not None else DEFAULT_PB_CUTOFF)
+    )
     ra0 = float(run.center.ra.deg)
     dec0 = float(run.center.dec.deg)
     active_models = run.models if models is None else models
@@ -1813,7 +1839,11 @@ def render_sky_preview_fits(
             if pb_corrected:
                 pb_map = _preview_pb_map(beam, (f_ch,), (1.0,), size, cs, cl, cm)
                 plane = pb_correct(plane, pb_map, cutoff=pb_cutoff)
-            cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
+            with np.errstate(over="ignore"):
+                ch_f4 = plane[::-1, :].astype(np.float32, copy=False)
+            if pb_corrected:
+                ch_f4 = np.where(np.isfinite(ch_f4), ch_f4, np.nan).astype(np.float32, copy=False)
+            cube[ch] = ch_f4
 
         if observed and not fixed_beam:
             beams_hdu = fits.BinTableHDU.from_columns(

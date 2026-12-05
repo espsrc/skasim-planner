@@ -290,6 +290,7 @@ export interface EstimateResponse {
   pb_provenance: Provenance;
   pb_model_citations: Array<{ id: string; text: string; url: string }>;
   pb_axes_deg: [number, number] | null;
+  pb_cutoff?: number;
   pb_cutoff_radius_deg: number;
   class_weights: Record<string, number>;
   pb_extrapolated: boolean;
@@ -386,7 +387,7 @@ export interface PreviewFootprint {
 
 export interface PrimaryBeamProfile {
   fwhm_radius_deg: number;
-  cutoff_radius_deg: number;
+  cutoff_radius_deg: number | null;
   cutoff: number;
   max_radius_deg: number;
   valid_down_to_power: number;

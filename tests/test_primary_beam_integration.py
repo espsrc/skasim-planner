@@ -295,3 +295,114 @@ def test_continuum_beam_profile_reaches_a_low_cutoff():
     assert gain == pytest.approx(cutoff, rel=1e-7)
     assert profile["cutoff_radius_deg"] > 2 * widest
     assert profile["max_radius_deg"] == pytest.approx(1.05 * profile["cutoff_radius_deg"])
+
+
+def test_primary_beam_limit_flag_and_zoom_out_preview():
+    from skasim_planner.skasim_adapter import export_skasim_config
+
+    run, _, _, _ = _parity_run(False)
+    tag = run.config.imaging[0].tag
+    extra_flags = {tag: "-primary-beam-limit 0.1"}
+    exported = json.loads(export_skasim_config(run, extra_flags=extra_flags))
+    assert "-primary-beam-limit 0.1" in exported["imaging"][0]["wsclean_command"]
+
+    payload = dict(
+        config=run.config.model_dump(mode="json"),
+        extra_flags=extra_flags,
+        size=64,
+        noise=False,
+    )
+    with TestClient(create_app()) as client:
+        resolved = client.post("/api/resolve", json=payload).json()
+        assert resolved["geometries"][tag]["pb_cutoff"] == pytest.approx(0.1)
+
+        est = client.post("/api/estimate", json=payload).json()
+        assert est["pb_cutoff"] == pytest.approx(0.1)
+        est_default = client.post(
+            "/api/estimate", json={**payload, "extra_flags": {tag: ""}}
+        ).json()
+        assert est_default["pb_cutoff"] == pytest.approx(0.2)
+        assert est["pb_cutoff_radius_deg"] > est_default["pb_cutoff_radius_deg"]
+
+        for view, pb_cor in (("model", False), ("restored", True)):
+            resp = client.post(
+                "/api/preview",
+                json={**payload, "view": view, "zoom": 0.25, "pb_corrected": pb_cor},
+            )
+            assert resp.status_code == 200
+            meta = json.loads(resp.headers["X-Preview-Meta"])
+            assert meta["pb_cutoff"] == pytest.approx(0.1)
+            assert meta["pb_profile"]["cutoff"] == pytest.approx(0.1)
+            assert meta["fov_deg"] == pytest.approx(meta["active_fov_deg"] * 4.0, rel=1e-5)
+            plane = np.frombuffer(resp.content, dtype="<f4").reshape((64, 64))
+            assert np.isfinite(plane).any()
+            if pb_cor:
+                assert np.isnan(plane).any()
+
+
+def test_pb_cutoff_zero_unblanked_preview_and_fits():
+    run, _, _, _ = _parity_run(False)
+    base_payload = dict(
+        config=run.config.model_dump(mode="json"),
+        size=64,
+        zoom=0.25,
+        view="restored",
+        pb_corrected=True,
+        noise=True,
+    )
+    with TestClient(create_app()) as client:
+        assert (
+            client.post("/api/preview", json={**base_payload, "pb_cutoff": -0.05}).status_code
+            == 422
+        )
+        assert (
+            client.post("/api/preview", json={**base_payload, "pb_cutoff": 1.0}).status_code == 422
+        )
+
+        r_cut = client.post("/api/preview", json={**base_payload, "pb_cutoff": 0.2})
+        assert r_cut.status_code == 200
+        plane_cut = np.frombuffer(r_cut.content, dtype="<f4").reshape((64, 64))
+
+        for beam_model in ("physical", "skasim"):
+            for chan in (None, 0):
+                resp = client.post(
+                    "/api/preview",
+                    json={
+                        **base_payload,
+                        "beam_model": beam_model,
+                        "channel": chan,
+                        "pb_cutoff": 0.0,
+                    },
+                )
+                assert resp.status_code == 200
+                meta = json.loads(resp.headers["X-Preview-Meta"])
+                assert meta["pb_cutoff"] == 0.0
+                assert meta["pb_profile"]["cutoff"] == 0.0
+                assert meta["pb_profile"]["cutoff_radius_deg"] is None
+                plane = np.frombuffer(resp.content, dtype="<f4").reshape((64, 64))
+                assert not np.isinf(plane).any()
+                assert int(np.isfinite(plane).sum()) > int(np.isfinite(plane_cut).sum())
+                if beam_model == "skasim":
+                    assert np.isfinite(plane).all()
+
+        # Extreme zoom-out with Gaussian beam must convert float32 overflow to NaN (no +-inf)
+        r_wide = client.post(
+            "/api/preview",
+            json={**base_payload, "beam_model": "skasim", "zoom": 0.0625, "pb_cutoff": 0.0},
+        )
+        assert r_wide.status_code == 200
+        plane_wide = np.frombuffer(r_wide.content, dtype="<f4").reshape((64, 64))
+        assert not np.isinf(plane_wide).any()
+        assert np.isfinite(plane_wide).any()
+
+        # FITS export with pb_cutoff=0.0 succeeds with PBCUTOFF=0.0 and no +-inf
+        r_fits = client.post(
+            "/api/preview/fits",
+            json={**base_payload, "pb_cutoff": 0.0},
+        )
+        assert r_fits.status_code == 200
+        with fits.open(BytesIO(r_fits.content)) as hdul:
+            assert hdul[0].header["PBCOR"]
+            assert hdul[0].header["PBCUTOFF"] == 0.0
+            assert not np.isinf(hdul[0].data).any()
+            assert np.isfinite(hdul[0].data).any()

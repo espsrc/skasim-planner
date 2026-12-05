@@ -6,7 +6,6 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..estimate.primary_beam import DEFAULT_PB_CUTOFF
 from ..models import InlineSourceInput
 from ..skasim_adapter import DUMP_TIME_S, BeamModel
 
@@ -49,7 +48,7 @@ class PreviewRequest(ObservationRequest):
     center_m_deg: float = Field(default=0.0, ge=-180.0, le=180.0, allow_inf_nan=False)
     seed: int = 1
     pb_corrected: bool = False
-    pb_cutoff: float = Field(default=DEFAULT_PB_CUTOFF, gt=0.0, lt=1.0, allow_inf_nan=False)
+    pb_cutoff: float | None = Field(default=None, ge=0.0, lt=1.0, allow_inf_nan=False)
     noise: bool | None = None
     # Restored view: draw what CLEAN leaves behind (flux outside the image and below the CLEAN
     # depth). The dirty view always draws every source and ignores it.

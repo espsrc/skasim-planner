@@ -27,14 +27,16 @@ import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
 import { ConfigTab } from "./components/tabs/ConfigTab";
-import { DEFAULT_SKY_DISPLAY, MAX_SKY_ZOOM, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
+import { DEFAULT_SKY_DISPLAY, MAX_SKY_ZOOM, MIN_SKY_ZOOM, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadBlob, downloadTextFile } from "./utils/canvasExport";
 import { useUvRange } from "./utils/uvRange";
 import {
   ALL_MANAGED_KEYS,
+  DEFAULT_PB_CUTOFF,
   editableConfig,
   effectiveOutputChannels,
+  effectivePassPbCutoff,
   findTelescope,
   displayBandsFor,
   generatedSefdName,
@@ -59,7 +61,6 @@ const SETUP_MAX_W = 560;
 const SETUP_DEFAULT_W = 368;
 /** SKASim 0.5 pipeline correlator dump time (s). */
 const DEFAULT_DUMP_S = 8;
-const DEFAULT_PB_CUTOFF = 0.2;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
@@ -269,9 +270,15 @@ export function App() {
   const [view, setView] = useState<PreviewView>("restored");
   const [pbCorrected, setPbCorrected] = useState(false);
   const [pbCutoff, setPbCutoff] = useState(DEFAULT_PB_CUTOFF);
+  const activePassForPb = state?.config.imaging.find((p) => p.tag === state.active_tag) ?? state?.config.imaging[0];
+  const { value: passPbCutoff, fromFlag: pbCutoffFromFlag } = effectivePassPbCutoff(
+    activePassForPb,
+    activePassForPb ? state?.extra_flags[activePassForPb.tag] : null,
+  );
+  const effectivePbCutoff = pbCutoffFromFlag ? passPbCutoff : pbCutoff;
   const observedView = view === "restored" || view === "dirty";
   const correctPreview = pbCorrected && observedView;
-  const requestPbCutoff = correctPreview ? pbCutoff : DEFAULT_PB_CUTOFF;
+  const requestPbCutoff = correctPreview ? effectivePbCutoff : passPbCutoff;
   const [channel, setChannel] = useState<number | null>(null);
   const [previewSize, setPreviewSize] = useState(256);
   const [zoom, setZoom] = useState(1.0);
@@ -394,14 +401,7 @@ export function App() {
       } else if (e.key === "+" || e.key === "=") {
         setZoom((z) => Math.min(MAX_SKY_ZOOM, z * 2));
       } else if (e.key === "-") {
-        setZoom((z) => {
-          const nz = Math.max(1, z / 2);
-          if (nz <= 1.01) {
-            setCenterL(0);
-            setCenterM(0);
-          }
-          return nz;
-        });
+        setZoom((z) => Math.max(MIN_SKY_ZOOM, z / 2));
       } else if (e.key === "0") {
         setZoom(1);
         setCenterL(0);
@@ -1039,7 +1039,7 @@ export function App() {
   /** Zoom / pan of the sky preview: always applied (never gated on a successful preview);
    * non-finite values from a stale preview fall back to the phase centre. */
   const handleZoomPan = useCallback((z: number, l: number, m: number) => {
-    const nz = Number.isFinite(z) ? Math.min(MAX_SKY_ZOOM, Math.max(1, z)) : 1;
+    const nz = Number.isFinite(z) ? Math.min(MAX_SKY_ZOOM, Math.max(MIN_SKY_ZOOM, z)) : 1;
     setZoom(nz);
     setCenterL(Number.isFinite(l) ? l : 0);
     setCenterM(Number.isFinite(m) ? m : 0);
@@ -1084,7 +1084,7 @@ export function App() {
         smearing: smearing && observedView,
         calibration: calibrationOn && observedView ? calibration : null,
         pb_corrected: correctPreview,
-        pb_cutoff: pbCutoff,
+        pb_cutoff: effectivePbCutoff,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1099,7 +1099,7 @@ export function App() {
     } finally {
       setFitsBusy(false);
     }
-  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, observedView, correctPreview, pbCutoff, showError]);
+  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, observedView, correctPreview, effectivePbCutoff, showError]);
 
   const handleResetAll = useCallback(async () => {
     const pre = cbDepsRef.current.presets;
@@ -1119,7 +1119,7 @@ export function App() {
     setLineName("HI 21 cm");
     setView("restored");
     setPbCorrected(false);
-    setPbCutoff(0.2);
+    setPbCutoff(DEFAULT_PB_CUTOFF);
     setChannel(null);
     setPreviewSize(256);
     setZoom(1);
@@ -1858,8 +1858,9 @@ export function App() {
                 onViewChange={setView}
                 pbCorrected={correctPreview}
                 onPbCorrectedChange={setPbCorrected}
-                pbCutoff={pbCutoff}
+                pbCutoff={effectivePbCutoff}
                 onPbCutoffChange={setPbCutoff}
+                pbCutoffFromFlag={pbCutoffFromFlag}
                 channel={activeChannel}
                 nChannels={nChannels}
                 onChannelChange={setChannel}

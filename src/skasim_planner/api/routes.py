@@ -33,7 +33,7 @@ from ..estimate import (
 )
 from ..estimate.calerrors import CalibrationErrors
 from ..estimate.preview import preview_beam_profile, render_sky_preview, render_sky_preview_fits
-from ..estimate.primary_beam import resolve_primary_beam
+from ..estimate.primary_beam import DEFAULT_PB_CUTOFF, resolve_primary_beam
 from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
 from ..estimate.sensitivity import (
@@ -50,7 +50,7 @@ from ..export import (
     render_summary_markdown,
     serialize_planner_session,
 )
-from ..flags import extra_from_import, parse_extra
+from ..flags import extra_from_import, parse_extra, pass_imaging_flags
 from ..models import SkyModelDescriptor, footprint_radius_deg
 from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
@@ -1230,6 +1230,11 @@ def build_router() -> APIRouter:
                     "pixels_per_beam": g.pixels_per_beam,
                     "spectral_mode": run.spectral_modes[tag],
                     "n_output_channels": effective_cube_channels(run, tag),
+                    "pb_cutoff": (
+                        pbl
+                        if (pbl := pass_imaging_flags(run, tag).pb_limit) is not None
+                        else DEFAULT_PB_CUTOFF
+                    ),
                     "provenance": Provenance.SKASIM_RULE.value,
                 }
                 for tag, g in run.geometries.items()
@@ -1358,6 +1363,7 @@ def build_router() -> APIRouter:
             "pb_provenance": est.pb_provenance.value,
             "pb_model_citations": primary.model_citations,
             "pb_axes_deg": est.pb_axes_deg,
+            "pb_cutoff": est.pb_cutoff,
             "pb_cutoff_radius_deg": est.pb_cutoff_radius_deg,
             "class_weights": est.class_weights,
             "pb_extrapolated": est.pb_extrapolated,

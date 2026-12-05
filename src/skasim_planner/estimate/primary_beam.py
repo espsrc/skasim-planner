@@ -2057,7 +2057,9 @@ def pb_correct(
     pb = _as_float_array(pb_map)
     keep = np.isfinite(pb) & (pb >= cutoff) & (pb > 0.0)
     safe_pb = np.where(keep, pb, 1.0)
-    return np.where(keep, img / safe_pb, np.nan)
+    with np.errstate(over="ignore", invalid="ignore"):
+        out = np.where(keep, img / safe_pb, np.nan)
+    return np.where(np.isfinite(out), out, np.nan)
 
 
 def pb_noise_map(

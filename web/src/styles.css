@@ -1726,6 +1726,22 @@ label.field strong {
 .chip.btn-danger {
   color: var(--red);
 }
+.overlay-chips {
+  gap: 4px;
+}
+.overlay-chips .chip {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.5;
+}
+.overlay-pb-cutoff > span {
+  font-size: 11px;
+  color: var(--ink-muted);
+  white-space: nowrap;
+}
+.overlay-pb-cutoff > select {
+  width: 96px;
+}
 
 /* Provenance glyphs: shape and colour both differ, so they read without colour.
    rule = filled circle · estimate = grey ring · placeholder = amber diamond · full sim = dashed ring */
@@ -2037,7 +2053,7 @@ label.field strong {
   cursor: default;
 }
 .zoom-readout {
-  min-width: 34px;
+  min-width: 46px;
   text-align: center;
   font-size: 12px;
   font-weight: 600;

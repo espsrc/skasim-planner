@@ -25,6 +25,7 @@ import {
   defaultConfigFor,
   defaultSefdFor,
   findTelescope,
+  fmtPbPct,
   formatReceiverBandName,
   formatWscleanFlagsLines,
   groupByObservatory,
@@ -32,6 +33,7 @@ import {
   isSkaTelescope,
   matchTelescopeConfiguration,
   observatoryOf,
+  parsePbLimit,
   parseWscleanFlagsEditor,
   receiverBand,
   sefdFileFor,
@@ -42,6 +44,7 @@ import {
   stripManagedWscleanFlags,
   switchObservatory,
   telescopeKey,
+  withPbLimit,
   type ModelSkyBounds,
   type SpectralPair,
   type UvCut,
@@ -929,22 +932,6 @@ export const SetupPanel = memo(function SetupPanel({
                 </select>
               </Prop>
             )}
-            <Prop
-              label="Primary beam"
-              title="Sets the beam for apparent sky, imaging effects and PB correction in the preview and FITS. SKASim 0.5 uses its single-diameter Gaussian."
-            >
-              <select
-                aria-label="Primary beam model"
-                value={state.beam_model ?? "physical"}
-                onChange={(e) => {
-                  const beam_model = e.target.value === "skasim" ? "skasim" : "physical";
-                  onChange((prev) => ({ ...prev, beam_model }));
-                }}
-              >
-                <option value="physical">Physical (Estimate)</option>
-                <option value="skasim">SKASim 0.5 parity (SKASim rule)</option>
-              </select>
-            </Prop>
             {noLayout && currentTel && (
               <div className="inline-hint" role="note">
                 <span>
@@ -2006,6 +1993,26 @@ export const SetupPanel = memo(function SetupPanel({
             </Prop>
 
             {activePass.imager === "wsclean" && (() => {
+              const passExtra = state.extra_flags[activePass.tag];
+              const pbLimit = parsePbLimit(`${activePass.wsclean_command ?? ""} ${passExtra ?? ""}`);
+              const setPbLimit = (v: number | null) => {
+                const tag = activePass.tag;
+                onChange((prev) => ({
+                  ...prev,
+                  extra_flags: {
+                    ...prev.extra_flags,
+                    [tag]: withPbLimit(prev.extra_flags[tag], v),
+                  },
+                  config: {
+                    ...prev.config,
+                    imaging: prev.config.imaging.map((p) =>
+                      p.tag === tag && p.wsclean_command
+                        ? { ...p, wsclean_command: withPbLimit(p.wsclean_command, null) }
+                        : p,
+                    ),
+                  },
+                }));
+              };
               const advSummary = [
                 activePass.clean_iterations != null && activePass.clean_iterations !== 5000
                   ? `${activePass.clean_iterations.toLocaleString()} iter`
@@ -2013,6 +2020,7 @@ export const SetupPanel = memo(function SetupPanel({
                 activePass.mgain != null ? `mgain ${activePass.mgain}` : null,
                 activePass.auto_mask != null ? `mask ${activePass.auto_mask}σ` : null,
                 activePass.auto_threshold != null ? `thresh ${activePass.auto_threshold}σ` : null,
+                pbLimit != null ? `PB ≥ ${fmtPbPct(pbLimit)}` : null,
                 activePass.multiscale ? "multiscale" : null,
                 activePass.multiscale_scales?.length ? `scales ${activePass.multiscale_scales.join(",")}` : null,
                 activePass.channels_out != null ? `${activePass.channels_out} ch` : null,
@@ -2098,7 +2106,25 @@ export const SetupPanel = memo(function SetupPanel({
                           onCommit={(v) => updatePass({ channels_out: v })}
                         />
                       </label>
-                      <div className="adv-checks">
+                      <label
+                        className="field"
+                        title="WSClean -primary-beam-limit: minimum primary-beam power retained when PB-correcting (0 < value < 1; planner default 0.2, WSClean default 0.005)"
+                      >
+                        PB cutoff
+                        <BufferedNumberInput
+                          min={0.001}
+                          max={0.999}
+                          step={0.05}
+                          allowEmpty
+                          placeholder="0.2"
+                          value={pbLimit}
+                          data-field="primary_beam_limit"
+                          onClear={() => setPbLimit(null)}
+                          onCommit={(v) => setPbLimit(v)}
+                        />
+                      </label>
+                    </div>
+                    <div className="adv-checks">
                         <label className="check-label">
                           <input
                             type="checkbox"
@@ -2115,15 +2141,14 @@ export const SetupPanel = memo(function SetupPanel({
                           />
                           Join channels
                         </label>
-                        <label className="check-label">
-                          <input
-                            type="checkbox"
-                            checked={activePass.local_rms !== false}
-                            onChange={(e) => updatePass({ local_rms: e.target.checked ? null : false })}
-                          />
-                          Local RMS
-                        </label>
-                      </div>
+                      <label className="check-label">
+                        <input
+                          type="checkbox"
+                          checked={activePass.local_rms !== false}
+                          onChange={(e) => updatePass({ local_rms: e.target.checked ? null : false })}
+                        />
+                        Local RMS
+                      </label>
                     </div>
                   </div>
                 </details>
@@ -2434,6 +2459,24 @@ export const SetupPanel = memo(function SetupPanel({
             {previewMeta?.pb_corrected && (
               <p className="field-note">PB correction includes these layers. RMS and DR use the apparent image.</p>
             )}
+            <div className="imaging-effect">
+              <Prop
+                label="Primary beam"
+                title="Sets the beam for apparent sky, imaging effects and PB correction in the preview and FITS. SKASim 0.5 uses its single-diameter Gaussian."
+              >
+                <select
+                  aria-label="Primary beam model"
+                  value={state.beam_model ?? "physical"}
+                  onChange={(e) => {
+                    const beam_model = e.target.value === "skasim" ? "skasim" : "physical";
+                    onChange((prev) => ({ ...prev, beam_model }));
+                  }}
+                >
+                  <option value="physical">Physical (Estimate)</option>
+                  <option value="skasim">SKASim 0.5 parity (SKASim rule)</option>
+                </select>
+              </Prop>
+            </div>
             <div className="imaging-effect">
               <Switch
                 on={smearing}

@@ -6,6 +6,7 @@ from typing import Any
 
 import numpy as np
 
+from ..flags import pass_imaging_flags
 from ..provenance import DiagnosticCheck, Provenance
 from ..registry import station_sefds
 from ..skasim_adapter import (
@@ -74,6 +75,7 @@ class ObservationEstimate:
     pb_provenance: Provenance = Provenance.ESTIMATE
     pb_model_citations: tuple[str, ...] = ()
     pb_axes_deg: tuple[float, float] | None = None
+    pb_cutoff: float = DEFAULT_PB_CUTOFF
     pb_cutoff_radius_deg: float | None = None
     class_weights: dict[str, float] | None = None
     pb_extrapolated: bool = False
@@ -196,6 +198,8 @@ def estimate_observation(
     primary = effective_beam or resolve_primary_beam(run, weights=wt)
     f_hz = f * 1e6
     pb = primary.fwhm_deg(f_hz)
+    pflags = pass_imaging_flags(run, tag)
+    pb_cutoff = pflags.pb_limit if pflags.pb_limit is not None else DEFAULT_PB_CUTOFF
     extrapolated = primary.is_extrapolated(run.channel_frequencies_mhz * 1e6)
     track = compute_elevation_track(
         run.array.lat_deg,
@@ -320,7 +324,8 @@ def estimate_observation(
         pb_provenance=primary.provenance,
         pb_model_citations=primary.citations,
         pb_axes_deg=primary.fwhm_axes_deg(f_hz) if primary.projection == "planar" else None,
-        pb_cutoff_radius_deg=primary.radius_at_power_deg(DEFAULT_PB_CUTOFF, f_hz),
+        pb_cutoff=pb_cutoff,
+        pb_cutoff_radius_deg=primary.radius_at_power_deg(pb_cutoff, f_hz),
         class_weights={"/".join(pair): weight for pair, weight in primary.class_weights.items()},
         pb_extrapolated=extrapolated,
     )

@@ -161,6 +161,28 @@ def test_flag_diagnostics():
     assert parse_extra("-file 'unclosed").bad
 
 
+def test_primary_beam_limit_flag_validation_and_passthrough():
+    parsed = parse_extra("-taper-gaussian 6asec -primary-beam-limit 0.1")
+    assert parsed.pb_limit == pytest.approx(0.1)
+    assert not parsed.bad
+    assert "-primary-beam-limit" in parsed.passthrough
+    assert "0.1" in parsed.passthrough
+
+    for bad_flag in (
+        "-primary-beam-limit 0",
+        "-primary-beam-limit 1",
+        "-primary-beam-limit -0.1",
+        "-primary-beam-limit 1.5",
+        "-primary-beam-limit nan",
+        "-primary-beam-limit",
+    ):
+        bad = parse_extra(bad_flag)
+        assert bad.pb_limit is None
+        assert bad.bad
+        checks = extra_checks([{"tag": "cont", "imager": "wsclean", "extra": bad_flag}])
+        assert any(c.severity == "error" and c.code == "invalid_wsclean_flag" for c in checks)
+
+
 def test_inline_sources_and_catalogue_import():
     model = build_inline_catalogue(
         [
