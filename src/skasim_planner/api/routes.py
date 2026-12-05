@@ -14,7 +14,7 @@ import zipfile
 from collections import OrderedDict, deque
 from dataclasses import asdict
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
 from urllib.parse import urlparse
 from weakref import WeakKeyDictionary
@@ -34,7 +34,7 @@ from ..estimate import (
 from ..estimate.calerrors import CalibrationErrors
 from ..estimate.preview import preview_beam_profile, render_sky_preview, render_sky_preview_fits
 from ..estimate.primary_beam import DEFAULT_PB_CUTOFF, resolve_primary_beam
-from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
+from ..estimate.projection import off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
 from ..estimate.sensitivity import (
     effective_cube_channels,
@@ -51,7 +51,12 @@ from ..export import (
     serialize_planner_session,
 )
 from ..flags import extra_from_import, parse_extra, pass_imaging_flags
-from ..models import SkyModelDescriptor, footprint_radius_deg, generate_background_catalogue
+from ..models import (
+    SkyModelDescriptor,
+    footprint_radius_deg,
+    generate_background_catalogue,
+    model_intrinsic_geometry,
+)
 from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
@@ -59,6 +64,7 @@ from ..registry import BANDS, C_M_S, array_configurations, get_array, list_teles
 from ..skasim_adapter import (
     DUMP_TIME_S,
     ResolvedRun,
+    _config_center,
     export_skasim_config,
     import_skasim_config,
     resolve_run,
@@ -71,6 +77,7 @@ from .schemas import (
     DemoLoadRequest,
     InlineBuilderRequest,
     LocalModelRequest,
+    ModelMoveRequest,
     ModelToggleRequest,
     ObservationRequest,
     PreviewRequest,
@@ -506,72 +513,7 @@ def _model_intrinsic_geometry(
     d: SkyModelDescriptor,
 ) -> tuple[float | None, float | None, str | None, float | None]:
     """Return a model's intrinsic `(ra_deg, dec_deg, center_str, fov_deg)`."""
-    ra_deg: float | None = None
-    dec_deg: float | None = None
-    fov_deg: float | None = None
-    if d.wcs is not None and d.spatial_shape is not None:
-        ny, nx = d.spatial_shape
-        center = d.wcs.pixel_to_world((nx - 1) / 2, (ny - 1) / 2).icrs
-        if np.isfinite(center.ra.deg) and np.isfinite(center.dec.deg):
-            ra_deg = float(center.ra.deg % 360.0)
-            dec_deg = float(center.dec.deg)
-            cx = np.array(
-                [-0.5, (nx - 1) / 2, nx - 0.5, nx - 0.5, nx - 0.5, (nx - 1) / 2, -0.5, -0.5]
-            )
-            cy = np.array(
-                [-0.5, -0.5, -0.5, (ny - 1) / 2, ny - 0.5, ny - 0.5, ny - 0.5, (ny - 1) / 2]
-            )
-            ra_e, dec_e = wcs_pixel_to_icrs_deg(d.wcs, cx, cy)
-            l_deg, m_deg = off_deg(ra_e, dec_e, ra_deg, dec_deg)
-            valid = np.isfinite(l_deg) & np.isfinite(m_deg)
-            if valid.any():
-                half_span = float(max(np.max(np.abs(l_deg[valid])), np.max(np.abs(m_deg[valid]))))
-                if half_span > 0:
-                    fov_deg = float(np.clip(2.0 * half_span, 0.001, 180.0))
-    elif d.kind == "component_sky_model" and d.source_columns is not None:
-        cols = d.source_columns
-        ra_arr = cols.ra % 360.0
-        dec_arr = cols.dec
-        ra_rad = np.deg2rad(ra_arr)
-        dec_rad = np.deg2rad(dec_arr)
-        vx = float(np.mean(np.cos(dec_rad) * np.cos(ra_rad)))
-        vy = float(np.mean(np.cos(dec_rad) * np.sin(ra_rad)))
-        vz = float(np.mean(np.sin(dec_rad)))
-        norm = float(np.hypot(np.hypot(vx, vy), vz))
-        if norm > 1e-9:
-            ra_mean = float(np.rad2deg(np.arctan2(vy, vx)) % 360.0)
-            dec_mean = float(np.rad2deg(np.arcsin(np.clip(vz / norm, -1.0, 1.0))))
-        else:
-            ra_mean = float(ra_arr[0])
-            dec_mean = float(dec_arr[0])
-        l_deg, m_deg = off_deg(ra_arr, dec_arr, ra_mean, dec_mean)
-        valid = np.isfinite(l_deg) & np.isfinite(m_deg)
-        if valid.any():
-            lv, mv = l_deg[valid], m_deg[valid]
-            l_min, l_max = float(np.min(lv)), float(np.max(lv))
-            m_min, m_max = float(np.min(mv)), float(np.max(mv))
-            mid_ra, mid_dec = lm_to_radec(
-                0.5 * (l_min + l_max), 0.5 * (m_min + m_max), ra_mean, dec_mean
-            )
-            if np.isfinite(mid_ra) and np.isfinite(mid_dec):
-                ra_deg = float(mid_ra % 360.0)
-                dec_deg = float(mid_dec)
-            else:
-                ra_deg, dec_deg = ra_mean, dec_mean
-            span = max(l_max - l_min, m_max - m_min)
-            if span >= 1e-4:
-                fov_deg = float(np.clip(span, 0.001, 180.0))
-            else:
-                # Single extended Gaussian (zero position spread): frame ~3× FWHM.
-                max_maj_deg = float(np.max(cols.major_axis[valid])) / 3600.0
-                if max_maj_deg >= 1e-4:
-                    fov_deg = float(np.clip(3.0 * max_maj_deg, 0.001, 180.0))
-        else:
-            ra_deg, dec_deg = ra_mean, dec_mean
-    if ra_deg is None or dec_deg is None:
-        return None, None, None, None
-    center_str = SkyCoord(ra_deg, dec_deg, unit="deg").to_string("hmsdms", precision=2)
-    return ra_deg, dec_deg, center_str, fov_deg
+    return model_intrinsic_geometry(d)
 
 
 def _serialize_stored_model(
@@ -614,6 +556,11 @@ def _serialize_stored_model(
             if np.any(np.isfinite(l_deg)):
                 radius_deg = float(np.nanmax(np.hypot(l_deg, m_deg)))
     m_ra, m_dec, m_center_str, m_fov_deg = _model_intrinsic_geometry(d)
+    orig_ra: float | None = None
+    orig_dec: float | None = None
+    orig_center_str: str | None = None
+    if entry.is_moved and entry.original_descriptor is not None:
+        orig_ra, orig_dec, orig_center_str, _ = _model_intrinsic_geometry(entry.original_descriptor)
     return {
         "model_id": entry.model_id,
         "name": d.name,
@@ -633,6 +580,10 @@ def _serialize_stored_model(
         "center_ra_deg": m_ra,
         "center_dec_deg": m_dec,
         "center_str": m_center_str,
+        "moved": entry.is_moved,
+        "original_center_ra_deg": orig_ra,
+        "original_center_dec_deg": orig_dec,
+        "original_center_str": orig_center_str,
         "model_fov_deg": m_fov_deg,
         "footprint_radius_deg": radius_deg
         if radius_deg is not None and np.isfinite(radius_deg)
@@ -1282,6 +1233,64 @@ def build_router() -> APIRouter:
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"session_id": req.session_id, "model": _serialize_stored_model(entry)}
+
+    @router.post("/models/{model_id}/move")
+    def move_model(model_id: str, req: ModelMoveRequest, request: Request) -> dict[str, Any]:
+        store = _store(request)
+        _verify_mutation_origin(request, store)
+        if req.restore:
+            try:
+                entry = store.restore_model(req.session_id, model_id)
+            except KeyError as exc:
+                raise HTTPException(status_code=404, detail=str(exc)) from exc
+            return {
+                "session_id": req.session_id,
+                "model": _serialize_stored_model(
+                    entry,
+                    center_ra_deg=req.center_ra_deg,
+                    center_dec_deg=req.center_dec_deg,
+                ),
+            }
+        target_ra = req.target_ra_deg
+        target_dec = req.target_dec_deg
+        if (target_ra is None) != (target_dec is None):
+            raise HTTPException(
+                status_code=422,
+                detail="Provide both target_ra_deg and target_dec_deg, or a center string.",
+            )
+        if target_ra is None:
+            if req.center and req.center.strip():
+                try:
+                    sc = _config_center(req.center.strip()).icrs
+                except ValueError as exc:
+                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                target_ra = float(sc.ra.deg % 360.0)
+                target_dec = float(sc.dec.deg)
+            else:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Provide target_ra_deg and target_dec_deg, center, or restore=true.",
+                )
+        assert target_ra is not None and target_dec is not None
+        try:
+            entry = store.move_model(
+                req.session_id,
+                model_id,
+                target_ra_deg=target_ra,
+                target_dec_deg=target_dec,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return {
+            "session_id": req.session_id,
+            "model": _serialize_stored_model(
+                entry,
+                center_ra_deg=target_ra,
+                center_dec_deg=target_dec,
+            ),
+        }
 
     @router.delete("/models/{model_id}")
     def remove_model(
@@ -2098,13 +2107,47 @@ def build_router() -> APIRouter:
         external: list[str] = []
         component_catalogue_count = 0
 
+        used_paths: set[str] = set()
+
+        def claim(path: str) -> str:
+            """Reserve a bundle path, appending ``_2``, ``_3``, ... before the suffix on clashes.
+
+            Every relative path written to the bundle (moved copies, session files, generated
+            catalogues) goes through here, so no two models can share a name in any order.
+            """
+            pure = PurePosixPath(path)
+            head, suffix = str(pure.with_suffix("")), pure.suffix
+            candidate, n = path, 2
+            while candidate in used_paths or candidate in files or candidate in catalogues:
+                candidate = f"{head}_{n}{suffix}"
+                n += 1
+            used_paths.add(candidate)
+            return candidate
+
         def ref(entry: StoredModel, value: str, model: SkyModelDescriptor) -> str:
             path = entry.export_path(value)
             if Path(path).is_absolute():
                 external.append(path)
-            else:
-                files[path] = model if entry.file_path is None else Path(value)
+                return path
+            source: Path | SkyModelDescriptor = model if entry.file_path is None else Path(value)
+            existing = files.get(path)
+            if existing is source or (isinstance(existing, Path) and existing == source):
+                return path
+            path = claim(path)
+            files[path] = source
             return path
+
+        def moved_path(
+            entry: StoredModel, value: str | None, *, suffix: str, extra_tag: str = ""
+        ) -> str:
+            raw_name = Path(value).name if value else entry.descriptor.name
+            if value and entry.session_dir is not None and Path(value).parent == entry.session_dir:
+                raw_name = raw_name.split("_", 1)[-1]
+            stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).stem).strip("._-") or "model"
+            if extra_tag and not stem.lower().endswith(extra_tag.lower()):
+                stem = f"{stem}{extra_tag}"
+            base = f"models/{stem}" if stem.endswith("_moved") else f"models/{stem}_moved"
+            return claim(f"{base}{suffix}")
 
         if not config.get("models") and req.session_id:
             entries = _store(request).selected_entries(req.session_id, req.model_ids)
@@ -2117,33 +2160,73 @@ def build_router() -> APIRouter:
                     raise HTTPException(
                         422, "Attach the spectral-index map to a Stokes I image before export."
                     )
-                path = entry.export_path(d.path)
-                if d.kind != "component_sky_model":
-                    ref(entry, d.path, d)
                 if d.kind == "component_sky_model":
-                    components.append((path, d, entry))
-                elif d.kind == "spectral_cube":
-                    models.append({"type": d.kind, "cube": path})
-                elif d.kind == "continuum_i_alpha":
-                    models.append(
-                        {
-                            "type": d.kind,
-                            "stokes_i": path,
-                            "alpha": ref(entry, d.alpha.path, d.alpha),
-                            "reference_frequency_hz": d.reference_frequency_hz,
-                        }
+                    path = (
+                        moved_path(entry, d.path, suffix=".json")
+                        if entry.is_moved
+                        else entry.export_path(d.path)
                     )
-                elif d.kind == "casa_taylor_terms":
-                    casa_entry: dict[str, Any] = {
-                        "type": "casa_taylor_terms",
-                        "tt0": path,
-                        "reference_frequency_hz": d.reference_frequency_hz or 1.4e9,
-                    }
-                    if d.alpha is not None and d.alpha.path:
-                        casa_entry["tt1"] = ref(entry, d.alpha.path, d.alpha)
-                    models.append(casa_entry)
+                    components.append((path, d, entry))
+                elif entry.is_moved:
+                    # Never reference the original on-disk file for a moved model; write a moved
+                    # FITS copy with updated WCS directly into the run bundle.
+                    path = moved_path(entry, d.path, suffix=".fits")
+                    files[path] = d
+                    if d.kind == "spectral_cube":
+                        models.append({"type": "spectral_cube", "cube": path})
+                    elif d.kind == "continuum_i_alpha":
+                        assert d.alpha is not None
+                        alpha_path = moved_path(
+                            entry, d.alpha.path, suffix=".fits", extra_tag="_alpha"
+                        )
+                        files[alpha_path] = d.alpha
+                        models.append(
+                            {
+                                "type": "continuum_i_alpha",
+                                "stokes_i": path,
+                                "alpha": alpha_path,
+                                "reference_frequency_hz": d.reference_frequency_hz,
+                            }
+                        )
+                    elif d.kind == "casa_taylor_terms" and d.alpha is not None:
+                        alpha_path = moved_path(
+                            entry, d.alpha.path, suffix=".fits", extra_tag="_alpha"
+                        )
+                        files[alpha_path] = d.alpha
+                        models.append(
+                            {
+                                "type": "continuum_i_alpha",
+                                "stokes_i": path,
+                                "alpha": alpha_path,
+                                "reference_frequency_hz": d.reference_frequency_hz or 1.4e9,
+                            }
+                        )
+                    else:
+                        models.append({"type": "static_stokes_maps", "stokes_i": path})
                 else:
-                    models.append({"type": d.kind, "stokes_i": path})
+                    path = ref(entry, d.path, d)
+                    if d.kind == "spectral_cube":
+                        models.append({"type": d.kind, "cube": path})
+                    elif d.kind == "continuum_i_alpha":
+                        models.append(
+                            {
+                                "type": d.kind,
+                                "stokes_i": path,
+                                "alpha": ref(entry, d.alpha.path, d.alpha),
+                                "reference_frequency_hz": d.reference_frequency_hz,
+                            }
+                        )
+                    elif d.kind == "casa_taylor_terms":
+                        casa_entry: dict[str, Any] = {
+                            "type": "casa_taylor_terms",
+                            "tt0": path,
+                            "reference_frequency_hz": d.reference_frequency_hz or 1.4e9,
+                        }
+                        if d.alpha is not None and d.alpha.path:
+                            casa_entry["tt1"] = ref(entry, d.alpha.path, d.alpha)
+                        models.append(casa_entry)
+                    else:
+                        models.append({"type": d.kind, "stokes_i": path})
             component_catalogue_count = len(components)
             if components:
                 if len(components) > 1 and not req.merge_catalogues:
@@ -2154,14 +2237,17 @@ def build_router() -> APIRouter:
                         "or disable extra catalogues before export.",
                     )
                 if len(components) > 1:
-                    path = "models/combined_catalogue.json"
+                    path = claim("models/combined_catalogue.json")
                     catalogues[path] = [row for _, d, _ in components for row in d.catalogue_json()]
                 else:
                     path, d_single, entry_single = components[0]
-                    if entry_single.file_path is None:
+                    if entry_single.is_moved:
+                        catalogues[path] = d_single.catalogue_json()  # claimed by moved_path
+                    elif entry_single.file_path is None:
+                        path = claim(path)
                         catalogues[path] = d_single.catalogue_json()
                     else:
-                        ref(entry_single, d_single.path, d_single)
+                        path = ref(entry_single, d_single.path, d_single)
                 models.insert(0, {"type": "component_sky_model", "path": path})
             if models:
                 for key in (

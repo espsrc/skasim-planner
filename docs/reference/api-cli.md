@@ -21,6 +21,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `POST` | `/api/models/local` | Attaches a FITS/CASA/catalogue model directly from server disk without copying (loopback-only unless `--disable-local-paths`). |
 | `POST` | `/api/models/builder` | Creates or updates an inline point/Gaussian component catalogue from the Quick Source Builder. |
 | `PATCH` | `/api/models/{model_id}` | Toggles a stored sky model's enabled/disabled state. |
+| `POST` | `/api/models/{model_id}/move` | Re-centres a stored sky model on a target `(target_ra_deg, target_dec_deg)` or `center` coordinate string in memory (spherical rotation for catalogues; WCS re-centring for images/cubes/$\alpha$ maps), or restores its original position (`restore=true`). |
 | `DELETE` | `/api/models/{model_id}` | Removes a stored sky model from the session. |
 | `GET` | `/api/models/{model_id}/catalogue` | Downloads a stored `component_sky_model` as formatted SKASim JSON. |
 | `POST` | `/api/resolve` | Validates a configuration and returns resolved spectral grid, geometry, active stations, primary beam, and diagnostic checks. |

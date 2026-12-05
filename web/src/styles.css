@@ -2830,7 +2830,7 @@ input.switch:focus-visible {
 .model-row-top {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   min-width: 0;
 }
 .model-name {
@@ -2851,6 +2851,29 @@ input.switch:focus-visible {
 .model-name:hover {
   color: var(--accent);
 }
+.model-moved-tag {
+  flex: none;
+  font-size: 10px;
+  line-height: 1.25;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  border: 1px solid var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent);
+  cursor: pointer;
+}
+.model-moved-tag:hover {
+  border-color: var(--accent);
+}
+.model-moved-tag:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+.model-orig-center {
+  color: var(--ink-faint);
+  margin-top: 2px;
+}
 .model-size {
   flex: none;
   font-size: 11px;
@@ -2858,7 +2881,7 @@ input.switch:focus-visible {
   font-family: var(--mono);
 }
 .model-action-icon {
-  padding: 0 5px;
+  padding: 0 4px;
   flex: none;
 }
 .model-details {

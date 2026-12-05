@@ -127,6 +127,10 @@ export interface StoredModelInfo {
   center_ra_deg?: number | null;
   center_dec_deg?: number | null;
   center_str?: string | null;
+  moved?: boolean;
+  original_center_ra_deg?: number | null;
+  original_center_dec_deg?: number | null;
+  original_center_str?: string | null;
   model_fov_deg?: number | null;
   footprint_radius_deg: number | null;
   inline_sources: InlineSourceInput[] | null;
@@ -760,6 +764,27 @@ export const api = {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ session_id: sessionId, enabled }),
+      },
+    ),
+
+  moveModel: (
+    modelId: string,
+    body: {
+      session_id: string;
+      target_ra_deg?: number;
+      target_dec_deg?: number;
+      center?: string;
+      restore?: boolean;
+      center_ra_deg?: number;
+      center_dec_deg?: number;
+    },
+  ) =>
+    jsonReq<{ session_id: string; model: StoredModelInfo }>(
+      `/api/models/${encodeURIComponent(modelId)}/move`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
       },
     ),
 

@@ -31,6 +31,7 @@ from ..models import (
     load_continuum_i_alpha,
     load_spectral_cube,
     load_stokes_i_fits,
+    move_model_to_center,
 )
 
 
@@ -49,6 +50,12 @@ class StoredModel:
     inline_sources: list[dict] | None = None
     storage_bytes: int = 0
     session_dir: Path | None = None
+    original_descriptor: SkyModelDescriptor | None = None
+    moved_center_deg: tuple[float, float] | None = None
+
+    @property
+    def is_moved(self) -> bool:
+        return self.moved_center_deg is not None
 
     def export_path(self, value: str) -> str:
         path = Path(value)
@@ -500,12 +507,12 @@ class SessionStore:
                     m
                     for m in snapshot
                     if not m.descriptor.demo
-                    and m.descriptor.kind == "static_stokes_maps"
+                    and (base := m.original_descriptor or m.descriptor).kind == "static_stokes_maps"
                     and m.file_path is not None
-                    and m.descriptor.alpha is None
-                    and m.descriptor.spatial_shape == desc.spatial_shape
-                    and m.descriptor.wcs is not None
-                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                    and base.alpha is None
+                    and base.spatial_shape == desc.spatial_shape
+                    and base.wcs is not None
+                    and _matching_celestial_wcs(base.wcs, desc.wcs)
                 ]
                 if len(cands) == 1 and cands[0].file_path is not None:
                     t = cands[0]
@@ -524,12 +531,12 @@ class SessionStore:
                     m
                     for m in snapshot
                     if not m.descriptor.demo
-                    and m.descriptor.kind == "casa_taylor_terms"
+                    and (base := m.original_descriptor or m.descriptor).kind == "casa_taylor_terms"
                     and m.file_path is not None
-                    and m.descriptor.alpha is None
-                    and m.descriptor.spatial_shape == desc.spatial_shape
-                    and m.descriptor.wcs is not None
-                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                    and base.alpha is None
+                    and base.spatial_shape == desc.spatial_shape
+                    and base.wcs is not None
+                    and _matching_celestial_wcs(base.wcs, desc.wcs)
                 ]
                 if len(cands) == 1 and cands[0].file_path is not None:
                     t = cands[0]
@@ -548,11 +555,11 @@ class SessionStore:
                     m
                     for m in snapshot
                     if not m.descriptor.demo
-                    and m.descriptor.kind == "alpha"
+                    and (base := m.original_descriptor or m.descriptor).kind == "alpha"
                     and m.file_path is not None
-                    and m.descriptor.spatial_shape == desc.spatial_shape
-                    and m.descriptor.wcs is not None
-                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                    and base.spatial_shape == desc.spatial_shape
+                    and base.wcs is not None
+                    and _matching_celestial_wcs(base.wcs, desc.wcs)
                 ]
                 if len(cands) == 1 and cands[0].file_path is not None:
                     orphan = cands[0]
@@ -625,7 +632,11 @@ class SessionStore:
             if parent.alpha_path and parent.alpha_path.parent == bucket.root_dir:
                 _remove_owned_path(parent.alpha_path)
             parent.storage_bytes = size
-            parent.descriptor = desc
+            if parent.moved_center_deg is not None:
+                parent.original_descriptor = desc
+                parent.descriptor = move_model_to_center(desc, *parent.moved_center_deg)
+            else:
+                parent.descriptor = desc
             parent.alpha_path = path
             return bucket.session_id, parent
 
@@ -648,12 +659,12 @@ class SessionStore:
                     m
                     for m in reversed(list(bucket.models.values()))
                     if not m.descriptor.demo
-                    and m.descriptor.kind == "static_stokes_maps"
+                    and (base := m.original_descriptor or m.descriptor).kind == "static_stokes_maps"
                     and m.file_path is not None
-                    and m.descriptor.alpha is None
-                    and m.descriptor.spatial_shape == desc.spatial_shape
-                    and m.descriptor.wcs is not None
-                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                    and base.alpha is None
+                    and base.spatial_shape == desc.spatial_shape
+                    and base.wcs is not None
+                    and _matching_celestial_wcs(base.wcs, desc.wcs)
                 ]
                 if len(candidates) == 1:
                     return self._register_path(
@@ -670,12 +681,12 @@ class SessionStore:
                     m
                     for m in reversed(list(bucket.models.values()))
                     if not m.descriptor.demo
-                    and m.descriptor.kind == "casa_taylor_terms"
+                    and (base := m.original_descriptor or m.descriptor).kind == "casa_taylor_terms"
                     and m.file_path is not None
-                    and m.descriptor.alpha is None
-                    and m.descriptor.spatial_shape == desc.spatial_shape
-                    and m.descriptor.wcs is not None
-                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                    and base.alpha is None
+                    and base.spatial_shape == desc.spatial_shape
+                    and base.wcs is not None
+                    and _matching_celestial_wcs(base.wcs, desc.wcs)
                 ]
                 if len(candidates) == 1:
                     return self._register_path(
@@ -692,11 +703,11 @@ class SessionStore:
                     m
                     for m in reversed(list(bucket.models.values()))
                     if not m.descriptor.demo
-                    and m.descriptor.kind == "alpha"
+                    and (base := m.original_descriptor or m.descriptor).kind == "alpha"
                     and m.file_path is not None
-                    and m.descriptor.spatial_shape == desc.spatial_shape
-                    and m.descriptor.wcs is not None
-                    and _matching_celestial_wcs(m.descriptor.wcs, desc.wcs)
+                    and base.spatial_shape == desc.spatial_shape
+                    and base.wcs is not None
+                    and _matching_celestial_wcs(base.wcs, desc.wcs)
                 ]
                 if len(candidates) == 1 and candidates[0].file_path is not None:
                     orphan_alpha = candidates[0]
@@ -732,11 +743,19 @@ class SessionStore:
                         storage_bytes=size,
                         session_dir=bucket.root_dir,
                         model_id=model_id,
-                        descriptor=paired,
+                        descriptor=(
+                            move_model_to_center(paired, *orphan_alpha.moved_center_deg)
+                            if orphan_alpha.moved_center_deg is not None
+                            else paired
+                        ),
                         enabled=True,
                         color_index=orphan_alpha.color_index,
                         file_path=path,
                         alpha_path=orphan_alpha.file_path,
+                        original_descriptor=(
+                            paired if orphan_alpha.moved_center_deg is not None else None
+                        ),
+                        moved_center_deg=orphan_alpha.moved_center_deg,
                     )
                     bucket.models[model_id] = entry
                     return bucket.session_id, entry
@@ -785,6 +804,8 @@ class SessionStore:
                 entry.descriptor = desc
                 entry.storage_bytes = size
                 entry.inline_sources = raw_sources
+                entry.original_descriptor = None
+                entry.moved_center_deg = None
                 return bucket.session_id, entry
             mid = model_id or f"inline_{uuid.uuid4().hex[:8]}"
             color = bucket.next_color % 6
@@ -817,6 +838,8 @@ class SessionStore:
                 existing.descriptor = descriptor
                 existing.storage_bytes = size
                 existing.enabled = True
+                existing.original_descriptor = None
+                existing.moved_center_deg = None
                 return bucket.session_id, existing
             color = bucket.next_color % 6
             bucket.next_color += 1
@@ -842,12 +865,55 @@ class SessionStore:
             return bucket.session_id
 
     def set_enabled(self, session_id: str, model_id: str, enabled: bool) -> StoredModel:
-        bucket = self.get(session_id)
-        if bucket is None or model_id not in bucket.models:
-            raise KeyError(f"Model {model_id!r} not found.")
         with self._lock:
+            bucket = self.get(session_id)
+            if bucket is None or model_id not in bucket.models:
+                raise KeyError(f"Model {model_id!r} not found.")
             entry = bucket.models[model_id]
             entry.enabled = bool(enabled)
+            return entry
+
+    def move_model(
+        self,
+        session_id: str,
+        model_id: str,
+        *,
+        target_ra_deg: float,
+        target_dec_deg: float,
+    ) -> StoredModel:
+        ra_norm = float(target_ra_deg % 360.0)
+        if ra_norm >= 360.0:
+            ra_norm = 0.0
+        while True:
+            with self._lock:
+                bucket = self.get(session_id)
+                if bucket is None or model_id not in bucket.models:
+                    raise KeyError(f"Model {model_id!r} not found.")
+                entry = bucket.models[model_id]
+                base = entry.original_descriptor or entry.descriptor
+            # The per-source / WCS work runs outside the store-wide lock.
+            moved = move_model_to_center(base, target_ra_deg, target_dec_deg)
+            with self._lock:
+                bucket = self.get(session_id)
+                if bucket is None or bucket.models.get(model_id) is not entry:
+                    raise KeyError(f"Model {model_id!r} not found.")
+                if (entry.original_descriptor or entry.descriptor) is not base:
+                    continue  # replaced concurrently (e.g. alpha attached): redo from the new base
+                entry.original_descriptor = base
+                entry.descriptor = moved
+                entry.moved_center_deg = (ra_norm, float(target_dec_deg))
+                return entry
+
+    def restore_model(self, session_id: str, model_id: str) -> StoredModel:
+        with self._lock:
+            bucket = self.get(session_id)
+            if bucket is None or model_id not in bucket.models:
+                raise KeyError(f"Model {model_id!r} not found.")
+            entry = bucket.models[model_id]
+            if entry.original_descriptor is not None:
+                entry.descriptor = entry.original_descriptor
+            entry.original_descriptor = None
+            entry.moved_center_deg = None
             return entry
 
     def delete_model(self, session_id: str, model_id: str) -> None:

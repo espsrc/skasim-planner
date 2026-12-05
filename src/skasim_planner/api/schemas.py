@@ -111,6 +111,16 @@ class ModelToggleRequest(BaseModel):
     enabled: bool
 
 
+class ModelMoveRequest(BaseModel):
+    session_id: str
+    target_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    target_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+    center: str | None = None
+    restore: bool = False
+    center_ra_deg: float | None = Field(default=None, allow_inf_nan=False)
+    center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
+
+
 class SEFDRequest(BaseModel):
     telescope_version: str | None = None
     telescope: str

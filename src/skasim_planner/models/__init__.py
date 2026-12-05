@@ -27,6 +27,12 @@ from .loaders import (
     validate_models,
 )
 from .schemas import CatalogSource, InlineSourceInput, SkyModelDescriptor, build_inline_catalogue
+from .transform import (
+    model_intrinsic_geometry,
+    move_celestial_wcs,
+    move_model_to_center,
+    rotate_spherical_coords,
+)
 
 __all__ = [
     "COUNTS_REFERENCE",
@@ -58,5 +64,9 @@ __all__ = [
     "load_spectral_cube",
     "load_stokes_i_fits",
     "median_angular_size_arcsec",
+    "model_intrinsic_geometry",
+    "move_celestial_wcs",
+    "move_model_to_center",
+    "rotate_spherical_coords",
     "validate_models",
 ]

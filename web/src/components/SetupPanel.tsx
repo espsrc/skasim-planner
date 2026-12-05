@@ -128,6 +128,18 @@ function IconFrameFov() {
   );
 }
 
+/** Arrow pointing into a target dot: move this model onto the current phase centre. */
+function IconMoveToCenter() {
+  return (
+    <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M2 2l4.4 4.4" />
+      <path d="M3.8 6.4h2.6V3.8" />
+      <circle cx="10.2" cy="10.2" r="3.8" />
+      <circle cx="10.2" cy="10.2" r="1.1" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
 interface FsEntryLike {
   isFile: boolean;
   isDirectory: boolean;
@@ -227,7 +239,8 @@ interface Props {
   onReceiverChange: Props["onChange"];
   sessionId: string | null;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
-  onResolveTarget: (query: string) => Promise<void>;
+  /** Resolves and commits the Phase centre; returns the committed centre (null when blank). */
+  onResolveTarget: (query: string) => Promise<string | null>;
   onSolveTime: (targetRmsJy: number, mode: SolveMode) => Promise<SolveOutcome>;
   onUploadFiles: (files: File[], attachToId?: string) => Promise<void>;
   onUploadDirectories: (
@@ -236,6 +249,9 @@ interface Props {
   ) => Promise<void>;
   onAttachLocalPath: (path: string, attachToId?: string) => Promise<boolean>;
   onToggleModel: (modelId: string, enabled: boolean) => Promise<void>;
+  /** `center`: the committed Phase centre string, or null to use the estimate's centre. */
+  onMoveModel: (modelId: string, center: string | null) => Promise<void>;
+  onRestoreModel: (modelId: string) => Promise<void>;
   onDeleteModel: (modelId: string) => Promise<void>;
   onAddDemoField: (decDeg: number) => Promise<void>;
   onAddBackgroundSources: (opts: {
@@ -296,6 +312,8 @@ export const SetupPanel = memo(function SetupPanel({
   onUploadDirectories,
   onAttachLocalPath,
   onToggleModel,
+  onMoveModel,
+  onRestoreModel,
   onDeleteModel,
   onAddDemoField,
   onAddBackgroundSources,
@@ -362,6 +380,7 @@ export const SetupPanel = memo(function SetupPanel({
   const [dragOver, setDragOver] = useState(false);
   const [localPath, setLocalPath] = useState("");
   const [expandedModel, setExpandedModel] = useState<string | null>(null);
+  const [movingModelId, setMovingModelId] = useState<string | null>(null);
   const [demoDecOverride, setDemoDecOverride] = useState<number | null>(null);
   const [demoBusy, setDemoBusy] = useState(false);
   const [bgPbFraction, setBgPbFraction] = useState(0.1);
@@ -660,18 +679,44 @@ export const SetupPanel = memo(function SetupPanel({
     });
   };
 
-  const commitTargetInput = async (raw?: string) => {
+  // One in-flight resolution per typed text, shared by blur/Enter and actions that need the
+  // committed centre (e.g. Move model clicked while the input still holds an edit).
+  const pendingTargetRef = useRef<{ text: string; promise: Promise<string | null> } | null>(null);
+
+  /** Commit the Phase centre input; resolves to the committed centre, rejects if invalid. */
+  const resolveTargetInput = (raw?: string): Promise<string | null> => {
     const text = (raw ?? targetInput).trim();
+    const pending = pendingTargetRef.current;
+    if (pending && pending.text === text) return pending.promise;
     const current = (state.config.center ?? "").trim();
     if (text === current) {
       setTargetMsg(null);
-      return;
+      return Promise.resolve(current || null);
     }
+    const promise = onResolveTarget(text).then(
+      (center) => {
+        setTargetMsg(null);
+        return center;
+      },
+      (e: unknown) => {
+        setTargetMsg(e instanceof Error ? e.message : "Invalid RA/Dec coordinates");
+        throw e;
+      },
+    );
+    const entry = { text, promise };
+    pendingTargetRef.current = entry;
+    const clear = () => {
+      if (pendingTargetRef.current === entry) pendingTargetRef.current = null;
+    };
+    promise.then(clear, clear);
+    return promise;
+  };
+
+  const commitTargetInput = async (raw?: string) => {
     try {
-      await onResolveTarget(text);
-      setTargetMsg(null);
-    } catch (e) {
-      setTargetMsg(e instanceof Error ? e.message : "Invalid RA/Dec coordinates");
+      await resolveTargetInput(raw);
+    } catch {
+      // Shown next to the input via targetMsg.
     }
   };
 
@@ -786,6 +831,49 @@ export const SetupPanel = memo(function SetupPanel({
       setSefdError(e instanceof Error ? e.message : String(e));
     } finally {
       setSefdBusy(false);
+    }
+  };
+
+  const canMoveToPhaseCenter = Boolean(
+    sessionId &&
+    (targetInput.trim() ||
+      state.config.center?.trim() ||
+      (estimate && Number.isFinite(estimate.center_ra_deg) && Number.isFinite(estimate.center_dec_deg))),
+  );
+
+  const runMoveModel = async (modelId: string) => {
+    setModelError(null);
+    setMovingModelId(modelId);
+    try {
+      // Commit a typed-but-uncommitted Phase centre first, so the model moves to the new centre.
+      const edited = targetInput.trim() !== (state.config.center ?? "").trim();
+      let center: string | null;
+      try {
+        center = await resolveTargetInput();
+      } catch (e) {
+        const why = e instanceof Error ? e.message : String(e);
+        throw new Error(`Model not moved: the Phase centre did not resolve. ${why}`);
+      }
+      if (edited && !center) {
+        throw new Error("Model not moved: enter a Phase centre (RA/Dec) to move the model to.");
+      }
+      await onMoveModel(modelId, center);
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMovingModelId((cur) => (cur === modelId ? null : cur));
+    }
+  };
+
+  const runRestoreModel = async (modelId: string) => {
+    setModelError(null);
+    setMovingModelId(modelId);
+    try {
+      await onRestoreModel(modelId);
+    } catch (e) {
+      setModelError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMovingModelId((cur) => (cur === modelId ? null : cur));
     }
   };
 
@@ -1763,6 +1851,18 @@ export const SetupPanel = memo(function SetupPanel({
                     >
                       {m.name}
                     </button>
+                    {m.moved && (
+                      <button
+                        type="button"
+                        className="model-moved-tag"
+                        disabled={movingModelId === m.model_id}
+                        title={`Moved from ${m.original_center_str ?? "original position"} — click to restore original position`}
+                        aria-label={`Restore ${m.name} to original position`}
+                        onClick={() => void runRestoreModel(m.model_id)}
+                      >
+                        moved
+                      </button>
+                    )}
                     <span className="model-size">{m.size_token}</span>
                     {mBounds && (
                       <>
@@ -1786,6 +1886,16 @@ export const SetupPanel = memo(function SetupPanel({
                             <IconFrameFov />
                           </button>
                         )}
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost model-action-icon"
+                          disabled={!canMoveToPhaseCenter || movingModelId === m.model_id}
+                          aria-label={`Move ${m.name} to phase centre`}
+                          title="Move model to phase centre"
+                          onClick={() => void runMoveModel(m.model_id)}
+                        >
+                          <IconMoveToCenter />
+                        </button>
                       </>
                     )}
                     {m.inline_sources && (
@@ -1822,6 +1932,11 @@ export const SetupPanel = memo(function SetupPanel({
                             {m.center_str ?? fmtSkasimCenter(mBounds.raDeg, mBounds.decDeg)}
                           </span>
                           {mBounds.fovDeg != null && ` · Span ${Number(mBounds.fovDeg.toPrecision(3))}°`}
+                          {m.moved && m.original_center_str && (
+                            <div className="model-orig-center">
+                              Original centre: <span className="mono">{m.original_center_str}</span>
+                            </div>
+                          )}
                           <div className="button-row" style={{ marginTop: 4 }}>
                             <button
                               type="button"
@@ -1839,6 +1954,26 @@ export const SetupPanel = memo(function SetupPanel({
                                 onClick={() => applyModelBounds(mBounds, true)}
                               >
                                 <IconFrameFov /> Fix centre &amp; FoV
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={!canMoveToPhaseCenter || movingModelId === m.model_id}
+                              title="Move model to phase centre"
+                              onClick={() => void runMoveModel(m.model_id)}
+                            >
+                              <IconMoveToCenter /> Move to phase centre
+                            </button>
+                            {m.moved && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={movingModelId === m.model_id}
+                                title={`Restore original position (${m.original_center_str ?? ""})`}
+                                onClick={() => void runRestoreModel(m.model_id)}
+                              >
+                                <Icon name="reset" size={13} /> Restore original position
                               </button>
                             )}
                             {m.kind === "component_sky_model" && (

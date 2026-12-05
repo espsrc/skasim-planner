@@ -993,16 +993,18 @@ export function App() {
         ...prev,
         config: { ...prev.config, center: null },
       }));
-      return;
+      return null;
     }
     const res = await api.resolveName(trimmed, false);
     if (!res.resolved || !res.formatted) {
       throw new Error("Enter RA/Dec coordinates (e.g. 10h00m00s -30d00m00s or 150.0 -30.0)");
     }
+    const formatted = res.formatted;
     updateState((prev) => ({
       ...prev,
-      config: { ...prev.config, center: res.formatted! },
+      config: { ...prev.config, center: formatted },
     }));
+    return formatted;
   }, [updateState]);
 
   const handleSolveTime = useCallback(async (targetRmsJy: number, mode: SolveMode): Promise<SolveOutcome> => {
@@ -1648,6 +1650,33 @@ export function App() {
     }
   }, [showError]);
 
+  // Errors propagate to the Sky models section (SetupPanel shows them next to the rows).
+  const handleMoveModel = useCallback(async (mid: string, center: string | null) => {
+    const { sessionId: sid, estimate: curEst } = cbDepsRef.current;
+    if (!sid) throw new Error("No active session: add a sky model first.");
+    const centerStr = center?.trim();
+    const body = centerStr
+      ? { session_id: sid, center: centerStr }
+      : curEst && Number.isFinite(curEst.center_ra_deg) && Number.isFinite(curEst.center_dec_deg)
+        ? { session_id: sid, target_ra_deg: curEst.center_ra_deg, target_dec_deg: curEst.center_dec_deg }
+        : null;
+    if (!body) throw new Error("Model not moved: enter a Phase centre (RA/Dec) first.");
+    const res = await api.moveModel(mid, body);
+    setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
+  }, []);
+
+  const handleRestoreModel = useCallback(async (mid: string) => {
+    const { sessionId: sid, estimate: curEst } = cbDepsRef.current;
+    if (!sid) throw new Error("No active session.");
+    const res = await api.moveModel(mid, {
+      session_id: sid,
+      restore: true,
+      center_ra_deg: curEst?.center_ra_deg,
+      center_dec_deg: curEst?.center_dec_deg,
+    });
+    setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
+  }, []);
+
   const handleDeleteModel = useCallback(async (mid: string) => {
     const sid = cbDepsRef.current.sessionId;
     if (!sid) return;
@@ -1798,6 +1827,8 @@ export function App() {
           onUploadDirectories={handleUploadDirectories}
           onAttachLocalPath={handleAttachLocalPath}
           onToggleModel={handleToggleModel}
+          onMoveModel={handleMoveModel}
+          onRestoreModel={handleRestoreModel}
           onDeleteModel={handleDeleteModel}
           onAddDemoField={handleAddDemoField}
           onAddBackgroundSources={handleAddBackgroundSources}
