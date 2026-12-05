@@ -108,7 +108,7 @@ $$
 - the radiometer time is the on-source time $T = T_{\mathrm{obs}} \sum_s \Delta H_s / \Delta H$;
 - calibration-error gains keep the full-track dump clock (solution intervals start at the beginning of the track), and each uv step averages the gains of its own up-dumps only.
 
-The measurement-set size still counts every dump, because SKASim 0.5 simulates and writes the whole track: OSKAR 2.8.3 zeroes sources below $0^\circ$ (`sky/advanced/apply_horizon_clip`, default on, not overridden by Karabo) but does not flag low-elevation dumps. The planner reports this as the `skasim_low_elevation_dumps` diagnostic.
+The measurement-set size still counts every dump, because SKASim simulates and writes the whole track. The planner reports this as the `skasim_low_elevation_dumps` diagnostic.
 
 <figure markdown="span">
   ![Comparison of uv coverage for 15 min snapshot, 1 h track, and 8 h track on SKA-MID AA*](../assets/screenshots/annotated/compare-uv-track.webp){ .screenshot }
@@ -230,7 +230,7 @@ $$
 \theta_{\mathrm{eff}} = \arcsin\sqrt{\min\!\left(1,\ \Delta l_{\mathrm{az}}^2 + (\Delta m_{\mathrm{el}} \sin\mathrm{el}_{\mathrm{eff}})^2\right)}
 $$
 
-### SKASim 0.5 parity beam
+### SKASim parity beam
 
 In `beam_model = "skasim"` (<span class="prov-badge prov-skasim">SKASim rule</span>), all stations share one Gaussian voltage beam of reference width (in degrees) $F = \max\!\bigl(\mathrm{degrees}(1.25\,\lambda_{\mathrm{ref}} / D_{\mathrm{registry}}),\ \mathrm{FoV}_{\max}\bigr)$:
 

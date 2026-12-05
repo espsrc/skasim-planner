@@ -12,7 +12,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ### Observation time
 
-- **Minimum elevation excludes low-elevation time:** Track time below **Min elevation** (default `15°`, now also in **Observation time**; API `min_el_deg`, CLI `--min-el`) no longer adds uv coverage, PSF sharpness or sensitivity. The uv plot, weighting, PSF, noise (on-source time), smearing, sky preview, residuals, calibration errors and the aperture-array beam all use only the time above the limit; a 24 h SKA-MID track at Dec −30° now matches an 11.9 h centred track. The Beam & track plot draws the excluded part dashed, **Time for rms** solves for on-source time, and a track entirely below the limit stops with a clear error. SKASim 0.5 still simulates every dump (warning `skasim_low_elevation_dumps`); the exported config is unchanged.
+- **Minimum elevation excludes low-elevation time:** Track time below **Min elevation** (default `15°`, now also in **Observation time**; API `min_el_deg`, CLI `--min-el`) no longer adds uv coverage, PSF sharpness or sensitivity. The uv plot, weighting, PSF, noise (on-source time), smearing, sky preview, residuals, calibration errors and the aperture-array beam all use only the time above the limit; a 24 h SKA-MID track at Dec −30° now matches an 11.9 h centred track. The Beam & track plot draws the excluded part dashed, **Time for rms** solves for on-source time, and a track entirely below the limit stops with a clear error. The exported config is unchanged.
 
 ### Sky models & synthetic background
 
@@ -21,7 +21,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ### Default start, receiver bands & UI polish
 
-- **Export the WSClean commands:** The **Config** tab has a **WSClean commands** card, and **Export** has **WSClean commands (.sh)**. They show, copy, or save as `wsclean_commands.sh` the exact WSClean command SKASim 0.5 runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv` with a parity test). The same output is available from `POST /api/wsclean-commands` and `skasim-planner wsclean-commands config.json`.
+- **Export the WSClean commands:** The **Config** tab has a **WSClean commands** card, and **Export** has **WSClean commands (.sh)**. They show, copy, or save as `wsclean_commands.sh` the exact WSClean command SKASim runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv` with a parity test). The same output is available from `POST /api/wsclean-commands` and `skasim-planner wsclean-commands config.json`.
 
 - **Continuum default start:** The planner opens on SKA-MID AA\* Band 2 continuum (`1355 MHz` centre, `810 MHz` bandwidth, 64 channels, one `cont` pass). The HI example moved to **Quick setup → MID AA\* HI** (`hi_state` in `GET /api/presets`; `default_state` is the continuum plan).
 - **Band-aware observatory switching:** Switching observatory resets the bandwidth to the new observatory's continuum preset for the receiver band that holds the current frequency (e.g. VLA L-band `1000 MHz` instead of a carried-over `25 MHz`); **Spectrum**-tab band clicks use the active observatory's presets.
@@ -33,7 +33,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 ### Sky preview, overlays & primary beams
 
 - **Zoom out below `1×` & PB cutoff (`61b46b9`, `9a183ff`):** Extended sky-preview zoom down to `1/16×` to inspect off-field sources outside the imaged FoV; added compact overlay chips, a **PB cutoff** selector including **None** (only $P < 10^{-6}$ blanked), and `-primary-beam-limit` flag support.
-- **Physical primary beams & PB-corrected view (`ed1a726`, `d442004`):** Made cited physical per-station-type primary beams the default (with **SKASim 0.5 parity** selectable), added heterogeneous imaging-weighted $P_{\mathrm{eff}}$ and planar aperture-array foreshortening, and introduced the **PB corrected** view with local $\sigma = \sigma_0 / P_{\mathrm{eff}}$ contours.
+- **Physical primary beams & PB-corrected view (`ed1a726`, `d442004`):** Made cited physical per-station-type primary beams the default (with **SKASim parity** selectable), added heterogeneous imaging-weighted $P_{\mathrm{eff}}$ and planar aperture-array foreshortening, and introduced the **PB corrected** view with local $\sigma = \sigma_0 / P_{\mathrm{eff}}$ contours.
 - **Experimental calibration errors & step-2 sidelobe ladder (`a164384`, `6524ccd`):** Added direction-independent scalar antenna amplitude/phase gain errors (`Good`/`Typical`/`Poor`/`Custom`), $K_{\mathrm{orth}}$ decorrelation-corrected full-resolution RMS, predicted vs measured dynamic range, and a multi-level sidelobe ladder.
 - **Realistic anisotropic smearing & CLEAN residuals (`4d3ae5b`, `8c21420`):** Added experimental Högbom-like CLEAN residuals, zoom-independent CARTA-style Image $\sigma$ colour scaling, and 2-D anisotropic bandwidth/time smearing in previews and FITS exports.
 

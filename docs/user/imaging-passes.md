@@ -110,7 +110,7 @@ When the same flag appears more than once, **the last occurrence wins**.
 
 ## Exporting the WSClean commands
 
-The **WSClean commands** card at the bottom of the **Config** tab (`5`) shows the exact WSClean command SKASim 0.5 runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>). The planner builds it with the same rules as SKASim's `build_wsclean_argv`, after merging the extra WSClean flags into the exported config, so it matches the command SKASim writes to its log. A test checks the result against SKASim's own code.
+The **WSClean commands** card at the bottom of the **Config** tab (`5`) shows the exact WSClean command SKASim runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>). The planner builds it with the same rules as SKASim's `build_wsclean_argv`, after merging the extra WSClean flags into the exported config, so it matches the command SKASim writes to its log. A test checks the result against SKASim's own code.
 
 <figure markdown="span">
   ![Annotated WSClean commands card showing the cont and hi passes, copy buttons, and the script download](../assets/screenshots/annotated/config-wsclean.webp){ .screenshot }

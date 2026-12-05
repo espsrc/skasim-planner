@@ -287,7 +287,7 @@ The top toolbar provides live **Briggs robust** and **uv range** sliders (synced
 1. **Start time (UTC)** — explicit UTC track start; leave empty to centre the track on meridian transit.
 2. **Minimum elevation** — elevation limit (default `15°`); track time below it is excluded from every estimate (also in **Observation time**).
 3. **Site latitude & track timing** — telescope latitude and summary of transit/track timing.
-4. **Primary-beam power** — active beam vs alternative mode (**Physical** vs **SKASim 0.5 parity**) with image-edge markers.
+4. **Primary-beam power** — active beam vs alternative mode (**Physical** vs **SKASim parity**) with image-edge markers.
 5. **Provenance badge** — indicates whether the plotted beam curve is a planner estimate (`Est`) or SKASim rule.
 6. **Elevation vs hour angle** — full sidereal day, highlighted observed track, transit peak, and below-limit zone.
 7. **Bandwidth & time smearing table** — peak retention at the PB half-power radius and every imaging-pass edge.
@@ -296,7 +296,7 @@ The top toolbar provides live **Briggs robust** and **uv range** sliders (synced
 <!-- -->
 
 - **Top toolbar:** optional **Start time (UTC)** picker (clear to centre on transit) and **Min elevation (°)** threshold (default `15°`), with site latitude and a fraction-below-limit badge that also shows the on-source time used by the estimates.
-- **Primary beam power:** compares the active beam (solid) against the alternative mode (**Physical** vs **SKASim 0.5 parity**, dashed amber), marking the 50% HWHM and the active pass's FoV edge.
+- **Primary beam power:** compares the active beam (solid) against the alternative mode (**Physical** vs **SKASim parity**, dashed amber), marking the 50% HWHM and the active pass's FoV edge.
 - **Elevation:** full sidereal-day curve (grey), highlighted observed track (navy/blue), the part of the track below the limit (dashed red, excluded from the estimates), transit peak dot, and red shaded below-limit zone.
 - **Bandwidth & time smearing table:** lists peak retention (%) at `primary_beam_half_power` and every pass's `image_edge_<tag>` for both **Bandwidth** (Bridle & Schwab) and **Time-averaging** (per-sample azimuthal mean), highlighting any value `< 95%` in amber.
 

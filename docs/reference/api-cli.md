@@ -38,7 +38,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `POST` | `/api/export/summary` | Generates a formatted Markdown (`.md`) or structured JSON (`.json`) observation summary report. |
 | `POST` | `/api/session/export` | Serialises the full planner state (including planner-only options) to a saveable session JSON file. |
 | `POST` | `/api/session/import` | Validates and restores a previously saved planner session JSON file. |
-| `POST` | `/api/wsclean-commands` | Returns the WSClean command SKASim 0.5 runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv`). Takes the same body as `/api/estimate` plus `title`. Each entry of `passes` has `tag`, `imager`, `spectral_mode`, `work_dir`, `argv` (list, `null` for `oskar-dirty` passes), `command` (one shell-quoted line, `shlex.join`), `command_lines` (one flag per line), and `notes`. Also returns `text` (all commands, for the clipboard), `script` (`wsclean_commands.sh`), and `placeholders`: `<output_dir>` stands for the SKASim run directory. |
+| `POST` | `/api/wsclean-commands` | Returns the WSClean command SKASim runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv`). Takes the same body as `/api/estimate` plus `title`. Each entry of `passes` has `tag`, `imager`, `spectral_mode`, `work_dir`, `argv` (list, `null` for `oskar-dirty` passes), `command` (one shell-quoted line, `shlex.join`), `command_lines` (one flag per line), and `notes`. Also returns `text` (all commands, for the clipboard), `script` (`wsclean_commands.sh`), and `placeholders`: `<output_dir>` stands for the SKASim run directory. |
 
 ---
 

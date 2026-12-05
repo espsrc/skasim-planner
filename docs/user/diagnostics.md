@@ -14,7 +14,7 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | Severity | Meaning |
 | --- | --- |
 | **Error** (red) | Invalid configuration that prevents estimation or will fail in SKASim (e.g. target never rises, image exceeds `16,384 px`, malformed WSClean flag, missing required `sefd_file`). |
-| **Warning** (amber) | Valid configuration with a physical limitation, imaging trade-off, or SKASim 0.5 behavioural caveat you should review before running. |
+| **Warning** (amber) | Valid configuration with a physical limitation, imaging trade-off, or SKASim behavioural caveat you should review before running. |
 | **Info** (blue) | Non-blocking context: implicit SKASim WSClean defaults, converted CSV catalogues, custom dump times, or planner-only station subsets. |
 
 ---
@@ -28,9 +28,9 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `never_rises` | Error | Target transit elevation $90^\circ - \lvert\phi - \delta_0\rvert \le 0^\circ$ from the array site: no observable time, so the estimates stop with this message. Choose a reachable declination or another observatory. |
 | `track_below_min_elevation` | Error | The target rises, but the whole track is below **Min elevation (°)**: no observable time. Lower the limit below the transit elevation, centre the track on transit, or pick a **Start time (UTC)** when the target is up. |
 | `low_elevation` | Warning | Part of the track falls below **Min elevation (°)** (default `15°`). The planner excludes that time from every estimate (uv coverage, PSF, noise, preview) and reports the on-source time and the longest time per day above the limit. Shorten the track or adjust **Start time (UTC)** to keep the target up. |
-| `skasim_low_elevation_dumps` | Warning (SKASim runtime) | SKASim 0.5 simulates every dump of its track and does not flag low elevations (OSKAR only zeroes sources below $0^\circ$). Part of SKASim's track (which starts at culmination when `start_time` is absent) is below the limit, so SKASim images would include those dumps unless they are flagged before imaging. |
-| `centred_track` | Warning | Without `observation.start_time`, the planner centres the track on transit while SKASim 0.5 starts *at* transit. Set an explicit UTC **Start time** in **Beam & track** to align both tools. |
-| `custom_dump_time` | Info | `Dump τ` is outside `[7.5, 8.5] s`; SKASim 0.5's pipeline hardcodes `7.997 s` dumps. |
+| `skasim_low_elevation_dumps` | Warning (SKASim runtime) | Part of the track is below the minimum elevation. SKASim simulates every dump, so its images would include those dumps unless they are flagged before imaging. |
+| `centred_track` | Warning | Without `observation.start_time`, the planner centres the track on transit. Set an explicit UTC **Start time** in **Beam & track** to choose the track start. |
+| `custom_dump_time` | Info | `Dump τ` is outside `[7.5, 8.5] s`; the dump time differs from the default `8.0 s`. |
 | `short_observation` | Warning | Observation duration $T < \tau$ (yields only 1 dump). |
 
 ### Frequency, receivers & SEFD
@@ -60,7 +60,7 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | Code | Severity | Meaning & how to resolve |
 | --- | --- | --- |
 | `primary_beam_extrapolation` | Warning | At least one channel lies outside the active station model's validated frequency range (or inside a VLA/ATCA inter-band gap). |
-| `widened_simulation_beam` | Warning | In **SKASim 0.5 parity** mode, an imaging pass requests a FoV wider than $1.25\,\lambda/D$, causing SKASim to artificially widen its simulation primary beam. |
+| `widened_simulation_beam` | Warning | In **SKASim parity** mode, an imaging pass requests a FoV wider than $1.25\,\lambda/D$, causing SKASim to artificially widen its simulation primary beam. |
 | `smearing` | Warning | Bandwidth or time-average peak retention drops below `95%` at the PB half-power radius or an imaging-pass edge. Narrow channel width $\Delta\nu$ (more channels) or shorten dump time $\tau$. |
 | `shadowing` | Warning | Projected baseline shadowing fraction exceeds `0.1%` (`0.001`). |
 | `outside_sources` | Info / Warning | Reports catalogue sources outside the imaged FoV and the brightest apparent flux (escalates to Warning when brightest outside source $\ge 1000\,\sigma$). |

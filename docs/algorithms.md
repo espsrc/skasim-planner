@@ -48,9 +48,9 @@ The mean of `f_k` equals `ν_center` (matching SKASim `1294878`). Passing `legac
   ```text
   N_t = max(1, floor(T / τ))
   ```
-  with hard cap `N_t ≤ 1,000,000`, giving effective OSKAR integration interval `τ_eff = T / N_t` (`estimate/smearing.py::effective_dump_time_s`). The planner defaults to `τ = 8.0 s` (`DUMP_TIME_S`, configurable via `dump_time_s`). SKASim 0.5's pipeline hardcodes `SKASIM_PIPELINE_DUMP_S = 7.997 s`; the planner emits an info check (`custom_dump_time`) when `τ` is outside `[7.5, 8.5] s` and a warning (`short_observation`) when `T < τ`.
+  with hard cap `N_t ≤ 1,000,000`, giving effective OSKAR integration interval `τ_eff = T / N_t` (`estimate/smearing.py::effective_dump_time_s`). The planner defaults to `τ = 8.0 s` (`DUMP_TIME_S`, configurable via `dump_time_s`). The planner emits an info check (`custom_dump_time`) when `τ` is outside `[7.5, 8.5] s` and a warning (`short_observation`) when `T < τ`.
 - **Track hour angles.** With sidereal day `T_sid = 86,164.0905 s`, the hour-angle sweep is `ΔH_track = 2π · T / T_sid` rad:
-  - `centred` (planner default, `Estimate`): `H_start = −ΔH_track / 2`, `H_end = +ΔH_track / 2`. Emits warning `centred_track` because SKASim 0.5 starts at culmination when `start_time` is absent. (Note: `export.py::build_summary_dict` and `render_summary_markdown` currently tag the combined `observation` / `Integration` summary row as `SKASim rule` regardless of `track_mode`.)
+  - `centred` (planner default, `Estimate`): `H_start = −ΔH_track / 2`, `H_end = +ΔH_track / 2`. (Note: `export.py::build_summary_dict` and `render_summary_markdown` currently tag the combined `observation` / `Integration` summary row as `SKASim rule` regardless of `track_mode`.)
   - `skasim_culmination_start` (`SKASim rule`): `H_start = 0`, `H_end = ΔH_track`.
   - `explicit_start` (`SKASim rule`): when `observation.start_time` (UTC) is given, `H_start = wrap(GMST(start_time) + lon − α_ICRS, ±180°)` using astropy's packaged IERS table (`auto_download=False`) without J2000→of-date precession (`~0.28°` / `68 s` HA and `~7′` Dec offset in 2025 vs TETE, matching SKASim/OSKAR's un-precessed interferometer coordinates).
 - **Elevation limit (`Estimate`).** With `min_el_deg = el_min` (default `15°`, `DEFAULT_MIN_ELEVATION_DEG`), the target is up for `|H| ≤ H₀` modulo `2π`, `cos H₀ = (sin el_min − sin φ sin δ₀) / (cos φ cos δ₀)` (`≤ −1`: always up; `≥ 1`: never). `up_hour_angle_segments` intersects `[H_start, H_end]` with these arcs (one segment for centred tracks up to a sidereal day, more for culmination or explicit starts and multi-day tracks). Derived quantities (`ResolvedRun`): `up_sweep_rad = Σ ΔH_s`, `on_source_time_s = T · up_sweep_rad / ΔH_track`, `up_dump_indices` (full-track dumps whose centres `H_start + (k + 1/2) · ΔH_track / N_t` lie in a segment) and `n_timesteps_up`. `N_t` itself is unchanged (SKASim simulates and writes every dump). Checks: `low_elevation` (warning, part of the track below the limit, with the on-source time and the longest up-time per day), `skasim_low_elevation_dumps` (`SKASim runtime` warning: SKASim's own track, culmination start when `start_time` is absent, dips below the limit and is not flagged), `never_rises` / `track_below_min_elevation` (errors; every estimate raises `ValueError` via `ResolvedRun.check_track`).
@@ -182,7 +182,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
 | SKA-MID Band 5a (4600–8500 MHz) | SKA 309.2263 | `SKASim rule` | MeerKAT excluded from active array (`1e12 Jy` sentinel in SKASim table; warns with `oskar-dirty`). |
 | SKA-MID Band 5b (8300–15400 MHz) | SKA 401.38 | `SKASim rule` | Same as Band 5a. |
 | SKA-LOW `braun2019_anchored` (default) | Braun et al. (2019) Table 9 (`S_B = 2 k_B · 10²⁶ / (A_eff / T_sys)`), log–log interpolated, scaled by `5283.2201 / S_B(200 MHz) ≈ 2.34` | `Placeholder` | Continuum uses exact piecewise power-law inverse-variance mean `S_eff = <S(ν)⁻²>⁻¹/²` over `[max(50, ν_lo), min(350, ν_hi)]` MHz. |
-| SKA-LOW `skasim_flat` | 5283.2201 (flat across 50–350 MHz) | `SKASim rule` | Matches SKASim 0.5 bundled 200 MHz table. |
+| SKA-LOW `skasim_flat` | 5283.2201 (flat across 50–350 MHz) | `SKASim rule` | Matches the SKASim bundled 200 MHz table. |
 | SKA-LOW `poc_v21` | `5283.2201 · [T_sys(λ)/A_e(λ)] / [T_sys(λ_200)/A_e(λ_200)]` | `Placeholder` | Legacy PoC v2.1 formula (`T_sys = 40 + 60 λ^2.55 K`, `A_e = min(256 λ²/3, π · 19²) m²`). |
 | MeerKAT, VLA, e-MERLIN | Bundled SKASim L-band tables (`e-MERLIN`: `[350, 175, 400, 450, 400, 40, 400]`) | `SKASim rule` (L-band) / `Placeholder` (outside L-band) | Custom user `sefd_file` overrides when present. |
 | LOFAR, ATCA, ALMA, CARMA, SMA | None bundled | — | Enabling `noise_injection` requires a `sefd_file` (`NoiseInjectionConfig` rejects `sefd_file=None`). When `allow_external_paths=True` (Python CLI or library, and verified direct loopback HTTP requests to `skasim-planner serve` without `--disable-local-paths`), a missing local `sefd_file` emits error `missing_sefd_file`; when `allow_external_paths=False` (non-loopback or forwarded HTTP requests, `--disable-local-paths`, or a default `create_app()`), the path is left unchecked (info `external_paths_unchecked`, `run.sefd = None`). In both cases `estimate_observation` raises `ValueError` (HTTP 422) unless a readable local `sefd_file` was loaded. |
@@ -252,9 +252,9 @@ A dedicated visibility pass grids imaging weights `w_img = w_b · g` onto an `N 
 
 ## 5. Primary beam
 
-**What it computes.** Per-station Stokes-I power and signed voltage patterns, heterogeneous baseline beams `P_ij`, imaging-weighted effective array beams `P_eff`, planar aperture-array foreshortening, SKASim 0.5 parity beams, and PB-corrected images/noise maps.
+**What it computes.** Per-station Stokes-I power and signed voltage patterns, heterogeneous baseline beams `P_ij`, imaging-weighted effective array beams `P_eff`, planar aperture-array foreshortening, SKASim parity beams, and PB-corrected images/noise maps.
 
-**Provenance.** Physical mode (planner default): `Estimate` (`Placeholder` for unknown custom `.tm` arrays using the generic `1.13 λ/D` cosine-taper fallback). SKASim 0.5 parity mode: `SKASim rule`.
+**Provenance.** Physical mode (planner default): `Estimate` (`Placeholder` for unknown custom `.tm` arrays using the generic `1.13 λ/D` cosine-taper fallback). SKASim parity mode: `SKASim rule`.
 
 **Code.** `estimate/primary_beam.py::bessel_j1`, `cosine_taper_voltage`, `airy_voltage`, `StationBeam`, `baseline_power`, `baseline_class_weights`, `EffectivePrimaryBeam`, `resolve_primary_beam`, `pb_correct`, `pb_noise_map`; data in `data/primary_beams.json`; parity Gaussian in `skasim_adapter.py::GaussianStationBeam`.
 
@@ -325,7 +325,7 @@ dl_az = l · cos(q) − m · sin(q),   dm_el = l · sin(q) + m · cos(q)
 
 This broadens the elevation FWHM to `FWHM_el = FWHM_zenith / sin(el_eff)` while leaving `FWHM_az = FWHM_zenith` and solid-angle-equivalent mean FWHM `FWHM_zenith / √(sin(el_eff))`. Without imaging weights, 64 uniform track samples give `el_eff` and `q = 0°`.
 
-### SKASim 0.5 parity mode (`GaussianStationBeam`, `SKASim rule`)
+### SKASim parity mode (`GaussianStationBeam`, `SKASim rule`)
 
 In `"skasim"` mode, all stations share a single Gaussian voltage beam whose reference voltage FWHM at `ν_ref = ν_center` is `F = max(1.25 · λ_ref / D_registry, max_pass_fov_deg)`:
 
@@ -570,4 +570,4 @@ Default presets: **Good** (`1% / 1°`), **Typical** (`2% / 5°`, initial default
 
 ### Parity checks
 
-To compare against the audited PoC v2.1 reference numbers, pass `gridding="nearest"`, `beam_model="skasim"`, `legacy_half_channel_offset=True`, and `low_model="poc_v21"` (or `skasim_flat` for SKASim 0.5). Automated regression tests in `tests/` verify UV signs, PSF axes/PA, Briggs noise penalty, radiometer RMS, bit-identical `"skasim"` primary-beam parity (`tests/test_primary_beam_integration.py`), direct-sum residual and calibration fidelity (`tests/test_residuals.py`, `tests/test_calerrors.py`), and multi-threaded FFT / Morton-gridding parity (`tests/test_perf_parity.py`).
+To compare against the audited PoC v2.1 reference numbers, pass `gridding="nearest"`, `beam_model="skasim"`, `legacy_half_channel_offset=True`, and `low_model="poc_v21"` (or `skasim_flat`). Automated regression tests in `tests/` verify UV signs, PSF axes/PA, Briggs noise penalty, radiometer RMS, bit-identical `"skasim"` primary-beam parity (`tests/test_primary_beam_integration.py`), direct-sum residual and calibration fidelity (`tests/test_residuals.py`, `tests/test_calerrors.py`), and multi-threaded FFT / Morton-gridding parity (`tests/test_perf_parity.py`).

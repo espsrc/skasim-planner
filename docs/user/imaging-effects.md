@@ -11,7 +11,7 @@ The **Imaging effects** section (bottom of the left setup panel) controls the pr
 </figure>
 
 1. **Scope indicator** — reminds you that these controls affect only the planner's sky preview and FITS exports.
-2. **Primary-beam model** — switch between **Physical (Estimate)** and **SKASim 0.5 parity**.
+2. **Primary-beam model** — switch between **Physical (Estimate)** and **SKASim parity**.
 3. **Realistic smearing** — toggles 2-D anisotropic bandwidth and time-average smearing.
 4. **CLEAN residuals** — toggles uncleaned sidelobe residuals in the **Restored** view.
 5. **Calibration errors** — toggles per-antenna scalar amplitude and phase gain scatter.
@@ -28,7 +28,7 @@ The **Imaging effects** section (bottom of the left setup panel) controls the pr
 Choose between two primary-beam models:
 
 - **Physical (Estimate)** *(default)*: uses cited per-station-type primary beams (`data/primary_beams.json`) — cosine-taper FEKO/katbeam patterns for SKA-MID and MeerKAT, planar foreshortened Airy beams for SKA-LOW and LOFAR, Perley (2016) even polynomials for VLA, Stevens / MIRIAD inverse polynomials for ATCA, and dish-specific patterns for e-MERLIN (Lovell/Mk2/Cambridge/25 m), ALMA, SMA, and CARMA. Heterogeneous arrays combine baseline classes using the active imaging pass's visibility weights.
-- **SKASim 0.5 parity (SKASim rule)**: uses SKASim 0.5's single-diameter Gaussian voltage beam (reference width in degrees $F = \max(\mathrm{degrees}(1.25\,\lambda_{\mathrm{ref}}/D_{\mathrm{registry}}),\ \mathrm{FoV}_{\max})$), which is $13\%\text{–}27\%$ narrower than physical beams at minimum field and widens whenever an imaging pass exceeds the diffraction field. Use this mode only when predicting SKASim 0.5's exact current output.
+- **SKASim parity (SKASim rule)**: uses SKASim's single-diameter Gaussian voltage beam (reference width in degrees $F = \max(\mathrm{degrees}(1.25\,\lambda_{\mathrm{ref}}/D_{\mathrm{registry}}),\ \mathrm{FoV}_{\max})$), which is $13\%\text{–}27\%$ narrower than physical beams at minimum field and widens whenever an imaging pass exceeds the diffraction field. Use this mode only when predicting SKASim's exact output.
 
 Switching **Primary beam** reuses the cached PSF, UV gridding, and calibration transfers, rebuilding only sky-dependent planes.
 

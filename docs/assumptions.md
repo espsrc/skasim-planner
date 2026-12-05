@@ -3,7 +3,7 @@
 This document lists the physical and numerical assumptions in `skasim-planner`, grouped by pipeline stage. Each entry states:
 
 - **(a) Assumption** — what the committed code assumes or simplifies.
-- **(b) Why chosen** — interactive speed, missing upstream data, or parity with SKASim 0.5.
+- **(b) Why chosen** — interactive speed, missing upstream data, or parity with SKASim.
 - **(c) Measured error** — quantified error where measured, citing the test or report.
 - **(d) When it breaks** — the observing regime where you should not trust the number.
 
@@ -13,15 +13,15 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 
 ## 1. Run resolution and sky models
 
-### Centred track and 8.0 s default dumps vs SKASim 0.5
+### Centred track and 8.0 s default dumps
 - **(a)** Without `observation.start_time`, `resolve_run` centres the track on culmination (`[−T/2, +T/2]`) and defaults to `dump_time_s = 8.0 s`.
-- **(b)** Standard planning convention (culmination-centred tracks give symmetric UV coverage and highest mean elevation) and configurable integration time. SKASim 0.5 (`fae01dc`) starts at culmination (`[0, +T]`) and hardcodes `7.997 s` dumps.
-- **(c)** Not an internal error, but a track mismatch with SKASim 0.5 unless `start_time` is supplied or `track_mode="skasim_culmination_start"` is chosen. The `8.0 s` vs `7.997 s` dump difference changes `N_t` by `< 0.04%`.
-- **(d)** Directly comparing a default planner UV track or elevation curve against an unmodified SKASim 0.5 run with `start_time=None`. Always set an explicit UTC `start_time` to align both tools.
+- **(b)** Standard planning convention (culmination-centred tracks give symmetric UV coverage and highest mean elevation) and configurable integration time.
+- **(c)** The track is centred unless `start_time` is supplied or `track_mode="skasim_culmination_start"` is chosen.
+- **(d)** Comparing a default planner UV track or elevation curve against a run with a different start. Set an explicit UTC `start_time` to align them.
 
 ### Elevation limit: estimates use only the track time above `min_el_deg`
 - **(a)** `resolve_run(min_el_deg=15.0)` (API `min_el_deg`, interface **Min elevation**, CLI `--min-el`) splits the track into hour-angle segments above the limit (`skasim_adapter.py::up_hour_angle_segments`). Every estimate samples only those segments (`ResolvedRun.sample_hour_angles`): uv coverage, Briggs/uniform density, PSF, preview, residual sidelobes, calibration errors, smearing model and the aperture-array beam elevation. Thermal noise uses the on-source time `T · ΣΔH_up / ΔH` (`ResolvedRun.on_source_time_s`) or the up-dump count `n_timesteps_up`. `n_timesteps` and the MS size keep the full track that SKASim writes. A track that never reaches the limit raises `ValueError` (HTTP 422) with diagnostic `never_rises` or `track_below_min_elevation`.
-- **(b)** A telescope cannot observe below its limit, so a 24 h request on a setting target must not add uv coverage or sensitivity. SKASim 0.5 has no limit: OSKAR 2.8.3 zeroes sources below 0° (`sky/advanced/apply_horizon_clip`, default on, not overridden by Karabo 0.34) but writes every dump. The `15°` default is the PoC and interface default (no per-telescope value exists in SKASim or the registry); Estimate.
+- **(b)** A telescope cannot observe below its limit, so a 24 h request on a setting target must not add uv coverage or sensitivity. SKASim applies no limit and writes every dump. The `15°` default is the PoC and interface default (no per-telescope value exists in SKASim or the registry); Estimate.
 - **(c)** A 24 h SKA-MID AA* track at Dec −30° (`11.93 h` above `15°`) reproduces the `11.93 h` centred track: PSF `2.7552″ × 2.0418″`, natural rms `0.96782` vs `0.96783 µJy/beam` (before the fix: `2.7859″ × 2.4736″`, `0.6824 µJy/beam`; `tests/test_elevation_mask.py`, `handoff/work/elevation-mask/REPORT.md`). Tracks fully above the limit are bit-identical to the unmasked code (byte-parity fixtures unchanged).
 - **(d)** Comparing with an unflagged SKASim run of a track that dips below the limit (`skasim_low_elevation_dumps` warning); aperture arrays whose practical limit (`30°–45°`) is higher than `15°`.
 
@@ -33,7 +33,7 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 
 ### Stokes I only for image and cube models
 - **(a)** FITS and CASA image/cube models contribute only to Stokes `I`; when `-pol Q/U/V` is active, only catalogue components contribute (`models/loaders.py`, `estimate/preview.py::model_plane`).
-- **(b)** Parity with SKASim (`static_stokes_maps` supports Stokes I only in SKASim 0.5).
+- **(b)** Parity with SKASim (`static_stokes_maps` supports Stokes I only in SKASim).
 - **(c)** Exact for Stokes I; `100%` omission of any diffuse polarised FITS emission. Non-I FITS/CASA headers are rejected on load (`tests/test_physics_group_a.py::test_f10_fits_export_lonpole_at_north_pole_and_stokes_roundtrip`).
 - **(d)** Polarised diffuse sky planning with FITS models.
 
@@ -44,8 +44,8 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 - **(d)** These synthetic fields omit real sky positions, clustering, polarisation and spectral curvature. The adopted angular sizes and conditional class probabilities describe illustrative morphologies. Survey population fractions, jet ages and environments require a calibrated population model.
 
 ### Upstream registry layout and diameter quirks
-- **(a)** In SKASim 0.5 parity mode (`beam_model="skasim"`), the planner retains the upstream registry `dish_diameter_m` values verbatim (`ALMA = 25.0 m` instead of `12.0 m`, `SMA = 6.5 m` instead of `6.0 m`, `e-MERLIN = 25.0 m` for all dishes, `CARMA = 10.4 m` for all dishes, `LOFAR = 30.75 m` for international stations). Packaged layouts also carry upstream Karabo `.tm` anomalies: SMA has 7 of 8 pads (pad 1 at `(0,0,0)` omitted); CARMA's north axis is compressed by `sin(37.24°) = 0.6051` (giving `5.85 m` minimum baseline in CARMA-E vs `8.33 m` in CASA) and lacks the 3.5 m SZA dishes; LOFAR has no separate LBA layout (uses HBA sub-station positions).
-- **(b)** Parity with SKASim 0.5 and Karabo 0.34.0 without silently forking upstream definitions (recorded in `data/primary_beams.json::registry_findings`). Physical primary-beam mode uses per-station-type physical diameters and is unaffected by the wrong dish diameters.
+- **(a)** In SKASim parity mode (`beam_model="skasim"`), the planner retains the upstream registry `dish_diameter_m` values verbatim (`ALMA = 25.0 m` instead of `12.0 m`, `SMA = 6.5 m` instead of `6.0 m`, `e-MERLIN = 25.0 m` for all dishes, `CARMA = 10.4 m` for all dishes, `LOFAR = 30.75 m` for international stations). Packaged layouts also carry upstream Karabo `.tm` anomalies: SMA has 7 of 8 pads (pad 1 at `(0,0,0)` omitted); CARMA's north axis is compressed by `sin(37.24°) = 0.6051` (giving `5.85 m` minimum baseline in CARMA-E vs `8.33 m` in CASA) and lacks the 3.5 m SZA dishes; LOFAR has no separate LBA layout (uses HBA sub-station positions).
+- **(b)** Parity with SKASim and Karabo 0.34.0 without silently forking upstream definitions (recorded in `data/primary_beams.json::registry_findings`). Physical primary-beam mode uses per-station-type physical diameters and is unaffected by the wrong dish diameters.
 - **(c)** In parity mode (`0.884 λ / D_registry`), `ALMA` `25 m` makes the beam `2.66×` narrower than physical `ALMA12` (`1.13 λ / 12 m`: `21.86″` vs `58.23″` at `100 GHz`); `e-MERLIN` `25 m` (`25.66′` at `1420 MHz`) makes Lovell-partnered baselines (`P_ij = √(P_i P_j)`, `13.85′–14.18′` for `LOVELL76 × CAMBRIDGE32/MK2/EM25`, since there is only one Lovell dish) `1.81×–1.85×` wider, and the `robust = 0` array-effective beam `1.47×` wider (`0.428°` vs `0.292°`; `handoff/work/primary-beam/REPORT_phase2.md:22`). CARMA's `0.6051` north compression distorts CARMA UV coverage and PSF elongation.
 - **(d)** Parity-mode PB estimates on ALMA, e-MERLIN, CARMA, or LOFAR ILT; precision UV/PSF planning on CARMA or SMA until upstream Karabo `.tm` layouts are fixed.
 
@@ -71,11 +71,11 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 
 ### Thermal-noise model and SEFD sources
 - **(a)** Thermal noise uses the Stokes-I radiometer equation with constant correlator efficiency `η_c = 0.88`, no elevation-dependent atmospheric/spillover `T_sys(el)`, no flagging of shadowed visibilities (time below the minimum elevation is excluded, with the on-source time as `T`), and fixed packaged SEFD tables:
-  - **SKA-LOW `braun2019_anchored` (default, `Placeholder`):** scales Braun et al. (2019) Table 9 by `5283.2201 / 2257.81 ≈ 2.34×` to match SKASim's 200 MHz value. Continuum RMS uses inverse-variance spectral weighting `S_eff = <S(ν)⁻²>⁻¹/²` (`5791 Jy` across `50–350 MHz`, `ν_eff ≈ 229 MHz`), whereas `weighting`, `psf`, and `preview` grid sub-bands with equal channel weights (`ν_eff ≈ 199 MHz`, equivalent unweighted continuum SEFD `10,281 Jy`) for parity with SKASim 0.5's flat noise injection.
+  - **SKA-LOW `braun2019_anchored` (default, `Placeholder`):** scales Braun et al. (2019) Table 9 by `5283.2201 / 2257.81 ≈ 2.34×` to match SKASim's 200 MHz value. Continuum RMS uses inverse-variance spectral weighting `S_eff = <S(ν)⁻²>⁻¹/²` (`5791 Jy` across `50–350 MHz`, `ν_eff ≈ 229 MHz`), whereas `weighting`, `psf`, and `preview` grid sub-bands with equal channel weights (`ν_eff ≈ 199 MHz`, equivalent unweighted continuum SEFD `10,281 Jy`) for parity with SKASim's flat noise injection.
   - **SKA-MID Bands 3–4 (`Placeholder`):** assumes `350 Jy` per SKA dish (no SKASim table exists).
   - **MeerKAT, VLA, e-MERLIN outside L-band (`Placeholder`):** reuses the bundled L-band SEFD table across all bands unless a custom `sefd_file` is supplied.
   - **LOFAR, ATCA, ALMA, CARMA, SMA (no bundled table):** `registry.py::station_sefds` has no default SEFD table for these five observatories; enabling `noise_injection` requires a `sefd_file` (`NoiseInjectionConfig` rejects `sefd_file=None`). When `allow_external_paths=True` (Python CLI or library, and verified direct loopback HTTP requests to `skasim-planner serve` without `--disable-local-paths`), a missing local `sefd_file` emits error `missing_sefd_file`; when `allow_external_paths=False` (non-loopback or forwarded HTTP requests, `--disable-local-paths`, or a default `create_app()`), the path is left unchecked (info `external_paths_unchecked`, `run.sefd = None`). In both cases `estimate_observation` raises `ValueError` (HTTP 422) unless a readable local `sefd_file` was loaded.
-- **(b)** Missing official SKASim SEFD tables for LOW frequency dependence, MID Bands 3–4, non-L bands, and the five non-SKASim observatories; parity with SKASim 0.5's noise injection (`η_c = 0.88`, flat LOW noise). SKASim does not flag low-elevation dumps; the planner excludes them (see *Elevation limit* above).
+- **(b)** Missing official SKASim SEFD tables for LOW frequency dependence, MID Bands 3–4, non-L bands, and the five non-SKASim observatories; parity with SKASim's noise injection (`η_c = 0.88`, flat LOW noise). SKASim does not flag low-elevation dumps; the planner excludes them (see *Elevation limit* above).
 - **(c)** On SKA-LOW `50–350 MHz`, inverse-variance `S_eff` (`5791 Jy`) is `1.78×` lower than the 64-channel equal-weight continuum SEFD `√⟨S(ν)²⟩ = 10,281 Jy` (`handoff/work/physics-audit/REPORT.md`, F-06; `handoff/work/physics-fixes/REPORT_groupA.md`, §2). SKASim's `5283.2 Jy` at 200 MHz is `2.34×` Braun et al. (2019) Table 9 (`2258 Jy`).
 - **(d)** Absolute SKA-LOW sensitivity planning (treat `braun2019_anchored` as provisional until the `2.34×` SKASim/Braun discrepancy is resolved upstream), wide-band SKA-LOW continuum where the `50–80 MHz` Galactic noise dominates equal-weight images, low-elevation tracks (`el < 30°`) where `T_sys` and projection losses rise, and high-frequency (C/X/K/Ka/Q) planning on VLA/e-MERLIN without a band-specific SEFD file.
 
@@ -137,11 +137,11 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 - **(c)** Verified on a 1 Jy off-axis point source at `P = 0.5`: restored corrected peak `0.999812 Jy/beam`, dirty `0.999961 Jy/beam`, noise `2.000×` (`REPORT_phase2.md`, `tests/test_primary_beam_integration.py`).
 - **(d)** Setting `pb_cutoff < 0.05` (below model validity, where polynomials clip or sidelobes/nulls cause unbounded noise amplification), or PB-correcting steep-spectrum sources across ultra-wide fractional bands (`B / ν ≳ 0.5`) where the true frequency-averaged attenuation differs from the flat-spectrum divisor.
 
-### SKASim 0.5 parity beam (`beam_model="skasim"`)
+### SKASim parity beam (`beam_model="skasim"`)
 - **(a)** Single Gaussian voltage beam with `F = max(1.25 λ/D_registry, max_pass_fov)`, giving `FWHM_power ≈ 0.884 λ/D` at the minimum field and widening whenever any imaging pass has `fov > 1.25 λ/D`.
-- **(b)** Bit-for-bit parity with SKASim 0.5 (`tests/test_primary_beam.py::test_skasim_parity_bit_identical_and_export_unchanged`).
+- **(b)** Bit-for-bit parity with SKASim (`tests/test_primary_beam.py::test_skasim_parity_bit_identical_and_export_unchanged`).
 - **(c)** `13%–27%` narrower in FWHM (`25%–47%` smaller solid angle) than physical dish/station beams (`pb_models.md` §1.3); e.g., SKA-MID AA* at 1393 MHz gives `0.726°` vs physical `0.924°` (`REPORT_phase2.md`).
-- **(d)** Planning real observations (use the default `physical` mode unless specifically predicting SKASim 0.5's current output).
+- **(d)** Planning real observations (use the default `physical` mode unless specifically predicting SKASim's output).
 
 ---
 

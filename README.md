@@ -13,7 +13,7 @@
 
 - **Sensitivity and weighting**: continuum and channel rms, brightness-temperature sensitivity, natural/uniform/Briggs weighting with uv tapers and cuts, and a solver for the time needed to reach a target rms.
 - **Synthesised beam and uv coverage**: gridded PSF with a fitted ellipse, uv tracks, and station flagging directly on the array layout.
-- **Primary beams**: physical per-station beams, including heterogeneous arrays, or the SKASim 0.5 Gaussian beam for parity with SKASim.
+- **Primary beams**: physical per-station beams, including heterogeneous arrays, or the SKASim Gaussian beam for parity with SKASim.
 - **Sky preview**: Restored, Dirty, Model × PB and Model views; a **PB-corrected** view with a selectable PB cutoff; **zoom out** to 1/16× to see sources beyond the imaged field, and in to 256×; 2-D and 3-D FITS export.
 - **Smearing**: headline bandwidth and time-average smearing check, and 2-D anisotropic smearing in the preview (experimental).
 - **Calibration errors and CLEAN residuals**: scalar antenna amplitude/phase errors with predicted and measured dynamic range, and residual sidelobes from sources inside and outside the field (experimental).

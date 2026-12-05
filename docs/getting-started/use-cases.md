@@ -47,13 +47,13 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 1. Choose **Quick setup… → LOW AA\* full band** (`307` stations, `200 MHz`, `300 MHz` BW, `64 ch`).
 2. Under **Noise & engine**, inspect **SEFD model**:
    - **Braun 2019 (anchored)** (default, <span class="prov-badge prov-placeholder">Placeholder</span>): models the steep Galactic sky-temperature rise below `100 MHz` anchored to SKASim's `200 MHz` value (`5283.2 Jy`).
-   - **SKASim flat 5283 Jy** (<span class="prov-badge prov-skasim">SKASim rule</span>): matches SKASim 0.5's flat noise injection.
+   - **SKASim flat 5283 Jy** (<span class="prov-badge prov-skasim">SKASim rule</span>): matches SKASim's flat noise injection.
 3. Open **Target & sky models** and test a low-declination vs northern target (e.g. `COSMOS`, $\delta = +2.2^\circ$, transiting at $61^\circ$ from Murchison vs a field transiting at $35^\circ$).
 4. In the **Sky** tab, zoom out to `0.5×` and check the elliptical **PB FWHM · 50%** ring: planar aperture arrays foreshorten along elevation by $1 / \sin(\mathrm{el}_{\mathrm{eff}})$, making the primary beam visibly elliptical at low elevation.
 
 **What to look at:**
 
-- **Beam & track tab:** Compare the **Physical primary beam** curve against **SKASim 0.5 parity** (which is narrower unless widened to the pass FoV).
+- **Beam & track tab:** Compare the **Physical primary beam** curve against **SKASim parity** (which is narrower unless widened to the pass FoV).
 - **Checks:** Expect `low_ionosphere` ($\nu < 200\,\mathrm{MHz}$, $B_{\max} > 10\,\mathrm{km}$), reminding you that ionospheric phase screens require full simulation, and `wideband_mfs` ($B/\nu = 1.5 > 0.25$).
 
 ---
@@ -67,7 +67,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
    - **e-MERLIN with Lovell — 7 ant** (Lovell 76.2 m has `SEFD = 40 Jy` in L-band, dominating natural sensitivity and shrinking the effective primary beam to `~14.9′` at `1.51 GHz`).
    - **e-MERLIN without Lovell — 6 ant** (flags Lovell automatically; all remaining dishes are 25–32 m, widening the effective primary beam to `~27′` while increasing natural RMS).
 3. Open the **Array & PSF** tab (`3`) to see Lovell marked with a red `×` in the **Station layout** when excluded, and compare the **Synthesised PSF** and **PSF cuts & uv weights**.
-4. Switch to **Beam & track** (`4`) to compare the heterogeneous physical beam against the single-diameter `25 m` SKASim 0.5 parity beam.
+4. Switch to **Beam & track** (`4`) to compare the heterogeneous physical beam against the single-diameter `25 m` SKASim parity beam.
 
 **What to look at:**
 
@@ -89,7 +89,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 **What to look at:**
 
 - **Checks:** Any `smearing` warning indicates `< 95%` peak retention in either bandwidth or time at the PB half-power radius or an imaging-pass edge.
-- **Note on SKASim 0.5:** SKASim 0.5 hardcodes `7.997 s` dumps; setting `Dump τ` outside `[7.5, 8.5] s` triggers an informational note (`custom_dump_time`).
+- **Note on dump time:** setting `Dump τ` outside `[7.5, 8.5] s` triggers an informational note (`custom_dump_time`).
 
 ---
 
@@ -98,7 +98,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 **Goal:** Turn an interactive plan into a reproducible, validated SKASim simulation directory.
 
 1. Configure your telescope, spectral grid, integration time, sky models, and imaging passes.
-2. **Set an explicit UTC start time** in **Beam & track** (`4`) if you want exact UV-track alignment with SKASim 0.5 (without `start_time`, the planner centres the track on transit while SKASim 0.5 starts at transit).
+2. **Set an explicit UTC start time** in **Beam & track** (`4`) if you want a track that does not default to being centred on transit.
 3. Check the **Checks** panel and resolve any **Errors** (red) and relevant **Warnings** (amber).
 4. Open the **Config** tab (`5`):
    - Set **Output dir** and an optional **Random seed**.
