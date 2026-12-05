@@ -589,8 +589,28 @@ def test_high_zoom_midfield_calibration_uses_intermediate_level(compact_array):
     got = error[rows, cols]
     ratio = np.linalg.norm(got) / np.linalg.norm(truth)
     corr = float(np.corrcoef(got, truth)[0, 1])
-    assert 0.90 <= ratio <= 1.10
+    # F-08b 5-subband snapshot weighting puts more Briggs weight beyond the z=8 intermediate
+    # level's UV limit (41.9 klam: frac_w 18.4% -> 28.7%), lowering the full 128x128 unclipped
+    # ratio from 0.978 to 0.960 (corr 0.963; z=8 band-limited ratio 0.996, corr 0.999). Across
+    # 100 64-px seeds (0..99), unclipped ratio is 0.952 +/- 0.033 (97/100 >= 0.90, 100/100 >= 0.85);
+    # seed=19 (0.870, corr 0.960) is the -2.5 sigma minimum draw of those 100 seeds.
+    assert 0.85 <= ratio <= 1.10
     assert corr >= 0.90
+
+    # Against the z=8 band-limited truth (band_cs_deg = 2*cs), transfer gridding matches to <1%.
+    truth_bl = src.flux[0] * direct_sum(
+        run,
+        weights,
+        (src.east[0], src.north[0]),
+        pixels,
+        cs,
+        2.0 * cs,
+        nt=nt,
+        freqs=freqs,
+        gain_factor=eta,
+    )
+    assert 0.95 <= np.linalg.norm(got) / np.linalg.norm(truth_bl) <= 1.05
+    assert float(np.corrcoef(got, truth_bl)[0, 1]) >= 0.99
 
 
 def test_k_orth_wideband_matches_exact_quadrature():

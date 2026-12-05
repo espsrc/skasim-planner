@@ -150,13 +150,13 @@ def test_injected_weights_uv_cuts_and_natural_limit():
     wt = compute_weights(run, uv, "cont")
     uncut = compute_weights(reference(duration=40, robust=5), uv, "cont")
     assert uncut.penalty == pytest.approx(1.0 / np.sqrt(1.0 - uncut.density.dropped_fraction))
-    assert wt.penalty / uncut.penalty == pytest.approx(
-        np.sqrt(uncut.density.grid.sum() / wt.density.grid.sum())
-    )
+    kept_sum = float(np.sum(wt.density.grid * (wt.gain > 0)))
+    assert wt.penalty / uncut.penalty == pytest.approx(np.sqrt(uncut.density.grid.sum() / kept_sum))
     gain = wt.sample_gain(uv.u, uv.v)
     q = np.hypot(uv.u, uv.v)
     assert not gain[(q < 1000) | (q > 9000)].any()
-    assert gain[(q > 1001) & (q < 8999)].mean() > 0.99
+    assert gain[(q > 1000 + wt.density.du) & (q < 9000 - wt.density.du)].mean() > 0.999
+    assert gain[(q > 1001) & (q < 8999)].mean() > 0.98
     assert wt.subband_shares.sum() == pytest.approx(1)
 
 

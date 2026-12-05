@@ -368,7 +368,12 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
     # Assign every physical dump to one of the retained UV steps. This leaves the UV
     # quadrature unchanged, while gains are averaged over the actual dumps in the step.
     edges = (np.arange(nt + 1, dtype=np.int64) * run.n_timesteps + nt // 2) // nt
-    refs = np.asarray(uv_subband_freqs(run), dtype=np.float64)
+    refs = np.asarray(
+        ctx.weights.density.frequencies_mhz
+        if ctx.weights.density.frequencies_mhz is not None
+        else uv_subband_freqs(run),
+        dtype=np.float64,
+    )
     freqs_arr = np.asarray(freqs, dtype=np.float64)
     sub_idx = np.abs(freqs_arr[:, None] - refs[None, :]).argmin(axis=1)
     f_scales = freqs_arr * (1e6 / C_M_S)

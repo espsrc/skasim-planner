@@ -250,3 +250,71 @@ def test_m2_uv_cuts_and_taper_in_true_channel_wavelengths():
         rescale_gain=True,
     )
     assert sw_tap == pytest.approx(expected_sw_tap, rel=2e-3)
+
+
+def test_f08_briggs_uv_cut_order_and_snapshot_subbands():
+    """F-08: UV cuts apply after FinishGridding; narrowband snapshots use multiple subbands."""
+    import numpy as np
+
+    from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples, uv_chunks, uv_subband_freqs
+    from skasim_planner.estimate.weighting import compute_weights, visibility_natural_weights
+    from skasim_planner.skasim_adapter import resolve_run
+
+    # (a) WSClean FinishGridding() then SetMinUVRange(3000) reference comparison
+    cfg_cut = _mid_config(
+        observation={"observation_time_s": 900},
+        imaging=[
+            {
+                "tag": "cont",
+                "imager": "wsclean",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.7,
+                "pixels": 2048,
+                "robust": 0.0,
+                "wsclean_command": "wsclean -minuv-l 3000",
+            }
+        ],
+    )
+    run_cut = resolve_run(cfg_cut)
+    uv_cut = compute_uv_samples(run_cut)
+    wt_cut = compute_weights(run_cut, uv_cut, "cont", exact=True)
+
+    # Independent WSClean-order reference on the same density grid
+    n = len(wt_cut.density.grid)
+    du = wt_cut.density.du
+    nat = visibility_natural_weights(run_cut.array, run_cut.sefd, "inject")
+    fr = uv_subband_freqs(run_cut)
+    ref_grid = np.zeros((n, n), dtype=np.float64)
+    for _, u, v in uv_chunks(run_cut, wt_cut.density.n_timesteps, fr):
+        x = (u / du + (n // 2 + 0.5)).astype(np.intp)
+        y = (v / du + (n // 2 + 0.5)).astype(np.intp)
+        ins = (x > 0) & (x < n) & (y > 0) & (y < n)
+        w = np.broadcast_to(nat, u.shape)
+        np.add.at(ref_grid.ravel(), y[ins] * n + x[ins], w[ins])
+    ref_grid[1:, 1:] += ref_grid[:0:-1, :0:-1].copy()
+    ry, rx = np.nonzero(ref_grid)
+    rw = ref_grid[ry, rx]
+    # FinishGridding() BEFORE SetMinUVRange(3000)
+    f2_ref = (5.0**2) * rw.sum() / np.sum(rw * rw)
+    g_ref = 1.0 / (1.0 + rw * f2_ref)
+    half = n // 2
+    r2_cell = ((rx - half) ** 2 + (ry - half) ** 2) * (du * du)
+    g_ref = np.where(r2_cell >= 3000.0**2, g_ref, 0.0)
+    tot_all = 2.0 * nat.sum() * wt_cut.density.n_timesteps * len(fr)
+    pen_ref = float(np.sqrt(tot_all * np.sum(rw * g_ref * g_ref)) / np.sum(rw * g_ref))
+    assert wt_cut.penalty == pytest.approx(pen_ref, rel=1e-2)
+
+    # (b) Narrowband (B/nu = 1.79% <= 2%) 48 s snapshot must not collapse to nf=1 in density grid
+    cfg_snap = _mid_config(observation={"observation_time_s": 48, "n_channels": 500})
+    run_snap = resolve_run(cfg_snap)
+    wt_snap = compute_weights(run_snap, compute_uv_samples(run_snap), "cont")
+    assert wt_snap.density.frequencies_mhz is not None
+    assert len(wt_snap.density.frequencies_mhz) == 5
+    assert wt_snap.penalty > 1.38
+
+    # 4 h narrowband track still stays nf=1
+    run_4h = resolve_run(_mid_config(observation={"observation_time_s": 14400, "n_channels": 500}))
+    wt_4h = compute_weights(run_4h, compute_uv_samples(run_4h), "cont")
+    assert wt_4h.density.frequencies_mhz is not None
+    assert len(wt_4h.density.frequencies_mhz) == 1
+    _ = ARCSEC

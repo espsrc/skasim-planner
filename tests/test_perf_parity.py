@@ -192,17 +192,17 @@ def _ref_compute_density_grid(run, uv, tag, *, exact=False):
         grid, d_opt.du, natural, d_opt.minuv, d_opt.maxuv, nt, 0.0, geo.effective_pixels / n, []
     )
     drop = 0.0
-    fr = uv_subband_freqs(run)
+    fr = d_opt.frequencies_mhz if d_opt.frequencies_mhz is not None else uv_subband_freqs(run)
     bands = np.zeros((len(fr), n, n), dtype=np.float64)
     for k, u, v in uv_chunks(run, nt, fr):
-        idx, keep, inside = _ref_density_cells(ref_d, u, v)
+        idx, _, inside = _ref_density_cells(ref_d, u, v)
         w = np.broadcast_to(natural, u.shape)
         target = bands[k].ravel() if len(fr) > 1 else grid.ravel()
-        if keep.all():
+        if inside.all():
             np.add.at(target, idx.ravel(), w.ravel())
         else:
             drop += w[~inside].sum()
-            np.add.at(target, idx[keep], w[keep])
+            np.add.at(target, idx[inside], w[inside])
     if len(fr) > 1:
         for k in range(len(fr)):
             grid += bands[k]
@@ -300,10 +300,15 @@ def _ref_grid_visibilities(
     noise_grid = VisibilityGrid(n, "nearest") if noise else None
     sw = sn = 0.0
     nt = dump_count(run, exact, 3_000_000) if n_dumps is None else int(n_dumps)
-    freqs = uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
+    ref_freqs = (
+        weights.density.frequencies_mhz
+        if weights.density.frequencies_mhz is not None
+        else uv_subband_freqs(run)
+    )
+    freqs = ref_freqs if frequencies_mhz is None else frequencies_mhz
     ratio = np.ones(len(freqs))
     if rescale_gain:
-        ref = np.asarray(uv_subband_freqs(run), dtype=np.float64)
+        ref = np.asarray(ref_freqs, dtype=np.float64)
         f = np.asarray(freqs, dtype=np.float64)
         sub_idx = np.abs(f[:, None] - ref[None, :]).argmin(axis=1)
         ratio = ref[sub_idx] / f

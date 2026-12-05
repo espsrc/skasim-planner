@@ -89,7 +89,7 @@ Warnings are emitted when `θ_ref / cell < 3` (under-sampled) or `> 10` (over-sa
 
 **Provenance.** `Estimate`.
 
-**Code.** `estimate/uv.py::enu_to_xyz`, `baseline_vectors`, `baseline_vectors_ordered`, `uv_subband_freqs`, `dump_count`, `uvw`, `uv_chunks`, `compute_uv_samples`; `estimate/projection.py::off_deg`, `lm_to_radec`, `wcs_pixel_to_icrs_deg`, `wcs_icrs_deg_to_pixel`.
+**Code.** `estimate/uv.py::enu_to_xyz`, `baseline_vectors`, `baseline_vectors_ordered`, `uv_subband_freqs`, `density_subband_freqs`, `dump_count`, `uvw`, `uv_chunks`, `compute_uv_samples`; `estimate/projection.py::off_deg`, `lm_to_radec`, `wcs_pixel_to_icrs_deg`, `wcs_icrs_deg_to_pixel`.
 
 ### Coordinate transforms
 
@@ -122,10 +122,11 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
 
 ### Frequency and time sampling
 
-- **UV sub-bands (`uv_subband_freqs`).** If `B / ν_center ≤ 0.02`, use `n_f = 1` at the mean channel frequency `ν̄`. Otherwise use `n_f = min(5, n)` sub-band centres:
+- **UV sub-bands (`uv_subband_freqs`, `density_subband_freqs`).** If `B / ν_center ≤ 0.02`, `uv_subband_freqs` uses `n_f = 1` at the mean channel frequency `ν̄`; otherwise `n_f = min(5, n)` sub-band centres:
   ```text
   ν_k = ν̄ + ((k + 1/2) / n_f − 1/2) · B,   0 ≤ k < n_f
   ```
+  For Briggs density gridding (`density_subband_freqs`, stored on `DensityGrid.frequencies_mhz` and reused by `psf.py`, `smearing.py`, and `calerrors.py`), narrowband (`B / ν_center ≤ 0.02`) short snapshots with hour-angle sweep `< 0.05 rad` (`T ≲ 686 s`) expand to `n_f = min(5, n)` sub-bands when `n > 1` so multi-channel tracks do not collapse into a single radial UV ring in the density grid.
 - **Time sampling (`dump_count`, `uv_chunks`).** Time steps are evaluated at bin midpoints `H_t = H_start + (t + 1/2) · (H_end − H_start) / n_t` for `0 ≤ t < n_t`, streamed in memory-bounded chunks:
   - **Adaptive mode (`exact=False`, default):** uses all `N_t` dumps whenever `N_t · N_b · n_f ≤ 2.5 × 10⁷`; otherwise thins to `n_t = max(1, min(N_t, floor(budget / (N_b · n_f))))` with `budget = 1.6 × 10⁷` for the density grid and `3.0 × 10⁶` for the PSF and plain preview grids.
   - **Exact mode (`exact=True`):** uses every physical dump `n_t = N_t`, raising `ValueError` if `N_t · N_b · n_f > 2.5 × 10⁹`.
@@ -188,7 +189,7 @@ In SKA-MID band overlap regions (`pick_band`), bands with a SKASim SEFD table ta
 - **Natural per-baseline weight (`visibility_natural_weights`).** When `noise_injection.enabled` is true, `w_b = [1 / (SEFD_i · SEFD_j)] / max(w)`; otherwise `w_b = 1`.
 - **UV density grid (`compute_density_grid`).** With image cell `Δ` (rad), the image Nyquist limit is `u_lim = 1 / (2 Δ)`. Grid dimension `N_d` starts at `min(N_img, 2048)`. When adaptive time thinning is active (`n_t < N_t`), `N_d` is reduced to `min(N_d, max(128, floor(3 · u_lim / step_u)))` where `step_u = u_max · |H_end − H_start| / n_t`, then made even (`≥ 2`). The effective super-weight is `N_img / N_d`, and cell width is `du = 2 u_lim / N_d`.
   - Samples are mapped to integer cell `(x, y) = floor(u / du + N_d/2 + 0.5)`. Samples outside `1 ≤ x, y < N_d` are dropped and their raw weight fraction is reported (`dropped_fraction`). `compute_density_grid` also computes `effective_dropped_fraction` after applying any WSClean Gaussian taper and `-minuv-l`/`-maxuv-l` cuts, and `estimate_observation` emits warning `nyquist_dropped_visibilities` when `effective_dropped_fraction > 5%`.
-  - Samples failing `-minuv-l` (`√(u² + v²) < u_min`) or `-maxuv-l` (`> u_max`) are excluded from the density grid (while `total_weight` counts all visibilities, including Hermitian conjugates and Nyquist-dropped samples, so `F_wt` captures both UV-cut and Nyquist-drop SNR loss).
+  - All samples inside image Nyquist `u_lim` are gridded before Briggs `FinishGridding()` (matching WSClean `ImageWeights`), and `-minuv-l` (`√(u² + v²) < u_min`) / `-maxuv-l` (`> u_max`) cuts are applied afterwards to the finished weight grid `gain` (keeping `briggs_gain` uncut for off-sub-band rescaling, while `total_weight` counts all visibilities so `F_wt` captures both UV-cut and Nyquist-drop SNR loss).
   - Hermitian conjugates `(−u, −v)` are added to the density grid.
 - **Briggs / natural / uniform weighting and Gaussian taper (`compute_weights`).** Over occupied cells with natural weight sum `W` (for `imager == "wsclean"`, honouring any `-weight briggs <R>`, `-weight natural`, or `-weight uniform` flag over `block.robust`):
   ```text

@@ -48,10 +48,10 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 - **(d)** Very wide fields (`θ ≳ 1°–5°`) on non-coplanar arrays (e.g., SKA-LOW or long-baseline SKA-MID snapshots away from zenith) where `w · θ² / 2 ≳ 0.1` wavelengths produces phase errors and off-axis PSF distortion that only WSClean w-gridder/w-stacking captures.
 
 ### Adaptive time thinning and 5-sub-band UV frequency sampling
-- **(a)** In adaptive mode (`exact=False`), the density grid thins dumps when `N_t · N_b · n_f > 2.5 × 10⁷` (budget `1.6 × 10⁷`), and the PSF/preview grid uses budget `3.0 × 10⁶`. Continuum UV coverage uses `n_f = 1` when `B / ν ≤ 2%` and `n_f = min(5, n)` otherwise (`estimate/uv.py`).
-- **(b)** Sub-second interactive response on 307–512 station SKA-LOW arrays.
-- **(c)** Density-grid coarsening (`super_weight`) compensates for thinned dumps so Briggs cell occupancy stays stable; exact mode (`exact=True`) is available up to `2.5 × 10⁹` visibilities. Display UV samples (`compute_uv_samples`, capped at `n_t ≤ 96` and `1.2 × 10⁶` visibilities) drive `LAS`, `shadow_fraction`, and `sample_baseline_weights`.
-- **(d)** Ultra-wideband tracks (`B / ν > 0.5`) with steep radial UV density gradients where 5 sub-bands under-resolve MFS radial smearing of the PSF, or very long tracks on huge arrays where `n_t` drops to a handful of dumps (use `exact=True` to verify).
+- **(a)** In adaptive mode (`exact=False`), the density grid thins dumps when `N_t · N_b · n_f > 2.5 × 10⁷` (budget `1.6 × 10⁷`), and the PSF/preview grid uses budget `3.0 × 10⁶`. Continuum UV coverage uses `n_f = 1` when `B / ν ≤ 2%` and `n_f = min(5, n)` otherwise (`estimate/uv.py::uv_subband_freqs`), while `density_subband_freqs` expands narrowband (`B / ν ≤ 2%`) snapshots with hour-angle sweep `< 0.05 rad` (`T ≲ 686 s`) to `min(5, n)` sub-bands for Briggs density gridding.
+- **(b)** Sub-second interactive response on 307–512 station SKA-LOW arrays while preventing artificial single-ring Briggs over-concentration on narrowband snapshots.
+- **(c)** Density-grid coarsening (`super_weight`) compensates for thinned dumps so Briggs cell occupancy stays stable; exact mode (`exact=True`) is available up to `2.5 × 10⁹` visibilities. Display UV samples (`compute_uv_samples`, capped at `n_t ≤ 96` and `1.2 × 10⁶` visibilities) drive `LAS`, `shadow_fraction`, and `sample_baseline_weights`. The hard `sweep = 0.05 rad` threshold (`estimate/uv.py::density_subband_freqs`) introduces an accepted `~4.4%` step in `weighting_factor` across `T ≈ 686 s` on narrowband multi-channel tracks (`tests/test_physics_group_b.py`, review NIT-5).
+- **(d)** Ultra-wideband tracks (`B / ν > 0.5`) with steep radial UV density gradients where 5 sub-bands under-resolve MFS radial smearing of the PSF, narrowband tracks right at the `T ≈ 686 s` (`0.05 rad`) snapshot threshold, or very long tracks on huge arrays where `n_t` drops to a handful of dumps (use `exact=True` to verify).
 
 ---
 
@@ -227,6 +227,12 @@ Every formula referenced below is defined in [Algorithms and conventions](algori
 - **(b)** Models the dominant direction-independent residual gain-error floor with minimal parameters (`amp_rms_pct`, `phase_rms_deg`, `interval_s`, `seed`) and keeps transfers reusable across beam models.
 - **(c)** Against exact direct-sum visibilities (32 MID stations, 600 s, 25 MHz, 1 dump/solution): relative pixel RMS error is `1.88%–2.05%` on the finest level and `4.61%–6.58%` for outside sources (`handoff/work/calibration-errors/REPORT.md`).
 - **(d)** Ionosphere-limited SKA-LOW observations, pointing-limited high-frequency dishes, wide-band observations where gains vary across frequency (spectral gain variation further decorrelates channels and lowers true continuum scatter), or polarisation leakage studies.
+
+### Sub-band midpoint UV-cut evaluation in calibration transfers
+- **(a)** `estimate/calerrors.py::_build_transfers` evaluates `_sample_gain_scaled` once per density sub-band `band` at `band_mean_scale[band]` (with `density_scale = ref_scales[band]`) rather than per individual frequency `f_scales[k]`.
+- **(b)** Speed: avoids multiplying the per-chunk gain lookup cost by up to `64 / 5` on multi-frequency MFS passes.
+- **(c)** Exact (`corr ≥ 0.9985`) on single-channel and narrowband passes and accurate (`corr = 0.9969`, `rel_l2 = 8.24%`) on wideband `50–350 MHz` tapered MFS, but on `150%` fractional-bandwidth MFS (`50–350 MHz`, `n_f = 30`) with hard step UV cuts (`-minuv-l 500 -maxuv-l 5000`), grouping frequencies into 5 sub-band midpoints leaves `rel_l2 = 24.1%` (`corr = 0.9714`) vs per-frequency `direct_sum` (review NIT-2).
+- **(d)** Ultra-wideband continuum MFS calibration-error previews combining `B / ν ≳ 0.5` with hard `-minuv-l` / `-maxuv-l` step cuts.
 
 ### `K_orth` full-resolution RMS and fringe-diagonal predicted DR
 - **(a)** `K_orth` assumes (i) frequency-independent gains, (ii) a flat continuum bandpass and flat source spectra within the decorrelation kernel, (iii) azimuthal isotropy and `u̇ ⊥ u` orthogonality, and (iv) fringe-diagonal independence across baselines and intervals; image-model-only levels approximate source positions from model footprints. Predicted DR (`DR_pred`, labelled `≈`) additionally omits bandwidth/interval decorrelation and shared-antenna covariances (`estimate/calerrors.py`).

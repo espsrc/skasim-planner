@@ -6,7 +6,14 @@ import numpy as np
 
 from ..flags import extra_from_import, parse_extra
 from ..registry import C_M_S
-from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_chunks, uv_subband_freqs
+from .uv import (
+    ARCSEC,
+    baseline_vectors_ordered,
+    density_subband_freqs,
+    dump_count,
+    uv_chunks,
+    uv_subband_freqs,
+)
 
 
 def visibility_natural_weights(array, sefds, noise_mode):
@@ -33,6 +40,7 @@ class DensityGrid:
     effective_dropped_fraction: float = 0.0
     total_inside_weight: float = 0.0
     total_weight: float = 0.0
+    frequencies_mhz: np.ndarray | None = None
 
     def cells(self, u, v):
         n = len(self.grid)
@@ -51,7 +59,7 @@ class DensityGrid:
         y += x
         return y, keep, inside
 
-    def _cells_xy_scaled(self, um, vm, uv_scale: float):
+    def _cells_xy_scaled(self, um, vm, uv_scale: float, *, apply_uv_cuts: bool = True):
         """Compute ``(x, y, keep, inside)`` directly from baseline-meter arrays `(um, vm)`."""
         n = len(self.grid)
         idx_dtype = np.int32 if n <= 32768 else np.intp
@@ -61,7 +69,7 @@ class DensityGrid:
         y = (vm * s + off).astype(idx_dtype)
         inside = (x > 0) & (x < n) & (y > 0) & (y < n)
         keep = inside
-        if self.minuv or self.maxuv:
+        if apply_uv_cuts and (self.minuv or self.maxuv):
             if uv_scale == 0.0:
                 keep = inside if not self.minuv else np.zeros_like(inside)
             else:
@@ -104,8 +112,10 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     )
     has_eff_filter = bool(taper_alpha > 0.0 or d.maxuv > 0.0 or d.minuv > 0.0)
     eff_drop = 0.0
-    fr = uv_subband_freqs(run)
+    fr = density_subband_freqs(run, d.du)
+    d.frequencies_mhz = fr
     nf = len(fr)
+    track_subbands = len(uv_subband_freqs(run)) > 1
     f_scales = np.asarray(fr, dtype=np.float64) * (1e6 / C_M_S)
     bx, by, bz, perm = baseline_vectors_ordered(run.array)
     nat_ordered = natural[perm]
@@ -120,8 +130,8 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     block_t = max(1, min(nt, 512))
     block_b = max(1, min(nb, 65536 // block_t))
 
-    if nf == 1:
-        targets = [grid.ravel()]
+    if nf == 1 or not track_subbands:
+        targets = [grid.ravel()] * nf
     else:
         bands = np.zeros((nf, n, n), dtype=np.float64)
         targets = [bands[k].ravel() for k in range(nf)]
@@ -140,9 +150,13 @@ def compute_density_grid(run, uv, tag, *, exact=False):
             vm = (-sd) * (bxb * ch - byb * sh) + cd * bzb
             w_tile = None if unit_weights else np.broadcast_to(nat_ordered[b0:b1, None], um.shape)
             for k in range(nf):
-                x, y, keep, inside = d._cells_xy_scaled(um, vm, float(f_scales[k]))
+                # WSClean grids all inside-Nyquist visibilities before FinishGridding();
+                # minuv/maxuv cuts are applied afterwards to the finished weight grid.
+                x, y, _, inside = d._cells_xy_scaled(
+                    um, vm, float(f_scales[k]), apply_uv_cuts=False
+                )
                 target = targets[k]
-                if keep.all():
+                if inside.all():
                     y *= n_idx
                     y += x
                     flat = y.ravel()
@@ -156,40 +170,41 @@ def compute_density_grid(run, uv, tag, *, exact=False):
                     else:
                         np.add.at(target, flat, w_tile.ravel())
                 else:
-                    if not inside.all():
-                        if unit_weights:
-                            drop += float(inside.size - int(np.count_nonzero(inside)))
-                        else:
-                            drop += float(w_tile[~inside].sum())
-                        if has_eff_filter:
-                            out_mask = ~inside
-                            fs_k = float(f_scales[k])
-                            r2_out = (um[out_mask] ** 2 + vm[out_mask] ** 2) * (fs_k * fs_k)
-                            w_out = (
-                                np.ones(r2_out.shape, dtype=np.float64)
-                                if unit_weights
-                                else w_tile[out_mask].astype(np.float64, copy=True)
-                            )
-                            if d.maxuv:
-                                w_out = np.where(r2_out <= d.maxuv * d.maxuv, w_out, 0.0)
-                            if d.minuv:
-                                w_out = np.where(r2_out >= d.minuv * d.minuv, w_out, 0.0)
-                            if taper_alpha > 0.0:
-                                w_out = w_out * np.exp(-taper_alpha * r2_out)
-                            eff_drop += float(w_out.sum())
-                    if keep.any():
-                        flat = y[keep] * n_idx + x[keep]
+                    if unit_weights:
+                        drop += float(inside.size - int(np.count_nonzero(inside)))
+                    else:
+                        drop += float(w_tile[~inside].sum())
+                    if has_eff_filter:
+                        out_mask = ~inside
+                        fs_k = float(f_scales[k])
+                        r2_out = (um[out_mask] ** 2 + vm[out_mask] ** 2) * (fs_k * fs_k)
+                        w_out = (
+                            np.ones(r2_out.shape, dtype=np.float64)
+                            if unit_weights
+                            else w_tile[out_mask].astype(np.float64, copy=True)
+                        )
+                        if d.maxuv:
+                            w_out = np.where(r2_out <= d.maxuv * d.maxuv, w_out, 0.0)
+                        if d.minuv:
+                            w_out = np.where(r2_out >= d.minuv * d.minuv, w_out, 0.0)
+                        if taper_alpha > 0.0:
+                            w_out = w_out * np.exp(-taper_alpha * r2_out)
+                        eff_drop += float(w_out.sum())
+                    if inside.any():
+                        flat = y[inside] * n_idx + x[inside]
                         if use_bincount:
                             if unit_weights:
                                 target += np.bincount(flat, minlength=n_cells)
                             else:
-                                target += np.bincount(flat, weights=w_tile[keep], minlength=n_cells)
+                                target += np.bincount(
+                                    flat, weights=w_tile[inside], minlength=n_cells
+                                )
                         elif unit_weights:
                             np.add.at(target, flat, 1.0)
                         else:
-                            np.add.at(target, flat, w_tile[keep])
+                            np.add.at(target, flat, w_tile[inside])
 
-    if nf > 1:
+    if nf > 1 and track_subbands:
         for k in range(nf):
             band_flat = bands[k].ravel()
             occupied = np.flatnonzero(band_flat)
@@ -368,13 +383,25 @@ def compute_weights(run, uv, tag, *, exact=False):
     briggs_gain = np.zeros(d.grid.shape, dtype=np.float32)
     briggs_gain[y, x] = g
     fallback_gain = float(np.sum(w * g) / np.sum(w))
-    if block.imager == "wsclean" and flags.taper:
-        half = len(d.grid) // 2
+    half = len(d.grid) // 2
+    tapered = bool(block.imager == "wsclean" and flags.taper)
+    if tapered:
         g = g * np.exp(
             -((np.pi * flags.taper * d.du / ARCSEC) ** 2)
             * ((x - half) ** 2 + (y - half) ** 2)
             / (4 * np.log(2))
         )
+    if d.minuv or d.maxuv:
+        r2_uv = ((x - half) ** 2 + (y - half) ** 2) * (d.du * d.du)
+        uv_keep = np.ones(len(w), dtype=bool)
+        if d.minuv:
+            uv_keep &= r2_uv >= d.minuv * d.minuv
+        if d.maxuv:
+            uv_keep &= r2_uv <= d.maxuv * d.maxuv
+        if not uv_keep.any():
+            raise ValueError(f"No visibilities inside the image uv limits for {tag!r}")
+        g = np.where(uv_keep, g, 0.0)
+    if tapered or d.minuv or d.maxuv:
         gain = np.zeros(d.grid.shape, dtype=np.float32)
         gain[y, x] = g
     else:

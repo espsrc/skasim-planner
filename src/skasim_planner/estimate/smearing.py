@@ -1380,7 +1380,12 @@ def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> Sme
     meridian = (ch * xb - sh * yb) * scale
     v = -sd * meridian + cd * (zb * scale)
 
-    ref_arr = np.asarray(weights.frequencies_mhz, dtype=float)
+    ref_arr = np.asarray(
+        weights.density.frequencies_mhz
+        if weights.density.frequencies_mhz is not None
+        else weights.frequencies_mhz,
+        dtype=float,
+    )
     ref_f = float(ref_arr[int(np.abs(ref_arr - f_mhz).argmin())])
     r_f = ref_f / f_mhz
     nat = weights.density.natural[::b_step]

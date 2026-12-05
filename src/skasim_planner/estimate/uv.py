@@ -130,6 +130,25 @@ def uv_subband_freqs(resolved_grid: ResolvedRun, legacy_half_channel_offset=Fals
     return mean + ((np.arange(nf) + 0.5) / nf - 0.5) * bw
 
 
+def density_subband_freqs(run: ResolvedRun, du: float):
+    """Sub-band centres in MHz for Briggs density gridding.
+
+    Uses multiple sub-bands on wideband observations (B/nu > 2%) and also on short narrowband
+    snapshots where radial frequency spread exceeds one density cell, preventing single-frequency
+    channel pile-up from under-predicting the Briggs penalty.
+    """
+    freq = run.config.observation.frequency_mhz
+    bw, n, _ = run.grid
+    nf = min(5, n) if bw / freq > 0.02 else 1
+    if nf == 1 and n > 1:
+        sweep = abs(run.hour_angle_end_rad - run.hour_angle_start_rad)
+        u_max_est = run.array.bmax_m * (freq * 1e6 / C_M_S)
+        if sweep < 0.05 and du > 0 and (bw / freq) * u_max_est > du:
+            nf = min(5, n)
+    mean = run.channel_frequencies_mhz.mean()
+    return mean + ((np.arange(nf) + 0.5) / nf - 0.5) * bw
+
+
 def dump_count(run, exact, budget):
     width = len(baseline_vectors(run.array)[0]) * len(uv_subband_freqs(run))
     if exact:

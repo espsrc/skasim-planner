@@ -188,7 +188,12 @@ def grid_visibilities(
     noise_grid = VisibilityGrid(n, "nearest") if noise else None
     sw = sn = 0.0
     nt = dump_count(run, exact, 3_000_000) if n_dumps is None else int(n_dumps)
-    freqs = uv_subband_freqs(run) if frequencies_mhz is None else frequencies_mhz
+    density_freqs = (
+        weights.density.frequencies_mhz
+        if weights.density.frequencies_mhz is not None
+        else uv_subband_freqs(run)
+    )
+    freqs = density_freqs if frequencies_mhz is None else frequencies_mhz
     f_arr = np.asarray(freqs, dtype=np.float64)
     nf = len(f_arr)
     f_scales = f_arr * (1e6 / C_M_S)
@@ -197,7 +202,7 @@ def grid_visibilities(
     sub_idx = None
     ref_scales = None
     if rescale_gain and nf:
-        ref = np.asarray(uv_subband_freqs(run), dtype=np.float64)
+        ref = np.asarray(density_freqs, dtype=np.float64)
         sub_idx = np.abs(f_arr[:, None] - ref[None, :]).argmin(axis=1)
         ratio = ref[sub_idx] / f_arr
         ref_scales = ref * (1e6 / C_M_S)
@@ -415,7 +420,12 @@ def display_psf_patch(psf, crop_n, gridding, *, target_px=12.0, max_size=256):
 def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact=False):
     umax = uv.umax
     # The display sample can omit the outer sub-bands on large arrays.
-    umax *= uv_subband_freqs(run).max() / uv.frequencies_mhz.max()
+    density_freqs = (
+        weights.density.frequencies_mhz
+        if weights.density.frequencies_mhz is not None
+        else uv_subband_freqs(run)
+    )
+    umax *= np.asarray(density_freqs, dtype=np.float64).max() / uv.frequencies_mhz.max()
     u_active = umax
     wy, wx = np.nonzero(weights.gain)
     if len(wx):
