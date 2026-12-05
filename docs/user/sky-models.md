@@ -54,11 +54,11 @@ The **Background** row generates a realistic extragalactic radio source catalogu
 
 <figure markdown="span">
   ![Comparison of synthetic background sources without and with extended radio galaxies at 150 MHz on SKA-LOW AA*](../assets/screenshots/annotated/compare-extended-galaxies.webp){ .screenshot }
-  <figcaption>Synthetic background sources at 150 MHz (SKA-LOW AA*, Briggs −0.5, 300 sources, seed 5, zoomed 64×) with <strong>Include extended radio galaxies</strong> off vs on.</figcaption>
+  <figcaption>Synthetic background at 150 MHz on SKA-LOW AA* with Briggs −0.5, a field diameter of 25% PB, a density of 1,000 deg⁻², and seed 2. Both panels show 64× zoom.</figcaption>
 </figure>
 
 1. **Without extended radio galaxies** — every galaxy is rendered as a single elliptical Gaussian from the Matthews et al. (2021) counts and Windhorst et al. (1990) size distribution.
-2. **With extended radio galaxies** — the same host galaxy (`~30 mJy`, `~31″` span) is split into a flat-spectrum core plus steep-spectrum arms while keeping its 1.4 GHz flux and position, leaving neighbouring sources unchanged.
+2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″. The generator preserves the host's integrated 1.4 GHz flux and position.
 
 ### Controls
 
@@ -90,17 +90,18 @@ At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a 
 2. **Drop zone** — drag and drop or browse FITS images, spectral cubes, CASA folders, or JSON/CSV catalogues.
 3. **Server path** — read a sky model directly from a path on the server disk (localhost only).
 4. **Demo field** — click **Add demo field** to place the three demo models at the current phase centre.
-5. **Background field & density** — field diameter (`10%`–`200% PB` or `Degrees…`) and host surface density (`10`–`30,000 /deg²` with equivalent $S_{\min}(1.4\,\mathrm{GHz})$).
-6. **Seed & Add background sources** — reproducible realization seed (`1`–`5`) and generator button.
-7. **Include extended radio galaxies** — toggles multi-component FR I, FR II, and bent-tail radio galaxies in the synthetic background.
-8. **Footprint colour** — colour swatch matching the model's outline in the Sky viewer and curve in Spectrum.
-9. **Show / hide** — enables or disables the model in previews, detectability, and exports.
-10. **Model name** — click to expand metadata, detectability, and extra actions.
-11. **`moved` badge** — shown when a model has been moved to the phase centre; click to restore its original position.
-12. **Fix centre** — sets the observation's **Phase centre** to this model's centre.
-13. **Fix centre & FoV** — sets both **Phase centre** and the active pass's FoV to frame this model.
-14. **Move model to phase centre** — re-centres the model on the current phase centre in memory without modifying files on disk.
-15. **Remove model** — deletes the model from the current session.
+5. **Background field diameter** — `10%`–`200% PB` or `Degrees…`. Defaults to `200% PB`.
+6. **Background source density** — `10`–`30,000 /deg²` with equivalent $S_{\min}(1.4\,\mathrm{GHz})$. Defaults to `1,000 /deg²`.
+7. **Seed & Add background sources** — reproducible realization seed (`1`–`5`) and generator button.
+8. **Include extended radio galaxies** — toggles multi-component FR I, FR II, and bent-tail radio galaxies in the synthetic background.
+9. **Footprint colour** — colour swatch matching the model's outline in the Sky viewer and curve in Spectrum.
+10. **Show / hide** — enables or disables the model in previews, detectability, and exports.
+11. **Model name** — click to expand metadata, detectability, and extra actions.
+12. **`moved` badge** — click to restore the model's original position.
+13. **Fix centre** — sets the observation's **Phase centre** to this model's centre.
+14. **Fix centre & FoV** — sets both **Phase centre** and the active pass's FoV to frame this model.
+15. **Move model to phase centre** — shifts the model in memory and leaves the source files intact.
+16. **Remove model** — deletes the model from the current session.
 
 Each model row displays its colour swatch (matching its footprint on the **Sky** tab and curve on the **Spectrum** tab), enable/disable checkbox, name, size/count token, and quick actions:
 

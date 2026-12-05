@@ -2,17 +2,17 @@
   {
     "n": 1,
     "label": "Observed band, channels and per-channel rms",
-    "selector": ".workspace .toolbar >> text=/channels of/"
+    "selector": ".workspace .toolbar > span:has-text(\"channels of\")"
   },
   {
     "n": 2,
-    "label": "Show OH maser / RFI line markers",
+    "label": "Show OH maser line markers",
     "selector": ".workspace .toolbar label:has-text(\"OH\")"
   },
   {
     "n": 3,
     "label": "Download either plot as PNG",
-    "selector": ".workspace .toolbar button:has-text(\"PNG (coverage)\")"
+    "selector": ".workspace .toolbar button:text-is(\"PNG (band)\")"
   },
   {
     "n": 4,

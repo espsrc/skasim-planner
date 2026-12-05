@@ -2,12 +2,12 @@
   {
     "n": 1,
     "label": "Image label: pass and Stokes parameter",
-    "selector": ".sky-overlay-canvas @ (6, 3) px size 150x16"
+    "selector": ".sky-overlay-canvas @ (6, 3) px size 76x16"
   },
   {
     "n": 2,
     "label": "Primary-beam contour (50 % = FWHM)",
-    "selector": ".sky-overlay-canvas @ (25.3833, 25.3833) px"
+    "selector": ".sky-overlay-canvas @ (6, 25.7091) px"
   },
   {
     "n": 3,

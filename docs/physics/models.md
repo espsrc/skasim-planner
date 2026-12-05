@@ -100,7 +100,7 @@ Hermitian conjugates sit at $(-u, -v)$. All Fourier sky previews are coplanar ($
 
 1. **15 min snapshot** (`0.25 h`) — sparse radial sampling with higher sidelobes.
 2. **1 h track** (`1 h`) — curved arcs begin filling azimuthal gaps.
-3. **8 h track** (`8 h`) — dense azimuthal $uv$ coverage and a rounder synthesised beam.
+3. **8 h track** (`8 h`) — dense azimuthal $uv$ coverage across the inner and middle baselines.
 
 ### Natural weights, Briggs weighting, Gaussian taper & UV cuts
 
@@ -127,9 +127,9 @@ Radial UV cuts (`-minuv-l`, `-maxuv-l`) zero $g$ outside $[u_{\min}, u_{\max}]$ 
   <figcaption>Effect of Briggs weighting and Gaussian $uv$ tapering on the synthesised PSF and weighting noise penalty $F_{\mathrm{wt}}$ (SKA-MID AA*, Band 2).</figcaption>
 </figure>
 
-1. **Natural (robust +2)** — minimal noise penalty (`×1.01`) and broad PSF (`7.10″ × 6.50″`).
-2. **Briggs robust 0** — sharper resolution (`2.23″ × 1.99″`) with moderate weighting penalty (`×1.40`).
-3. **Briggs 0 + 4″ Gaussian taper** (`-taper-gaussian 4asec`) — suppresses long-baseline weights to produce a wider, smoother beam (`5.77″ × 5.56″`, penalty `×1.44`).
+1. **Natural (robust +2)** — minimal noise penalty (`×1.00`) and broad PSF (`7.45″ × 6.79″`).
+2. **Briggs robust 0** — sharper resolution (`2.25″ × 2.01″`) with moderate weighting penalty (`×1.40`).
+3. **Briggs 0 + 4″ Gaussian taper** (`-taper-gaussian 4asec`) — downweights long baselines to produce a wider, rounder beam (`5.62″ × 5.50″`, penalty `×1.40`).
 
 ### Weighting factor & Nyquist-drop penalty
 

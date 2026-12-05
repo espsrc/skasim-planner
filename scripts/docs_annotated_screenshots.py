@@ -906,16 +906,16 @@ def shot_setup_telescope(r: Runner, shot: Shot) -> None:
 
 def shot_setup_spectral(r: Runner, shot: Shot) -> None:
     page = r.fresh()
-    load_hi_example(page)
     s = 'section[data-section="observation"]'
+    grid = row("observation", "BW · N ch")
     callouts = [
         C("Spectral mode: Continuum, Zoom or Line", f'{s} .seg:has(button:text-is("Zoom"))'),
         C("Receiver band", row("observation", "Band")),
         C("Receiver range of the selected band", f"{s} >> text=/receiver:/"),
         C("Centre frequency", '[aria-label="Centre frequency in MHz"]'),
         C("Which grid quantities you type in", '[aria-label="Spectral grid inputs"]'),
-        C("Bandwidth and channel width", row("observation", "BW · Δν")),
-        C("Derived channel count and effective bandwidth", f"{s} >> text=/effective BW/"),
+        C("Bandwidth and channel count", f"{grid} .pair"),
+        C("Derived channel width", f"{grid} output.derived-value"),
     ]
     section_shot(r, shot, page, "observation", callouts)
 
@@ -961,10 +961,14 @@ def shot_setup_models(r: Runner, shot: Shot) -> None:
             f'{s} button:has-text("Add demo field")',
         ),
         C(
-            "Background field diameter (% PB or degrees) and source density",
-            '[aria-label="Background source density"]',
+            "Background field diameter (% PB or degrees)",
+            '[aria-label="Background field diameter"]',
         ),
-        C("Seed and Add background sources", f'{s} button:has-text("Add background sources")'),
+        C("Background source density", '[aria-label="Background source density"]'),
+        C(
+            "Seed and Add background sources",
+            f'{s} .inline-fields:has([aria-label="Background realization seed"])',
+        ),
         C(
             "Include extended radio galaxies (FR I, FR II, bent tails)",
             f'{s} label:has-text("Include extended radio galaxies")',
@@ -1099,14 +1103,16 @@ def shot_sky_viewer(r: Runner, shot: Shot) -> None:
     wait_idle(page)
     cbox = element_box(page, CANVAS)
     w, h = cbox[2] - cbox[0], cbox[3] - cbox[1]
-    # The 50 % primary-beam contour at position angle 45° (upper left), from the preview
-    # metadata; the view is centred on the phase centre at 1x.
-    rad = r.meta["pb_fwhm_deg"] / 2 / r.meta["fov_deg"] * w / math.sqrt(2)
+    # Pick a point on the 50 % primary-beam contour near the upper-left edge,
+    # below the image label. The view is centred on the phase centre at 1x.
+    radius = r.meta["pb_fwhm_deg"] / 2 / r.meta["fov_deg"] * w
+    pb_x = 6.0
+    pb_y = h / 2 - math.sqrt(radius**2 - (w / 2 - pb_x)**2)
     # Canvas overlays are placed with the constants of SkyPreviewTab.tsx (compass at
     # (W-26, 34), beam ellipse at (30, H-30), scale bar from x = 52 at H-16).
     callouts = [
-        C("Image label: pass and Stokes parameter", CANVAS, "top", at=(6, 3), size=(150, 16)),
-        C("Primary-beam contour (50 % = FWHM)", CANVAS, "left", at=(w / 2 - rad, h / 2 - rad)),
+        C("Image label: pass and Stokes parameter", CANVAS, "top", at=(6, 3), size=(76, 16)),
+        C("Primary-beam contour (50 % = FWHM)", CANVAS, "left", at=(pb_x, pb_y)),
         C("Pixel-averaged badge: click to zoom to full resolution", ".sky-badge", "top"),
         C("N / E compass", CANVAS, "top", at=(-60, 5), size=(42, 34)),
         C("Synthesised beam (PSF ellipse)", CANVAS, "left", at=(30, -30)),
@@ -1319,11 +1325,11 @@ def shot_tab_spectrum(r: Runner, shot: Shot) -> None:
     callouts = [
         C(
             "Observed band, channels and per-channel rms",
-            f"{w} .toolbar >> text=/channels of/",
-            "b",
+            f'{w} .toolbar > span:has-text("channels of")',
+            "top",
         ),
-        C("Show OH maser / RFI line markers", f'{w} .toolbar label:has-text("OH")', "b"),
-        C("Download either plot as PNG", f'{w} .toolbar button:has-text("PNG (coverage)")', "b"),
+        C("Show OH maser line markers", f'{w} .toolbar label:has-text("OH")', "b"),
+        C("Download either plot as PNG", f'{w} .toolbar button:text-is("PNG (band)")', "r"),
         C(
             "Receiver coverage: bands, observed band (drag to move) and model spectra",
             card("Receiver coverage"),
@@ -1822,11 +1828,11 @@ def shot_compare_extended(r: Runner, shot: Shot) -> None:
     ).click()
     wait_idle(page, pre_ms=800, extra_ms=800)
 
-    # Generate 150 MHz background sources with extended radio galaxies ON.
+    # This field and seed include a galaxy large enough to resolve at 150 MHz.
     sec_m = section(page, "models")
-    sec_m.locator('[aria-label="Background field diameter"]').select_option("0.1")
+    sec_m.locator('[aria-label="Background field diameter"]').select_option("0.25")
     sec_m.locator('[aria-label="Background source density"]').select_option("1000")
-    sec_m.locator('[aria-label="Background realization seed"]').select_option("5")
+    sec_m.locator('[aria-label="Background realization seed"]').select_option("2")
     ext_cb = sec_m.locator(
         'label:has-text("Include extended radio galaxies") input[type="checkbox"]'
     )
@@ -1866,20 +1872,21 @@ def shot_compare_extended(r: Runner, shot: Shot) -> None:
         [
             (
                 "Without extended radio galaxies",
-                "SKA-LOW AA* · 150 MHz · Briggs −0.5 · 10% PB, 1,000 deg⁻², seed 5 · "
+                "SKA-LOW AA* · 150 MHz · Briggs −0.5 · 25% PB, 1,000 deg⁻², seed 2 · "
                 "single Gaussians",
                 without_ext,
                 PLOT,
-                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 10% PB, 1,000 deg⁻², seed 5, "
+                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 25% PB, 1,000 deg⁻², seed 2, "
                 "extended off, zoom 64",
             ),
             (
                 "With extended radio galaxies",
-                f"Same galaxy ({flux_jy * 1e3:.0f} mJy, {ext_arcsec:.0f}″ span), core + arms · "
+                f"Same galaxy ({flux_jy * 1e3:.0f} mJy at 150 MHz, {ext_arcsec:.0f}″ span) · "
+                "core + arms · "
                 "zoom 64×",
                 with_ext,
                 PLOT,
-                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 10% PB, 1,000 deg⁻², seed 5, "
+                "SKA-LOW AA*, 150 MHz, Briggs -0.5, 25% PB, 1,000 deg⁻², seed 2, "
                 "extended on, zoom 64",
             ),
         ],

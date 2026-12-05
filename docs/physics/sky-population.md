@@ -322,11 +322,11 @@ Because the core is flatter than the arms, the arm-to-core flux ratio grows by $
 
 <figure markdown="span">
   ![Comparison of synthetic background sources without and with extended radio galaxies at 150 MHz on SKA-LOW AA*](../assets/screenshots/annotated/compare-extended-galaxies.webp){ .screenshot }
-  <figcaption>Synthetic background sources at 150 MHz (SKA-LOW AA*, Briggs −0.5, 300 sources, seed 5, zoomed 64×) with <strong>Include extended radio galaxies</strong> off vs on.</figcaption>
+  <figcaption>Synthetic background at 150 MHz on SKA-LOW AA* with Briggs −0.5, a field diameter of 25% PB, a density of 1,000 deg⁻², and seed 2. Both panels show 64× zoom.</figcaption>
 </figure>
 
 1. **Without extended radio galaxies** — the same draw rendered strictly as single elliptical Gaussians.
-2. **With extended radio galaxies** — the central host (`~30 mJy`, `~31″` span) splits into a flat-spectrum core plus steep-spectrum arms while conserving its 1.4 GHz flux and position; surrounding galaxies stay identical.
+2. **With extended radio galaxies** — the central host splits into a flat-spectrum core and steep-spectrum arms spanning about 42″, with an integrated flux of 336 mJy at 150 MHz. The generator preserves the host's integrated 1.4 GHz flux and position.
 
 ### 2.7 What each population looks like
 

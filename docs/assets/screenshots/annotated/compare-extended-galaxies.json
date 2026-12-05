@@ -3,12 +3,12 @@
     "n": 1,
     "label": "Without extended radio galaxies",
     "selector": ".sky-plot-group",
-    "state": "SKA-LOW AA*, 150 MHz, Briggs -0.5, 300 sources, seed 5, extended off, zoom 64"
+    "state": "SKA-LOW AA*, 150 MHz, Briggs -0.5, 25% PB, 1,000 deg⁻², seed 2, extended off, zoom 64"
   },
   {
     "n": 2,
     "label": "With extended radio galaxies",
     "selector": ".sky-plot-group",
-    "state": "SKA-LOW AA*, 150 MHz, Briggs -0.5, 300 sources, seed 5, extended on, zoom 64"
+    "state": "SKA-LOW AA*, 150 MHz, Briggs -0.5, 25% PB, 1,000 deg⁻², seed 2, extended on, zoom 64"
   }
 ]

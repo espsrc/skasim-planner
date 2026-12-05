@@ -10,7 +10,7 @@ The **Spectral setup** section configures the centre frequency $\nu_{\mathrm{cen
 
 <figure markdown="span">
   ![Annotated Spectral setup section showing modes, receiver bands, frequency, and spectral grid controls](../assets/screenshots/annotated/setup-spectral.webp){ .screenshot }
-  <figcaption><strong>Spectral setup</strong> section of the setup panel.</figcaption>
+  <figcaption><strong>Spectral setup</strong> for the default SKA-MID AA* Band 2 continuum plan (1355 MHz centre, 810 MHz bandwidth, 64 channels).</figcaption>
 </figure>
 
 1. **Spectral mode** — switch between **Continuum**, **Zoom**, and **Line** presets.
@@ -18,8 +18,8 @@ The **Spectral setup** section configures the centre frequency $\nu_{\mathrm{cen
 3. **Receiver range** — official frequency span of the selected receiver band.
 4. **Centre frequency** — band centre $\nu_{\mathrm{center}}$ in MHz.
 5. **Grid inputs** — chooses which two of `(Bandwidth, Channels, Channel width)` you type in.
-6. **Bandwidth and channel width** — editable fields for the chosen pair of grid quantities.
-7. **Derived summary** — automatically computed third grid quantity and effective bandwidth $B_{\mathrm{eff}}$.
+6. **Bandwidth and channel count** — the two editable fields in the default grid.
+7. **Derived channel width** — bandwidth divided by channel count in the default grid.
 
 ### Quick modes: Continuum, Zoom, Line
 
@@ -85,9 +85,9 @@ Longer tracks rotate baselines further through the $(u, v)$ plane, filling radia
   <figcaption>Effect of observation duration on SKA-MID AA* uv coverage at $\delta = -30^\circ$ (centred on transit).</figcaption>
 </figure>
 
-1. **15 min snapshot** (`0.25 h`) — sparse radial arms with higher sidelobes and a slightly more elongated beam.
+1. **15 min snapshot** (`0.25 h`) — sparse radial arms with little azimuthal coverage.
 2. **1 h track** (`1 h`) — curved Earth-rotation arcs begin filling the inner and mid-$uv$ plane.
-3. **8 h track** (`8 h`) — dense azimuthal synthesis across the full $uv$ disc.
+3. **8 h track** (`8 h`) — dense azimuthal coverage across the inner and middle baselines.
 
 ### Duration
 

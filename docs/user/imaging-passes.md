@@ -4,7 +4,7 @@ A single SKASim observation can run one or more **imaging passes** (for example,
 
 <figure markdown="span">
   ![Annotated Imaging passes section showing pass selector, imager, geometry, weighting, uv range, and WSClean flags](../assets/screenshots/annotated/setup-imaging.webp){ .screenshot }
-  <figcaption><strong>Imaging passes</strong> section of the setup panel.</figcaption>
+  <figcaption><strong>Imaging passes</strong> for the MID AA* HI quick setup, with the <code>cont</code> and <code>hi</code> passes.</figcaption>
 </figure>
 
 1. **Imaging passes** — click a pass chip to make it active.
@@ -65,9 +65,9 @@ Like the spectral grid, image geometry follows SKASim's two-of-three rule (<span
   <figcaption>Synthesised PSF and weighting noise penalty on SKA-MID AA* (Band 2) under three weighting choices.</figcaption>
 </figure>
 
-1. **Natural (robust +2)** — lowest noise penalty (`×1.01`) with a broader PSF (`7.10″ × 6.50″`).
-2. **Briggs robust 0** — sharper PSF (`2.23″ × 1.99″`) at a moderate sensitivity cost (`×1.40`).
-3. **Briggs 0 + 4″ Gaussian taper** (`-taper-gaussian 4asec`) — tapers long baselines to recover a smoother, rounder beam (`5.77″ × 5.56″`, penalty `×1.44`) for extended surface brightness.
+1. **Natural (robust +2)** — lowest noise penalty (`×1.00`) with a broader PSF (`7.45″ × 6.79″`).
+2. **Briggs robust 0** — sharper PSF (`2.25″ × 2.01″`) at a moderate sensitivity cost (`×1.40`).
+3. **Briggs 0 + 4″ Gaussian taper** (`-taper-gaussian 4asec`) — downweights long baselines for a rounder beam (`5.62″ × 5.50″`, penalty `×1.40`) for extended emission.
 
 ---
 

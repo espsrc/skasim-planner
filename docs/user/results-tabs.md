@@ -16,7 +16,7 @@ On wide screens (`≥ 1440 px`), the **Results** column sits on the right; press
 
 <figure markdown="span">
   ![Annotated Results column showing pass selector, plan summary, headline rms, KPI tiles, provenance dots, and checks filter](../assets/screenshots/annotated/results-rail.webp){ .screenshot }
-  <figcaption><strong>Results</strong> column on the right side of the workspace.</figcaption>
+  <figcaption><strong>Results</strong> column for the MID AA* HI quick setup, which has two imaging passes.</figcaption>
 </figure>
 
 1. **Imaging pass** — selects which imaging pass the KPIs refer to.
@@ -64,7 +64,7 @@ The **Sky** tab renders interactive Fourier-plane sky previews on a GPU-accelera
 
 <figure markdown="span">
   ![Annotated Sky tab toolbar showing pass selector, image product, PB corrected toggle, continuum/channel switcher, Go to model, and Display button](../assets/screenshots/annotated/sky-toolbar.webp){ .screenshot }
-  <figcaption><strong>Sky</strong> tab top toolbar.</figcaption>
+  <figcaption><strong>Sky</strong> toolbar for the MID AA* HI quick setup, which shows the pass and spectral selectors.</figcaption>
 </figure>
 
 1. **Imaging pass** — selects which imaging pass is rendered.
@@ -212,11 +212,11 @@ Hovering anywhere over the sky canvas updates the fixed bottom readout with ICRS
 
 <figure markdown="span">
   ![Annotated Spectrum tab showing receiver coverage, observed band, spectral lines, and 5-sigma sensitivity limit](../assets/screenshots/annotated/tab-spectrum.webp){ .screenshot }
-  <figcaption><strong>Spectrum</strong> tab: receiver bands and log–log apparent spectra (top) paired with the zoomed observed band and velocity axis (bottom).</figcaption>
+  <figcaption><strong>Spectrum</strong> tab for the default Band 2 continuum plan. The top plot shows receiver coverage, and the bottom plot shows the observed 950–1760 MHz band and velocity axis.</figcaption>
 </figure>
 
 1. **Observed band summary** — frequency span, channel count, and per-channel thermal rms.
-2. **OH / RFI markers** — toggles OH maser and RFI reference line markers.
+2. **Show OH lines** — toggles OH maser line markers.
 3. **PNG export** — downloads either the receiver-coverage plot or the observed-band plot as PNG.
 4. **Receiver coverage panel** — telescope receiver bands, draggable observed band, and apparent model spectra.
 5. **Telescope receivers** — official receiver bands (click any band to tune to its continuum preset).

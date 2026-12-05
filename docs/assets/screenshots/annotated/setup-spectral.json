@@ -26,12 +26,12 @@
   },
   {
     "n": 6,
-    "label": "Bandwidth and channel width",
-    "selector": "section[data-section=\"observation\"] .field-inline:has(.fi-label:text-is(\"BW · Δν\"))"
+    "label": "Bandwidth and channel count",
+    "selector": "section[data-section=\"observation\"] .field-inline:has(.fi-label:text-is(\"BW · N ch\")) .pair"
   },
   {
     "n": 7,
-    "label": "Derived channel count and effective bandwidth",
-    "selector": "section[data-section=\"observation\"] >> text=/effective BW/"
+    "label": "Derived channel width",
+    "selector": "section[data-section=\"observation\"] .field-inline:has(.fi-label:text-is(\"BW · N ch\")) output.derived-value"
   }
 ]
