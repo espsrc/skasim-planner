@@ -8,8 +8,16 @@ import numpy as np
 
 from ..provenance import DiagnosticCheck, Provenance
 from ..registry import station_sefds
-from ..skasim_adapter import DUMP_TIME_S, ResolvedRun, SimConfig, resolve_run
+from ..skasim_adapter import (
+    DUMP_TIME_S,
+    BeamModel,
+    ResolvedRun,
+    SimConfig,
+    model_validation_checks,
+    resolve_run,
+)
 from .preview import SkyPreview, render_sky_preview
+from .primary_beam import DEFAULT_PB_CUTOFF, resolve_primary_beam
 from .psf import Gridding, PSFDetail, compute_psf
 from .residuals import outside_source_check
 from .sensitivity import brightness_temp_k, range_rms_jy, sigma_natural_jy, weighted_rms
@@ -48,6 +56,12 @@ class ObservationEstimate:
     checks: tuple[DiagnosticCheck, ...]
     sensitivity_provenance: Provenance
     provenance: Provenance = Provenance.ESTIMATE
+    pb_provenance: Provenance = Provenance.ESTIMATE
+    pb_model_citations: tuple[str, ...] = ()
+    pb_axes_deg: tuple[float, float] | None = None
+    pb_cutoff_radius_deg: float | None = None
+    class_weights: dict[str, float] | None = None
+    pb_extrapolated: bool = False
 
 
 def _resolve(config, options):
@@ -144,6 +158,7 @@ def estimate_observation(
     min_el_deg=15.0,
     channel=None,
     precomputed=None,
+    effective_beam=None,
     **resolve_options,
 ) -> ObservationEstimate:
     """Estimate the selected imaging pass (the first pass by default)."""
@@ -151,7 +166,10 @@ def estimate_observation(
     nat, cont, chan = _sensitivity(run, wt, channel)
     obs = run.config.observation
     f = obs.frequency_mhz
-    pb = run.beam.power_fwhm_deg(f * 1e6)
+    primary = effective_beam or resolve_primary_beam(run, weights=wt)
+    f_hz = f * 1e6
+    pb = primary.fwhm_deg(f_hz)
+    extrapolated = primary.is_extrapolated(run.channel_frequencies_mhz * 1e6)
     track = compute_elevation_track(
         run.array.lat_deg,
         run.center.dec.deg,
@@ -160,7 +178,24 @@ def estimate_observation(
         min_el_deg,
         ha_start_rad=run.hour_angle_start_rad,
     )
-    checks = [*run.checks, *track.checks, *fidelity_checks(run, tag)]
+    run_checks = run.checks
+    if run.models and primary.beam_model == "physical":
+        # Resolution can validate without an imaging pass. Replace its half-power
+        # checks with the checks for this pass's effective beam.
+        run_checks = tuple(c for c in run_checks if c.code != "model_beyond_half_power") + tuple(
+            c for c in model_validation_checks(run, primary) if c.code == "model_beyond_half_power"
+        )
+    checks = [*run_checks, *track.checks, *fidelity_checks(run, tag)]
+    if extrapolated:
+        checks.append(
+            DiagnosticCheck(
+                severity="warning",
+                code="primary_beam_extrapolation",
+                source="Planner",
+                message="The observed band extends outside the frequency range covered by "
+                "the physical primary-beam model.",
+            )
+        )
     if wt.shadow_fraction > 0.001:
         checks.append(
             DiagnosticCheck(
@@ -190,10 +225,11 @@ def estimate_observation(
                 )
             )
     models = tuple(
-        model_detectability(m, run, tag, psf, wt.las_arcsec, cont, chan) for m in run.models
+        model_detectability(m, run, tag, psf, wt.las_arcsec, cont, chan, effective_beam=primary)
+        for m in run.models
     )
     image_rms = chan if run.spectral_modes[tag] == "cube" else cont
-    checks.extend(outside_source_check(run, tag, image_rms))
+    checks.extend(outside_source_check(run, tag, image_rms, effective_beam=primary))
     images = any(m.kind != "component_sky_model" for m in run.models) or any(
         m.type != "component_sky_model" for m in run.config.models
     )
@@ -241,6 +277,12 @@ def estimate_observation(
         models,
         tuple(checks),
         provenance,
+        pb_provenance=primary.provenance,
+        pb_model_citations=primary.citations,
+        pb_axes_deg=primary.fwhm_axes_deg(f_hz) if primary.projection == "planar" else None,
+        pb_cutoff_radius_deg=primary.radius_at_power_deg(DEFAULT_PB_CUTOFF, f_hz),
+        class_weights={"/".join(pair): weight for pair, weight in primary.class_weights.items()},
+        pb_extrapolated=extrapolated,
     )
 
 
@@ -252,19 +294,26 @@ def render_preview(
     exact=False,
     legacy_half_channel_offset=False,
     low_model="braun2019_anchored",
+    beam_model: BeamModel = "physical",
     track_mode="centred",
     dump_time_s=DUMP_TIME_S,
     models=None,
     base_dir=".",
     **view_options,
 ) -> SkyPreview:
-    """Render a float32 sky image. View offsets are SIN offsets in degrees."""
+    """Render a float32 sky image. View offsets are SIN offsets in degrees.
+
+    Resolution keywords (legacy_half_channel_offset, low_model, beam_model,
+    track_mode, dump_time_s, models and base_dir) apply to an unresolved config.
+    A ResolvedRun already supplies these settings.
+    """
     options = (
         {}
         if isinstance(config, ResolvedRun)
         else dict(
             legacy_half_channel_offset=legacy_half_channel_offset,
             low_model=low_model,
+            beam_model=beam_model,
             track_mode=track_mode,
             dump_time_s=dump_time_s,
             models=models or (),

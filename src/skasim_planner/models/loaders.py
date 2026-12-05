@@ -19,7 +19,7 @@ from numpy.typing import NDArray
 from pydantic import TypeAdapter
 
 from ..provenance import CheckSeverity as Severity
-from ..provenance import DiagnosticCheck
+from ..provenance import DiagnosticCheck, Provenance
 from .schemas import CatalogSource, ModelKind, SkyModelDescriptor
 
 FITSInput = str | Path | bytes | BinaryIO
@@ -592,6 +592,7 @@ def validate_models(
     channel_width_mhz: float | None = None,
     simulation_fov_deg: float | None = None,
     power_fwhm_deg: float | None = None,
+    pb_provenance: Provenance = Provenance.SKASIM_RULE,
 ) -> list[DiagnosticCheck]:
     """Collect file checks and checks that depend on the resolved observation."""
     checks = []
@@ -700,6 +701,7 @@ def validate_models(
                     Severity.INFO,
                     "model_beyond_half_power",
                     "The footprint extends past the beam half-power radius.",
+                    "SKASim runtime" if pb_provenance == Provenance.SKASIM_RULE else "Planner",
                 )
             )
     return checks

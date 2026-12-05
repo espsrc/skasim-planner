@@ -41,8 +41,9 @@ Aperture-array elevation handling
 Planar aperture arrays (SKA-LOW, LOFAR) are modelled as zenith Airy patterns
 foreshortened along the elevation axis by ``1 / sin(elevation)`` (so
 ``FWHM_el = FWHM_zenith / sin(el)`` and ``FWHM_az = FWHM_zenith``). When resolving a
-run without an explicit elevation, the mean track elevation is used for now; full
-per-timestep track averaging is deferred to Phase 2.
+run with imaging weights, a single projected beam uses the imaging-weighted mean
+elevation and representative parallactic angle. Evaluating a separate beam per
+timestep on every sky grid would multiply the cost of the preview and spectra.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ import math
 import threading
 import weakref
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cache
 from importlib.resources import files
 from typing import Any, Literal
@@ -82,6 +83,9 @@ _FOUR_LN2 = 4.0 * _LN2
 
 _RUN_BEAM_CACHE_LOCK = threading.Lock()
 _RUN_BEAM_CACHE: weakref.WeakKeyDictionary[Any, dict[str, EffectivePrimaryBeam]] = (
+    weakref.WeakKeyDictionary()
+)
+_PASS_BEAM_CACHE: weakref.WeakKeyDictionary[Any, dict[tuple, EffectivePrimaryBeam]] = (
     weakref.WeakKeyDictionary()
 )
 
@@ -1151,10 +1155,11 @@ def station_types_for_array(
         full_types: Sequence[str] = (str(assign["type"]),) * n_raw
     elif method == "registry_types_string":
         type_map = assign["map"]
-        raw = array.station_types or ("S" * n_raw)
+        raw = array.station_types if array.station_types is not None else "S" * n_raw
         if len(raw) != n_raw:
             raise ValueError(
-                f"{array.key}: station_types length ({len(raw)}) != n_stations ({n_raw})"
+                f"{array.key}: station_types has {len(raw)} entries for {n_raw} stations. "
+                "Use filter_array when removing stations so their types stay aligned."
             )
         full_types = tuple(str(type_map[ch]) for ch in raw)
     elif method == "index_list":
@@ -1205,10 +1210,12 @@ def _station_types_for_prefiltered_array(
 
     if method == "registry_types_string":
         type_map = assign["map"]
-        raw = array.station_types or ("S" * array.n_stations)
+        raw = array.station_types if array.station_types is not None else "S" * array.n_stations
         if len(raw) != array.n_stations:
             raise ValueError(
-                f"{array.key}: station_types length ({len(raw)}) != n_stations ({array.n_stations})"
+                f"{array.key}: station_types has {len(raw)} entries for "
+                f"{array.n_stations} stations. "
+                "Use filter_array when removing stations so their types stay aligned."
             )
         return telescope, tuple(str(type_map[ch]) for ch in raw), full_n, excluded
 
@@ -1348,6 +1355,23 @@ class EffectivePrimaryBeam:
     skasim_beam: Any = None
     default_cutoff: float = DEFAULT_PB_CUTOFF
     valid_down_to_power: float = 0.05
+    parallactic_angle_deg: float = 0.0
+
+    @property
+    def cache_key(self) -> tuple:
+        return (
+            self.beam_model,
+            self.array_key,
+            tuple(self.class_weights.items()),
+            self.default_elevation_deg,
+            self.parallactic_angle_deg,
+            self.skasim_beam,
+        )
+
+    @property
+    def model_citations(self) -> list[dict[str, str]]:
+        citations = _load_primary_beam_data_cached()["citations"]
+        return [{"id": key, **citations[key]} for key in self.citations]
 
     @property
     def is_heterogeneous(self) -> bool:
@@ -1426,7 +1450,7 @@ class EffectivePrimaryBeam:
         freq_hz: ArrayLike,
         *,
         elevation_deg: float | None = None,
-        parallactic_angle_deg: float = 0.0,
+        parallactic_angle_deg: float | None = None,
     ) -> NDArray[np.float64] | np.float64:
         """Evaluate effective Stokes-I power response on SIN ``(east_deg, north_deg)`` offsets.
 
@@ -1459,6 +1483,8 @@ class EffectivePrimaryBeam:
 
         f_valid = _validate_freq_hz_array(freq_hz)
         el = self._effective_el(elevation_deg)
+        if parallactic_angle_deg is None:
+            parallactic_angle_deg = self.parallactic_angle_deg
         if len(self.class_weights) == 1:
             (ta, tb), _ = next(iter(self.class_weights.items()))
             if ta == tb:
@@ -1561,6 +1587,8 @@ class EffectivePrimaryBeam:
         axis: ElevationAxis = "mean",
     ) -> float:
         """Return effective power FWHM in degrees."""
+        if self.beam_model == "skasim":
+            return self.skasim_beam.power_fwhm_deg(_validate_freq_hz_scalar(freq_hz))
         return math.degrees(self.fwhm_rad(freq_hz, elevation_deg=elevation_deg, axis=axis))
 
     def fwhm_axes_deg(
@@ -1868,6 +1896,25 @@ def _primary_beam_for_prefiltered_array(
     )
 
 
+def _weighted_planar_projection(run, time_weights) -> tuple[float, float]:
+    if time_weights is None:
+        return mean_track_elevation_deg(run), 0.0
+    span = run.hour_angle_end_rad - run.hour_angle_start_rad
+    ha = run.hour_angle_start_rad + (np.arange(len(time_weights)) + 0.5) * span / len(time_weights)
+    lat, dec = np.deg2rad([run.array.lat_deg, run.center.dec.deg])
+    sin_el = np.sin(lat) * np.sin(dec) + np.cos(lat) * np.cos(dec) * np.cos(ha)
+    w = np.where(sin_el > 0, time_weights, 0)
+    if not w.any():
+        return mean_track_elevation_deg(run), 0.0
+    el = np.rad2deg(np.arcsin(np.clip(sin_el, -1, 1)))
+    # Average the projected zenith axes modulo 180 degrees. Near zenith the
+    # ellipse is nearly circular, so those samples contribute little to its angle.
+    east = np.cos(lat) * np.sin(ha)
+    north = np.sin(lat) * np.cos(dec) - np.cos(lat) * np.sin(dec) * np.cos(ha)
+    pa = np.rad2deg(0.5 * np.arctan2(w @ (2 * east * north), w @ (north**2 - east**2)))
+    return max(float(w @ el / w.sum()), MIN_ELEVATION_DEG), float(pa)
+
+
 def resolve_primary_beam(
     run: Any,
     *,
@@ -1883,7 +1930,9 @@ def resolve_primary_beam(
     When ``beam_model`` is ``None``, defaults to ``"physical"`` unless the run
     explicitly sets ``run.beam_model``. Pass ``weights`` and ``uv`` from an
     imaging pass to weight baseline classes identically to the imager (Briggs,
-    uniform, taper, uv cuts); otherwise natural SEFD weights are used.
+    uniform, taper, uv cuts). Weights built by the imager already contain the
+    sampled sums, so supplying the UV samples again is optional. Without an
+    imaging pass, use natural SEFD weights.
 
     ``flagged_baselines`` uses 0-based **raw (pre-filter)** station indices in the
     unfiltered array layout (e.g. ``[(4, 5)]`` for e-MERLIN's Lovell–Mk2 baseline).
@@ -1895,33 +1944,64 @@ def resolve_primary_beam(
     )
     beam_provenance(model)
 
+    if weights is not None and uv is getattr(weights, "sample_uv", None):
+        uv = None
+
+    cache_owner = run if weights is None else weights
+    cache = _RUN_BEAM_CACHE if weights is None else _PASS_BEAM_CACHE
     can_cache = (
-        weights is None
-        and uv is None
-        and not flagged_baselines
-        and lofar_mode is None
-        and elevation_deg is None
+        uv is None and not flagged_baselines and lofar_mode is None and elevation_deg is None
     )
+    key = (
+        model
+        if weights is None
+        else (
+            model,
+            run.array.key,
+            run.flagged_stations,
+            run.band_excluded_stations,
+            run.config.observation.frequency_mhz,
+            run.hour_angle_start_rad,
+            run.hour_angle_end_rad,
+            float(run.center.dec.deg),
+            run.beam if model == "skasim" else None,
+        )
+    )
+
+    def build():
+        return _build_run_primary_beam(
+            run, model, weights, uv, flagged_baselines, lofar_mode, elevation_deg
+        )
+
     if can_cache:
         with _RUN_BEAM_CACHE_LOCK:
             try:
-                by_model = _RUN_BEAM_CACHE.get(run)
+                entries = cache.setdefault(cache_owner, {})
             except TypeError:
-                by_model = None
-                can_cache = False
-            if by_model is not None and model in by_model:
-                return by_model[model]
+                pass  # Some standalone callers supply runs that cannot be weakly referenced.
+            else:
+                if key not in entries:
+                    entries[key] = build()
+                return entries[key]
+    return build()
 
+
+def _build_run_primary_beam(run, model, weights, uv, flagged_baselines, lofar_mode, elevation_deg):
     excluded = tuple(getattr(run, "flagged_stations", ())) + tuple(
         getattr(run, "band_excluded_stations", ())
     )
-    bw = (
-        imaging_pass_baseline_weights(weights, uv)
-        if (weights is not None and uv is not None)
-        else None
-    )
+    bw = time_weights = None
+    if model == "physical" and weights is not None:
+        if uv is None:
+            bw = weights.sample_baseline_weights
+            time_weights = weights.sample_time_weights
+        else:
+            samples = weights.density.natural * weights.sample_gain(uv.u, uv.v)
+            bw = samples.sum(axis=(0, 1))
+            time_weights = samples.sum(axis=(1, 2))
     freq_mhz = float(run.config.observation.frequency_mhz)
     el = elevation_deg
+    pa = 0.0
     if model == "physical" and el is None:
         try:
             tel = telescope_for_array(run.array)
@@ -1931,7 +2011,7 @@ def resolve_primary_beam(
             tel is not None
             and _load_primary_beam_data_cached()["telescopes"][tel].get("projection") == "planar"
         ):
-            el = mean_track_elevation_deg(run)
+            el, pa = _weighted_planar_projection(run, time_weights)
 
     eff = _primary_beam_for_prefiltered_array(
         run.array,
@@ -1946,12 +2026,8 @@ def resolve_primary_beam(
         elevation_deg=el,
         skasim_beam=run.beam,
     )
-    if can_cache:
-        with _RUN_BEAM_CACHE_LOCK:
-            try:
-                eff = _RUN_BEAM_CACHE.setdefault(run, {}).setdefault(model, eff)
-            except TypeError:
-                pass
+    if pa:
+        eff = replace(eff, parallactic_angle_deg=pa)
     return eff
 
 

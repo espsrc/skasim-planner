@@ -1,12 +1,12 @@
 """Briggs visibility density, Gaussian uv taper, and projected baseline statistics."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from ..flags import extra_from_import, parse_extra
 from ..registry import C_M_S
-from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_subband_freqs
+from .uv import ARCSEC, baseline_vectors_ordered, dump_count, uv_chunks, uv_subband_freqs
 
 
 def visibility_natural_weights(array, sefds, noise_mode):
@@ -177,7 +177,7 @@ def compute_density_grid(run, uv, tag, *, exact=False):
     return d
 
 
-@dataclass
+@dataclass(eq=False)
 class Weights:
     density: DensityGrid
     gain: np.ndarray
@@ -191,6 +191,9 @@ class Weights:
     weight_histogram: np.ndarray
 
     taper_arcsec: float = 0.0
+    sample_baseline_weights: np.ndarray | None = None
+    sample_time_weights: np.ndarray | None = None
+    sample_uv: object = field(default=None, repr=False)
 
     def sample_gain(self, u, v):
         idx, keep, _ = self.density.cells(u, v)
@@ -290,6 +293,24 @@ def compute_weights(run, uv, tag, *, exact=False):
     wt = natural * result.sample_gain(uv.u, uv.v)
     result.weight_histogram = np.bincount(bins[valid], wt[valid], minlength=200)
     result.frequencies_mhz = uv_subband_freqs(run)
+    result.sample_uv = uv
+    by_baseline = wt.sum(axis=(0, 1))
+    by_time = wt.sum(axis=(1, 2))
+    if not by_time.any():
+        # A narrow UV cut can miss every display sample. Use the sampling that
+        # built the density grid in that case, still respecting the imaging gain.
+        by_time = np.zeros(d.n_timesteps, dtype=np.float64)
+        offsets = np.zeros(len(result.frequencies_mhz), dtype=np.intp)
+        for k, u, v in uv_chunks(run, d.n_timesteps, result.frequencies_mhz):
+            tile = d.natural * result.sample_gain(u, v)
+            by_baseline += tile.sum(axis=0)
+            end = offsets[k] + len(u)
+            by_time[offsets[k] : end] += tile.sum(axis=1)
+            offsets[k] = end
+    by_baseline.setflags(write=False)
+    by_time.setflags(write=False)
+    result.sample_baseline_weights = by_baseline
+    result.sample_time_weights = by_time
     shares = np.array([np.sum(mass * gain.ravel()[cells]) for cells, mass in d.subband_cells])
     result.subband_shares = shares / shares.sum() if shares.size else np.ones(1)
     return result

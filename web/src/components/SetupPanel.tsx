@@ -871,6 +871,22 @@ export const SetupPanel = memo(function SetupPanel({
                 ].filter(Boolean).join(" · ")}
               </span>
             )}
+            <Prop
+              label="Primary beam"
+              title="Sets the beam for apparent sky, imaging effects and PB correction in the preview and FITS. SKASim 0.5 uses its single-diameter Gaussian."
+            >
+              <select
+                aria-label="Primary beam model"
+                value={state.beam_model ?? "physical"}
+                onChange={(e) => {
+                  const beam_model = e.target.value === "skasim" ? "skasim" : "physical";
+                  onChange((prev) => ({ ...prev, beam_model }));
+                }}
+              >
+                <option value="physical">Physical (Estimate)</option>
+                <option value="skasim">SKASim 0.5 parity (SKASim rule)</option>
+              </select>
+            </Prop>
             {noLayout && currentTel && (
               <div className="inline-hint" role="note">
                 <span>
@@ -2357,6 +2373,9 @@ export const SetupPanel = memo(function SetupPanel({
             <div className="effect-scope field-note" title="Applies to the sky preview and supported FITS exports. The SKASim config is independent.">
               <span className="insp-experimental">Experimental</span> Sky preview &amp; FITS
             </div>
+            {previewMeta?.pb_corrected && (
+              <p className="field-note">PB correction includes these layers. RMS and DR use the apparent image.</p>
+            )}
             <div className="imaging-effect">
               <Switch
                 on={smearing}

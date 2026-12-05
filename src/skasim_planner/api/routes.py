@@ -32,7 +32,8 @@ from ..estimate import (
     estimate_observation,
 )
 from ..estimate.calerrors import CalibrationErrors
-from ..estimate.preview import render_sky_preview, render_sky_preview_fits
+from ..estimate.preview import preview_beam_profile, render_sky_preview, render_sky_preview_fits
+from ..estimate.primary_beam import resolve_primary_beam
 from ..estimate.projection import lm_to_radec, off_deg, wcs_pixel_to_icrs_deg
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
 from ..estimate.sensitivity import solve_time_for_rms
@@ -661,6 +662,7 @@ def _resolve_from_request(
             flagged_stations=req.flagged_stations,
             dump_time_s=req.dump_time_s,
             low_model=req.low_model,
+            beam_model=req.beam_model,
             models=descriptors,
             allow_external_paths=allow_external_paths,
             extra_flags=req.extra_flags,
@@ -676,6 +678,7 @@ def _default_worked_example() -> dict[str, Any]:
     return {
         "title": "SKA-MID AA* — HI deep field (z = 0.0195)",
         "track_mode": "centred",
+        "beam_model": "physical",
         "dump_time_s": DUMP_TIME_S,
         "low_model": "braun2019_anchored",
         "gridding": "kaiser_bessel",
@@ -1175,6 +1178,7 @@ def build_router() -> APIRouter:
         trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
         run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         freq = run.config.observation.frequency_mhz
+        primary = resolve_primary_beam(run)
         return {
             "telescope": run.array.name,
             "instrument": run.array.instrument,
@@ -1197,7 +1201,9 @@ def build_router() -> APIRouter:
             "track_mode": run.track_mode,
             "diffraction_fov_deg": run.diffraction_fov_deg,
             "simulation_fov_deg": run.simulation_fov_deg,
-            "pb_fwhm_deg": run.beam.power_fwhm_deg(freq * 1e6),
+            "beam_model": run.beam_model,
+            "pb_fwhm_deg": primary.fwhm_deg(freq * 1e6),
+            "pb_provenance": primary.provenance.value,
             "geometries": {
                 tag: {
                     "effective_fov_deg": g.effective_fov_deg,
@@ -1227,14 +1233,17 @@ def build_router() -> APIRouter:
         run, stored = _resolve_from_request(req, store, allow_external_paths=trusted_local)
         tag = req.active_tag or run.config.imaging[0].tag
         try:
+            precomputed = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
+            primary = resolve_primary_beam(run, weights=precomputed[1])
             est = estimate_observation(
                 run,
                 tag=tag,
                 gridding=req.gridding,
                 exact=req.exact,
-                precomputed=_cached_uv_weights_psf(run, tag, req.gridding, req.exact),
+                precomputed=precomputed,
                 min_el_deg=req.min_el_deg,
                 channel=req.channel,
+                effective_beam=primary,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1244,7 +1253,19 @@ def build_router() -> APIRouter:
         # Primary beam curve out to 1.6 * simulation_fov_deg (or at least 1.5 * pb_fwhm), <= 90 deg.
         max_theta = min(90.0, max(est.pb_fwhm_deg * 1.5, geo.effective_fov_deg * 0.75, 0.05))
         theta_grid = np.linspace(0.0, max_theta, 81)
-        pb_power = run.beam.power_response(np.deg2rad(theta_grid), freq_mhz * 1e6)
+        physical = (
+            primary
+            if run.beam_model == "physical"
+            else resolve_primary_beam(run, beam_model="physical", weights=precomputed[1])
+        )
+        parity = (
+            primary
+            if run.beam_model == "skasim"
+            else resolve_primary_beam(run, beam_model="skasim", weights=precomputed[1])
+        )
+        theta_rad = np.deg2rad(theta_grid)
+        physical_power = physical.power(theta_rad, freq_mhz * 1e6).tolist()
+        parity_power = parity.power(theta_rad, freq_mhz * 1e6).tolist()
 
         # Apparent model spectra across instrument coverage for Spectrum tab.
         cov_lo, cov_hi = run.array.freq_range_mhz or (
@@ -1254,21 +1275,20 @@ def build_router() -> APIRouter:
         spec_freqs = np.geomspace(cov_lo, cov_hi, 64)
         spec_freqs_list = spec_freqs.tolist()
         skey_base = (
-            round(float(run.center.ra.deg), 6),
-            round(float(run.center.dec.deg), 6),
-            round(float(run.beam.field_fwhm_deg), 6),
-            round(float(run.beam.ref_freq_hz), 2),
+            float(run.center.ra.deg),
+            float(run.center.dec.deg),
+            primary.cache_key,
         )
         model_spectra = []
         for entry in stored:
             d = entry.descriptor
             if d.kind == "spectral_cube" and d.frequencies_hz is not None:
-                skey = (*skey_base, "cube", round(float(run.grid.channel_width_mhz), 8))
+                skey = (*skey_base, "cube", run.grid.channel_width_mhz)
                 with _SPECTRUM_CACHE_LOCK:
                     cached_spec = (_SPECTRUM_CACHE.get(d) or {}).get(skey)
                 if cached_spec is None:
                     cube_f = d.frequencies_hz / 1e6
-                    vals_list = apparent_spectrum(d, run, cube_f).tolist()
+                    vals_list = apparent_spectrum(d, run, cube_f, effective_beam=primary).tolist()
                     freq_list = cube_f.tolist()
                     with _SPECTRUM_CACHE_LOCK:
                         mb = _SPECTRUM_CACHE.setdefault(d, {})
@@ -1288,11 +1308,13 @@ def build_router() -> APIRouter:
                     }
                 )
             else:
-                skey = (*skey_base, "cont", round(float(cov_lo), 4), round(float(cov_hi), 4))
+                skey = (*skey_base, "cont", float(cov_lo), float(cov_hi))
                 with _SPECTRUM_CACHE_LOCK:
                     cached_vals = (_SPECTRUM_CACHE.get(d) or {}).get(skey)
                 if cached_vals is None:
-                    cached_vals = apparent_spectrum(d, run, spec_freqs).tolist()
+                    cached_vals = apparent_spectrum(
+                        d, run, spec_freqs, effective_beam=primary
+                    ).tolist()
                     with _SPECTRUM_CACHE_LOCK:
                         mb = _SPECTRUM_CACHE.setdefault(d, {})
                         if len(mb) >= 8:
@@ -1311,6 +1333,13 @@ def build_router() -> APIRouter:
 
         return {
             "active_tag": est.tag,
+            "beam_model": run.beam_model,
+            "pb_provenance": est.pb_provenance.value,
+            "pb_model_citations": primary.model_citations,
+            "pb_axes_deg": est.pb_axes_deg,
+            "pb_cutoff_radius_deg": est.pb_cutoff_radius_deg,
+            "class_weights": est.class_weights,
+            "pb_extrapolated": est.pb_extrapolated,
             "active_stations": run.array.n_stations,
             "bmin_m": run.array.bmin_m,
             "bmax_m": run.array.bmax_m,
@@ -1393,8 +1422,12 @@ def build_router() -> APIRouter:
                 "pb_fwhm_deg": {
                     "value": est.pb_fwhm_deg,
                     "unit": "deg",
-                    "provenance": Provenance.SKASIM_RULE.value,
-                    "formula": "OSKAR Gaussian station beam power FWHM = 2*asin(sigma*sqrt(ln 2))",
+                    "provenance": est.pb_provenance.value,
+                    "formula": (
+                        "OSKAR Gaussian station beam power FWHM = 2*asin(sigma*sqrt(ln 2))"
+                        if run.beam_model == "skasim"
+                        else "Half-power width of the imaging-weighted station-pair beam"
+                    ),
                 },
                 "las_arcsec": {
                     "value": est.las_arcsec,
@@ -1444,7 +1477,11 @@ def build_router() -> APIRouter:
             },
             "primary_beam_curve": {
                 "theta_deg": theta_grid.tolist(),
-                "power": pb_power.tolist(),
+                "power": physical_power if run.beam_model == "physical" else parity_power,
+                "physical_power": physical_power,
+                "skasim_power": parity_power,
+                "provenance": primary.provenance.value,
+                "valid_down_to_power": primary.valid_down_to_power,
                 "dish_ref_power": np.exp(
                     -4
                     * np.log(2)
@@ -1660,6 +1697,7 @@ def build_router() -> APIRouter:
             gkey = _geometry_key(run, tag, req.gridding, req.exact)
             _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact, key=gkey)
             _, cont_rms, chan_rms = _sensitivity(run, weights, req.channel)
+            primary = resolve_primary_beam(run, weights=weights)
             prev = render_sky_preview(
                 run,
                 tag,
@@ -1684,6 +1722,9 @@ def build_router() -> APIRouter:
                 calibration=CalibrationErrors(**req.calibration.model_dump())
                 if req.calibration
                 else None,
+                pb_corrected=req.pb_corrected,
+                pb_cutoff=req.pb_cutoff,
+                effective_beam=primary,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1722,13 +1763,14 @@ def build_router() -> APIRouter:
                         **compact_fp,
                     }
                 )
-        if not np.isfinite(arr).all():
+        if not prev.pb_corrected and not np.isfinite(arr).all():
             arr = np.nan_to_num(arr.copy(), copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
         def _f(val: float) -> float:
             v = float(val)
             return v if np.isfinite(v) else 0.0
 
+        finite = arr[np.isfinite(arr)] if prev.pb_corrected else arr
         meta = {
             "size": int(arr.shape[0]),
             "sigma_jy": _f(prev.sigma_jy),
@@ -1744,7 +1786,13 @@ def build_router() -> APIRouter:
             "active_fov_deg": _f(geo.effective_fov_deg),
             "active_tag": tag,
             "stokes": prev.stokes,
-            "pb_fwhm_deg": _f(run.beam.power_fwhm_deg(freq_hz)),
+            "pb_fwhm_deg": _f(primary.fwhm_deg(freq_hz)),
+            "beam_model": run.beam_model,
+            "pb_corrected": prev.pb_corrected,
+            "pb_cutoff": prev.pb_cutoff,
+            "pb_profile": preview_beam_profile(
+                primary, prev.frequencies_mhz, prev.frequency_shares, prev.pb_cutoff
+            ),
             "simulation_fov_deg": _f(run.simulation_fov_deg),
             "center_ra_deg": _f(run.center.ra.deg),
             "center_dec_deg": _f(run.center.dec.deg),
@@ -1760,8 +1808,8 @@ def build_router() -> APIRouter:
             "gridding": prev.gridding,
             "channel": prev.channel,
             "channel_freq_mhz": _f(chan_freq) if chan_freq is not None else None,
-            "vmin": float(np.min(arr)) if arr.size else 0.0,
-            "vmax": float(np.max(arr)) if arr.size else 0.0,
+            "vmin": float(np.min(finite)) if finite.size else 0.0,
+            "vmax": float(np.max(finite)) if finite.size else 0.0,
             "footprints": footprints,
             "provenance": Provenance.ESTIMATE.value,
             "residuals": _residual_meta(prev.residuals),
@@ -1821,6 +1869,8 @@ def build_router() -> APIRouter:
                 calibration=CalibrationErrors(**req.calibration.model_dump())
                 if req.calibration
                 else None,
+                pb_corrected=req.pb_corrected,
+                pb_cutoff=req.pb_cutoff,
             )
         except (ValueError, KeyError, StopIteration) as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc

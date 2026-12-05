@@ -42,7 +42,13 @@ function packRgba(r: number, g: number, b: number, a = 255): number {
 }
 
 /** Dark matte RGBA word (R=0x12, G=0x14, B=0x18, A=0xff) used for NaN/±Inf pixels. */
-export const NON_FINITE_RGBA = packRgba(0x12, 0x14, 0x18, 0xff);
+const MASK_BACKGROUND = packRgba(0x12, 0x14, 0x18, 0xff);
+const MASK_STRIPE = packRgba(0x27, 0x2b, 0x32, 0xff);
+
+function maskedPixel(index: number, size: number): number {
+  const diagonal = (index % size) + Math.floor(index / size);
+  return diagonal % 8 < 2 ? MASK_STRIPE : MASK_BACKGROUND;
+}
 
 function buildStopLut(stops: RgbStop[]): Uint8Array {
   const lut = new Uint8Array(256 * 3);
@@ -300,7 +306,7 @@ export function renderFloat32ToImageData(
       const v = data[i];
       words[i] =
         v !== v || v === Infinity || v === -Infinity
-          ? NON_FINITE_RGBA
+          ? maskedPixel(i, size)
           : v <= vmin
             ? lut0
             : lut255;
@@ -332,7 +338,7 @@ export function renderFloat32ToImageData(
     for (let i = 0; i < nPx; i++) {
       const v = data[i];
       if (v !== v || v === Infinity || v === -Infinity) {
-        words[i] = NON_FINITE_RGBA;
+        words[i] = maskedPixel(i, size);
       } else if (v <= vmin) {
         words[i] = lut0;
       } else if (v >= vmax) {
@@ -350,7 +356,7 @@ export function renderFloat32ToImageData(
     for (let i = 0; i < nPx; i++) {
       const v = data[i];
       if (v !== v || v === Infinity || v === -Infinity) {
-        words[i] = NON_FINITE_RGBA;
+        words[i] = maskedPixel(i, size);
       } else if (v <= vmin) {
         words[i] = lut0;
       } else if (v >= vmax) {
@@ -368,7 +374,7 @@ export function renderFloat32ToImageData(
   for (let i = 0; i < nPx; i++) {
     const v = data[i];
     if (v !== v || v === Infinity || v === -Infinity) {
-      words[i] = NON_FINITE_RGBA;
+      words[i] = maskedPixel(i, size);
     } else if (v <= vmin) {
       words[i] = lut0;
     } else if (v >= vmax) {
@@ -399,7 +405,7 @@ export function renderWithTransfer(
   for (let i = 0; i < nPx; i++) {
     const v = data[i];
     if (v !== v || v === Infinity || v === -Infinity) {
-      words[i] = NON_FINITE_RGBA;
+      words[i] = maskedPixel(i, size);
     } else {
       words[i] = lut32[lutIndex(transfer(v))];
     }

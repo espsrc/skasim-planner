@@ -6,7 +6,7 @@ import math
 import re
 import shlex
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from functools import lru_cache
 from pathlib import Path
@@ -584,9 +584,7 @@ class ResolvedRun:
     dump_time_s: float = DUMP_TIME_S
     band_excluded_stations: tuple[int, ...] = ()
     extra_flags: dict[str, str] = field(default_factory=dict)
-    # Phase-1 transitional default keeps existing inline run.beam.sigma_rad call sites consistent;
-    # Phase 2 switches the planner default to "physical" once all call sites dispatch on beam_model.
-    beam_model: BeamModel = "skasim"
+    beam_model: BeamModel = "physical"
 
     def imaging_geometry(self, tag: str) -> ImageGeometry:
         if tag not in self.geometries:
@@ -1093,7 +1091,7 @@ def resolve_run(
     track_mode: Literal["centred", "skasim_culmination_start"] = "centred",
     legacy_half_channel_offset: bool = False,
     low_model: LowModel = "braun2019_anchored",
-    beam_model: BeamModel = "skasim",
+    beam_model: BeamModel = "physical",
     flagged_stations: Sequence[int] = (),
     dump_time_s: float = DUMP_TIME_S,
     models: Sequence[SkyModelDescriptor] = (),
@@ -1413,19 +1411,7 @@ def resolve_run(
             "observation",
             f"The estimated measurement set size is {ms_bytes / 1e9:.3g} GB.",
         )
-    checks.extend(
-        validate_models(
-            loaded,
-            center=center,
-            frequency_mhz=freq,
-            bandwidth_mhz=bw,
-            channel_width_mhz=df,
-            simulation_fov_deg=sim_fov,
-            power_fwhm_deg=beam.power_fwhm_deg(freq * 1e6),
-        )
-    )
-
-    return ResolvedRun(
+    run = ResolvedRun(
         config=config,
         array=array,
         flagged_stations=flagged,
@@ -1452,6 +1438,26 @@ def resolve_run(
         legacy_half_channel_offset=legacy_half_channel_offset,
         beam_model=beam_model,
         checks=tuple(checks),
+    )
+    if loaded:
+        from .estimate.primary_beam import resolve_primary_beam
+
+        checks.extend(model_validation_checks(run, resolve_primary_beam(run)))
+        run = replace(run, checks=tuple(checks))
+    return run
+
+
+def model_validation_checks(run, effective_beam):
+    freq = run.config.observation.frequency_mhz
+    return validate_models(
+        run.models,
+        center=run.center,
+        frequency_mhz=freq,
+        bandwidth_mhz=run.grid.bandwidth_mhz,
+        channel_width_mhz=run.grid.channel_width_mhz,
+        simulation_fov_deg=run.simulation_fov_deg,
+        power_fwhm_deg=effective_beam.fwhm_deg(freq * 1e6),
+        pb_provenance=effective_beam.provenance,
     )
 
 

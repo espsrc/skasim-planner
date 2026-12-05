@@ -37,6 +37,7 @@ from .preview import (
     _subgrid_offsets,
     model_plane,
 )
+from .primary_beam import EffectivePrimaryBeam, resolve_primary_beam
 from .projection import off_deg, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities
 from .smearing import (
@@ -265,11 +266,11 @@ class Components:
         return len(self.flux)
 
 
-def component_table(run, models, freqs, shares, stokes: str) -> Components:
+def component_table(run, models, freqs, shares, stokes: str, *, effective_beam=None) -> Components:
+    beam = effective_beam or resolve_primary_beam(run)
     ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
     f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
     sh = np.asarray(shares, dtype=np.float64)
-    sigma2 = np.array([run.beam.sigma_rad(f) ** 2 for f in f_hz])
     parts: list[tuple[np.ndarray, ...]] = []
     for mi, m in enumerate(models):
         cols = m.source_columns if m.kind == "component_sky_model" else None
@@ -283,8 +284,7 @@ def component_table(run, models, freqs, shares, stokes: str) -> Components:
         ref = cols.ref_freq[idx]
         ratio = np.where(ref > 0, f_hz[:, None] / np.where(ref > 0, ref, 1.0), 1.0)
         spec = stokes_flux_columns(cols, idx, f_hz, stokes) * ratio ** cols.spec_index[idx]
-        r2 = np.deg2rad(east[idx]) ** 2 + np.deg2rad(north[idx]) ** 2
-        spec = spec * np.exp(-r2[None, :] / sigma2[:, None])
+        spec = spec * beam.power_2d(east[idx], north[idx], f_hz[:, None])
         parts.append(
             (
                 east[idx],
@@ -391,6 +391,11 @@ class SplitContext:
     channel_freq_mhz: float | None = None
     grid_cache: object = None
     smearing: bool = False
+    effective_beam: EffectivePrimaryBeam | None = None
+
+    @property
+    def primary_beam(self) -> EffectivePrimaryBeam:
+        return self.effective_beam or resolve_primary_beam(self.run, weights=self.weights)
 
     @property
     def half_fov_deg(self) -> float:
@@ -400,6 +405,7 @@ class SplitContext:
         """Content key (weights by identity: callers hold them in a geometry-keyed cache)."""
         return (
             _run_key(self.run),
+            self.primary_beam.cache_key,
             id(self.weights),
             tuple(_q(f, 12) for f in self.freqs),
             tuple(_q(s, 12) for s in self.shares),
@@ -623,7 +629,19 @@ def _image_brightness(ctx: SplitContext, m) -> _ImageBrightness | None:
         cs, level = cs * 2, level + 1
     cl = round((e0 + e1) / 2 / cs) * cs
     cm = round((n0_ + n1) / 2 / cs) * cs
-    plane = model_plane(run, (m,), ctx.freqs, ctx.shares, n, cs, cl, cm, True, stokes="I")
+    plane = model_plane(
+        run,
+        (m,),
+        ctx.freqs,
+        ctx.shares,
+        n,
+        cs,
+        cl,
+        cm,
+        True,
+        stokes="I",
+        effective_beam=ctx.primary_beam,
+    )
     psf_img, transfer = _split_psf(ctx, level)
     plane = plane.astype(np.float32)
     if ctx.smearing:
@@ -798,7 +816,9 @@ def _cached_split_inputs(ctx: SplitContext, catalogues, images):
     hit = _SPLIT_CACHE.get(key, ctx.weights)
     if hit is not None:
         return hit
-    comps = component_table(ctx.run, catalogues, ctx.freqs, ctx.shares, ctx.stokes)
+    comps = component_table(
+        ctx.run, catalogues, ctx.freqs, ctx.shares, ctx.stokes, effective_beam=ctx.primary_beam
+    )
     cs = _split_cell(ctx)
     ratio = np.ones(comps.size)
     if comps.size and np.any(comps.major > 0):
@@ -907,7 +927,9 @@ def prepare_split(ctx: SplitContext, models, sigma_jy: float, *, dirty: bool = F
     half = ctx.half_fov_deg
     base_key = (ctx.key(), tuple(model_key(m) for m in models))
     if dirty or not settings.cleans or settings.niter == 0:
-        comps = component_table(run, catalogues, ctx.freqs, ctx.shares, ctx.stokes)
+        comps = component_table(
+            run, catalogues, ctx.freqs, ctx.shares, ctx.stokes, effective_beam=ctx.primary_beam
+        )
         if dirty:
             depth = CleanDepth(
                 math.inf,
@@ -1003,12 +1025,26 @@ def generated_singleton(run, stokes: str):
     return SkyModelDescriptor(kind="component_sky_model", name="generated source", sources=(src,))
 
 
-def cleaned_plane(run, split, freqs, shares, n, cs, cl, cm, stokes) -> np.ndarray:
+def cleaned_plane(
+    run, split, freqs, shares, n, cs, cl, cm, stokes, *, effective_beam=None
+) -> np.ndarray:
     """Jy/pixel plane of what CLEAN removes (the restored view's component model)."""
     models = split.component_models(1.0 - split.fraction) + split.cleaned_images
     if not models:
         return np.zeros((n, n))
-    return model_plane(run, models, freqs, shares, n, cs, cl, cm, True, stokes=stokes).copy()
+    return model_plane(
+        run,
+        models,
+        freqs,
+        shares,
+        n,
+        cs,
+        cl,
+        cm,
+        True,
+        stokes=stokes,
+        effective_beam=effective_beam,
+    ).copy()
 
 
 # --------------------------------------------------------------------------------------------
@@ -1166,7 +1202,9 @@ def _grid_lm(n, cs, cl, cm):
     return east[None, :], north[:, None]
 
 
-def _image_plane(run, models, freqs, shares, n, cs, cl, cm, zone) -> np.ndarray:
+def _image_plane(
+    run, models, freqs, shares, n, cs, cl, cm, zone, *, effective_beam=None
+) -> np.ndarray:
     """Jy/pixel plane of the image models inside `zone` on an n-grid (Stokes I).
 
     Each model is rendered only on the sub-grid covering its footprint within the zone (same
@@ -1196,14 +1234,16 @@ def _image_plane(run, models, freqs, shares, n, cs, cl, cm, zone) -> np.ndarray:
         ns += ns % 2
         if ns >= n:
             east, north = _grid_lm(n, cs, cl, cm)
-            out += model_plane(run, (m,), freqs, shares, n, cs, cl, cm, True) * zone.contains(
-                east, north
-            )
+            out += model_plane(
+                run, (m,), freqs, shares, n, cs, cl, cm, True, effective_beam=effective_beam
+            ) * zone.contains(east, north)
             continue
         # Sub-grid pixel (i, j) is main-grid pixel (r0 + i, c0 + j).
         scl = cl - (c0 + ns // 2 - n // 2) * cs
         scm = cm - (r0 + ns // 2 - n // 2) * cs
-        sub = model_plane(run, (m,), freqs, shares, ns, cs, scl, scm, True)
+        sub = model_plane(
+            run, (m,), freqs, shares, ns, cs, scl, scm, True, effective_beam=effective_beam
+        )
         east, north = _grid_lm(ns, cs, scl, scm)
         sub = sub * zone.contains(east, north)
         h, w = min(ns, n - r0), min(ns, n - c0)
@@ -1243,12 +1283,35 @@ def _level_spectrum(
     # Extended components and compact ones beyond the exact budget: the preview's splat.
     splat_models = split.component_models(weight, keep & ~exact_mask)
     plane = (
-        model_plane(run, splat_models, freqs, shares, n, cs, cl, cm, True, stokes=stokes).copy()
+        model_plane(
+            run,
+            splat_models,
+            freqs,
+            shares,
+            n,
+            cs,
+            cl,
+            cm,
+            True,
+            stokes=stokes,
+            effective_beam=ctx.primary_beam,
+        ).copy()
         if splat_models
         else np.zeros((n, n))
     )
     if split.uncleaned_images and stokes == "I":
-        plane += _image_plane(run, split.uncleaned_images, freqs, shares, n, cs, cl, cm, zone)
+        plane += _image_plane(
+            run,
+            split.uncleaned_images,
+            freqs,
+            shares,
+            n,
+            cs,
+            cl,
+            cm,
+            zone,
+            effective_beam=ctx.primary_beam,
+        )
     smear_mod = None
     if ctx.smearing:
         f_mid = float(np.dot(freqs, shares))
@@ -1765,11 +1828,11 @@ def residual_layer(ctx: SplitContext, split: Split, *, size, cs, cl, cm) -> Resi
     )
 
 
-def outside_source_check(run, tag, rms_jy) -> list[DiagnosticCheck]:
+def outside_source_check(run, tag, rms_jy, *, effective_beam=None) -> list[DiagnosticCheck]:
     """Note catalogue sources outside the imaged field: CLEAN cannot remove their sidelobes."""
     f = float(run.channel_frequencies_mhz.mean())
     stokes = pass_imaging_flags(run, tag).pol
-    comps = component_table(run, run.models, (f,), (1.0,), stokes)
+    comps = component_table(run, run.models, (f,), (1.0,), stokes, effective_beam=effective_beam)
     half = run.geometries[tag].effective_fov_deg / 2
     outside = (np.maximum(np.abs(comps.east), np.abs(comps.north)) > half) & (comps.flux != 0)
     if not outside.any():

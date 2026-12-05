@@ -55,7 +55,13 @@ def reference(low=False, robust=0, hi=False, duration=14400, **options):
 )
 def test_reference(low, robust, hi, axes, pen, cont, chan):
     run = reference(
-        low, robust, hi, legacy_half_channel_offset=True, low_model="poc_v21", models=[demo_frii()]
+        low,
+        robust,
+        hi,
+        legacy_half_channel_offset=True,
+        low_model="poc_v21",
+        models=[demo_frii()],
+        beam_model="skasim",
     )
     e = estimate_observation(run, gridding="nearest")
     assert (e.maj_arcsec, e.min_arcsec) == pytest.approx(axes, rel=0.02)

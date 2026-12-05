@@ -13,6 +13,13 @@ from ..flags import pass_imaging_flags
 from ..provenance import Provenance
 from ..registry import station_sefds
 from .fft import irfft2, irfft2_crop, rfft2
+from .primary_beam import (
+    DEFAULT_PB_CUTOFF,
+    _first_crossing_radius,
+    pb_correct,
+    pb_noise_map,
+    resolve_primary_beam,
+)
 from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities, gridding_response
 from .sensitivity import sigma_natural_jy
@@ -24,7 +31,6 @@ from .smearing import (
     _splat_box_rule,
     build_smearing_model,
     catalogue_flux,
-    primary_beam,
     smear_plane_batched,
     stokes_flux_columns,
 )
@@ -174,7 +180,7 @@ def _bilerp_grid(g, ux, uy):
     return r0[iy, :] * (1.0 - fy) + r0[iy + 1, :] * fy
 
 
-def _fast_primary_beam(run, east, north, f_hz):
+def _fast_primary_beam(beam, east, north, f_hz):
     ny, nx = east.shape
     if ny > 65 and nx > 65:
         gy = np.linspace(0, ny - 1, 65).astype(int)
@@ -182,11 +188,11 @@ def _fast_primary_beam(run, east, north, f_hz):
         eg = east[np.ix_(gy, gx)]
         ng = north[np.ix_(gy, gx)]
         if np.all(np.isfinite(eg)) and np.all(np.isfinite(ng)):
-            pbg = primary_beam(run, eg, ng, f_hz)
+            pbg = beam.power_2d(eg, ng, f_hz)
             ux = np.arange(nx, dtype=np.float64) * (64.0 / (nx - 1))
             uy = np.arange(ny, dtype=np.float64) * (64.0 / (ny - 1))
             return _bilerp_grid(pbg, ux, uy)
-    return primary_beam(run, east, north, f_hz)
+    return beam.power_2d(east, north, f_hz)
 
 
 @lru_cache(maxsize=2)
@@ -398,7 +404,10 @@ def _visible_fits_window(model, n, cs, cl, cm, ra_deg, dec_deg):
     )
 
 
-def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"):
+def model_plane(
+    run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I", *, effective_beam=None
+):
+    beam = (effective_beam or resolve_primary_beam(run)) if pb else None
     out = np.zeros((n, n))
     ra0 = float(run.center.ra.deg)
     dec0 = float(run.center.dec.deg)
@@ -416,7 +425,10 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                     if not np.isfinite(east) or min(x, y) < -30 or max(x, y) > n + 30:
                         continue
                     flux = sum(
-                        w * catalogue_flux(s, run, east, north, f * 1e6, pb, stokes=stokes)
+                        w
+                        * catalogue_flux(
+                            s, run, east, north, f * 1e6, pb, stokes=stokes, effective_beam=beam
+                        )
                         for f, w in zip(freqs, shares, strict=True)
                     )
                     if flux:
@@ -447,12 +459,6 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
 
             f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
             sh = np.asarray(shares, dtype=np.float64)
-            r2 = np.deg2rad(ek) ** 2 + np.deg2rad(nk) ** 2
-            sigma2 = (
-                np.array([run.beam.sigma_rad(fh) ** 2 for fh in f_hz], dtype=np.float64)
-                if pb
-                else None
-            )
             flux_vis = np.zeros(len(xk), dtype=np.float64)
             step = 8192
             for s0 in range(0, len(xk), step):
@@ -463,8 +469,8 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                 ratio = np.where(ref_b > 0, f_hz[:, None] / safe_ref, 1.0)
                 base_stokes = stokes_flux_columns(cols, sub_idx, f_hz, stokes)
                 spec = base_stokes * (ratio ** alk[sl])
-                if sigma2 is not None:
-                    spec *= np.exp(-r2[sl][None, :] / sigma2[:, None])
+                if beam is not None:
+                    spec *= beam.power_2d(ek[sl], nk[sl], f_hz[:, None])
                 flux_vis[sl] = sh @ spec
 
             major_px = majk / (3600 * cs)
@@ -547,7 +553,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                 ).reshape(n, n)
                 pb_eff = (
                     sum(
-                        w * _fast_primary_beam(run, east, north, f * 1e6)
+                        w * _fast_primary_beam(beam, east, north, f * 1e6)
                         for f, w in zip(sample_freqs_mhz, sample_shares, strict=True)
                     )
                     if pb
@@ -566,7 +572,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                         w
                         * values
                         * jac
-                        * (_fast_primary_beam(run, east, north, f * 1e6) if pb else 1)
+                        * (_fast_primary_beam(beam, east, north, f * 1e6) if pb else 1)
                     )
         else:
             x0, x1, y0, y1 = _visible_fits_window(m, n, float(cs), float(cl), float(cm), ra0, dec0)
@@ -592,7 +598,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                     if binned.any():
                         pb_eff = (
                             sum(
-                                w * _fast_primary_beam(run, east, north, f * 1e6)
+                                w * _fast_primary_beam(beam, east, north, f * 1e6)
                                 for f, w in zip(sample_freqs_mhz, sample_shares, strict=True)
                             )
                             if pb
@@ -611,7 +617,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                         acc += (
                             w
                             * binned
-                            * (_fast_primary_beam(run, east, north, f * 1e6) if pb else 1)
+                            * (_fast_primary_beam(beam, east, north, f * 1e6) if pb else 1)
                         )
                     if acc.any():
                         _splat(out, *pixel(east, north), acc)
@@ -636,7 +642,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                             continue
                         pb_eff = (
                             sum(
-                                w * _fast_primary_beam(run, east0, north0, f * 1e6)
+                                w * _fast_primary_beam(beam, east0, north0, f * 1e6)
                                 for f, w in zip(sample_freqs_mhz, sample_shares, strict=True)
                             )
                             if pb
@@ -653,7 +659,11 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                                 acc_base += (
                                     (w / sub_norm)
                                     * plane
-                                    * (_fast_primary_beam(run, east0, north0, f * 1e6) if pb else 1)
+                                    * (
+                                        _fast_primary_beam(beam, east0, north0, f * 1e6)
+                                        if pb
+                                        else 1
+                                    )
                                 )
                         if not acc_base.any():
                             continue
@@ -681,9 +691,7 @@ def model_plane(run, models, freqs, shares, n, cs, cl, cm, pb, stokes: str = "I"
                             acc = np.zeros((y1 - y0, x1 - x0), dtype=np.float64)
                             for w_sub, plane, f_hz in planes:
                                 acc += (
-                                    w_sub
-                                    * plane
-                                    * (primary_beam(run, east, north, f_hz) if pb else 1)
+                                    w_sub * plane * (beam.power_2d(east, north, f_hz) if pb else 1)
                                 )
                             _splat(out, *pixel(east, north), acc)
     return out
@@ -902,6 +910,9 @@ class SkyPreview:
     residuals: object | None = None  # residuals.ResidualLayer when CLEAN residuals are drawn
     smearing: object | None = None  # smearing.SmearingMeta when realistic smearing is enabled
     calibration: object | None = None  # calerrors.CalibrationMeta in the observed views
+    pb_corrected: bool = False
+    pb_cutoff: float = DEFAULT_PB_CUTOFF
+    pb_noise_jy: np.ndarray | None = None
 
 
 _STOKES_SEED_OFFSET = {"I": 0, "Q": 100_000, "U": 200_000, "V": 300_000}
@@ -919,6 +930,8 @@ def _smeared_restored_plane(
     cm: float,
     stokes: str,
     smear_mod,
+    *,
+    effective_beam=None,
 ) -> np.ndarray:
     """Build a strictly non-negative Jy/pixel plane with per-source & tiled parallelogram smearing.
 
@@ -932,7 +945,7 @@ def _smeared_restored_plane(
     ra0, dec0 = float(run.center.ra.deg), float(run.center.dec.deg)
     f_hz = np.asarray(freqs, dtype=np.float64) * 1e6
     sh = np.asarray(shares, dtype=np.float64)
-    sigma2 = np.array([run.beam.sigma_rad(fh) ** 2 for fh in f_hz], dtype=np.float64)
+    beam = effective_beam or resolve_primary_beam(run)
 
     half_deg = 0.5 * n * cs
     ce = np.array([cl - half_deg, cl + half_deg, cl - half_deg, cl + half_deg])
@@ -972,8 +985,7 @@ def _smeared_restored_plane(
         spec_f = stokes_flux_columns(cols, keep_idx, f_hz, stokes) * (
             ratio ** cols.spec_index[keep_idx]
         )
-        r2 = np.deg2rad(east_all[keep_idx]) ** 2 + np.deg2rad(north_all[keep_idx]) ** 2
-        spec_f *= np.exp(-r2[None, :] / sigma2[:, None])
+        spec_f *= beam.power_2d(east_all[keep_idx], north_all[keep_idx], f_hz[:, None])
         flux_vis = sh @ spec_f
 
         maj_px = cols.major_axis[keep_idx] / (3600.0 * cs)
@@ -1042,11 +1054,75 @@ def _smeared_restored_plane(
 
     if ext_and_img_models:
         img_plane = model_plane(
-            run, ext_and_img_models, freqs, shares, n, cs, cl, cm, True, stokes=stokes
+            run,
+            ext_and_img_models,
+            freqs,
+            shares,
+            n,
+            cs,
+            cl,
+            cm,
+            True,
+            stokes=stokes,
+            effective_beam=beam,
         )
         if img_plane.any():
             cat_plane += smear_plane_batched(img_plane, smear_mod, cs, cl, cm)
     return cat_plane.astype(np.float32, copy=False)
+
+
+def _preview_pb_map(beam, freqs, shares, size, cs, cl, cm):
+    offset = (np.arange(size) - size // 2) * cs
+    east, north = cl - offset[None, :], cm - offset[:, None]
+    return sum(
+        share * beam.power_2d(east, north, freq * 1e6)
+        for freq, share in zip(freqs, shares, strict=True)
+    )
+
+
+def preview_beam_profile(beam, freqs, shares, cutoff):
+    """Sample azimuth out to twice its widest FWHM or beyond the cutoff."""
+    frequencies_hz = tuple(float(freq) * 1e6 for freq in freqs)
+    horizon = np.pi / 2
+
+    def power(theta):
+        return sum(
+            share * beam.power(theta, freq, axis="az")
+            for freq, share in zip(frequencies_hz, shares, strict=True)
+        )
+
+    if len(frequencies_hz) == 1:
+        circles = beam.circles_deg(frequencies_hz[0], cutoff=cutoff, axis="az")
+        extent = min(horizon, np.deg2rad(4 * circles["fwhm_radius_deg"]))
+    else:
+        widest = max(beam.fwhm_deg(f, axis="az") for f in frequencies_hz)
+        extent = min(horizon, np.deg2rad(2 * widest))
+        # Find the main-lobe crossing before sizing the sampled profile. A small
+        # API cutoff may extend beyond twice the broadest beam's FWHM.
+        search_extent = extent
+        cutoff_radius = _first_crossing_radius(power, cutoff, search_extent)
+        while cutoff_radius == search_extent and search_extent < horizon:
+            search_extent = min(horizon, 2 * search_extent)
+            cutoff_radius = _first_crossing_radius(power, cutoff, search_extent)
+        circles = {
+            "fwhm_radius_deg": np.rad2deg(_first_crossing_radius(power, 0.5, extent)),
+            "cutoff_radius_deg": np.rad2deg(cutoff_radius),
+            "cutoff": cutoff,
+        }
+    extent = min(horizon, max(extent, np.deg2rad(1.05 * circles["cutoff_radius_deg"])))
+    theta = np.linspace(0.0, extent, 97)
+    return {
+        **circles,
+        "max_radius_deg": float(np.rad2deg(extent)),
+        "valid_down_to_power": beam.valid_down_to_power,
+        "power": power(theta).round(6).tolist(),
+        "pa_deg": beam.parallactic_angle_deg,
+        "sin_elevation": (
+            float(np.sin(np.deg2rad(beam.default_elevation_deg)))
+            if beam.projection == "planar" and beam.default_elevation_deg is not None
+            else 1.0
+        ),
+    }
 
 
 def render_sky_preview(
@@ -1072,6 +1148,9 @@ def render_sky_preview(
     residuals=False,
     smearing=False,
     calibration=None,
+    pb_corrected: bool = False,
+    pb_cutoff: float = DEFAULT_PB_CUTOFF,
+    effective_beam=None,
 ):
     """Render a preview. An optional geometry-scoped cache accepts (sampling_key, build_grid).
 
@@ -1098,6 +1177,9 @@ def render_sky_preview(
         eff_min = float(psf.min_arcsec * beam_scale)
         eff_pa = float(psf.pa_deg)
     observed = view in ("restored", "dirty")
+    if pb_corrected and not observed:
+        raise ValueError("Primary-beam correction requires a restored or dirty view")
+    beam = effective_beam or resolve_primary_beam(run, weights=weights)
     n = size * 2 if observed else size
     sky = run.models if models is None else models
     split = ctx = None
@@ -1134,6 +1216,7 @@ def render_sky_preview(
             channel_freq_mhz=float(freqs[0]) if channel is not None else None,
             grid_cache=uv_grid_cache,
             smearing=bool(smearing),
+            effective_beam=beam,
         )
         if do_split:
             split = prepare_split(ctx, tuple(sky), rms_sim, dirty=view == "dirty")
@@ -1185,16 +1268,29 @@ def render_sky_preview(
             cm,
             stokes,
             smear_mod,
+            effective_beam=beam,
         )
     elif split is not None and view == "restored":
         from .residuals import cleaned_plane
 
-        plane = cleaned_plane(run, split, freqs, shares, plane_n, plane_cs, cl, cm, stokes)
+        plane = cleaned_plane(
+            run, split, freqs, shares, plane_n, plane_cs, cl, cm, stokes, effective_beam=beam
+        )
     elif split is not None:
         plane = None  # the dirty view is drawn entirely by the residual layer
     else:
         plane = model_plane(
-            run, sky, freqs, shares, plane_n, plane_cs, cl, cm, view != "model", stokes=stokes
+            run,
+            sky,
+            freqs,
+            shares,
+            plane_n,
+            plane_cs,
+            cl,
+            cm,
+            view != "model",
+            stokes=stokes,
+            effective_beam=beam,
         )
         if singleton_flux:
             # A generated singleton is represented at the resolved phase centre.
@@ -1292,6 +1388,15 @@ def render_sky_preview(
             expected_sigma = float(rms * np.sqrt(np.sum(g2 * box_sq32, dtype=np.float64) / sn))
             sigma = float(residual.std(dtype=np.float64))
             plane = plane + residual
+    corrected_noise = None
+    if pb_corrected:
+        pb_map = _preview_pb_map(beam, freqs, shares, size, cs, cl, cm)
+        plane = pb_correct(plane, pb_map, cutoff=pb_cutoff)
+        nominal_rms = channel_rms_jy if channel is not None else continuum_rms_jy
+        if nominal_rms is None and channel is not None and continuum_rms_jy is not None:
+            nominal_rms = continuum_rms_jy * np.sqrt(run.grid.n_channels)
+        if nominal_rms is not None:
+            corrected_noise = pb_noise_map(nominal_rms, pb_map, cutoff=pb_cutoff)
     return SkyPreview(
         plane.astype("f4"),
         sigma,
@@ -1314,6 +1419,9 @@ def render_sky_preview(
         residuals=layer,
         smearing=smear_meta,
         calibration=cal_meta,
+        pb_corrected=pb_corrected,
+        pb_cutoff=pb_cutoff,
+        pb_noise_jy=corrected_noise,
     )
 
 
@@ -1342,6 +1450,9 @@ def render_sky_preview_fits(
     residuals=False,
     smearing=False,
     calibration=None,
+    pb_corrected: bool = False,
+    pb_cutoff: float = DEFAULT_PB_CUTOFF,
+    effective_beam=None,
 ) -> tuple[bytes, bool, int]:
     """Render the displayed sky preview viewport as a FITS image (2D) or spectral cube (3D).
 
@@ -1357,6 +1468,10 @@ def render_sky_preview_fits(
     beyond the padded preview grid, places point sources with the bilinear splat, and never
     includes CLEAN residuals or calibration errors. The header records the omissions.
     """
+    beam = effective_beam or resolve_primary_beam(run, weights=weights)
+    observed = view in ("restored", "dirty")
+    if pb_corrected and not observed:
+        raise ValueError("Primary-beam correction requires a restored or dirty view")
     is_cube = run.spectral_modes.get(tag) == "cube" and run.grid.n_channels > 1
     pflags = pass_imaging_flags(run, tag)
     stokes = pflags.pol
@@ -1388,6 +1503,9 @@ def render_sky_preview_fits(
             residuals=residuals,
             smearing=smearing,
             calibration=calibration,
+            pb_corrected=pb_corrected,
+            pb_cutoff=pb_cutoff,
+            effective_beam=beam,
         )
         cs = prev.cell_arcsec / 3600.0
         cl, cm = prev.center_l_deg, prev.center_m_deg
@@ -1416,7 +1534,6 @@ def render_sky_preview_fits(
         ef = run.geometries[tag].effective_fov_deg
         cs = ef / (size * zoom)
         cl, cm = (float(np.floor(c / cs + 0.5) * cs) for c in (center_l_deg, center_m_deg))
-        observed = view in ("restored", "dirty")
         n = size * 2 if observed else size
         crop = slice(n // 2 - size // 2, n // 2 - size // 2 + size)
         all_freqs = run.channel_frequencies_mhz
@@ -1560,6 +1677,7 @@ def render_sky_preview_fits(
                     cm,
                     stokes,
                     smear_ch,
+                    effective_beam=beam,
                 )
             else:
                 plane = model_plane(
@@ -1573,6 +1691,7 @@ def render_sky_preview_fits(
                     cm,
                     view != "model",
                     stokes=stokes,
+                    effective_beam=beam,
                 )
                 if singleton_val:
                     _splat(plane, ch_n // 2 + cl / ch_cs, ch_n // 2 + cm / ch_cs, singleton_val)
@@ -1635,6 +1754,9 @@ def render_sky_preview_fits(
                             tn_base * np.float32(chan_rms_arr[ch])
                         )
                     plane = irfft2_crop(spec_c64, n, crop)
+            if pb_corrected:
+                pb_map = _preview_pb_map(beam, (f_ch,), (1.0,), size, cs, cl, cm)
+                plane = pb_correct(plane, pb_map, cutoff=pb_cutoff)
             cube[ch] = plane[::-1, :].astype(np.float32, copy=False)
 
         if observed and not fixed_beam:
@@ -1741,7 +1863,8 @@ def render_sky_preview_fits(
         )
     else:
         hdr["HISTORY"] = "SPECSYS is TOPOCENT (correlator frame; no Doppler conversion)."
-    if calibration is not None and calibration.active and view in ("restored", "dirty"):
+    include_calibration = observed and calibration is not None and calibration.active
+    if include_calibration:
         if is_cube:
             hdr["HISTORY"] = "Cube export omits the experimental calibration errors."
         else:
@@ -1751,6 +1874,18 @@ def render_sky_preview_fits(
             hdr["CALPHASE"] = (cal.phase_rms_deg, "Per-antenna phase RMS [deg]")
             hdr["CALINT"] = (cal.interval_s, "Calibration solution interval [s]")
             hdr["CALSEED"] = (cal.seed, "Calibration random seed")
+    # Uncorrected, uncalibrated parity exports preserve the legacy FITS header.
+    if beam.beam_model != "skasim" or pb_corrected or (include_calibration and not is_cube):
+        hdr["PBMODEL"] = (beam.beam_model, "Planner primary beam model")
+        hdr["PBCOR"] = (pb_corrected, "Primary beam correction applied")
+        hdr["PBCUTOFF"] = (pb_cutoff, "Minimum primary beam power for correction")
+        hdr["HISTORY"] = (
+            "Divided by the effective primary beam. Pixels below PBCUTOFF are NaN."
+            if pb_corrected
+            else "Primary beam applied to the apparent sky before imaging."
+            if view != "model"
+            else "Intrinsic model view. The primary beam is not applied."
+        )
     buf = io.BytesIO()
     hdul = fits.HDUList([hdu, beams_hdu]) if beams_hdu is not None else fits.HDUList([hdu])
     hdul.writeto(buf)

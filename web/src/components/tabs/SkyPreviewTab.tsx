@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { ImagingPassConfig, PreviewResult, PreviewView } from "../../api/client";
+import type { ImagingPassConfig, PreviewResult, PreviewView, PrimaryBeamProfile } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import {
   COLORMAP_OPTIONS,
@@ -49,7 +49,7 @@ const SCALE_PRESETS: Array<{ id: ScaleMode; label: string; title: string }> = [
   {
     id: "auto",
     label: "Auto",
-    title: "asinh: noise-anchored to peak (β = 3σ); sqrt/linear: 99.97th percentile",
+    title: "Auto uses the peak for asinh (β = 3σ). For sqrt, linear and PB-corrected views it uses the 99.97th percentile with a 10σ floor.",
   },
   {
     id: "faint",
@@ -318,6 +318,10 @@ interface Props {
   onSelectPass: (tag: string) => void;
   view: PreviewView;
   onViewChange: (v: PreviewView) => void;
+  pbCorrected: boolean;
+  onPbCorrectedChange: (on: boolean) => void;
+  pbCutoff: number;
+  onPbCutoffChange: (cutoff: number) => void;
   channel: number | null;
   nChannels: number;
   onChannelChange: (c: number | null) => void;
@@ -347,6 +351,35 @@ function fmtJyList(values: number[], suffix = "/b"): string {
   return `${values.map((v) => (v * f).toPrecision(3).replace(/^-/, "−")).join(", ")} ${u}${suffix}`;
 }
 
+function beamGainAt(profile: PrimaryBeamProfile, lDeg: number, mDeg: number): number {
+  const rad = Math.PI / 180;
+  const pa = profile.pa_deg * rad;
+  const c = Math.cos(pa);
+  const s = Math.sin(pa);
+  const l = lDeg * rad;
+  const m = mDeg * rad;
+  const az = l * c - m * s;
+  const el = (l * s + m * c) * profile.sin_elevation;
+  if (l * l + m * m > 1) return 0;
+  const theta = Math.asin(Math.min(1, Math.hypot(az, el))) / rad;
+  if (theta > profile.max_radius_deg) return 0;
+  const index = theta * (profile.power.length - 1) / profile.max_radius_deg;
+  const i = Math.min(Math.floor(index), profile.power.length - 1);
+  const lower = profile.power[i];
+  const upper = profile.power[i + 1] ?? lower;
+  return lower + (index - i) * (upper - lower);
+}
+
+function beamCutoffRadius(profile: PrimaryBeamProfile, cutoff: number): number {
+  if (cutoff === profile.cutoff) return profile.cutoff_radius_deg;
+  const i = profile.power.findIndex((power) => power <= cutoff);
+  if (i <= 0) return profile.max_radius_deg;
+  const p0 = profile.power[i - 1];
+  const p1 = profile.power[i];
+  return (i - 1 + (p0 - cutoff) / (p0 - p1)) *
+    profile.max_radius_deg / (profile.power.length - 1);
+}
+
 export function SkyPreviewTab({
   preview,
   busy,
@@ -356,6 +389,10 @@ export function SkyPreviewTab({
   onSelectPass,
   view,
   onViewChange,
+  pbCorrected,
+  onPbCorrectedChange,
+  pbCutoff,
+  onPbCutoffChange,
   channel,
   nChannels,
   onChannelChange,
@@ -555,6 +592,25 @@ export function SkyPreviewTab({
   const stokes = meta?.stokes ?? "I";
   const isSignedStokes = stokes === "Q" || stokes === "U" || stokes === "V";
 
+  const significanceData = useMemo(() => {
+    if (!preview) return null;
+    const { meta: m, data } = preview;
+    if (!m.pb_corrected) return data;
+    // Dividing by the primary beam amplifies signal and local noise equally.
+    const normalized = new Float32Array(data.length);
+    const cs = m.cell_arcsec / 3600;
+    const mid = Math.floor(m.size / 2);
+    for (let y = 0; y < m.size; y++) {
+      const north = m.center_m_deg - (y - mid) * cs;
+      for (let x = 0; x < m.size; x++) {
+        const east = m.center_l_deg - (x - mid) * cs;
+        const i = y * m.size + x;
+        normalized[i] = data[i] * beamGainAt(m.pb_profile, east, north);
+      }
+    }
+    return normalized;
+  }, [preview]);
+
   // Zero-allocation O(N) 2048-bin histogram for CARTA/DS9 clip percentiles & O(1) autoLadder.
   const histStats = useMemo(() => {
     if (!preview) return null;
@@ -648,7 +704,8 @@ export function SkyPreviewTab({
         HIST_SCRATCH[b]++;
         if (v < HIST_BIN_MIN[b]) HIST_BIN_MIN[b] = v;
         if (v > HIST_BIN_MAX[b]) HIST_BIN_MAX[b] = v;
-        const tv = signed ? (v < 0 ? -v : v) : v;
+        const contourValue = significanceData?.[i] ?? v;
+        const tv = signed ? Math.abs(contourValue) : contourValue;
         if (tv >= t0) {
           c0++;
           if (tv >= t1) {
@@ -799,7 +856,7 @@ export function SkyPreviewTab({
       q975,
       ladder,
     };
-  }, [preview, sigmaRefMode]);
+  }, [preview, sigmaRefMode, significanceData]);
 
   const stats = histStats;
 
@@ -829,17 +886,19 @@ export function SkyPreviewTab({
       return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
     }
     if (isSignedStokes) {
-      const absPeak = Math.max(Math.abs(stats.peak), Math.abs(stats.min), 5 * sigma, 1e-9);
+      const absPeak = meta?.pb_corrected
+        ? Math.max(Math.abs(stats.q0025), Math.abs(stats.p9997), 5 * sigma, 1e-9)
+        : Math.max(Math.abs(stats.peak), Math.abs(stats.min), 5 * sigma, 1e-9);
       const half = (mode === "faint" && sigma > 0 ? 25 * sigma : absPeak) * g;
       return { vmin: -half, vmax: half, beta: noiseAnchoredBeta(-half, half, sigma) };
     }
-    const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, stats.min);
+    const vmin = sigma > 0 ? -2.5 * sigma : Math.min(0, meta?.pb_corrected ? stats.q0025 : stats.min);
     let base: number;
     const robust = sigma > 0 ? Math.min(stats.peak, Math.max(10 * sigma, stats.p9997)) : (stats.p9997 > vmin ? stats.p9997 : stats.peak);
     if (mode === "faint" && sigma > 0) base = 25 * sigma;
     // Auto: the noise-anchored asinh already compresses bright cores, so it can
     // span to the peak; sqrt/linear need a robust (99.97th percentile) clip.
-    else base = stretch === "asinh" ? stats.peak : robust;
+    else base = stretch === "asinh" && !meta?.pb_corrected ? stats.peak : robust;
     if (!(base > vmin) || !Number.isFinite(base)) base = vmin + Math.max(Math.abs(vmin), 5 * sigma, 1e-9);
     const vmax = vmin + (base - vmin) * g;
     return { vmin, vmax, beta: noiseAnchoredBeta(vmin, vmax, sigma) };
@@ -931,15 +990,15 @@ export function SkyPreviewTab({
 
   // Memoized pixel-space contours (scale = 1 image pixel): never re-traced on colourbar, resize, or live zoom/pan.
   const tracedContours = useMemo(() => {
-    if (!preview || !display.showContours || !contourLevels.length) {
+    if (!preview || !significanceData || !display.showContours || !contourLevels.length) {
       return [] as Array<{ k: number; color: string; dash: number[]; label: string; path: Path2D }>;
     }
-    const { data, meta: m } = preview;
+    const { meta: m } = preview;
     return contourLevels.map((lv) => ({
       ...lv,
-      path: contourPath(data, m.size, 1, lv.k * sigma),
+      path: contourPath(significanceData, m.size, 1, lv.k * sigma),
     }));
-  }, [preview, display.showContours, contourLevels, sigma]);
+  }, [preview, significanceData, display.showContours, contourLevels, sigma]);
 
   const addContourLevels = () => {
     const tokens = contourInput.split(/[\s,;]+/).filter(Boolean);
@@ -1042,9 +1101,13 @@ export function SkyPreviewTab({
       fovBox = [x1, y1, x2, y2];
     }
 
-    if (display.showPb && m.pb_fwhm_deg > 0) {
+    if (display.showPb && m.pb_profile) {
       const [cx, cy] = lmToCanvas(0, 0);
-      const halfPowerRadius = sinRadiusDeg(m.pb_fwhm_deg / 2);
+      const beam = m.pb_profile;
+      const cutoff = m.pb_corrected ? beam.cutoff : pbCutoff;
+      const rotation = -beam.pa_deg * Math.PI / 180;
+      const cr = Math.cos(rotation);
+      const sr = Math.sin(rotation);
       const nearX = Math.max(0, Math.min(boxPx, cx));
       const nearY = Math.max(0, Math.min(boxPx, cy));
       const minDist = Math.hypot(cx - nearX, cy - nearY);
@@ -1060,6 +1123,12 @@ export function SkyPreviewTab({
         avoid.push([0, boxPx - 64, 64, boxPx]); // beam ellipse
         avoid.push([0, boxPx - 40, Math.min(boxPx, 64 + boxPx * 0.45), boxPx]); // scale bar (beside the beam)
       }
+      const averagingBadge = canvas.parentElement?.querySelector(".sky-badge");
+      if (averagingBadge) {
+        const badge = averagingBadge.getBoundingClientRect();
+        const plot = canvas.getBoundingClientRect();
+        avoid.push([badge.left - plot.left, badge.top - plot.top, badge.right - plot.left, badge.bottom - plot.top]);
+      }
       avoid.push([boxPx - 196, boxPx - 50, boxPx, boxPx]); // zoom controls
       if (fovBox) {
         const fx = Math.max(0, fovBox[0]);
@@ -1073,38 +1142,50 @@ export function SkyPreviewTab({
       ctx.save();
       ctx.font = "11px sans-serif";
       const th = 11;
-      for (const power of [0.5, 0.1]) {
-        const rSinDeg = halfPowerRadius * Math.sqrt(Math.log2(1 / power));
+      const rings = [
+        { radius: beam.fwhm_radius_deg, label: "PB FWHM · 50%", dash: [6, 4], width: 1.2 },
+        {
+          radius: beamCutoffRadius(beam, cutoff),
+          label: `PB cutoff · ${100 * cutoff}%`,
+          dash: [2, 4],
+          width: 1,
+        },
+      ];
+      for (const { radius, label, dash, width } of rings) {
+        const rSinDeg = sinRadiusDeg(radius);
         if (!(rSinDeg > 0) || rSinDeg >= sinHorizonDeg) continue;
-        const rPx = rSinDeg / degPerPx;
-        if (rPx < minDist - 1 || rPx > maxDist + 1) continue;
+        const rAz = rSinDeg / degPerPx;
+        const rEl = rAz / beam.sin_elevation;
+        if (rEl < minDist - 1 || rAz > maxDist + 1) continue;
 
         ctx.strokeStyle = "rgba(255,255,255,0.65)";
-        ctx.setLineDash(power === 0.5 ? [6, 4] : [1, 3]);
-        ctx.lineWidth = power === 0.5 ? 1.2 : 0.8;
+        ctx.setLineDash(dash);
+        ctx.lineWidth = width;
         ctx.beginPath();
-        ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
+        ctx.ellipse(cx, cy, rAz, rEl, rotation, 0, 2 * Math.PI);
         ctx.stroke();
 
-        // Place the ring label on a visible arc segment, inside the canvas and clear of HUD overlays.
-        const label = `PB ${Math.round(power * 100)}%`;
+        // Place the label on a visible arc, clear of the HUD.
         const tw = ctx.measureText(label).width;
-        const preferOutside = rPx < 64;
+        const preferOutside = rEl < 64;
         const dirs = preferOutside ? [1, -1] : [-1, 1];
         const prefAngle = -Math.PI / 4; // upper-right when comfortably inside
         let best: { lx: number; ly: number; score: number } | null = null;
         for (let k = 0; k < 72; k++) {
           const theta = -Math.PI + (k * 2 * Math.PI) / 72;
-          const cos = Math.cos(theta);
-          const sin = Math.sin(theta);
-          const px = cx + rPx * cos;
-          const py = cy + rPx * sin;
+          const az = rAz * Math.cos(theta);
+          const el = rEl * Math.sin(theta);
+          const dx = az * cr - el * sr;
+          const dy = az * sr + el * cr;
+          const r = Math.hypot(dx, dy);
+          const px = cx + dx;
+          const py = cy + dy;
           if (px < 3 || px > boxPx - 3 || py < 3 || py > boxPx - 3) continue;
           const angDist = Math.abs(Math.atan2(Math.sin(theta - prefAngle), Math.cos(theta - prefAngle)));
           for (let dIdx = 0; dIdx < dirs.length; dIdx++) {
             const dir = dirs[dIdx];
-            const ox = dir * cos;
-            const oy = dir * sin;
+            const ox = dir * dx / r;
+            const oy = dir * dy / r;
             const pad = 5;
             const ax = px + ox * pad;
             const ay = py + oy * pad;
@@ -1313,6 +1394,7 @@ export function SkyPreviewTab({
     axisGeom,
     imagingPasses.length,
     display.showPb,
+    pbCutoff,
     display.showFov,
     display.showFootprints,
     display.showContours,
@@ -1334,7 +1416,7 @@ export function SkyPreviewTab({
     ];
     const minor: typeof major = [];
     if (sigma > 0) {
-      const ks = [0, 3, 10, 30, 100, 300, 1000, 3000, 10000, 30000, 100000];
+      const ks = meta?.pb_corrected ? [0] : [0, 3, 10, 30, 100, 300, 1000, 3000, 10000, 30000, 100000];
       for (const k of ks) {
         const v = k * sigma;
         if (v <= scale.vmin || v >= scale.vmax) continue;
@@ -1345,7 +1427,7 @@ export function SkyPreviewTab({
     const kept = [...major];
     for (const m of minor) if (kept.every((k) => Math.abs(k.t - m.t) > minGap)) kept.push(m);
     return kept;
-  }, [scale.vmin, scale.vmax, scale.beta, scale.stretch, sigma, boxPx]);
+  }, [scale.vmin, scale.vmax, scale.beta, scale.stretch, sigma, boxPx, meta?.pb_corrected]);
 
   // rAF-throttled cursor readout skipping redundant setCursorInfo updates.
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
@@ -1392,8 +1474,8 @@ export function SkyPreviewTab({
       if (hoverKey === lastHoverKeyRef.current) return;
       lastHoverKeyRef.current = hoverKey;
 
-      const halfPowerRadius = sinRadiusDeg(m.pb_fwhm_deg / 2);
-      const pbGain = halfPowerRadius > 0 ? 2 ** (-((Math.hypot(lDeg, mDeg) / halfPowerRadius) ** 2)) : 1;
+      const pbGain = beamGainAt(m.pb_profile, lDeg, mDeg);
+      const snrFlux = inTex ? significanceData?.[iy * m.size + ix] : undefined;
       const unit = chooseOffsetUnit(fovNow);
       const fmtOff = (deg: number) => {
         const offVal = deg * unit.scale;
@@ -1404,9 +1486,9 @@ export function SkyPreviewTab({
       setCursorInfo({
         coords: coordStr,
         offset: `Δl ${fmtOff(lDeg)}, Δm ${fmtOff(mDeg)} ${unit.label}`,
-        flux: Number.isFinite(val) ? fmtJy(val, m.unit === "Jy/beam" ? "/b" : "/px") : "—",
-        snr: Number.isFinite(val) && sigma > 0 ? `${(val / sigma).toFixed(1)}σ` : null,
-        pbPct: `${(pbGain * 100).toFixed(0)}%`,
+        flux: Number.isFinite(val) ? fmtJy(val, m.unit === "Jy/beam" ? "/b" : "/px") : inTex && m.pb_corrected ? "Masked" : "—",
+        snr: snrFlux != null && Number.isFinite(snrFlux) && sigma > 0 ? `${(snrFlux / sigma).toFixed(1)}σ` : null,
+        pbPct: pbGain < 0.01 ? "<1%" : `${(pbGain * 100).toFixed(0)}%`,
       });
     });
   };
@@ -1674,6 +1756,19 @@ export function SkyPreviewTab({
           ))}
         </div>
 
+        {(view === "restored" || view === "dirty") && (
+          <button
+            type="button"
+            className={`btn btn-sm ${pbCorrected ? "is-on" : ""}`}
+            aria-pressed={pbCorrected}
+            aria-label="PB-corrected view"
+            title="Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Display sets the mask."
+            onClick={() => onPbCorrectedChange(!pbCorrected)}
+          >
+            PB corrected
+          </button>
+        )}
+
         <div className="seg" role="group" aria-label="Spectral selection">
           <button className={channel === null ? "active" : ""} onClick={() => onChannelChange(null)}>
             Continuum
@@ -1938,7 +2033,7 @@ export function SkyPreviewTab({
                 <span
                   className={sigmaRefMode === "display" && sigma > 0 ? "sky-readout-ref" : undefined}
                   title={
-                    "Displayed σ: measured noise rms of the preview pixels as drawn. Zoomed out, each display " +
+                    "Displayed σ: thermal noise rms of the apparent preview pixels. Zoomed out, each display " +
                     "pixel averages many beams, so this falls below the image noise." +
                     (sigmaRefMode === "display" && sigma > 0 ? " Anchors the colour scale and σ contours." : "")
                   }
@@ -1949,7 +2044,7 @@ export function SkyPreviewTab({
                   <span
                     className={sigmaRefMode === "image" ? "sky-readout-ref" : undefined}
                     title={
-                      "Image σ: thermal noise of the full-resolution image (the same at every zoom)" +
+                      "Image σ: thermal noise of the full-resolution apparent image (the same at every zoom)" +
                       (meta.noise_drawn === false ? "; preview noise is off, so it is not drawn" : "") +
                       "." +
                       (sigmaRefMode === "image"
@@ -2065,9 +2160,9 @@ export function SkyPreviewTab({
               <div className="insp-row sky-sigma-ref">
                 <span
                   className="sky-sigma-ref-label"
-                  title="σ reference: the noise level that anchors the Auto scale (min −2.5σ, asinh β = 3σ), the colour-bar σ ticks and the σ contours"
+                  title="The reference noise anchors the Auto scale and σ contours"
                 >
-                  σ ref
+                  {meta?.pb_corrected ? "σ₀ centre" : "σ ref"}
                 </span>
                 <div className="seg seg-sm" role="group" aria-label="Noise σ reference">
                   <button
@@ -2096,7 +2191,7 @@ export function SkyPreviewTab({
                     Display
                   </button>
                 </div>
-                <span className="sky-side-meta mono" title="σ used for the colour scale and σ contours (Jy/beam)">
+                <span className="sky-side-meta mono" title={meta?.pb_corrected ? "Reference σ₀ at the pointing centre. Local σ = σ₀/P." : "σ used for the colour scale and σ contours (Jy/beam)"}>
                   {sigma > 0 ? fmtJy(sigma) : "—"}
                 </span>
               </div>
@@ -2221,11 +2316,27 @@ export function SkyPreviewTab({
 
             <section className="insp-section">
               <h3>Overlays</h3>
-              <Switch on={display.showPb} onChange={() => set({ showPb: !display.showPb })} label="Primary beam" hint="50% / 10%" title="Primary-beam 50% / 10% rings" />
+              <Switch on={display.showPb} onChange={() => set({ showPb: !display.showPb })} label="Primary beam" hint={`50% / ${100 * pbCutoff}%`} title="Primary-beam half-power and cutoff contours" />
+              <label className="insp-field">
+                <span>PB cutoff</span>
+                <select
+                  className="select-sm"
+                  value={pbCutoff}
+                  onChange={(e) => onPbCutoffChange(Number(e.target.value))}
+                  title="Minimum power retained in the PB-corrected view"
+                >
+                  <option value={0.2}>20% (CASA)</option>
+                  <option value={0.1}>10%</option>
+                  <option value={0.05}>5%</option>
+                </select>
+              </label>
+              {meta?.pb_profile && pbCutoff < meta.pb_profile.valid_down_to_power && (
+                <small className="sky-side-meta">Cutoff below beam model validity</small>
+              )}
               <Switch on={display.showFov} onChange={() => set({ showFov: !display.showFov })} label="Imaging FoV" title="Active imaging-pass field of view" />
               <Switch on={display.showFootprints} onChange={() => set({ showFootprints: !display.showFootprints })} label="Model footprints" title="Sky-model footprints" />
               <Switch on={display.showBeam} onChange={() => set({ showBeam: !display.showBeam })} label="Beam, scale, compass" title="Synthesised beam, scale bar & N/E compass" />
-              <Switch on={display.showContours} onChange={() => set({ showContours: !display.showContours })} label="σ contours" title="Contours in multiples of the thermal noise σ" />
+              <Switch on={display.showContours} onChange={() => set({ showContours: !display.showContours })} label="σ contours" title="Contours in multiples of the selected noise reference, evaluated locally for PB-corrected images" />
               {display.showContours && (
                 <div className="insp-sub">
                   <div className="seg seg-full" role="group" aria-label="Contour levels">
@@ -2315,6 +2426,7 @@ export function SkyPreviewTab({
                                 <b className="mono">{fmtJyList(contourLevelsShown.map((l) => l.k * sigma))}</b>
                               </>
                             )}
+                            {meta?.pb_corrected && " at pointing centre. Local σ = σ₀/P."}
                           </div>
                           {sqrtMode && contourLevelsShown.length > 8 ? (
                             <div className="contour-strip" aria-label="Contour levels">

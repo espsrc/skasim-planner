@@ -15,6 +15,7 @@ from ..provenance import DiagnosticCheck
 from ..registry import C_M_S
 from ..skasim_adapter import DUMP_TIME_S, SIDEREAL_DAY_S
 from .fft import irfft2, rfft2
+from .primary_beam import resolve_primary_beam
 from .projection import off_deg, wcs_pixel_to_icrs_deg
 from .uv import baseline_vectors
 
@@ -102,14 +103,9 @@ def spectral_plane(model, f_hz, width_hz):
     raise ValueError(f"No preview for model kind {model.kind!r}")
 
 
-def primary_beam(run, east, north, f_hz):
-    if getattr(run, "beam_model", "skasim") == "physical":
-        from .primary_beam import evaluate_run_primary_beam
-
-        return evaluate_run_primary_beam(run, east, north, f_hz, beam_model="physical")
-    # SIN offsets are direction cosines expressed in degrees.
-    radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
-    return np.exp(-np.where(np.isfinite(radius2), radius2, np.inf) / run.beam.sigma_rad(f_hz) ** 2)
+def primary_beam(run, east, north, f_hz, *, effective_beam=None):
+    beam = effective_beam or resolve_primary_beam(run)
+    return beam.power_2d(east, north, f_hz)
 
 
 def _stokes_flux_scalar(source, f_hz: float, stokes: str = "I") -> float:
@@ -149,12 +145,14 @@ def stokes_flux_columns(cols, keep, f_hz: np.ndarray, stokes: str = "I") -> np.n
     return q0 if stokes == "Q" else u0
 
 
-def catalogue_flux(source, run, east, north, f_hz, pb=True, stokes: str = "I"):
+def catalogue_flux(
+    source, run, east, north, f_hz, pb=True, stokes: str = "I", *, effective_beam=None
+):
     ref = source.ref_freq or f_hz
     return (
         _stokes_flux_scalar(source, f_hz, stokes)
         * (f_hz / ref) ** source.spec_index
-        * (primary_beam(run, east, north, f_hz) if pb else 1)
+        * (primary_beam(run, east, north, f_hz, effective_beam=effective_beam) if pb else 1)
     )
 
 
@@ -232,14 +230,13 @@ def _block_reduce(arr, stride, ufunc):
     return out
 
 
-def _apparent_cube_batches(model, run, frequencies, east, north, *, data=None):
+def _apparent_cube_batches(model, run, frequencies, east, north, *, data=None, effective_beam=None):
     """Average overlapping native planes, then apply the beam at each output frequency."""
     cube_data = model.data if data is None else data
     edges = model.frequency_edges_hz
     lo, hi = np.minimum(edges[:-1], edges[1:]), np.maximum(edges[:-1], edges[1:])
     width = run.grid.channel_width_mhz * 1e6
-    radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
-    radius2 = np.where(np.isfinite(radius2), radius2, np.inf)
+    beam = effective_beam or resolve_primary_beam(run)
     batch_size = max(1, min(64, 1_000_000 // east.size))
     for start in range(0, len(frequencies), batch_size):
         f = frequencies[start : start + batch_size]
@@ -258,12 +255,12 @@ def _apparent_cube_batches(model, run, frequencies, east, north, *, data=None):
             out = np.flatnonzero(counts > k)
             idx = native[offsets[out] + k]
             planes[out] += cube_data[idx] * overlap[out, idx, None, None]
-        sigma2 = np.array([run.beam.sigma_rad(freq) ** 2 for freq in f])
-        planes *= np.exp(-radius2 / sigma2[:, None, None])
+        planes *= beam.power_2d(east, north, f[:, None, None])
         yield planes
 
 
-def apparent_spectrum(model, run, frequencies_mhz):
+def apparent_spectrum(model, run, frequencies_mhz, *, effective_beam=None):
+    beam = effective_beam or resolve_primary_beam(run)
     freqs = np.atleast_1d(frequencies_mhz) * 1e6
     if model.kind == "component_sky_model":
         cols = getattr(model, "source_columns", None)
@@ -273,27 +270,28 @@ def apparent_spectrum(model, run, frequencies_mhz):
             total = np.zeros(len(freqs))
             for source in model.sources:
                 east, north = off_deg(source.ra, source.dec, run.center.ra.deg, run.center.dec.deg)
-                total += [catalogue_flux(source, run, east, north, f) for f in freqs]
+                total += [
+                    catalogue_flux(source, run, east, north, f, effective_beam=beam) for f in freqs
+                ]
             return total
         east, north = off_deg(cols.ra, cols.dec, run.center.ra.deg, run.center.dec.deg)
         radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
         valid = np.isfinite(radius2)
         if not valid.any():
             return np.zeros(len(freqs))
-        r2 = radius2[valid]
+        east, north = east[valid], north[valid]
         flux_i = cols.flux_i[valid]
         ref = cols.ref_freq[valid]
         alpha = cols.spec_index[valid]
-        sigma2 = np.array([run.beam.sigma_rad(f) ** 2 for f in freqs], dtype=np.float64)
         total = np.zeros(len(freqs), dtype=np.float64)
         step = 8192
-        for s0 in range(0, len(r2), step):
+        for s0 in range(0, len(east), step):
             sl = slice(s0, s0 + step)
             ref_b = ref[sl]
             safe_ref = np.where(ref_b > 0, ref_b, 1.0)
             ratio = np.where(ref_b > 0, freqs[:, None] / safe_ref, 1.0)
             spec = flux_i[sl] * (ratio ** alpha[sl])
-            pb = np.exp(-r2[sl][None, :] / sigma2[:, None])
+            pb = beam.power_2d(east[sl], north[sl], freqs[:, None])
             total += np.sum(spec * pb, axis=1)
         return total
 
@@ -307,22 +305,19 @@ def apparent_spectrum(model, run, frequencies_mhz):
         return np.fromiter(
             (
                 value
-                for batch in _apparent_cube_batches(model, run, freqs, east, north, data=reduced)
+                for batch in _apparent_cube_batches(
+                    model, run, freqs, east, north, data=reduced, effective_beam=beam
+                )
                 for value in batch.sum(axis=(1, 2))
             ),
             dtype=float,
             count=len(freqs),
         )
-    radius2 = np.deg2rad(east) ** 2 + np.deg2rad(north) ** 2
-    radius2 = np.where(np.isfinite(radius2), radius2, np.inf)
     if stride == 1:
         width_hz = run.grid.channel_width_mhz * 1e6
         return np.array(
             [
-                np.sum(
-                    spectral_plane(model, f, width_hz)
-                    * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2)
-                )
+                np.sum(spectral_plane(model, f, width_hz) * beam.power_2d(east, north, f))
                 for f in freqs
             ]
         )
@@ -332,21 +327,19 @@ def apparent_spectrum(model, run, frequencies_mhz):
         f0 = model.reference_frequency_hz
         return np.array(
             [
-                float(
-                    np.sum(
-                        (i_sum + tt1_sum * ((f - f0) / f0))
-                        * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2)
-                    )
-                )
+                float(np.sum((i_sum + tt1_sum * ((f - f0) / f0)) * beam.power_2d(east, north, f)))
                 for f in freqs
             ]
         )
     if model.kind == "static_stokes_maps" or (
         model.kind == "casa_taylor_terms" and model.alpha is None
     ):
-        return np.array(
-            [float(np.sum(i_sum * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2))) for f in freqs]
-        )
+        if beam.beam_model == "physical":
+            # Avoid evaluating every station pattern across blank sky at every frequency.
+            active = i_sum != 0
+            if np.count_nonzero(active) < i_sum.size // 4:
+                i_sum, east, north = i_sum[active], east[active], north[active]
+        return np.array([float(np.sum(i_sum * beam.power_2d(east, north, f))) for f in freqs])
     alpha_eff = np.divide(
         _block_reduce(model.data * model.alpha.data, stride, np.add),
         i_sum,
@@ -366,7 +359,7 @@ def apparent_spectrum(model, run, frequencies_mhz):
                             posinf=0.0,
                             neginf=0.0,
                         )
-                        * np.exp(-radius2 / run.beam.sigma_rad(f) ** 2)
+                        * beam.power_2d(east, north, f)
                     )
                 )
                 for f in freqs
@@ -557,7 +550,10 @@ class Detectability:
     larger_than_las: bool
 
 
-def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel_rms):
+def model_detectability(
+    model, run, tag, psf, las_arcsec, continuum_rms, channel_rms, *, effective_beam=None
+):
+    beam = effective_beam or resolve_primary_beam(run)
     f = run.channel_frequencies_mhz.mean() * 1e6
     pflags = pass_imaging_flags(run, tag)
     stokes = pflags.pol
@@ -595,8 +591,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                 )
                 ref = cols.ref_freq[keep]
                 safe_ref = np.where(ref > 0, ref, f)
-                r2 = np.deg2rad(ek) ** 2 + np.deg2rad(nk) ** 2
-                pb = np.exp(-r2 / run.beam.sigma_rad(f) ** 2)
+                pb = beam.power_2d(ek, nk, f)
                 base_flux = stokes_flux_columns(cols, keep, np.array([f]), stokes)[0]
                 values = (
                     base_flux
@@ -631,7 +626,11 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                     + beam_maj**2 * (major2 * s2 + minor2 * c2)
                     + beam_min**2 * (major2 * c2 + minor2 * s2)
                 )
-                value = catalogue_flux(s, run, east, north, f, stokes=stokes) * area / np.sqrt(det)
+                value = (
+                    catalogue_flux(s, run, east, north, f, stokes=stokes, effective_beam=beam)
+                    * area
+                    / np.sqrt(det)
+                )
                 mag = value if stokes == "I" else abs(value)
                 peak = max(peak, mag)
                 if rms:
@@ -735,7 +734,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                     chan_sums: list[float] = []
                     f_offset = 0
                     for batch in _apparent_cube_batches(
-                        model, run, freqs, east, north, data=reduced_sum
+                        model, run, freqs, east, north, data=reduced_sum, effective_beam=beam
                     ):
                         batch_fov = batch * inside_fov
                         chan_sums.extend(float(v) for v in batch.sum(axis=(1, 2)))
@@ -802,7 +801,13 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                             if fine_s > 1:
                                 sub_cube = _block_reduce(sub_cube, fine_s, np.add)
                             for b_sub in _apparent_cube_batches(
-                                model, run, np.array([best_freq_hz]), ep, np_, data=sub_cube
+                                model,
+                                run,
+                                np.array([best_freq_hz]),
+                                ep,
+                                np_,
+                                data=sub_cube,
+                                effective_beam=beam,
                             ):
                                 fine_peak = max(
                                     fine_peak,
@@ -824,7 +829,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                 else:
                     apparent_flux_override = 0.0
             else:
-                pb = primary_beam(run, east, north, f)
+                pb = beam.power_2d(east, north, f)
                 if stride == 1 and max(shape) <= 1024:
                     plane = spectral_plane(model, f, run.grid.channel_width_mhz * 1e6) * pb
                 else:
@@ -890,7 +895,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
                         )
                         if not in_p.any():
                             continue
-                        pb_p = primary_beam(run, ep, np_, f)
+                        pb_p = beam.power_2d(ep, np_, f)
                         patch_fov = (
                             _eval_2d_slice(slice(y0, y1), slice(x0, x1), fine_s, pb_p) * in_p
                         )
@@ -914,7 +919,7 @@ def model_detectability(model, run, tag, psf, las_arcsec, continuum_rms, channel
     app_flux = (
         apparent_flux_override
         if apparent_flux_override is not None
-        else float(apparent_spectrum(model, run, [f / 1e6])[0])
+        else float(apparent_spectrum(model, run, [f / 1e6], effective_beam=beam)[0])
     )
     return Detectability(
         model.name,

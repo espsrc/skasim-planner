@@ -64,7 +64,9 @@ void main() {
   }
   float v = texture(uDataTex, vUv).r;
   if (isnan(v) || isinf(v)) {
-    outColor = BG_MATTE;
+    ivec2 px = ivec2(vUv * vec2(textureSize(uDataTex, 0)));
+    bool stripe = (px.x + px.y) % 8 < 2;
+    outColor = stripe ? vec4(39.0, 43.0, 50.0, 255.0) / 255.0 : BG_MATTE;
     return;
   }
   float t;

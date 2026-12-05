@@ -558,6 +558,8 @@ _BUILD_LOCK = threading.Lock()
 def _transfers(ctx, params, n, cells):
     nt, freqs = _sample_rule(ctx, n)
     cs0 = round(float(ctx.run.geometries[ctx.tag].effective_fov_deg / max(1, n // PAD)), 12)
+    # Gain-error transfers depend on the sampling and weights only, not on the primary beam:
+    # switching the beam model reuses them. The beam enters through the split and the peak.
     base = (params, id(ctx.weights), _run_key(ctx.run), ctx.gridding, n, nt, freqs, cs0)
     with _BUILD_LOCK:
         found = {cs: _TRANSFER_CACHE.get((*base, cs), ctx.weights) for cs in cells}
@@ -585,6 +587,7 @@ def _apparent_peak(ctx, split, dropped, zones):
             round(ra0, 10),
             round(dec0, 10),
             repr(run.beam),
+            ctx.primary_beam.cache_key,
             # model_plane integrates spectral cubes over the channel width or band edges.
             _q(run.grid.channel_width_mhz, 12),
             tuple(_q(b, 12) for b in run.band_edges_mhz),
@@ -633,6 +636,7 @@ def _apparent_peak(ctx, split, dropped, zones):
                     cl_m,
                     cm_m,
                     True,
+                    effective_beam=ctx.primary_beam,
                 )
                 if not fully_inside:
                     east, north = _grid_lm(n, cs, cl_m, cm_m)

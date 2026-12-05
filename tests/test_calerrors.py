@@ -17,20 +17,18 @@ from skasim_planner.api import create_app
 from skasim_planner.estimate import calerrors
 from skasim_planner.estimate.calerrors import CalibrationErrors
 from skasim_planner.estimate.preview import render_sky_preview, render_sky_preview_fits
+from skasim_planner.estimate.primary_beam import pb_correct, resolve_primary_beam
 from skasim_planner.estimate.residuals import PAD, component_table
+from skasim_planner.models import demo_frii
+from skasim_planner.registry import filter_array
 
 
 @pytest.fixture(scope="module")
 def compact_array():
     run = reference(duration=600)
     keep = np.sort(np.random.default_rng(3).choice(run.array.n_stations, 32, replace=False))
-    array = replace(
-        run.array,
-        e=run.array.e[keep],
-        n=run.array.n[keep],
-        u=run.array.u[keep],
-        n_stations=len(keep),
-    )
+    flagged = tuple(np.setdiff1d(np.arange(run.array.n_stations), keep))
+    array = filter_array(run.array, flagged)
     sefd = run.sefd.model_copy(update={"value": np.asarray(run.sefd.value)[keep]})
     return field(replace(run, array=array, sefd=sefd))
 
@@ -274,8 +272,10 @@ def test_restored_scatter_independent_of_clean_and_noise(compact_array):
     assert noisy.sigma_jy == plain_noise > 0
 
 
-def test_calibrated_fits_matches_preview(compact_array):
-    args = (*compact_array, 4.66e-6)
+@pytest.mark.parametrize("beam_model", ["physical", "skasim"])
+def test_calibrated_fits_matches_preview(compact_array, beam_model):
+    run, tag, psf, weights = compact_array
+    args = (replace(run, beam_model=beam_model), tag, psf, weights, 4.66e-6)
     opts = dict(models=[catalogue((1.0, 80, 20))], size=64, zoom=8, noise=False, view="dirty")
     params = CalibrationErrors(2, 5, None, 127)
     data, cube, _ = render_sky_preview_fits(*args, calibration=params, **opts)
@@ -285,6 +285,8 @@ def test_calibrated_fits_matches_preview(compact_array):
         np.testing.assert_array_equal(hdus[0].data, np.flipud(preview.image))
         assert hdus[0].header["CALSEED"] == params.seed
         assert hdus[0].header["CALINT"] == preview.calibration.interval_s
+        assert hdus[0].header["PBMODEL"] == beam_model
+        assert not hdus[0].header["PBCOR"]
 
 
 def test_fits_cube_labels_calibration_omission(compact_array):
@@ -295,7 +297,7 @@ def test_fits_cube_labels_calibration_omission(compact_array):
         channel_frequencies_mhz=run.channel_frequencies_mhz[:2],
         grid=run.grid._replace(n_channels=2),
     )
-    opts = dict(models=[catalogue((1, 0, 0))], size=64, noise=False)
+    opts = dict(models=[catalogue((1, 0, 0))], size=64, noise=False, pb_corrected=True)
     off, _, _ = render_sky_preview_fits(run, tag, psf, weights, 4.66e-6, **opts)
     on, is_cube, _ = render_sky_preview_fits(
         run, tag, psf, weights, 4.66e-6, calibration=CalibrationErrors(), **opts
@@ -306,6 +308,87 @@ def test_fits_cube_labels_calibration_omission(compact_array):
         assert (
             "Cube export omits the experimental calibration errors." in on_hdu[0].header["HISTORY"]
         )
+        assert on_hdu[0].header["PBMODEL"] == "physical"
+        assert on_hdu[0].header["PBCOR"]
+        assert "CALAMP" not in on_hdu[0].header
+
+
+@pytest.mark.parametrize("view", ["restored", "dirty"])
+@pytest.mark.parametrize("beam_model", ["physical", "skasim"])
+def test_pb_correction_includes_calibration_and_residuals(compact_array, view, beam_model):
+    run, tag, psf, weights = compact_array
+    beam = resolve_primary_beam(run, beam_model=beam_model, weights=weights)
+    opts = dict(
+        models=[catalogue((1, 800, 360), (0.25, 1800, 100))],
+        size=64,
+        center_l_deg=0.25,
+        noise=True,
+        view=view,
+        residuals=True,
+        smearing=True,
+        calibration=CalibrationErrors(),
+        effective_beam=beam,
+    )
+    args = run, tag, psf, weights, 4.66e-6
+    apparent = render_sky_preview(*args, **opts)
+    corrected = render_sky_preview(*args, **opts, pb_corrected=True)
+    offset = (np.arange(opts["size"]) - opts["size"] // 2) * corrected.cell_arcsec / 3600
+    east = corrected.center_l_deg - offset[None, :]
+    north = corrected.center_m_deg - offset[:, None]
+    gain = sum(
+        share * beam.power_2d(east, north, freq * 1e6)
+        for freq, share in zip(corrected.frequencies_mhz, corrected.frequency_shares, strict=True)
+    )
+    expected = pb_correct(apparent.image, gain, cutoff=0.2)
+    np.testing.assert_allclose(corrected.image, expected, rtol=2e-6)
+    assert np.isfinite(corrected.image).any() and np.isnan(corrected.image).any()
+    assert corrected.calibration.layer_rms_jy > 0
+    assert corrected.calibration == apparent.calibration
+    np.testing.assert_array_equal(corrected.residuals.image, apparent.residuals.image)
+    assert corrected.residuals.rms_scale == apparent.residuals.rms_scale
+    assert corrected.sigma_jy == apparent.sigma_jy > 0
+    assert corrected.expected_sigma_jy == apparent.expected_sigma_jy
+
+    data, cube, _ = render_sky_preview_fits(*args, **opts, pb_corrected=True)
+    assert not cube
+    with fits.open(io.BytesIO(data)) as hdus:
+        np.testing.assert_array_equal(hdus[0].data, np.flipud(corrected.image))
+        hdr = hdus[0].header
+        assert hdr["PBMODEL"] == beam_model
+        assert hdr["PBCOR"]
+        assert hdr["PBCUTOFF"] == 0.2
+        assert hdr["CALAMP"] == opts["calibration"].amp_rms_pct
+        assert hdr["CALPHASE"] == opts["calibration"].phase_rms_deg
+        assert hdr["CALINT"] == corrected.calibration.interval_s
+        assert hdr["CALSEED"] == opts["calibration"].seed
+
+
+def test_calibration_image_peak_uses_selected_pass_beam(compact_array):
+    run, tag, psf, weights = compact_array
+    # Override the run's physical model on a shared pass and exercise the caches
+    # in both directions. The resolved beam must also reach the peak of image models.
+    parity = resolve_primary_beam(run, beam_model="skasim", weights=weights)
+    opts = dict(
+        models=[demo_frii()],
+        size=64,
+        zoom=4,
+        noise=False,
+        calibration=CalibrationErrors(),
+    )
+    physical = draw(compact_array, **opts)
+    selected = draw(compact_array, **opts, effective_beam=parity)
+    legacy = draw((replace(run, beam_model="skasim"), tag, psf, weights), **opts)
+    np.testing.assert_array_equal(selected.image, legacy.image)
+    assert selected.calibration == legacy.calibration
+    assert (
+        physical.calibration.brightest_apparent_peak_jy
+        > selected.calibration.brightest_apparent_peak_jy
+    )
+    assert physical.calibration.layer_rms_jy != selected.calibration.layer_rms_jy
+    assert physical.calibration.predicted_dr == selected.calibration.predicted_dr
+    for cal in (physical.calibration, selected.calibration):
+        assert cal.measured_dr == pytest.approx(cal.brightest_apparent_peak_jy / cal.layer_rms_jy)
+    np.testing.assert_array_equal(draw(compact_array, **opts).image, physical.image)
 
 
 def test_api_accepts_calibration_only_for_observed_views():
@@ -553,8 +636,9 @@ def test_calibration_off_zoom_lt_8_byte_parity_29245ea(
     compact_array, zoom, view, smearing, residuals
 ):
     sky = [catalogue((1.0, 180.0, 90.0), (0.25, 1900.0, 100.0))]
+    run, tag, psf, weights = compact_array
     p = draw(
-        compact_array,
+        (replace(run, beam_model="skasim"), tag, psf, weights),
         size=64,
         zoom=zoom,
         models=sky,
@@ -717,13 +801,7 @@ def test_apparent_peak_ignores_dropped_sources():
     )
     run = resolve_run(cfg)
     keep = np.sort(np.random.default_rng(11).choice(run.array.n_stations, 24, replace=False))
-    array = replace(
-        run.array,
-        e=run.array.e[keep],
-        n=run.array.n[keep],
-        u=run.array.u[keep],
-        n_stations=len(keep),
-    )
+    array = filter_array(run.array, tuple(np.setdiff1d(np.arange(run.array.n_stations), keep)))
     sefd = run.sefd.model_copy(update={"value": np.asarray(run.sefd.value)[keep]})
     run_hi = replace(run, array=array, sefd=sefd)
     uv = compute_uv_samples(run_hi)
@@ -808,13 +886,8 @@ def test_apparent_peak_cache_tracks_channel_width():
         )
         run = resolve_run(cfg)
         keep = np.sort(np.random.default_rng(11).choice(run.array.n_stations, 24, replace=False))
-        array = replace(
-            run.array,
-            e=run.array.e[keep],
-            n=run.array.n[keep],
-            u=run.array.u[keep],
-            n_stations=len(keep),
-        )
+        flagged = tuple(np.setdiff1d(np.arange(run.array.n_stations), keep))
+        array = filter_array(run.array, flagged)
         sefd = run.sefd.model_copy(update={"value": np.asarray(run.sefd.value)[keep]})
         run = replace(run, array=array, sefd=sefd)
         uv = compute_uv_samples(run)

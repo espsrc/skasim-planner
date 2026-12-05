@@ -4,6 +4,7 @@ export type Provenance = "skasim_rule" | "estimate" | "placeholder" | "full_sim_
 export type CheckSeverity = "error" | "warning" | "info";
 export type TrackMode = "centred" | "skasim_culmination_start" | "explicit_start";
 export type GriddingMode = "kaiser_bessel" | "nearest";
+export type BeamModel = "physical" | "skasim";
 export type PreviewView = "restored" | "dirty" | "apparent" | "model";
 /** `auto` lets the backend pick channel rms for cube passes, continuum otherwise. */
 export type SolveMode = "auto" | "continuum" | "channel";
@@ -180,6 +181,7 @@ export type ImportedSimConfig = Omit<Partial<SimConfigPayload>, "imaging" | "obs
 export interface PlannerState {
   title: string;
   track_mode: TrackMode;
+  beam_model?: BeamModel;
   low_model: "braun2019_anchored" | "skasim_flat" | "poc_v21";
   gridding: GriddingMode;
   exact: boolean;
@@ -274,10 +276,20 @@ export interface EstimateResponse {
     min_el_deg: number;
     track_mode: string;
   };
+  beam_model: BeamModel;
+  pb_provenance: Provenance;
+  pb_model_citations: Array<{ id: string; text: string; url: string }>;
+  pb_axes_deg: [number, number] | null;
+  pb_cutoff_radius_deg: number;
+  class_weights: Record<string, number>;
+  pb_extrapolated: boolean;
   primary_beam_curve: {
     theta_deg: number[];
     power: number[];
-    dish_ref_power?: number[];
+    physical_power: number[];
+    skasim_power: number[];
+    provenance: Provenance;
+    valid_down_to_power: number;
   };
   smearing: Record<string, { bandwidth_peak: number; time_peak: number }>;
   detectability: Array<{
@@ -362,6 +374,17 @@ export interface PreviewFootprint {
   max_m_deg: number;
 }
 
+export interface PrimaryBeamProfile {
+  fwhm_radius_deg: number;
+  cutoff_radius_deg: number;
+  cutoff: number;
+  max_radius_deg: number;
+  valid_down_to_power: number;
+  power: number[];
+  pa_deg: number;
+  sin_elevation: number;
+}
+
 export interface PreviewMeta {
   size: number;
   /** Measured noise rms of the displayed (possibly pixel-averaged) preview, Jy/beam. */
@@ -383,6 +406,10 @@ export interface PreviewMeta {
   active_tag: string;
   stokes?: string;
   pb_fwhm_deg: number;
+  beam_model: BeamModel;
+  pb_corrected: boolean;
+  pb_cutoff: number;
+  pb_profile: PrimaryBeamProfile;
   simulation_fov_deg: number;
   center_ra_deg: number;
   center_dec_deg: number;

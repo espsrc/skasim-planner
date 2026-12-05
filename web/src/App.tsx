@@ -58,6 +58,7 @@ const SETUP_MAX_W = 560;
 const SETUP_DEFAULT_W = 368;
 /** SKASim 0.5 pipeline correlator dump time (s). */
 const DEFAULT_DUMP_S = 8;
+const DEFAULT_PB_CUTOFF = 0.2;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
@@ -140,7 +141,9 @@ const makePreviewBaseSig = (
   residuals: boolean,
   smearing: boolean,
   calibrationKey: string,
-) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}|${residuals ? "r" : ""}|${smearing ? "s" : ""}|${calibrationKey}`;
+  pbCorrected: boolean,
+  pbCutoff: number,
+) => `${coreId}|${view}|${size}|${zoom.toFixed(6)}|${l.toFixed(7)}|${m.toFixed(7)}|${seed}|${residuals ? "r" : ""}|${smearing ? "s" : ""}|${calibrationKey}|${pbCorrected}|${pbCutoff}`;
 
 const makePreviewCacheKey = (baseSig: string, ch: number | null) =>
   `${baseSig}|${ch ?? "mfs"}`;
@@ -157,12 +160,14 @@ interface PreviewKey {
   residuals: boolean;
   smearing: boolean;
   calibrationKey: string;
+  pbCorrected: boolean;
+  pbCutoff: number;
 }
 
 const sameExceptChannel = (a: PreviewKey, b: PreviewKey) =>
   a.core === b.core && a.view === b.view && a.size === b.size && a.zoom === b.zoom &&
   a.l === b.l && a.m === b.m && a.seed === b.seed && a.residuals === b.residuals &&
-  a.smearing === b.smearing && a.calibrationKey === b.calibrationKey;
+  a.smearing === b.smearing && a.calibrationKey === b.calibrationKey && a.pbCorrected === b.pbCorrected && a.pbCutoff === b.pbCutoff;
 
 /** Move WSClean flags that map onto structured pass fields into those fields (imports and edits). */
 function withSyncedWscleanFlags(
@@ -261,6 +266,11 @@ export function App() {
 
   // Sky preview local view controls
   const [view, setView] = useState<PreviewView>("restored");
+  const [pbCorrected, setPbCorrected] = useState(false);
+  const [pbCutoff, setPbCutoff] = useState(DEFAULT_PB_CUTOFF);
+  const observedView = view === "restored" || view === "dirty";
+  const correctPreview = pbCorrected && observedView;
+  const requestPbCutoff = correctPreview ? pbCutoff : DEFAULT_PB_CUTOFF;
   const [channel, setChannel] = useState<number | null>(null);
   const [previewSize, setPreviewSize] = useState(256);
   const [zoom, setZoom] = useState(1.0);
@@ -446,6 +456,7 @@ export function App() {
       config: state.config,
       active_tag: state.active_tag,
       track_mode: state.track_mode,
+      beam_model: state.beam_model ?? "physical",
       dump_time_s: state.dump_time_s ?? DEFAULT_DUMP_S,
       low_model: state.low_model,
       gridding: state.gridding,
@@ -459,7 +470,7 @@ export function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
-    state?.config, state?.active_tag, state?.track_mode, state?.dump_time_s, state?.low_model, state?.gridding,
+    state?.config, state?.active_tag, state?.track_mode, state?.beam_model, state?.dump_time_s, state?.low_model, state?.gridding,
     state?.exact, state?.min_el_deg, state?.legacy_half_channel_offset, state?.extra_flags, sessionId, enabledModelIds,
     flaggedStations, requestEpoch,
   ]);
@@ -629,6 +640,8 @@ export function App() {
       residualsOn,
       smearingOn,
       calibrationKey,
+      correctPreview,
+      requestPbCutoff,
     );
     if (inFlightPrevRef.current && inFlightPrevRef.current.baseSig !== baseSig) {
       inFlightPrevRef.current.ctrl.abort();
@@ -668,6 +681,8 @@ export function App() {
               residuals: residualsOn,
               smearing: smearingOn,
               calibration: calibrationParams,
+              pb_corrected: correctPreview,
+              pb_cutoff: requestPbCutoff,
             },
             pfCtrl.signal,
           )
@@ -696,6 +711,8 @@ export function App() {
       residuals: residualsOn,
       smearing: smearingOn,
       calibrationKey,
+      pbCorrected: correctPreview,
+      pbCutoff: requestPbCutoff,
     };
 
     // 0 ms client LRU cache hit
@@ -760,6 +777,8 @@ export function App() {
             residuals: residualsOn,
             smearing: smearingOn,
             calibration: calibrationParams,
+            pb_corrected: correctPreview,
+            pb_cutoff: requestPbCutoff,
           },
           ctrl.signal,
         )
@@ -826,7 +845,7 @@ export function App() {
       DEBOUNCE.skyPreview,
     );
     return () => window.clearTimeout(timer);
-  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, blocked, showError, clearError]);
+  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, correctPreview, requestPbCutoff, blocked, showError, clearError]);
 
   // /api/psf + /api/uv — only while Array & PSF is visible (independent of activeChannel).
   useEffect(() => {
@@ -1058,8 +1077,10 @@ export function App() {
         center_m_deg: centerM,
         seed: noiseSeed,
         residuals: residuals && view === "restored",
-        smearing: smearing && (view === "restored" || view === "dirty"),
-        calibration: calibrationOn && (view === "restored" || view === "dirty") ? calibration : null,
+        smearing: smearing && observedView,
+        calibration: calibrationOn && observedView ? calibration : null,
+        pb_corrected: correctPreview,
+        pb_cutoff: pbCutoff,
       });
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1074,7 +1095,7 @@ export function App() {
     } finally {
       setFitsBusy(false);
     }
-  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, showError]);
+  }, [baseRequest, blocked, fitsBusy, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, observedView, correctPreview, pbCutoff, showError]);
 
   const handleResetAll = useCallback(async () => {
     const pre = cbDepsRef.current.presets;
@@ -1093,6 +1114,8 @@ export function App() {
     setFlagState({ telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
     setLineName("HI 21 cm");
     setView("restored");
+    setPbCorrected(false);
+    setPbCutoff(0.2);
     setChannel(null);
     setPreviewSize(256);
     setZoom(1);
@@ -1351,6 +1374,7 @@ export function App() {
     const config = editableConfig(saved.config);
     setState({
       ...saved,
+      beam_model: saved.beam_model === "skasim" ? "skasim" : "physical",
       track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
       dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
       config,
@@ -1826,6 +1850,10 @@ export function App() {
                 onSelectPass={handleSelectPass}
                 view={view}
                 onViewChange={setView}
+                pbCorrected={correctPreview}
+                onPbCorrectedChange={setPbCorrected}
+                pbCutoff={pbCutoff}
+                onPbCutoffChange={setPbCutoff}
                 channel={activeChannel}
                 nChannels={nChannels}
                 onChannelChange={setChannel}

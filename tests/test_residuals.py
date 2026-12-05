@@ -13,6 +13,7 @@ from test_estimate_physics import reference
 from skasim_planner.api import create_app
 from skasim_planner.estimate import residuals as residuals_module
 from skasim_planner.estimate.preview import model_plane, render_sky_preview, spec_freqs
+from skasim_planner.estimate.primary_beam import resolve_primary_beam
 from skasim_planner.estimate.projection import off_deg
 from skasim_planner.estimate.psf import VisibilityGrid, compute_psf
 from skasim_planner.estimate.residuals import (
@@ -30,6 +31,7 @@ from skasim_planner.estimate.uv import compute_uv_samples, uv_chunks
 from skasim_planner.estimate.weighting import compute_weights
 from skasim_planner.models import build_inline_catalogue
 from skasim_planner.models.demos import demo_frii
+from skasim_planner.registry import filter_array
 from skasim_planner.skasim_adapter import resolve_run
 
 
@@ -129,15 +131,10 @@ def small_field():
     """40 MID stations, 10 minutes, with smearing switched off so a direct sum is exact."""
     run = reference(duration=600)
     keep = np.sort(np.random.default_rng(3).choice(run.array.n_stations, 40, replace=False))
-    array = replace(
-        run.array,
-        e=run.array.e[keep],
-        n=run.array.n[keep],
-        u=run.array.u[keep],
-        n_stations=40,
-    )
+    flagged = tuple(np.setdiff1d(np.arange(run.array.n_stations), keep))
+    array = filter_array(run.array, flagged)
     sefd = run.sefd.model_copy(update={"value": np.asarray(run.sefd.value)[keep]})
-    return field(replace(run, array=array, sefd=sefd, dump_time_s=1e-6))
+    return field(replace(run, array=array, flagged_stations=flagged, sefd=sefd, dump_time_s=1e-6))
 
 
 def direct_sum(
@@ -215,7 +212,9 @@ def test_residual_layer_matches_direct_sum(
     )
     assert p.residuals.outside_count == 1 and p.residuals.levels == (1 if zoom == 1 else 2)
     freqs, shares = spec_freqs(run, weights)
-    apparent = component_table(run, [cat], freqs, shares, "I").flux[0]
+    apparent = component_table(
+        run, [cat], freqs, shares, "I", effective_beam=resolve_primary_beam(run, weights=weights)
+    ).flux[0]
     cs = p.cell_arcsec / 3600
     rows, cols_px = np.random.default_rng(5).integers(0, size, (2, 80))
     pix = (p.center_l_deg - (cols_px - size // 2) * cs, p.center_m_deg - (rows - size // 2) * cs)
@@ -250,7 +249,9 @@ def test_plain_dirty_view_matches_direct_sum(small_field, size):
         run, tag, psf, weights, 1e-6, models=[cat], size=size, view="dirty", noise=False
     )
     freqs, shares = spec_freqs(run, weights)
-    apparent = component_table(run, [cat], freqs, shares, "I").flux[0]
+    apparent = component_table(
+        run, [cat], freqs, shares, "I", effective_beam=resolve_primary_beam(run, weights=weights)
+    ).flux[0]
     cs = p.cell_arcsec / 3600
     rows, cols_px = np.random.default_rng(5).integers(0, size, (2, 80))
     pix = (p.center_l_deg - (cols_px - size // 2) * cs, p.center_m_deg - (rows - size // 2) * cs)
@@ -282,7 +283,9 @@ def test_bright_inside_source_is_cleaned_to_the_depth(mid_field):
     # The restored peak keeps the flux; what is left is the remainder at the CLEAN depth.
     assert res.image.max() == pytest.approx(plain.image.max(), rel=1e-3)
     freqs, shares = spec_freqs(run, weights)
-    apparent = component_table(run, [cat], freqs, shares, "I").flux[0]
+    apparent = component_table(
+        run, [cat], freqs, shares, "I", effective_beam=resolve_primary_beam(run, weights=weights)
+    ).flux[0]
     # The remainder is the depth's share of the apparent flux, drawn with the dirty beam.
     assert layer.image.max() == pytest.approx(depth / apparent * plain.image.max(), rel=0.05)
     assert layer.outside_count == 0
@@ -298,7 +301,9 @@ def test_zoom_does_not_turn_inside_sources_into_outside_ones(mid_field):
         run, tag, psf, weights, 4.66e-6, view="dirty", residuals=True, **opts
     )
     freqs, shares = spec_freqs(run, weights)
-    apparent = component_table(run, [cat], freqs, shares, "I").flux[0]
+    apparent = component_table(
+        run, [cat], freqs, shares, "I", effective_beam=resolve_primary_beam(run, weights=weights)
+    ).flux[0]
     fraction = restored.residuals.depth.threshold_jy / apparent
     assert restored.residuals.outside_count == 0 and 0 < fraction < 1e-3
     assert restored.image.std() == pytest.approx(fraction * dirty.image.std(), rel=0.02)

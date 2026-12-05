@@ -175,6 +175,7 @@ def test_anisotropic_dirty_smearing_matches_direct_8x8_visibility_sum():
         base.config.model_copy(update={"observation": obs_bw}),
         dump_time_s=base.dump_time_s,
         track_mode=base.track_mode,
+        beam_model="skasim",
     )
     run_bw = replace(run_bw_base, dump_time_s=1e-4)
     tag = run_bw.config.imaging[0].tag
@@ -239,6 +240,7 @@ def test_time_and_combined_dirty_smearing_matches_direct_8x8_visibility_sum():
         base.config.model_copy(update={"observation": obs_t}),
         dump_time_s=90.0,
         track_mode=base.track_mode,
+        beam_model="skasim",
     )
     uv_t = compute_uv_samples(run_t)
     w_t = compute_weights(run_t, uv_t, tag)
@@ -310,6 +312,7 @@ def test_time_and_combined_dirty_smearing_matches_direct_8x8_visibility_sum():
         base.config.model_copy(update={"observation": obs_c}),
         dump_time_s=90.0,
         track_mode=base.track_mode,
+        beam_model="skasim",
     )
     uv_c = compute_uv_samples(run_c)
     w_c = compute_weights(run_c, uv_c, tag)

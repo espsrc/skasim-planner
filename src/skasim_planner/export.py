@@ -128,7 +128,7 @@ def build_summary_dict(
             "primary_beam_fwhm_deg": {
                 "value": est.pb_fwhm_deg,
                 "unit": "deg",
-                "provenance": Provenance.SKASIM_RULE.value,
+                "provenance": est.pb_provenance.value,
             },
             "las_arcsec": {
                 "value": est.las_arcsec,
@@ -198,6 +198,15 @@ def render_summary_markdown(
         if est.brightness_temp_k is not None
         else "Requires OSKAR simulation"
     )
+    provenance_label = {
+        Provenance.SKASIM_RULE: "SKASim rule",
+        Provenance.ESTIMATE: "Estimate",
+        Provenance.PLACEHOLDER: "Placeholder",
+        Provenance.FULL_SIM_NEEDED: "Full simulation needed",
+    }
+    pb_provenance = provenance_label[est.pb_provenance]
+    sensitivity_provenance = provenance_label[est.sensitivity_provenance]
+    temperature_provenance = provenance_label[kpi["brightness_temp_k"]["provenance"]]
     lines = [
         f"# {title}",
         "",
@@ -225,21 +234,21 @@ def render_summary_markdown(
         "| Metric | Value | Provenance |",
         "|---|---|---|",
         f"| Continuum rms | {_fmt_jy(kpi['continuum_rms_jy']['value'])}/beam | "
-        f"{kpi['continuum_rms_jy']['provenance']} |",
+        f"{sensitivity_provenance} |",
         f"| Channel rms | {_fmt_jy(kpi['channel_rms_jy']['value'])}/beam | "
-        f"{kpi['channel_rms_jy']['provenance']} |",
+        f"{sensitivity_provenance} |",
         f"| Natural rms | {_fmt_jy(kpi['natural_rms_jy']['value'])}/beam "
         f"(weighting ×{kpi['weighting_factor']['value']:.2f}) | "
-        f"{kpi['natural_rms_jy']['provenance']} |",
+        f"{sensitivity_provenance} |",
         f"| Synthesised PSF | {est.maj_arcsec:.2f}″ × {est.min_arcsec:.2f}″ "
-        f"(PA {est.pa_deg:.1f}°) | estimate |",
-        f"| Brightness temp. rms | {temperature} | {kpi['brightness_temp_k']['provenance']} |",
-        f"| Primary beam FWHM | {_fmt_angle_arcsec(est.pb_fwhm_deg * 3600)} | SKASim rule |",
-        f"| Largest angular scale | {_fmt_angle_arcsec(est.las_arcsec)} | estimate |",
+        f"(PA {est.pa_deg:.1f}°) | Estimate |",
+        f"| Brightness temp. rms | {temperature} | {temperature_provenance} |",
+        f"| Primary beam FWHM | {_fmt_angle_arcsec(est.pb_fwhm_deg * 3600)} | {pb_provenance} |",
+        f"| Largest angular scale | {_fmt_angle_arcsec(est.las_arcsec)} | Estimate |",
         f"| Transit elevation | {est.track.transit_deg:.1f}° "
-        f"({est.track.fraction_below_limit:.1%} below limit) | estimate |",
-        f"| Shadowed weight | {est.shadow_fraction:.2%} | estimate |",
-        f"| Estimated MS size | {_fmt_bytes(est.ms_size_bytes)} | estimate |",
+        f"({est.track.fraction_below_limit:.1%} below limit) | Estimate |",
+        f"| Shadowed weight | {est.shadow_fraction:.2%} | Estimate |",
+        f"| Estimated MS size | {_fmt_bytes(est.ms_size_bytes)} | Estimate |",
     ]
     if s["smearing"]:
         lines += [

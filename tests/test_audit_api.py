@@ -147,7 +147,7 @@ def test_cache_across_routes_and_diagnostics(client, config, monkeypatch):
     build = Mock(wraps=routes.compute_psf)
     monkeypatch.setattr(routes, "compute_psf", build)
     routes._PSF_CACHE.clear()
-    req = dict(config=config, gridding="nearest", size=64, channel=0)
+    req = dict(config=config, gridding="nearest", size=64, channel=0, beam_model="skasim")
     for endpoint in ["resolve", "estimate", "solve-time", "export/summary", "uv", "psf", "preview"]:
         response = client.post("/api/" + endpoint, json={**req, "target_rms_jy": 1e-4})
         assert response.status_code == 200
@@ -166,7 +166,7 @@ def test_cache_across_routes_and_diagnostics(client, config, monkeypatch):
             assert np.sum(d["natural_weight_histogram"]) > 0
         if endpoint == "preview":
             meta = json.loads(response.headers["X-Preview-Meta"])
-            run = routes.resolve_run(config)
+            run = routes.resolve_run(config, beam_model="skasim")
             freq = run.channel_frequencies_mhz[0]
             assert meta["channel_freq_mhz"] == freq
             assert meta["pb_fwhm_deg"] == pytest.approx(run.beam.power_fwhm_deg(freq * 1e6))

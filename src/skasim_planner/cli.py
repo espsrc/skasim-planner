@@ -105,7 +105,11 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     try:
         cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
         run = resolve_run(
-            cfg, track_mode=args.track_mode, low_model=args.low_model, base_dir=path.parent
+            cfg,
+            track_mode=args.track_mode,
+            low_model=args.low_model,
+            beam_model=args.beam_model,
+            base_dir=path.parent,
         )
     except Exception as exc:
         if args.json:
@@ -163,7 +167,11 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
     try:
         cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
         run = resolve_run(
-            cfg, track_mode=args.track_mode, low_model=args.low_model, base_dir=path.parent
+            cfg,
+            track_mode=args.track_mode,
+            low_model=args.low_model,
+            beam_model=args.beam_model,
+            base_dir=path.parent,
         )
         est = estimate_observation(
             run,
@@ -201,8 +209,11 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
                 f"Continuum rms: {est.continuum_rms_jy * 1e6:.3g} uJy/beam | "
                 f"Channel rms: {est.channel_rms_jy * 1e6:.3g} uJy/beam"
             )
+        pb_provenance = (
+            "SKASim rule" if run.beam_model == "skasim" else est.pb_provenance.value.capitalize()
+        )
         print(
-            f"  PB FWHM: {est.pb_fwhm_deg * 60:.2f}' | "
+            f"  PB FWHM: {est.pb_fwhm_deg * 60:.2f}' ({pb_provenance}) | "
             f"LAS: {est.las_arcsec / 60:.2f}' | "
             f"MS size: {est.ms_size_bytes / 1e9:.3g} GB | "
             f"Dumps: {est.n_timesteps}"
@@ -257,6 +268,7 @@ def build_parser() -> argparse.ArgumentParser:
         default="braun2019_anchored",
         choices=("braun2019_anchored", "skasim_flat", "poc_v21"),
     )
+    p_val.add_argument("--beam-model", choices=("physical", "skasim"), default="physical")
     p_val.set_defaults(func=_cmd_validate)
 
     p_est = sub.add_parser(
@@ -283,6 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_est.add_argument("--json", action="store_true", help="Emit structured JSON summary.")
     p_est.add_argument("--markdown", action="store_true", help="Emit Markdown summary report.")
+    p_est.add_argument("--beam-model", choices=("physical", "skasim"), default="physical")
     p_est.set_defaults(func=_cmd_estimate)
 
     for command in (p_serve, p_val, p_est):

@@ -3,6 +3,7 @@ import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { BufferedNumberInput } from "../BufferedNumberInput";
 import { fmtDeg } from "../../utils/format";
+import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   crisp,
   drawFrame,
@@ -74,7 +75,9 @@ export function BeamTrackTab({
     if (!ctx) return;
     const box: Box = { x: 60, y: 12, w: W - 60 - 16, h: H - 12 - 48 };
 
-    const { theta_deg: xs, power, dish_ref_power: dishPower } = estimate.primary_beam_curve;
+    const { theta_deg: xs, power, physical_power, skasim_power } = estimate.primary_beam_curve;
+    const parity = estimate.beam_model === "skasim";
+    const comparison = parity ? physical_power : skasim_power;
     const halfPower = estimate.kpis.pb_fwhm_deg.value / 2;
     const passEdge = estimate.geometry.effective_fov_deg / 2;
     const maxX = Math.max(xs[xs.length - 1] ?? 0, halfPower * 1.05, passEdge * 1.05, 0.01);
@@ -95,24 +98,6 @@ export function BeamTrackTab({
     ctx.beginPath();
     ctx.rect(box.x, box.y, box.w, box.h);
     ctx.clip();
-    // band-edge range of the Gaussian beam
-    const [low, high] = estimate.grid.band_edges_mhz;
-    const center = (low + high) / 2;
-    const bandEdgePower = (theta: number, freq: number) => {
-      if (Math.abs(theta) > 90) return 0;
-      const field = Math.min(90, (estimate.geometry.simulation_fov_deg * center) / freq) * RAD;
-      const sinField = Math.sin(field);
-      if (!(sinField > 0)) return 0;
-      return Math.exp(-8 * Math.LN2 * (Math.sin(theta * RAD) / sinField) ** 2);
-    };
-    if (low > 0 && high > low && xs.length) {
-      ctx.fillStyle = th.primaryFill;
-      ctx.beginPath();
-      xs.forEach((theta, i) => (i ? ctx.lineTo(xOf(theta), yOf(bandEdgePower(theta, low))) : ctx.moveTo(xOf(theta), yOf(bandEdgePower(theta, low)))));
-      for (let i = xs.length - 1; i >= 0; i--) ctx.lineTo(xOf(xs[i]), yOf(bandEdgePower(xs[i], high)));
-      ctx.closePath();
-      ctx.fill();
-    }
     // 50% level
     ctx.strokeStyle = th.green;
     ctx.lineWidth = 1;
@@ -136,7 +121,7 @@ export function BeamTrackTab({
       ctx.stroke();
       ctx.setLineDash([]);
     };
-    if (dishPower?.length === xs.length) drawCurve(dishPower, th.amber, 1.6, [6, 4]);
+    drawCurve(comparison, th.amber, 1.6, [6, 4]);
     drawCurve(power, th.primary, 2.2, []);
 
     // HWHM dot + annotations
@@ -160,9 +145,8 @@ export function BeamTrackTab({
       ctx,
       box,
       [
-        { label: "SKASim Gaussian beam", color: th.primary, kind: "line" },
-        ...(dishPower?.length ? [{ label: "1.2 λ/D physical dish", color: th.amber, kind: "dash" as const }] : []),
-        { label: `Band-edge range (${low.toFixed(0)}–${high.toFixed(0)} MHz)`, color: th.primary, kind: "box" as const, fill: th.primaryFill },
+        { label: parity ? "SKASim 0.5 parity" : "Physical primary beam", color: th.primary, kind: "line" },
+        { label: parity ? "Physical primary beam" : "SKASim 0.5 parity", color: th.amber, kind: "dash" },
         { label: "50% (FWHM)", color: th.green, kind: "dash" },
         { label: "Active pass FoV edge", color: th.tertiary, kind: "dash" },
       ],
@@ -312,7 +296,12 @@ export function BeamTrackTab({
           <div className="plot-card-head">
             <span>
               Primary beam power{" "}
-              {estimate && <span className="section-summary">FWHM {fmtDeg(estimate.kpis.pb_fwhm_deg.value)} at {estimate.grid.mean_freq_mhz.toFixed(1)} MHz</span>}
+              {estimate && (
+                <span className="section-summary">
+                  FWHM {fmtDeg(estimate.kpis.pb_fwhm_deg.value)} at {estimate.grid.mean_freq_mhz.toFixed(1)} MHz{" "}
+                  <ProvenanceBadge provenance={estimate.primary_beam_curve.provenance} showText />
+                </span>
+              )}
             </span>
             <button className="btn btn-sm" onClick={() => downloadCanvasPng(pbCanvas.current, "skasim-primary-beam.png")}>PNG</button>
           </div>

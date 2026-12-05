@@ -397,7 +397,7 @@ function detailGroups(e: EstimateResponse): Array<{ title: string; rows: DetailR
     {
       title: "Field, data & sampling",
       rows: [
-        { label: "Primary beam FWHM", value: fmtDeg(k.pb_fwhm_deg.value), provenance: "skasim_rule" },
+        { label: "Primary beam FWHM", value: fmtDeg(k.pb_fwhm_deg.value), provenance: k.pb_fwhm_deg.provenance },
         { label: "Active pass FoV", value: fmtDeg(e.geometry.effective_fov_deg), provenance: "skasim_rule" },
         { label: "Transit elevation", value: `${e.track.transit_deg.toFixed(1)}°`, provenance: "estimate" },
         { label: "Shadowed weight", value: `${(k.shadow_fraction.value * 100).toFixed(2)}%`, provenance: "estimate" },
