@@ -1,0 +1,31 @@
+# What's New
+
+Summary of recent feature milestones, physics improvements, and performance work in `skasim-planner`.
+
+---
+
+## Recent highlights
+
+### Sky models & synthetic background
+
+- **Demo field with declination selector:** One-click **Add demo field** control in **Target & sky models** placing the three built-in demo models (FR II radio galaxy, field component catalogue, and HI disc galaxy) at `RA = 150°` and any declination from `−80°` to `+80°` (defaulting automatically to near-zenith for the active telescope).
+- **One-click synthetic background sources:** Generates a deterministic extragalactic radio source catalogue around the active phase centre using Matthews et al. (2021) 1.4 GHz source counts, Windhorst et al. (1990) + `1″` median floor elliptical Gaussian sizes, configurable PB fraction (`10%`–`100%`), count (`100` / `300` / `1000`), seed (`1–5`), and a physical `1 µJy` faint flux floor.
+
+### Sky preview, overlays & primary beams
+
+- **Zoom out below `1×` & PB cutoff (`61b46b9`, `9a183ff`):** Extended sky-preview zoom down to `1/16×` to inspect off-field sources outside the imaged FoV; added compact overlay chips, a **PB cutoff** selector including **None** (only $P < 10^{-6}$ blanked), and `-primary-beam-limit` flag support.
+- **Physical primary beams & PB-corrected view (`ed1a726`, `d442004`):** Made cited physical per-station-type primary beams the default (with **SKASim 0.5 parity** selectable), added heterogeneous imaging-weighted $P_{\mathrm{eff}}$ and planar aperture-array foreshortening, and introduced the **PB corrected** view with local $\sigma = \sigma_0 / P_{\mathrm{eff}}$ contours.
+- **Experimental calibration errors & step-2 sidelobe ladder (`a164384`, `6524ccd`):** Added direction-independent scalar antenna amplitude/phase gain errors (`Good`/`Typical`/`Poor`/`Custom`), $K_{\mathrm{orth}}$ decorrelation-corrected full-resolution RMS, predicted vs measured dynamic range, and a multi-level sidelobe ladder.
+- **Realistic anisotropic smearing & CLEAN residuals (`4d3ae5b`, `8c21420`):** Added experimental Högbom-like CLEAN residuals, zoom-independent CARTA-style Image $\sigma$ colour scaling, and 2-D anisotropic bandwidth/time smearing in previews and FITS exports.
+
+### Arrays, receiver bands & physics accuracy
+
+- **Headline time smearing from `SmearingModel` (`b25293a`, `1abcb95`):** Replaced the circumpolar quadratic rule of thumb with the 72-PA azimuthal mean of `SmearingModel`, capturing declination foreshortening, UV-velocity covariance, and elliptical PSF whitening without clamping to zero at heavy smearing.
+- **e-MERLIN with & without Lovell (`aa68d80`):** Added named planner station subsets under **Configuration** (`with Lovell` 7 ant / `without Lovell` 6 ant).
+- **Official receiver bands & LOFAR layouts (`e022a39`, `f1d2b67`):** Split LOFAR Dutch (62 st) and ILT (76 st) HBA layouts with 3-D ETRS coordinates and added official receiver bands and continuum presets for e-MERLIN, VLA, MeerKAT, and LOFAR.
+- **Physics audit fixes (`7cacd89`, `29245ea`, `8db6064`–`40f6eff`):** Restored Nyquist-drop noise penalty and `nyquist_dropped_visibilities` warning; honoured `-weight briggs/natural/uniform` (including $|R| > 2$), true-wavelength uv cuts/tapers, explicit `channels_out < n_channels` in cube mode, bundled `sefd_file` overrides, unweighted heterogeneous `oskar-dirty` noise, discrete OSKAR noise ramps, unaliased long-baseline PSF fallback, per-channel PSF refitting under `-taper-gaussian`, and OSKAR effective dump intervals $\tau_{\mathrm{eff}} = T / N_t$.
+
+### Performance, benchmarks & UI
+
+- **CPU optimisations & benchmark suite (`e68549d`, `c597255`, `d892192`):** Added lazy NumPy imports, OpenBLAS thread cap (`--threads`), threaded 2-D real FFTs + cropped inverse FFTs, Morton-blocked L2-tiled UV gridding (`2.1×–3.0×` faster cold gridding/dirty/residual previews at 4 threads), and the repeatable `benchmarks/` suite with plots.
+- **Interface refresh & run bundles (`797c69a`, `98119c3`):** Refreshed desktop UI with light/dark themes, collapsible Results rail/band, WebGL2 sky raster rendering, live editable JSON config tab, and portable `.zip` SKASim run bundles.

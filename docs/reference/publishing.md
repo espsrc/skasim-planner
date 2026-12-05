@@ -1,0 +1,56 @@
+# Publishing the Documentation
+
+This documentation site is built with **[MkDocs](https://www.mkdocs.org/)** and **[Material for MkDocs](https://squidfunk.github.io/mkdocs-material/)** (with MathJax 3 via `pymdownx.arithmatex`), configured in [`mkdocs.yml`](https://github.com/espsrc/skasim-planner/blob/main/mkdocs.yml), and deployed automatically to **GitHub Pages** via [`.github/workflows/docs.yml`](https://github.com/espsrc/skasim-planner/blob/main/.github/workflows/docs.yml).
+
+---
+
+## Building and previewing locally
+
+Documentation dependencies are kept separate from runtime dependencies (defined in `docs/requirements.txt` and the optional `[docs]` extra in `pyproject.toml`). Install them into a dedicated virtual environment:
+
+```bash
+python3 -m venv .docs-venv
+.docs-venv/bin/pip install -r docs/requirements.txt
+# or: .docs-venv/bin/pip install -e ".[docs]"
+```
+
+Preview locally with live reload at `http://127.0.0.1:8000`:
+
+```bash
+.docs-venv/bin/mkdocs serve
+```
+
+Verify a strict production build (zero warnings allowed, matching CI):
+
+```bash
+.docs-venv/bin/mkdocs build --strict
+```
+
+The built static site is written to `site/` (git-ignored).
+
+---
+
+## One-time GitHub Pages setup (repository admin)
+
+The `.github/workflows/docs.yml` workflow builds the site with `mkdocs build --strict` and deploys it using the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions whenever `main` receives commits touching `docs/**`, `mkdocs.yml`, or `.github/workflows/docs.yml` (or when triggered manually via **Actions → Docs → Run workflow**).
+
+Before the first deployment succeeds, a repository administrator must enable GitHub Pages from Actions once:
+
+1. Open **Settings → Pages** in `espsrc/skasim-planner` on GitHub.
+2. Under **Build and deployment → Source**, select **GitHub Actions** (not *Deploy from a branch*).
+3. Push to `main` or trigger **Actions → Docs → Run workflow** manually.
+
+The published site will then be live at **`https://espsrc.github.io/skasim-planner/`**.
+
+---
+
+## Regenerating UI screenshots
+
+Documentation screenshots under `docs/assets/screenshots/` can be regenerated reproducibly using [`scripts/docs_screenshots.py`](https://github.com/espsrc/skasim-planner/blob/main/scripts/docs_screenshots.py) with Playwright and system Google Chrome:
+
+```bash
+.docs-venv/bin/pip install playwright pillow
+.docs-venv/bin/python scripts/docs_screenshots.py \
+  --port 8785 \
+  --server-python .venv/bin/python
+```

@@ -1,0 +1,86 @@
+# Imaging Passes & WSClean
+
+A single SKASim observation can run one or more **imaging passes** (for example, a wide-field continuum pass `cont` alongside a zoomed spectral-line cube pass `hi`) on the same simulated Measurement Set. The **Imaging passes** section configures every pass and its WSClean options.
+
+<figure markdown="span">
+  ![Setup panel showing Target and sky models and Imaging passes sections](../assets/screenshots/06-setup-models-imaging.webp){ .screenshot }
+  <figcaption>The <strong>Target &amp; sky models</strong> and <strong>Imaging passes</strong> sections expanded on the left, showing the demo field and background controls, pass chips and geometry controls.</figcaption>
+</figure>
+
+---
+
+## Managing multiple passes
+
+- Click a pass chip (e.g. `cont`, `hi`) to make it the **active pass**. The Results column, Sky preview, and Array & PSF tab all display the active pass.
+- Click **+ Add** to append a new pass (defaulting to a primary-beam-sized continuum WSClean pass) or **− Remove** to delete the active pass (at least one pass must remain).
+- You can also switch passes directly from the **Results** column header or the **Sky** tab toolbar.
+
+---
+
+## Imager and spectral mode
+
+| Control | Options | Behaviour |
+| --- | --- | --- |
+| **Imager** | **WSClean** / **OSKAR dirty** | **WSClean** supports continuum MFS, spectral cubes, Briggs/uniform/natural weighting, CLEAN, uv cuts, and tapers. **OSKAR dirty** (`oskar-dirty`) produces unweighted natural continuum dirty images only and ignores WSClean flags. |
+| **Mode** | **Auto** / **Continuum** / **Cube** | **Auto** (<span class="prov-badge prov-skasim">SKASim rule</span>) selects `cube` when an enabled spectral-cube sky model is present and the imager is WSClean, and `continuum` otherwise. **Continuum** forces MFS imaging; **Cube** forces per-channel imaging (disabled for `oskar-dirty`). |
+
+---
+
+## Image geometry (FoV, pixels, cell)
+
+Like the spectral grid, image geometry follows SKASim's two-of-three rule (<span class="prov-badge prov-skasim">SKASim rule</span>):
+
+- **FoV + pixels:** derives $\mathrm{cell} = 3600 \cdot \mathrm{FoV} / N_{\mathrm{px}}$.
+- **FoV + cell:** rounds $N_{\mathrm{px}}$ up to the next power of two in `[64, 16384]` and adjusts effective FoV to $N_{\mathrm{px}} \cdot \mathrm{cell} / 3600$.
+- **Pixels + cell:** derives $\mathrm{FoV} = N_{\mathrm{px}} \cdot \mathrm{cell} / 3600$.
+
+### One-click Suggest buttons & under-sampling fixes
+
+- **FoV (`…`)**: sets FoV to the active primary-beam FWHM.
+- **Cell (`…`)**: switches to **FoV + cell** with $\mathrm{cell} = \theta_{\min} / 5$ (trimming FoV automatically if needed to stay within SKASim's `16,384 px` maximum).
+- **FoV + Cell**: chooses a sensible FoV (primary beam for continuum; cube footprint or `PB / 4` for cubes) and cell size ($\theta_{\min} / 4$ continuum, $\theta_{\min} / 3$ cube) with a power-of-two pixel count.
+- **PSF under-sampled warning:** whenever $\theta_{\mathrm{ref}} / \mathrm{cell} < 3$ pixels per beam, an inline amber callout offers **Fix (Cell = PSF/5)** and (when it fits inside `16,384 px`) **Pixels → N** to keep your current FoV.
+
+---
+
+## Weighting and uv range
+
+- **Briggs robust** slider (`−2.0` to `+2.0`, step `0.1`; disabled for `oskar-dirty`): `−2` approaches uniform weighting (sharper PSF, higher noise), `0` balances resolution and sensitivity, and `+2` approaches natural weighting (lowest noise, broader PSF). Passing `-weight` in extra flags overrides this slider for both weighting and PSF calculations.
+- **uv range** dual-handle logarithmic slider (synchronised with the **Array & PSF** toolbar and `-minuv-l` / `-maxuv-l` flags): trims short baselines (`-minuv-l`, suppressing diffuse emission and shrinking LAS) and/or long baselines (`-maxuv-l`, lowering resolution). Baseline lengths are shown in both wavelengths ($\lambda$) and physical metres/kilometres at band centre.
+
+---
+
+## Additional WSClean parameters & extra flags
+
+Expand **Additional WSClean parameters** to edit common WSClean fields directly:
+
+- **CLEAN iterations** (`clean_iterations`, default `5000`; `0` disables deconvolution)
+- **mgain** (`mgain`, SKASim default `0.8`)
+- **Auto-mask ($\sigma$)** (`auto_mask`, SKASim default `3.0`)
+- **Auto-threshold ($\sigma$)** (`auto_threshold`, SKASim default `0.3`)
+- **Channels out** (`channels_out`, default auto): in `cube` mode, setting `channels_out < n_channels` bins fine MS channels into $n_{\mathrm{out}}$ wider output slabs of width $\Delta\nu_{\mathrm{out}} = B / n_{\mathrm{out}}$. Channel RMS, $\Delta T_b$, time solver, detectability, 2-D channel previews, and 3-D FITS cubes all honour $n_{\mathrm{out}}$, while bandwidth smearing retains the native MS channel width $\Delta\nu$.
+- **Multiscale**, **Join channels**, and **Local RMS** checkboxes.
+
+Below the drawer, **Extra WSClean flags (non-default, one per line)** stays in **two-way sync** with the fields above (commit on blur or `Ctrl/Cmd + Enter`; press `Esc` to revert).
+
+### Supported WSClean flags
+
+When the same flag appears more than once, **the last occurrence wins**.
+
+| Flag | Example | Effect in `skasim-planner` |
+| --- | --- | --- |
+| `-weight` | `-weight briggs -0.5`, `-weight natural`, `-weight uniform` | Overrides pass `robust` in weighting, PSF, sensitivity, and preview (supports any finite Briggs $R$, including $|R| > 2$: $R \ge 150 \to$ natural, $R \le -150 \to$ uniform). Emits `managed_wsclean_flag` warning because SKASim appends `-weight` after `wsclean_command`. |
+| `-taper-gaussian` | `-taper-gaussian 6asec` (accepts `mas`, `asec`, `arcsec`, `amin`, `arcmin`, `deg`, `"`, `'`) | Applies a Gaussian uv taper in true channel wavelengths; refits per-channel PSF and FITS `BEAMS` across band anchors; updates noise penalty $F_{\mathrm{wt}}$. |
+| `-minuv-l`, `-maxuv-l` | `-minuv-l 100 -maxuv-l 50000` | Applies radial uv cuts (in wavelengths) after Briggs `FinishGridding()`, updating PSF, LAS, sensitivity, uv plots, and previews. |
+| `-channels-out` | `-channels-out 32` | Maps to `channels_out` (bins cube channels when `< n_channels`). Also emits `managed_wsclean_flag` if placed in extra flags instead of the field. |
+| `-primary-beam-limit` | `-primary-beam-limit 0.05` | Sets and locks the **PB cutoff** in the Sky preview **PB corrected** view (strictly in `(0, 1)`; WSClean's own default is `0.005`). |
+| `-beam-size` | `-beam-size 5asec` | Replaces the restoring beam with a circular Gaussian of the given FWHM in restored previews, detectability, and FITS exports. |
+| `-pol` | `-pol I`, `-pol Q`, `-pol U`, `-pol V` | Selects the Stokes parameter evaluated for catalogue models, apparent spectra, detectability, and sky previews (image/cube models are Stokes I only). |
+| `-gain` | `-gain 0.1` | Minor-cycle CLEAN loop gain used in the CLEAN stopping-depth model (`[1e-3, 1.0]`, default `0.1`). |
+| `-threshold` | `-threshold 50uJy` (supports `Jy`, `mJy`, `uJy`/`µJy`) | Explicit CLEAN stopping threshold used alongside `-auto-threshold` and `niter` in **CLEAN residuals**. |
+| `-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale`, `-multiscale-scales` | `-multiscale-scales 0,5,15` | Mapped cleanly to SKASim's structured imaging config fields on export; `-auto-threshold` and `-multiscale` also inform **CLEAN residuals**. |
+
+### SKASim-managed flags & implicit defaults
+
+- **Managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`):** SKASim appends these flags after `wsclean_command` at runtime. Entering them in extra flags triggers a `managed_wsclean_flag` warning reminding you to set them via the imaging fields instead.
+- **Implicit SKASim defaults:** Unless explicitly disabled or overridden, SKASim adds `-local-rms`, `-auto-threshold 0.3`, `-auto-mask 3.0`, `-multiscale` (continuum mode), and `-join-channels` (continuum/multi-channel). The planner reports active implicit defaults as an informational `wsclean_defaults` check (<span class="prov-badge prov-skasim">SKASim rule</span>).

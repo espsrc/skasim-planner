@@ -26,6 +26,9 @@ dev = [
 bench = [
     "matplotlib>=3.8",
 ]
+docs = [
+    "mkdocs-material>=9.5",
+]
 
 [project.scripts]
 skasim-planner = "skasim_planner.cli:main"

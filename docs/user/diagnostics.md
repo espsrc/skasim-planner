@@ -1,0 +1,71 @@
+# Diagnostics & Checks
+
+`skasim-planner` continuously validates your configuration against SKASim rules and physical observing limits. Checks appear in two places:
+
+- The **Checks** section inside the right-hand **Results** column (filterable by **All**, **Errors**, **Warnings**, **Info**).
+- The colour-coded **Checks chip** in the top header (green `Checks OK`, amber `N warnings`, or red `N errors`). Clicking it scrolls to **Checks** when the Results column is open, or opens a popover when collapsed.
+
+Clicking any check row that targets a specific setting **jumps directly to that section and focuses the field**.
+
+---
+
+## Severity levels
+
+| Severity | Meaning |
+| --- | --- |
+| **Error** (red) | Invalid configuration that prevents estimation or will fail in SKASim (e.g. target never rises, image exceeds `16,384 px`, malformed WSClean flag, missing required `sefd_file`). |
+| **Warning** (amber) | Valid configuration with a physical limitation, imaging trade-off, or SKASim 0.5 behavioural caveat you should review before running. |
+| **Info** (blue) | Non-blocking context: implicit SKASim WSClean defaults, converted CSV catalogues, custom dump times, or planner-only station subsets. |
+
+---
+
+## Reference of diagnostic checks
+
+### Track, elevation & timing
+
+| Code | Severity | Meaning & how to resolve |
+| --- | --- | --- |
+| `never_rises` | Error | Target transit elevation $90^\circ - |\phi - \delta_0| \le 0^\circ$ from the array site. Choose a reachable declination or another observatory. |
+| `low_elevation` | Warning | Part of the track falls below **Min elevation (°)** (default `15°`). Shorten the track, adjust **Start time (UTC)**, or check the **Beam & track** plot. |
+| `centred_track` | Warning | Without `observation.start_time`, the planner centres the track on transit while SKASim 0.5 starts *at* transit. Set an explicit UTC **Start time** in **Beam & track** to align both tools. |
+| `custom_dump_time` | Info | `Dump τ` is outside `[7.5, 8.5] s`; SKASim 0.5's pipeline hardcodes `7.997 s` dumps. |
+| `short_observation` | Warning | Observation duration $T < \tau$ (yields only 1 dump). |
+
+### Frequency, receivers & SEFD
+
+| Code | Severity | Meaning & how to resolve |
+| --- | --- | --- |
+| `receiver_band_straddle` | Warning | Observed band spans across two SKA-MID receiver bands. Narrow $B$ or shift $\nu_{\mathrm{center}}$ into a single band. |
+| `sefd_band_mismatch` | Warning | Selected `sefd_file` belongs to a different band than $\nu_{\mathrm{center}}$ (loaded verbatim to match SKASim). Pick the matching band SEFD or regenerate one. |
+| `missing_sefd_file` | Error | Local `sefd_file` path does not exist on disk (for observatories without a bundled SEFD table, switch to **OSKAR visibility noise range** or provide a valid JSON file). |
+| `external_paths_unchecked` | Info | Server is running with local path checks disabled (`--disable-local-paths` or non-loopback host); local file paths are not verified on disk. |
+
+### Imaging geometry, weighting & WSClean flags
+
+| Code | Severity | Meaning & how to resolve |
+| --- | --- | --- |
+| Under-sampled / over-sampled cell | Warning | $\theta_{\mathrm{ref}} / \mathrm{cell} < 3$ (under-sampled; use **Imaging passes → Fix (Cell = PSF/5)**) or $> 10$ (over-sampled). |
+| `nyquist_dropped_visibilities` | Warning | More than `5%` of effective visibility weight falls beyond image pixel Nyquist $u_{\lim} = 1/(2\Delta)$ after taper/uv cuts, inflating thermal noise by $1/\sqrt{1 - f_{\mathrm{drop}}}$. Reduce cell size or raise pixel count. |
+| `managed_wsclean_flag` | Warning | Extra flags contain a SKASim-managed flag (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`). SKASim appends its own values after `wsclean_command`; use the structured imaging fields instead. |
+| `unsupported_wsclean_weight` | Warning | `-weight` syntax other than `briggs <R>`, `natural`, or `uniform` is unsupported by the planner; falls back to pass `robust`. |
+| `invalid_wsclean_flag` | Error | Unparseable flag or invalid value (e.g. non-numeric angle or `-primary-beam-limit` outside `(0, 1)`). |
+| `ignored_wsclean_flags` | Warning | WSClean flags were provided on an `oskar-dirty` pass, which ignores them. |
+| `wsclean_taper` / `mapped_wsclean_fields` | Info | Confirms that `-taper-gaussian` or structured flags (`-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale-scales`) are mapped into planner calculations and SKASim fields. |
+| `wsclean_defaults` | Info | Lists implicit flags SKASim adds automatically (`-local-rms`, `-join-channels`, `-multiscale`, `-auto-threshold 0.3`, `-auto-mask 3.0`). |
+
+### Primary beam, smearing, sky models & fidelity
+
+| Code | Severity | Meaning & how to resolve |
+| --- | --- | --- |
+| `primary_beam_extrapolation` | Warning | At least one channel lies outside the active station model's validated frequency range (or inside a VLA/ATCA inter-band gap). |
+| `widened_simulation_beam` | Warning | In **SKASim 0.5 parity** mode, an imaging pass requests a FoV wider than $1.25\,\lambda/D$, causing SKASim to artificially widen its simulation primary beam. |
+| `smearing` | Warning | Bandwidth or time-average peak retention drops below `95%` at the PB half-power radius or an imaging-pass edge. Narrow channel width $\Delta\nu$ (more channels) or shorten dump time $\tau$. |
+| `shadowing` | Warning | Projected baseline shadowing fraction exceeds `0.1%` (`0.001`). |
+| `outside_sources` | Info / Warning | Reports catalogue sources outside the imaged FoV and the brightest apparent flux (escalates to Warning when brightest outside source $\ge 1000\,\sigma$). |
+| `cube_outside_band` | Error | Spectral cube frequency axis falls outside the observing band beyond $\pm 1\%$ of $B$. Use **Spectral setup → Line → Match cube**. |
+| `cube_specsys_topocentric` | Warning | Input cube uses a non-`TOPOCENT` spectral frame (`BARYCENT`, `LSRK`); no Doppler conversion is applied. |
+| `multiple_component_models` | Info | More than one component catalogue is active. SKASim accepts one `component_sky_model`, so the export merges them into `models/combined_catalogue.json` (with **Merge component catalogues** off, the export is refused). |
+| `csv_converted` | Info | CSV catalogue was converted in memory; download or bundle SKASim JSON before running SKASim. |
+| `large_measurement_set` | Warning | Estimated uncompressed CASA Measurement Set exceeds `200 GB`. |
+| `low_ionosphere` | Warning | SKA-LOW observation with $\nu < 200\,\mathrm{MHz}$ and $B_{\max} > 10\,\mathrm{km}$; ionospheric phase screens require full simulation. |
+| `wideband_mfs` | Warning | Continuum fractional bandwidth $B/\nu > 25\%$; wide-band spectral-PSF sidelobes require full MFS simulation. |

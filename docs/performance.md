@@ -2,7 +2,7 @@
 
 `skasim-planner` runs in pure Python, NumPy, Astropy, and Pydantic with no compiled extensions (`scipy`, `numba`, or C/Rust kernels). Interactive latency comes from four CPU optimisations and layered in-process caches. Every optimisation is parity-tested against serial reference implementations (`tests/test_perf_parity.py`, `tests/test_cli.py`).
 
-For the standard benchmark workloads, cache-clearing protocol, and commit-comparison commands, see [benchmarks/README.md](../benchmarks/README.md).
+For the standard benchmark workloads, cache-clearing protocol, and commit-comparison commands, see [benchmarks/README.md](https://github.com/espsrc/skasim-planner/blob/main/benchmarks/README.md).
 
 ---
 

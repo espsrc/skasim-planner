@@ -1,0 +1,107 @@
+# HTTP API, CLI & Schema Reference
+
+This page lists every HTTP endpoint exposed by `skasim-planner serve`, every CLI subcommand and flag, and pointers to the SKASim configuration schema models.
+
+---
+
+## HTTP API endpoints (`src/skasim_planner/api/routes.py`)
+
+All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create_app`). Compute endpoints are **stateless** (each request carries the full configuration and planner options), while uploaded/generated sky models are stored per session (`session_id`) with TTL expiry.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/health` | Health check returning server status, version, and local-path policy. |
+| `GET` | `/api/telescopes` | Lists all packaged and `--tm-dir`-discovered telescope layouts, station subsets (`configurations`), and receiver bands. |
+| `GET` | `/api/presets` | Returns the default worked-example planner state, receiver continuum presets, spectral lines, zoom widths, and channel widths. |
+| `GET` | `/api/resolve-name` | Resolves coordinates, offline target aliases, or online CDS Sesame names to ICRS `(ra_deg, dec_deg)`. |
+| `POST` | `/api/models/demos` | Loads or recentres the three built-in demo sky models (`demo_catalogue`, `demo_frii`, `demo_hi`) in a session. |
+| `POST` | `/api/models/background` | Generates a Matthews et al. (2021) synthetic extragalactic background catalogue around the active phase centre (with `1 µJy` floor). |
+| `POST` | `/api/models` | Uploads one or more FITS images/cubes, spectral-index maps, or JSON/CSV component catalogues into the session store. |
+| `POST` | `/api/models/upload-dir` | Uploads a CASA image directory (`.model`, `.image`, `.tt0`, `.tt1`) preserving relative paths. |
+| `POST` | `/api/models/local` | Attaches a FITS/CASA/catalogue model directly from server disk without copying (loopback-only unless `--disable-local-paths`). |
+| `POST` | `/api/models/builder` | Creates or updates an inline point/Gaussian component catalogue from the Quick Source Builder. |
+| `PATCH` | `/api/models/{model_id}` | Toggles a stored sky model's enabled/disabled state. |
+| `DELETE` | `/api/models/{model_id}` | Removes a stored sky model from the session. |
+| `GET` | `/api/models/{model_id}/catalogue` | Downloads a stored `component_sky_model` as formatted SKASim JSON. |
+| `POST` | `/api/resolve` | Validates a configuration and returns resolved spectral grid, geometry, active stations, primary beam, and diagnostic checks. |
+| `POST` | `/api/estimate` | Runs full observation estimation (sensitivity KPIs, PSF metrics, PB curve, elevation track, smearing, apparent spectra, detectability, checks). |
+| `POST` | `/api/solve-time` | Solves for the observation duration (`1 s`–`30 d`) required to reach a target continuum or per-channel RMS. |
+| `POST` | `/api/psf` | Computes the 512² synthesised PSF image, display patch, principal-axis cuts, fitted ellipse, and radial UV weight histogram. |
+| `POST` | `/api/uv` | Computes the display `(u, v)` coverage sample set and active baseline range. |
+| `POST` | `/api/preview` | Renders an interactive `float32` Fourier sky preview (`restored`, `dirty`, `apparent`, `model`) with optional smearing, CLEAN residuals, calibration errors, and PB correction. |
+| `POST` | `/api/preview/fits` | Exports the current preview region as a 2-D FITS image or 3-D FITS spectral cube (with `BEAMS` table). |
+| `POST` | `/api/sefd/generate` | Generates and returns a SKASim-compatible station SEFD JSON file for the active telescope, band, and LOW SEFD model. |
+| `POST` | `/api/config/export` | Exports the validated SKASim JSON configuration plus the list of relative and external referenced files. |
+| `POST` | `/api/config/bundle` | Builds and streams a self-contained `.zip` run bundle (`skasim-plan.json` + all relative sky-model files). |
+| `POST` | `/api/config/import` | Imports and validates a SKASim JSON config (from uploaded text or local server path) into planner state + import checks. |
+| `POST` | `/api/export/summary` | Generates a formatted Markdown (`.md`) or structured JSON (`.json`) observation summary report. |
+| `POST` | `/api/session/export` | Serialises the full planner state (including planner-only options) to a saveable session JSON file. |
+| `POST` | `/api/session/import` | Validates and restores a previously saved planner session JSON file. |
+
+---
+
+## Command-line interface (`src/skasim_planner/cli.py`)
+
+Invoking `skasim-planner` with no subcommand (or only `serve` flags) defaults to `skasim-planner serve`.
+
+### `skasim-planner serve`
+
+```text
+skasim-planner serve [--host HOST] [--port PORT] [--no-browser]
+                     [--disable-local-paths] [--max-upload-mb MB]
+                     [--session-ttl SECONDS] [--log-level LEVEL]
+                     [--threads N] [--tm-dir PATHS]
+```
+
+### `skasim-planner validate`
+
+Validates a SKASim JSON configuration file and prints checks (exits `0` if valid, `1` on validation errors, `2` if file not found):
+
+```text
+skasim-planner validate [--json]
+                        [--track-mode {centred,skasim_culmination_start}]
+                        [--low-model {braun2019_anchored,skasim_flat,poc_v21}]
+                        [--beam-model {physical,skasim}]
+                        [--tm-dir PATHS]
+                        config
+```
+
+### `skasim-planner estimate`
+
+Computes sensitivity, PSF, PB FWHM, LAS, and MS size for a SKASim JSON config:
+
+```text
+skasim-planner estimate [--pass TAG] [--exact]
+                        [--gridding {kaiser_bessel,nearest}]
+                        [--min-el DEG]
+                        [--track-mode {centred,skasim_culmination_start}]
+                        [--low-model {braun2019_anchored,skasim_flat,poc_v21}]
+                        [--beam-model {physical,skasim}]
+                        [--json | --markdown]
+                        [--tm-dir PATHS]
+                        config
+```
+
+---
+
+## Configuration schema pointers (`src/skasim_planner/skasim_adapter.py`)
+
+The planner's Pydantic v2 configuration models mirror `espsrc/skasim` (`fix/open-issues`, audited revision `fae01dc`):
+
+| Model class | Purpose | Key fields |
+| --- | --- | --- |
+| `SimConfig` | Top-level SKASim JSON document | `telescope`, `telescope_version`, `models`, `center`, `observation`, `imaging`, `noise_injection`, `rms`, `noise_rms_start`, `noise_rms_end`, `output_dir`, `seed`, `uv_coverage` |
+| `ObsConfig` | Spectral & time setup | `frequency_mhz`, `bandwidth_mhz`, `n_channels`, `channel_width_mhz`, `observation_time_s`, `start_time` |
+| `ImgConfig` | Per-pass imaging configuration | `tag`, `imager` (`"wsclean"` \| `"oskar-dirty"`), `spectral_mode` (`"auto"` \| `"continuum"` \| `"cube"`), `fov_deg`, `pixels`, `cell_size_arcsec`, `robust`, `clean_iterations`, `mgain`, `auto_threshold`, `auto_mask`, `channels_out`, `multiscale`, `multiscale_scales`, `join_channels`, `local_rms`, `padding`, `threads`, `wsclean_command` |
+| `NoiseInjectionConfig` | SEFD thermal noise injection | `enabled`, `sefd_file`, `eta_c` |
+| `ComponentSkyModelEntry` | JSON component catalogue entry | `type = "component_sky_model"`, `path` |
+| `ContinuumIAlphaModelEntry` | Continuum + $\alpha$ FITS pair | `type = "continuum_i_alpha"`, `stokes_i`, `alpha`, `reference_frequency_hz` |
+| `CasaTaylorTermsModelEntry` | CASA `.tt0` / `.tt1` pair | `type = "casa_taylor_terms"`, `tt0`, `tt1`, `reference_frequency_hz` |
+| `SpectralCubeModelEntry` | 3-D/4-D spectral cube entry | `type = "spectral_cube"`, `cube` |
+| `StaticStokesMapsModelEntry` | Static Stokes-I map entry | `type = "static_stokes_maps"`, `stokes_i` |
+
+To inspect the full JSON Schema programmatically:
+
+```bash
+python -c "import json; from skasim_planner.skasim_adapter import SimConfig; print(json.dumps(SimConfig.model_json_schema(), indent=2))"
+```

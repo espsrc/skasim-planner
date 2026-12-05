@@ -46,4 +46,4 @@ Every scientific value carries a provenance identifier (`provenance.py::Provenan
 - [Assumptions and trade-offs](assumptions.md) — approximations, measured errors, and validity limits
 - [Performance and caching](performance.md) — threading, gridding optimisations, and cache keys
 - [Phase 1 RFC](skasim-phase1-rfc.md) — upstream `espsrc/skasim` core split and fixes
-- [Benchmark suite](../benchmarks/README.md) — reproducible timing, scaling, and memory measurements
+- [Benchmark suite](https://github.com/espsrc/skasim-planner/blob/main/benchmarks/README.md) — reproducible timing, scaling, and memory measurements

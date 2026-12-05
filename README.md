@@ -48,6 +48,10 @@ cd web && npx tsc --noEmit -p . && npm run build
 
 ## Documentation
 
+Full user documentation (installation, use cases, UI guide, physics equations, and benchmarks) is published at **[https://espsrc.github.io/skasim-planner/](https://espsrc.github.io/skasim-planner/)** (built from `docs/` via `mkdocs build --strict`).
+
+Developer reference documents in this repository:
+
 - [docs/algorithms.md](docs/algorithms.md) — stage-by-stage physics, formulas, grids, provenance, and code pointers
 - [docs/assumptions.md](docs/assumptions.md) — assumptions, measured error bounds, and failure regimes
 - [docs/performance.md](docs/performance.md) — threading, gridding/FFT optimisations, and cache architecture

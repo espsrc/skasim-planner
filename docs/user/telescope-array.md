@@ -1,0 +1,89 @@
+# Telescope & Array
+
+The **Telescope** section at the top of the left setup panel selects the observatory, array assembly or configuration, and active station subset.
+
+---
+
+## Packaged telescope registry
+
+`skasim-planner` ships with **59 station layouts across 10 observatories** (synced from SKASim and Karabo 0.34.0 OSKAR `.tm` models; all 59 include station coordinates and work offline):
+
+| Observatory | Assemblies / Configurations | Stations | $B_{\max}$ range | Dish / station $D$ | Bundled SEFD |
+| --- | --- | ---: | --- | --- | --- |
+| **SKA-MID** | `AA0.5`, `AA1`, `AA2`, `AA*` (default), `AA4`, `SKA1MID` (legacy) | 4 – 197 | 1.4 – 159.6 km | 15 m (SKA) + 13.5 m (MeerKAT) | Bands 1, 2, 5a, 5b (<span class="prov-badge prov-skasim">SKASim rule</span>); Bands 3–4 (<span class="prov-badge prov-placeholder">Placeholder</span>) |
+| **SKA-LOW** | `AA0.5`, `AA1`, `AA2`, `AA*`, `AA4`, `SKA1LOW` (legacy) | 4 – 512 | 5.6 – 73.4 km | 38 m stations | 200 MHz flat (<span class="prov-badge prov-skasim">SKASim rule</span>) / Braun 2019 anchored (<span class="prov-badge prov-placeholder">Placeholder</span>) |
+| **MeerKAT** | `MeerKAT` | 64 | 7.7 km | 13.5 m | L-band (<span class="prov-badge prov-skasim">SKASim rule</span>) |
+| **VLA** | `VLA-A`, `B`, `C`, `D`, `BnA`, `CnB`, `DnC` | 27 | 1.0 – 36.6 km | 25 m | L-band (<span class="prov-badge prov-skasim">SKASim rule</span>) |
+| **e-MERLIN** | `with Lovell` (7 ant), `without Lovell` (6 ant) | 7 (6) | 217.5 km | 76.2 m (Lovell), 32 m, 31.1 m, 25 m | L-band (<span class="prov-badge prov-skasim">SKASim rule</span>) |
+| **LOFAR** | `LOFAR Dutch` (62 st), `LOFAR ILT` (76 st) | 62 / 76 | 120.2 / 1,980.5 km | 30.75 m / 56.5 m (HBA); 81.34 m / 65 m (LBA) | Custom `sefd_file` or visibility RMS |
+| **ALMA** | `cycle11.1` – `cycle11.10` (10 configs) | 43 | 0.16 – 16.2 km | 12 m (physical) | Custom `sefd_file` or visibility RMS |
+| **ATCA** | `1.5a–d`, `6a–d`, `750a–d`, `ew367`, `h75`, `h168`, `h214` (16 configs) | 6 | 3.75 – 6.0 km | 22 m | Custom `sefd_file` or visibility RMS |
+| **CARMA** | `a`, `b`, `c`, `d`, `e` | 15 | 0.06 – 1.68 km | 10.4 m (OVRO) + 6.1 m (BIMA) | Custom `sefd_file` or visibility RMS |
+| **SMA** | `subcompact`, `compact`, `compact.n`, `extended`, `vextended` | 7 | 0.07 – 0.47 km | 6 m (physical) | Custom `sefd_file` or visibility RMS |
+
+The six core observatories (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-MERLIN**, **LOFAR**) appear as direct quick-select pills; the remaining observatories (**ALMA**, **ATCA**, **CARMA**, **SMA**, plus any custom `.tm` telescopes) live in the **Other…** dropdown.
+
+!!! note "Switching observatories preserves your imaging passes"
+    Switching observatory selects its default configuration, retunes the receiver only if your current frequency falls outside its coverage, and picks an appropriate noise mode. It never overwrites your imaging passes, FoV, pixel count, or WSClean flags — use **Imaging passes → Suggest** if you want to resize the image to the new primary beam and PSF.
+
+---
+
+## e-MERLIN with and without Lovell
+
+Because SKASim defines a single `e-MERLIN` `.tm` telescope model (all 7 antennas), `skasim-planner` exposes named planner station subsets under **Configuration**:
+
+- **e-MERLIN with Lovell — 7 ant:** all 7 antennas including the 76.2 m Lovell Telescope (`SEFD = 40 Jy` in L-band). Lovell dominates natural sensitivity and sets the heterogeneous baseline beams (`PB FWHM ≈ 14.9′` at `1.51 GHz`).
+- **e-MERLIN without Lovell — 6 ant:** automatically flags the Lovell station index, leaving the six 25–32 m dishes (`PB FWHM ≈ 27.1′` at `1.51 GHz`).
+
+If you also flag or unflag individual stations manually in **Array & PSF**, the dropdown switches to `custom (N flagged)`.
+
+!!! warning "SKASim export for station subsets"
+    SKASim has no config-level station-flagging mechanism. Exported SKASim JSON always writes `"telescope": "e-MERLIN"` (the full 7-antenna layout), and the planner emits a diagnostic note reminding you that SKASim simulates all stations unless you edit its `.tm` layout file.
+
+---
+
+## Band-excluded stations (automatic)
+
+On **SKA-MID** assemblies that combine SKA 15 m dishes and MeerKAT 13.5 m dishes (`AA*`, `AA4`), MeerKAT dishes have receivers only in **Band 1** (`350–1050 MHz`) and **Band 2** (`950–1760 MHz`). When you tune into **Bands 3, 4, 5a, or 5b**, `skasim-planner` automatically excludes the MeerKAT stations from geometry, uv coverage, PSF, sensitivity, and effective primary beam calculations (matching SKASim's `1e12 Jy` sentinel in Bands 5a/5b).
+
+In the **Array & PSF** station map, band-excluded stations appear as muted hollow rings and cannot be unflagged manually while tuned to that band.
+
+---
+
+## Interactive station flagging
+
+Open the **Array & PSF** tab (`3`) to flag or unflag individual stations directly on the **Station layout** plot:
+
+- **Hover** any station marker to see its index (`#i`), station type, distance from array centre, and status.
+- **Click** a station to toggle its flagged state (flagged stations render as red `×` markers and are excluded from sensitivity, uv coverage, PSF, and effective primary beam). At least **2 stations** must remain active.
+- **Zoom** into dense cores with the **Full** / **Core** presets, **−** / **+** buttons, or the mouse wheel; clicking stacked markers at wide zoom toggles all co-located stations within `2.5 px` together.
+- Click **Unflag all (N)** in the plot header to restore every manually flagged station.
+
+---
+
+## Receiver bands
+
+`skasim-planner` defines official receiver bands for six observatories (displayed both in **Spectral setup → Continuum** and on the **Spectrum** tab's top receiver strip):
+
+| Observatory | Defined receiver bands (MHz) |
+| --- | --- |
+| **SKA-MID** | Band 1 (`350–1050`), Band 2 (`950–1760`), Band 3 (`1650–3050`), Band 4 (`2800–5180`), Band 5a (`4600–8500`), Band 5b (`8300–15400`) |
+| **SKA-LOW** | LOW (`50–350`), with continuum presets `full` (`200 / 300 MHz`) and four `75 MHz` quarters `q1`–`q4` |
+| **MeerKAT** | UHF (`544–1088`), L (`856–1712`), S (`1750–3500`, sub-band presets `S0`–`S4`) |
+| **VLA** | 4 (`54–86`), P (`224–480`), L (`1000–2000`), S (`2000–4000`), C (`4000–8000`), X (`8000–12000`), Ku (`12000–18000`), K (`18000–26500`), Ka (`26500–40000`), Q (`40000–50000`) |
+| **e-MERLIN** | L (`1250–1770`), C (`4300–7500`), K (`19000–25000`; 5 antennas, no Defford/Lovell) |
+| **LOFAR** | LBA (`10–90`), HBA Low (`110–190`), HBA Mid (`170–230`), HBA High (`210–250`) |
+
+In SKA-MID band overlap regions (e.g. `950–1050 MHz`), bands with a bundled SKASim SEFD table take precedence, followed by nearest band centre. Straddling two SKA-MID receiver bands triggers a `receiver_band_straddle` warning.
+
+---
+
+## Discovering custom OSKAR `.tm` layouts
+
+You can add custom arrays at runtime without modifying the package by pointing `--tm-dir` (CLI) or the `SKASIM_TM_DIR` / `SKASIM_KARABO_ROOT` environment variables at directories containing OSKAR `.tm` folders (each `.tm` folder must contain `position.txt` and `layout.txt`):
+
+```bash
+skasim-planner serve --tm-dir /path/to/my-arrays:/another/path
+```
+
+Custom arrays without an entry in `data/primary_beams.json` fall back to a generic `1.13 λ/D` cosine-taper primary beam labelled <span class="prov-badge prov-placeholder">Placeholder</span>.

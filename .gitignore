@@ -24,3 +24,6 @@ web/.vite/
 # Benchmark runs (track only benchmarks/results/latest/)
 benchmarks/results/*
 !benchmarks/results/latest/
+
+# MkDocs build output
+site/
