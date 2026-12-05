@@ -204,13 +204,13 @@ export function findTelescope(
 /** Observatories shown as prominent pills (in this order) when present in /api/telescopes. */
 export const CORE_OBSERVATORIES = ["SKA-MID", "SKA-LOW", "MeerKAT", "VLA", "e-MERLIN", "LOFAR"] as const;
 
-/** Allowed demo-field declinations (−80° to +80° in 10° steps). */
+/** Allowed demo-field declinations (+90° to −90° in 10° steps, north first). */
 export const DEMO_DEC_OPTIONS = [
-  -80, -70, -60, -50, -40, -30, -20, -10, 0, 10, 20, 30, 40, 50, 60, 70, 80,
+  90, 80, 70, 60, 50, 40, 30, 20, 10, 0, -10, -20, -30, -40, -50, -60, -70, -80, -90,
 ] as const;
 
 /** Default demo-field declination for a telescope latitude: nearest multiple of 10°,
- * clipped to [-80°, +80°] and declinations that reach at least 30° elevation at transit. */
+ * clipped to [-90°, +90°] and declinations that reach at least 30° elevation at transit. */
 export function defaultDemoDecDeg(latDeg: number): number {
   if (!Number.isFinite(latDeg)) return -30;
   const valid = DEMO_DEC_OPTIONS.filter((d) => 90 - Math.abs(latDeg - d) >= 30);

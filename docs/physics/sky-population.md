@@ -20,7 +20,7 @@ All built-in models are generated in memory and are deterministic. Each preview,
 
 ## 1. The demo field
 
-The planner starts with the three demo models centred on RA $= 150^\circ$, Dec $= -30^\circ$. **Add demo field** places them again at RA $= 150^\circ$ and a chosen declination between $-80^\circ$ and $+80^\circ$ in $10^\circ$ steps. The default is the multiple of $10^\circ$ nearest the telescope latitude that still reaches at least $30^\circ$ elevation at transit. The FR II galaxy is offset $(+5', +3')$ (east, north) from the demo centre and the HI disc $(-5', -4')$; the catalogue is centred on it. Re-adding the demo field replaces the previous demo models and leaves uploads and the synthetic background untouched.
+The planner starts with the three demo models centred on RA $= 150^\circ$, Dec $= -30^\circ$. **Add demo field** places them again at RA $= 150^\circ$ and a chosen declination between $+90^\circ$ and $-90^\circ$ in $10^\circ$ steps (listed north first). The default is the multiple of $10^\circ$ nearest the telescope latitude that still reaches at least $30^\circ$ elevation at transit. The FR II galaxy is offset $(+5', +3')$ (east, north) from the demo centre and the HI disc $(-5', -4')$; the catalogue is centred on it. Re-adding the demo field replaces the previous demo models and leaves uploads and the synthetic background untouched.
 
 The demo models are synthetic test objects. They are not drawn from a survey and are not meant to represent a typical patch of sky.
 

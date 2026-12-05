@@ -44,7 +44,7 @@ Inline point/Gaussian component models can be created programmatically via [`POS
 
 In **Target & sky models**, the **Demo field** row lets you (re-)add all three demo models at any declination:
 
-- **Declination selector (`−80°` to `+80°` in `10°` steps):** defaults automatically to the nearest multiple of `10°` to the active telescope's site latitude that reaches $\ge 30^\circ$ transit elevation (e.g. `−30°` for SKA-MID/SKA-LOW/MeerKAT, `+30°` for VLA, `+50°` for e-MERLIN/LOFAR, `−20°` for ALMA, `+20°` for SMA, `+40°` for CARMA). Switching telescopes updates this default unless you manually pick a declination.
+- **Declination selector (`+90°` to `−90°` in `10°` steps, north first):** defaults automatically to the nearest multiple of `10°` to the active telescope's site latitude that reaches $\ge 30^\circ$ transit elevation (e.g. `−30°` for SKA-MID/SKA-LOW/MeerKAT, `+30°` for VLA, `+50°` for e-MERLIN/LOFAR, `−20°` for ALMA, `+20°` for SMA, `+40°` for CARMA). Switching telescopes updates this default unless you manually pick a declination.
 - **Add demo field** button: places all three demo models at $\mathrm{RA} = 150^\circ$ and the chosen declination, replacing any previous demo models while keeping your uploaded models intact. Clicking it does **not** overwrite your phase centre — use a demo model's crosshair icon (`Fix centre`) or clear **Phase centre** to auto-centre on the demos.
 
 ---
@@ -90,7 +90,7 @@ At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a 
 1. **Phase centre (RA / Dec)** — target coordinates, offline target alias, or online Sesame lookup.
 2. **Drop zone** — drag and drop or browse FITS images, spectral cubes, CASA folders, or JSON/CSV catalogues.
 3. **Server path** — read a sky model directly from a path on the server disk (localhost only).
-4. **Demo field** — pick a declination (`−80°` to `+80°`) and click **Add demo field**.
+4. **Demo field** — pick a declination (`+90°` to `−90°`) and click **Add demo field**.
 5. **Background field & count** — field diameter as a fraction of primary-beam FWHM and requested galaxy count.
 6. **Seed & Add background sources** — reproducible realization seed (`1`–`5`) and generator button.
 7. **Include extended radio galaxies** — toggles multi-component FR I, FR II, and bent-tail radio galaxies in the synthetic background.
