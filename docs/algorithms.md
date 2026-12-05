@@ -346,7 +346,7 @@ I_pbcor(l, m) = I(l, m) / P_eff(l, m)       where P_eff(l, m) ≥ cutoff, else N
 ```
 
 - The division applies to the entire final plane (signal, CLEAN residuals, calibration scatter, and thermal noise).
-- The cutoff comes from the Overlays PB cutoff selector (default `0.2`, matching CASA `tclean` `pblimit` and max `5×` noise amplification; `None` = `0.0` leaves all `P_eff > 0` pixels unblanked), overridden by the active pass's WSClean `-primary-beam-limit` flag when present (WSClean's own default is `0.005`). Both HTTP `PreviewRequest.pb_cutoff` (`api/schemas.py`) and Python `estimate/primary_beam.py::pb_correct` accept `[0, 1)` (masking only `P_eff ≤ 0` or non-finite values when `cutoff = 0.0`); the UI warns below `valid_down_to_power`.
+- The cutoff comes from the Overlays PB cutoff selector (default `0.2`, matching CASA `tclean` `pblimit` and max `5×` noise amplification; `None`: no cutoff (only `P < 1e-6` is blanked)), overridden by the active pass's WSClean `-primary-beam-limit` flag when present (WSClean's own default is `0.005`). Both HTTP `PreviewRequest.pb_cutoff` (`api/schemas.py`) and Python `estimate/primary_beam.py::pb_correct` accept `[0, 1)` (blanking `P_eff < max(cutoff, 1e-6)` or non-finite values); the UI warns below `valid_down_to_power` when PB-corrected with a positive cutoff.
 - For continuum views, the divisor `P_eff(l, m) = Σ_f s_f P_eff(l, m, f)` uses the preview's frequency samples and band weights (assuming a flat spectrum). Single-channel views and 3-D FITS cubes divide each channel by its own frequency's `P_eff`.
 - Layer RMS, measured calibration DR, and thermal `σ` readouts remain in apparent (uncorrected) units; browser `σ` contours use local `σ(l, m) = σ₀ / P_eff(l, m)`.
 

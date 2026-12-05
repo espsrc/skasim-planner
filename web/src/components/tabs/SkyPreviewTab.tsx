@@ -322,6 +322,11 @@ export const MIN_SKY_ZOOM = 1 / 16;
 export const MAX_SKY_ZOOM = 256;
 const MIN_ZOOM_STEP = Math.log2(MIN_SKY_ZOOM);
 const MAX_ZOOM_STEP = Math.log2(MAX_SKY_ZOOM);
+/** Horizon-safe SIN pan bound (degrees) shared by drag-pan, click, wheel, and state commits. */
+export const MAX_SKY_PAN_DEG = 55;
+export function clampSkyPanDeg(v: number): number {
+  return Number.isFinite(v) ? Math.max(-MAX_SKY_PAN_DEG, Math.min(MAX_SKY_PAN_DEG, v)) : 0;
+}
 
 function formatZoomLabel(z: number): string {
   if (!Number.isFinite(z) || z <= 0) return "1×";
@@ -547,8 +552,8 @@ export function SkyPreviewTab({
 
   const commitZoomPan = (nz: number, nl: number, nm: number) => {
     const cz = Number.isFinite(nz) ? Math.min(MAX_SKY_ZOOM, Math.max(MIN_SKY_ZOOM, nz)) : 1;
-    const cl = Number.isFinite(nl) ? nl : 0;
-    const cm = Number.isFinite(nm) ? nm : 0;
+    const cl = clampSkyPanDeg(nl);
+    const cm = clampSkyPanDeg(nm);
     setLiveView({ zoom: cz, l: cl, m: cm });
     onZoomPan(cz, cl, cm);
   };
@@ -1455,8 +1460,10 @@ export function SkyPreviewTab({
       const rZoom = preview?.renderedZoom && preview.renderedZoom > 0 ? preview.renderedZoom : zoom;
       const baseFov = m ? (m.active_fov_deg > 0 ? m.active_fov_deg : m.fov_deg * rZoom) : 0;
       if (!(baseFov > 0)) {
-        setLiveView({ zoom: nextZoom, l: liveView.l, m: liveView.m });
-        onZoomPan(nextZoom, liveView.l, liveView.m);
+        const cl = clampSkyPanDeg(liveView.l);
+        const cm = clampSkyPanDeg(liveView.m);
+        setLiveView({ zoom: nextZoom, l: cl, m: cm });
+        onZoomPan(nextZoom, cl, cm);
         return;
       }
       const rect = canvas.getBoundingClientRect();
@@ -1465,8 +1472,8 @@ export function SkyPreviewTab({
       const deltaL = (cxFrac - (e.clientX - rect.left) / rect.width) * fov;
       const deltaM = (cxFrac - (e.clientY - rect.top) / rect.height) * fov;
       const blend = 1 - curZoom / nextZoom;
-      const nl = liveView.l + deltaL * blend;
-      const nm = liveView.m + deltaM * blend;
+      const nl = clampSkyPanDeg(liveView.l + deltaL * blend);
+      const nm = clampSkyPanDeg(liveView.m + deltaM * blend);
       setLiveView({ zoom: nextZoom, l: nl, m: nm });
       onZoomPan(nextZoom, nl, nm);
     };
@@ -1507,7 +1514,7 @@ export function SkyPreviewTab({
     const rect = e.currentTarget.getBoundingClientRect();
     if (!(rect.width > 0) || !(rect.height > 0) || !(liveFovDeg > 0)) return;
     const maxPan = Math.min(
-      55,
+      MAX_SKY_PAN_DEG,
       Math.max(
         preview.meta.active_fov_deg,
         preview.meta.pb_fwhm_deg,
@@ -1516,7 +1523,8 @@ export function SkyPreviewTab({
         Math.abs(p.startM) + liveFovDeg,
       ),
     );
-    const clampPan = (v: number) => (maxPan > 0 ? Math.max(-maxPan, Math.min(maxPan, v)) : v);
+    const clampPan = (v: number) =>
+      maxPan > 0 ? Math.max(-maxPan, Math.min(maxPan, v)) : clampSkyPanDeg(v);
     p.latestL = clampPan(p.startL + dx * (liveFovDeg / rect.width));
     p.latestM = clampPan(p.startM + dy * (liveFovDeg / rect.height));
 
@@ -1564,8 +1572,8 @@ export function SkyPreviewTab({
     const y = e.clientY - rect.top;
     const centerX = (m.size / 2 + 0.5) * (rect.width / m.size);
     const centerY = (m.size / 2 + 0.5) * (rect.height / m.size);
-    const lDeg = liveView.l - (x - centerX) * (fovNow / rect.width);
-    const mDeg = liveView.m - (y - centerY) * (fovNow / rect.height);
+    const lDeg = clampSkyPanDeg(liveView.l - (x - centerX) * (fovNow / rect.width));
+    const mDeg = clampSkyPanDeg(liveView.m - (y - centerY) * (fovNow / rect.height));
     commitZoomPan(liveView.zoom, lDeg, mDeg);
   };
 
@@ -1688,7 +1696,7 @@ export function SkyPreviewTab({
             title={
               pbCutoff > 0
                 ? `Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Overlays (${fmtPbPct(pbCutoff)}) sets the mask.`
-                : "Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Overlays is None (all P > 0 pixels kept)."
+                : "Divide the full image, including noise and imaging effects, by primary-beam power. The PB cutoff in Overlays is None: no cutoff (only P < 1e-6 is blanked)."
             }
             onClick={() => onPbCorrectedChange(!pbCorrected)}
           >
@@ -1735,7 +1743,7 @@ export function SkyPreviewTab({
             if (!m || !model) return;
             const extent = Math.max(model.max_l_deg - model.min_l_deg, model.max_m_deg - model.min_m_deg);
             const fit = extent > 0 ? m.active_fov_deg / (1.25 * extent) : MAX_SKY_ZOOM;
-            const nextZoom = 2 ** Math.max(0, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
+            const nextZoom = 2 ** Math.max(MIN_ZOOM_STEP, Math.min(MAX_ZOOM_STEP, Math.floor(Math.log2(fit))));
             commitZoomPan(nextZoom, (model.min_l_deg + model.max_l_deg) / 2, (model.min_m_deg + model.max_m_deg) / 2);
           }}
         >
@@ -2304,8 +2312,11 @@ export function SkyPreviewTab({
                       ...[...PB_CUTOFF_OPTIONS.slice(1), { value: pbCutoff, label: fmtPbPct(pbCutoff) }]
                         .sort((a, b) => b.value - a.value),
                     ];
+                const pbCutoffTitle = pbCutoffFromFlag
+                  ? "set by -primary-beam-limit in the WSClean parameters"
+                  : "Minimum primary-beam power retained in the PB-corrected view. None: no cutoff (only P < 1e-6 is blanked).";
                 return (
-                  <label className="insp-row overlay-pb-cutoff">
+                  <label className="insp-row overlay-pb-cutoff" title={pbCutoffTitle}>
                     <span>PB cutoff</span>
                     <select
                       className="select-sm"
@@ -2313,11 +2324,7 @@ export function SkyPreviewTab({
                       value={selectedVal}
                       disabled={pbCutoffFromFlag}
                       onChange={(e) => onPbCutoffChange(Number(e.target.value))}
-                      title={
-                        pbCutoffFromFlag
-                          ? "set by -primary-beam-limit in the WSClean parameters"
-                          : "Minimum primary-beam power retained in the PB-corrected view (None keeps all P > 0 pixels)"
-                      }
+                      title={pbCutoffTitle}
                     >
                       {opts.map((opt) => (
                         <option key={opt.value} value={opt.value}>
@@ -2328,7 +2335,7 @@ export function SkyPreviewTab({
                   </label>
                 );
               })()}
-              {meta?.pb_profile && pbCutoff < meta.pb_profile.valid_down_to_power && (
+              {pbCorrected && pbCutoff > 0 && meta?.pb_profile && pbCutoff < meta.pb_profile.valid_down_to_power && (
                 <small className="sky-side-meta">Cutoff below beam model validity</small>
               )}
               {display.showContours && (

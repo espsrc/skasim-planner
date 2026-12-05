@@ -383,18 +383,8 @@ def test_pb_cutoff_zero_unblanked_preview_and_fits():
                 plane = np.frombuffer(resp.content, dtype="<f4").reshape((64, 64))
                 assert not np.isinf(plane).any()
                 assert int(np.isfinite(plane).sum()) > int(np.isfinite(plane_cut).sum())
-                if beam_model == "skasim":
-                    assert np.isfinite(plane).all()
-
-        # Extreme zoom-out with Gaussian beam must convert float32 overflow to NaN (no +-inf)
-        r_wide = client.post(
-            "/api/preview",
-            json={**base_payload, "beam_model": "skasim", "zoom": 0.0625, "pb_cutoff": 0.0},
-        )
-        assert r_wide.status_code == 200
-        plane_wide = np.frombuffer(r_wide.content, dtype="<f4").reshape((64, 64))
-        assert not np.isinf(plane_wide).any()
-        assert np.isfinite(plane_wide).any()
+                finite_vals = plane[np.isfinite(plane)]
+                assert np.all(np.abs(finite_vals) < 1e30)
 
         # FITS export with pb_cutoff=0.0 succeeds with PBCUTOFF=0.0 and no +-inf
         r_fits = client.post(
@@ -407,3 +397,41 @@ def test_pb_cutoff_zero_unblanked_preview_and_fits():
             assert hdul[0].header["PBCUTOFF"] == 0.0
             assert not np.isinf(hdul[0].data).any()
             assert np.isfinite(hdul[0].data).any()
+
+
+def test_pb_cutoff_zero_skasim_zoom_out_blanks_tiny_gain():
+    """Cutoff 0 ('None') blanks P < 1e-6 in preview and FITS so wide skasim zoom stays bounded."""
+    from skasim_planner.estimate.primary_beam import pb_correct
+
+    corr = pb_correct(np.ones(3), np.array([1e-6, 9e-7, 1e-40]), cutoff=0.0)
+    assert corr[0] == pytest.approx(1e6)
+    assert np.isnan(corr[1]) and np.isnan(corr[2])
+
+    run, _, _, _ = _parity_run(False)
+    req = dict(
+        config=run.config.model_dump(mode="json"),
+        size=64,
+        zoom=0.0625,
+        view="restored",
+        beam_model="skasim",
+        pb_corrected=True,
+        pb_cutoff=0.0,
+        noise=True,
+    )
+    with TestClient(create_app()) as client:
+        r_prev = client.post("/api/preview", json=req)
+        assert r_prev.status_code == 200
+        plane = np.frombuffer(r_prev.content, dtype="<f4").reshape((64, 64))
+        assert not np.isinf(plane).any()
+        assert np.isfinite(plane).any() and np.isnan(plane).any()
+        assert float(np.nanmax(np.abs(plane))) < 1e30
+
+        r_fits = client.post("/api/preview/fits", json=req)
+        assert r_fits.status_code == 200
+        with fits.open(BytesIO(r_fits.content)) as hdul:
+            data = hdul[0].data
+            assert hdul[0].header["PBCOR"]
+            assert hdul[0].header["PBCUTOFF"] == 0.0
+            assert not np.isinf(data).any()
+            assert np.isfinite(data).any() and np.isnan(data).any()
+            assert float(np.nanmax(np.abs(data))) < 1e30

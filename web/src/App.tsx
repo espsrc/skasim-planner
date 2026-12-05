@@ -27,7 +27,14 @@ import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
 import { ConfigTab } from "./components/tabs/ConfigTab";
-import { DEFAULT_SKY_DISPLAY, MAX_SKY_ZOOM, MIN_SKY_ZOOM, SkyPreviewTab, type SkyDisplay } from "./components/tabs/SkyPreviewTab";
+import {
+  DEFAULT_SKY_DISPLAY,
+  MAX_SKY_ZOOM,
+  MIN_SKY_ZOOM,
+  SkyPreviewTab,
+  clampSkyPanDeg,
+  type SkyDisplay,
+} from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadBlob, downloadTextFile } from "./utils/canvasExport";
 import { useUvRange } from "./utils/uvRange";
@@ -1041,8 +1048,8 @@ export function App() {
   const handleZoomPan = useCallback((z: number, l: number, m: number) => {
     const nz = Number.isFinite(z) ? Math.min(MAX_SKY_ZOOM, Math.max(MIN_SKY_ZOOM, z)) : 1;
     setZoom(nz);
-    setCenterL(Number.isFinite(l) ? l : 0);
-    setCenterM(Number.isFinite(m) ? m : 0);
+    setCenterL(clampSkyPanDeg(l));
+    setCenterM(clampSkyPanDeg(m));
   }, []);
 
   // Keep the pan centre inside the active pass when its FoV shrinks (e.g. Fix trims the FoV).

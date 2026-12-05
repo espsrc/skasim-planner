@@ -76,6 +76,8 @@ AIRY_FWHM_COEFF = 2.0 * AIRY_HALF_POWER_X / math.pi
 # First positive zero of J_1(x) (Airy first null).
 AIRY_FIRST_NULL_X = 3.8317059702075125
 DEFAULT_PB_CUTOFF = 0.2
+# Minimum primary-beam power ever divided by in PB correction (even for cutoff=0 / "None").
+MIN_PB_CORRECTION_GAIN = 1e-6
 MIN_ELEVATION_DEG = 5.0
 _LN2 = math.log(2.0)
 _TWO_LN2 = 2.0 * _LN2
@@ -2050,12 +2052,13 @@ def pb_correct(
     *,
     cutoff: float = DEFAULT_PB_CUTOFF,
 ) -> NDArray[np.float64]:
-    """Divide ``image`` by ``pb_map`` where ``pb_map >= cutoff``, setting masked pixels to NaN."""
+    """Divide ``image`` by ``pb_map`` where ``pb_map >= max(cutoff, 1e-6)``, else NaN."""
     if not 0.0 <= cutoff < 1.0:
         raise ValueError(f"cutoff must lie in [0, 1), got {cutoff!r}")
     img = _as_float_array(image)
     pb = _as_float_array(pb_map)
-    keep = np.isfinite(pb) & (pb >= cutoff) & (pb > 0.0)
+    floor = max(float(cutoff), MIN_PB_CORRECTION_GAIN)
+    keep = np.isfinite(pb) & (pb >= floor)
     safe_pb = np.where(keep, pb, 1.0)
     with np.errstate(over="ignore", invalid="ignore"):
         out = np.where(keep, img / safe_pb, np.nan)

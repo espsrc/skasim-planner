@@ -512,16 +512,6 @@ export function parsePbLimit(flags: string | null | undefined): number | null {
   return found;
 }
 
-/** Replace (or strip) `-primary-beam-limit` tokens, preserving every other flag. */
-export function withPbLimit(flags: string | null | undefined, limit: number | null): string {
-  const rest = (flags ?? "").replace(PB_LIMIT_FLAG_RE, " ").replace(/\s{2,}/g, " ").trim();
-  const parts = [rest];
-  if (limit != null && Number.isFinite(limit) && limit > 0 && limit < 1) {
-    parts.push(`-primary-beam-limit ${Number(limit.toPrecision(4))}`);
-  }
-  return parts.filter(Boolean).join(" ");
-}
-
 /** Resolve the active pass's PB cutoff from its WSClean flags (default 0.2 when absent). */
 export function effectivePassPbCutoff(
   pass: Pick<ImagingPassConfig, "imager" | "wsclean_command"> | null | undefined,
