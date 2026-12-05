@@ -120,8 +120,8 @@ Every level in `sidelobe_ladder` operates on a `PAD = 5` padded grid (`n = 5 · 
 
 ## 5. Byte-parity tests
 
-`tests/test_calerrors.py` (`tests/data/calerrors_parity.json`, 32 entries from `40f6eff`) and `tests/test_primary_beam_integration.py` (`tests/data/primary_beam_phase2_parity.json`, 264 hashes from `40f6eff`) check SHA-256 digests of `float32` preview/FITS bytes, which depend on BLAS reduction order (`estimate/smearing.py` `cgemm`) but not on `SKASIM_FFT_THREADS`.
+`tests/test_calerrors.py` (`tests/data/calerrors_parity.json`, 32 entries from `b25293a`) and `tests/test_primary_beam_integration.py` (`tests/data/primary_beam_phase2_parity.json`, 264 hashes from `b25293a`) check SHA-256 digests of `float32` preview/FITS bytes, which depend on BLAS reduction order (`estimate/smearing.py` `cgemm`) but not on `SKASIM_FFT_THREADS`.
 
 - **Session pinning:** `tests/conftest.py` forces `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, and `MKL_NUM_THREADS` to `1` before NumPy is imported; if NumPy was already imported first, the parity tests skip rather than fail.
 - **Environment fingerprint:** Each fixture records `numpy_version`, the build-time `openblas configuration` string, the OpenBLAS kernel selected at run time (`blas_runtime_core`, read from the loaded library; DYNAMIC_ARCH builds pick it per CPU), NumPy's run-time SIMD features (`simd_found`) and `blas_threads`. On any mismatch the parity tests skip with the regeneration command instead of failing or silently passing; on another machine, regenerate the fixtures locally first.
-- **Regenerating fixtures:** Run `python tests/tools/regenerate_parity.py` to extract `src/` from `40f6eff` via `git archive` into temporary directories and rebuild both JSON fixtures in isolated subprocesses under the pinned thread count.
+- **Regenerating fixtures:** Run `python tests/tools/regenerate_parity.py` to extract `src/` from `b25293a` via `git archive` into temporary directories and rebuild both JSON fixtures in isolated subprocesses under the pinned thread count.

@@ -27,7 +27,7 @@ from skasim_planner.models import demo_frii
 from skasim_planner.models.schemas import InlineSourceInput, build_inline_catalogue
 from skasim_planner.skasim_adapter import export_skasim_config, resolve_run
 
-# SHA-256 digests from the source archived at 40f6eff4b930431b662780f36faa1f83b57b3c74
+# SHA-256 digests from the source archived at b25293a45c9f49210a79acfa737f15ac009b0d4a
 # with beam_model="skasim".
 HASH_FILE = Path(__file__).parent / "data" / "primary_beam_phase2_parity.json"
 LEGACY_ESTIMATE_FIELDS = (
