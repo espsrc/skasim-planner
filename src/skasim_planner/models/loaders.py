@@ -596,14 +596,21 @@ def validate_models(
 ) -> list[DiagnosticCheck]:
     """Collect file checks and checks that depend on the resolved observation."""
     checks = []
-    if sum(model.kind == "component_sky_model" for model in models) > 1:
+    n_components = sum(model.kind == "component_sky_model" for model in models)
+    if n_components > 1:
+        # SKASim accepts one component_sky_model; the planner's export merges them by default
+        # (models/combined_catalogue.json) and refuses the export only when merging is off.
         checks.append(
             DiagnosticCheck(
-                severity=Severity.ERROR,
+                severity=Severity.INFO,
                 source="SKASim schema",
                 field="models",
                 code="multiple_component_models",
-                message="Provide at most one component_sky_model.",
+                message=(
+                    f"{n_components} component catalogues are selected. SKASim accepts one "
+                    "component_sky_model, so the export merges them into "
+                    "models/combined_catalogue.json."
+                ),
             )
         )
     for model in models:

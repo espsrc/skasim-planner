@@ -33,6 +33,7 @@ from skasim_planner.presets import (
     parse_coords,
     resolve_target_name,
 )
+from skasim_planner.provenance import CheckSeverity as Severity
 from skasim_planner.skasim_adapter import resolve_run
 
 
@@ -217,7 +218,10 @@ def test_inline_sources_and_catalogue_import():
         load_json_catalogue(json.dumps(rows))
     with pytest.raises(ValidationError, match="Gaussian"):
         InlineSourceInput(flux_jy=1, major_axis_arcsec=3)
-    assert validate_models([model, model])[0].code == "multiple_component_models"
+    multi = validate_models([model, model])[0]
+    assert multi.code == "multiple_component_models"
+    assert multi.severity == Severity.INFO  # export merges them (merge_catalogues=True)
+    assert "merges" in multi.message
 
 
 def test_csv_aliases_and_bad_rows():

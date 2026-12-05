@@ -1696,12 +1696,14 @@ export const SetupPanel = memo(function SetupPanel({
                   <option value={300}>300 src</option>
                   <option value={1000}>1000 src</option>
                 </select>
+              </div>
+              <div className="inline-fields">
                 <select
                   aria-label="Background realization seed"
                   value={bgSeed}
                   onChange={(e) => setBgSeed(Number(e.target.value))}
                   title="Realization seed (same inputs and seed produce the identical catalogue)"
-                  style={{ flex: 1, minWidth: 0 }}
+                  style={{ width: 80, flex: "none" }}
                 >
                   {[1, 2, 3, 4, 5].map((s) => (
                     <option key={s} value={s}>
@@ -1709,16 +1711,17 @@ export const SetupPanel = memo(function SetupPanel({
                     </option>
                   ))}
                 </select>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1 }}
+                  disabled={bgBusy}
+                  title="Generate a synthetic extragalactic radio-source catalogue around the current phase centre (counts: Matthews et al. 2021; 1 µJy flux floor at 1.4 GHz)"
+                  onClick={() => void addBackgroundSources()}
+                >
+                  {bgBusy ? "Generating…" : "Add background sources"}
+                </button>
               </div>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={bgBusy}
-                title="Generate a synthetic extragalactic radio-source catalogue around the current phase centre (counts: Matthews et al. 2021; 1 µJy flux floor at 1.4 GHz)"
-                onClick={() => void addBackgroundSources()}
-              >
-                {bgBusy ? "Generating…" : "Add background sources"}
-              </button>
               {bgNotice && (
                 <div
                   role="status"
@@ -2239,7 +2242,7 @@ export const SetupPanel = memo(function SetupPanel({
                           min={0}
                           step={0.5}
                           allowEmpty
-                          placeholder="1.0"
+                          placeholder="0.3"
                           value={activePass.auto_threshold ?? null}
                           onClear={() => updatePass({ auto_threshold: null })}
                           onCommit={(v) => updatePass({ auto_threshold: v })}
