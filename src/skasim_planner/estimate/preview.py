@@ -843,6 +843,19 @@ def _dirty_channel_grid_freq(f_ch: float, mean_freq: float, step: float = 0.005)
     return round(float(mean_freq * np.exp(bucket * step)), 6)
 
 
+def _channel_noise_grid_freq(f_ch: float, mean_freq: float, narrow: bool, view: str) -> float:
+    """Return the UV-grid frequency for single-channel noise/dirty rendering (M4).
+
+    Shared by 2-D single-channel previews and 3-D FITS cube exports so wideband
+    restored cubes grid noise at exact ``f_ch`` (matching 2-D single-channel
+    previews) instead of snapping to 5 coarse sub-bands, narrowband restored
+    cubes reuse ``mean_freq``, and dirty views share 0.5% logarithmic slabs.
+    """
+    if view == "restored":
+        return float(mean_freq) if narrow else float(f_ch)
+    return _dirty_channel_grid_freq(float(f_ch), float(mean_freq))
+
+
 def _uv_grid_key(imaging, n, cs, noise, freqs):
     """Cache key of a preview uv grid: imaging (dirty-beam) and/or noise-power grids."""
     return ("imaging" if imaging else "noise", n, cs, bool(noise), freqs)
@@ -1346,13 +1359,8 @@ def render_sky_preview(
             grid_freqs = None
             if channel is not None:
                 mean_f = float(run.channel_frequencies_mhz.mean())
-                if run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz:
-                    if view == "restored":
-                        grid_freqs = (mean_f,)
-                    else:
-                        grid_freqs = (_dirty_channel_grid_freq(float(freqs[0]), mean_f),)
-                else:
-                    grid_freqs = tuple(freqs)
+                narrow = run.grid.bandwidth_mhz <= 0.05 * run.config.observation.frequency_mhz
+                grid_freqs = (_channel_noise_grid_freq(float(freqs[0]), mean_f, narrow, view),)
 
             def build_grid():
                 return grid_visibilities(
@@ -1684,7 +1692,6 @@ def render_sky_preview_fits(
             return kern_r32
 
         local_tn: OrderedDict[float, np.ndarray] = OrderedDict()
-        subband_freqs = weights.frequencies_mhz
         cube = np.empty((n_chan, size, size), dtype=np.float32)
         gen_flux = {
             "I": run.config.source_flux_jy,
@@ -1747,14 +1754,7 @@ def render_sky_preview_fits(
                 if singleton_val:
                     _splat(plane, ch_n // 2 + cl / ch_cs, ch_n // 2 + cm / ch_cs, singleton_val)
             if observed:
-                if view == "dirty":
-                    f_grid = _dirty_channel_grid_freq(f_ch, mean_freq)
-                else:
-                    f_grid = (
-                        mean_freq
-                        if narrow
-                        else float(subband_freqs[int(np.abs(subband_freqs - f_ch).argmin())])
-                    )
+                f_grid = _channel_noise_grid_freq(f_ch, mean_freq, narrow, view)
                 if view == "dirty" or use_noise:
                     g, sw, g2, sn = _get_uv(f_grid)
                 if wide_ch is not None:

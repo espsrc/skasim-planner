@@ -721,3 +721,77 @@ def test_h4_model_detectability_edge_cases():
     assert det_d.apparent_flux_jy == pytest.approx(-1.0, rel=1e-3)
     assert det_d.peak_jy_per_beam == pytest.approx(1.0, rel=1e-2)
     assert det_d.peak_snr == pytest.approx(1.0 / 0.028, rel=1e-2)
+
+
+def test_m4_consistent_noise_f_grid_between_2d_preview_and_fits_cube():
+    """M4: wideband single-channel restored preview and FITS cube plane use consistent f_grid."""
+    import io
+
+    import numpy as np
+    from astropy.io import fits
+
+    from skasim_planner.estimate import _details, _sensitivity
+    from skasim_planner.estimate.preview import render_sky_preview, render_sky_preview_fits
+
+    cfg = {
+        "telescope": "SKA-LOW-AAstar",
+        "telescope_version": "ska-ost-array-config-2.3.1",
+        "center": "10h00m00.00s -30d00m00.0s",
+        "observation": {
+            "frequency_mhz": 200.0,
+            "bandwidth_mhz": 300.0,
+            "n_channels": 12,
+            "observation_time_s": 600,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
+            "eta_c": 0.88,
+        },
+        "imaging": [
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "fov_deg": 4.0,
+                "pixels": 1024,
+                "robust": 0.0,
+            }
+        ],
+    }
+    run, tag, wt, psf = _details(cfg, "cube", "nearest", False, {})
+    _, cont_rms, ch0_rms = _sensitivity(run, wt, channel=0, tag=tag)
+    # Channel 0 is at 62.5 MHz (far from 80 MHz subband). Both use seed=1 (same white noise).
+    prev_2d = render_sky_preview(
+        run,
+        tag,
+        psf,
+        wt,
+        cont_rms,
+        channel_rms_jy=ch0_rms,
+        size=64,
+        view="restored",
+        channel=0,
+        noise=True,
+        seed=1,
+        models=(),
+    )
+    raw, is_cube, _ = render_sky_preview_fits(
+        run,
+        tag,
+        psf,
+        wt,
+        cont_rms,
+        size=64,
+        view="restored",
+        noise=True,
+        seed=1,
+        models=(),
+    )
+    assert is_cube is True
+    with fits.open(io.BytesIO(raw)) as hdul:
+        plane0 = hdul[0].data[0][::-1, :]
+    img_2d = np.asarray(prev_2d.image, dtype=np.float64)
+    img_3d = np.asarray(plane0, dtype=np.float64)
+    rel_diff = float(np.linalg.norm(img_2d - img_3d) / np.linalg.norm(img_2d))
+    assert rel_diff < 1e-4
