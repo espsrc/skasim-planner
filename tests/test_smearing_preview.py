@@ -1251,7 +1251,8 @@ def test_headline_time_smearing_circumpolar_small_loss_matches_bridle_schwab():
     assert got_exact == pytest.approx(float(bs_quad), abs=5e-5)
     assert (1.0 - got_exact) == pytest.approx(1.0 - float(bs_quad), rel=0.02)
 
-    # 2. Real SKA-MID array pointed at the South Celestial Pole (Dec = -89.95 deg), small loss
+    # 2. Real SKA-MID array at the South Celestial Pole (Dec = -89.95 deg): a 12 h track gives a
+    # round PSF, and the radius is chosen for a 2% Bridle & Schwab loss (a non-vacuous check).
     cfg_scp = {
         "telescope": "SKA-MID-AA0.5",
         "center": "00h00m00.00s -89d57m00.0s",
@@ -1259,7 +1260,7 @@ def test_headline_time_smearing_circumpolar_small_loss_matches_bridle_schwab():
             "frequency_mhz": 1400.0,
             "bandwidth_mhz": 20.0,
             "n_channels": 8,
-            "observation_time_s": 3600,
+            "observation_time_s": 43200,
         },
         "noise_injection": {"enabled": False},
         "imaging": [
@@ -1273,14 +1274,17 @@ def test_headline_time_smearing_circumpolar_small_loss_matches_bridle_schwab():
             }
         ],
     }
-    run_scp = resolve_run(cfg_scp, dump_time_s=2.0)
+    tau_scp = 8.0
+    run_scp = resolve_run(cfg_scp, dump_time_s=tau_scp)
     uv_scp = compute_uv_samples(run_scp)
     wt_scp = compute_weights(run_scp, uv_scp, "cont")
     psf_scp = compute_psf(run_scp, uv_scp, wt_scp)
+    assert psf_scp.maj_arcsec / psf_scp.min_arcsec < 1.05
     beam_scp = math.sqrt(psf_scp.maj_arcsec * psf_scp.min_arcsec)
-    r_small = 150.0
+    r_loss = math.sqrt(0.02 / 1.22e-9) * beam_scp / tau_scp
     got_scp = headline_time_smearing(
-        run_scp, wt_scp, r_small, psf_scp.maj_arcsec, psf_scp.min_arcsec, psf_scp.pa_deg
+        run_scp, wt_scp, r_loss, psf_scp.maj_arcsec, psf_scp.min_arcsec, psf_scp.pa_deg
     )
-    _, bs_scp = bridle_schwab_smearing(r_small, beam_scp, 2.5, 1400.0, dump_s=2.0)
-    assert got_scp == pytest.approx(float(bs_scp), abs=5e-4)
+    _, bs_scp = bridle_schwab_smearing(r_loss, beam_scp, 2.5, 1400.0, dump_s=tau_scp)
+    assert 0.01 < 1.0 - float(bs_scp) < 0.03
+    assert (1.0 - got_scp) == pytest.approx(1.0 - float(bs_scp), rel=0.05)
