@@ -1384,7 +1384,7 @@ def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> Sme
     ref_f = float(ref_arr[int(np.abs(ref_arr - f_mhz).argmin())])
     r_f = ref_f / f_mhz
     nat = weights.density.natural[::b_step]
-    wt = nat[None, :] * weights.sample_gain(u * r_f, v * r_f)
+    wt = nat[None, :] * weights.sample_gain(u, v, density_scale=r_f)
 
     a_uu, a_uv = _fit_uv_velocity_2x2(wt, u, v, meridian, sd)
     w_tot = float(np.sum(wt))

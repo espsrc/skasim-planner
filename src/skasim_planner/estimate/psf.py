@@ -201,7 +201,13 @@ def grid_visibilities(
         sub_idx = np.abs(f_arr[:, None] - ref[None, :]).argmin(axis=1)
         ratio = ref[sub_idx] / f_arr
         ref_scales = ref * (1e6 / C_M_S)
-    reuse_band = sub_idx is not None and nf > len(ref_scales)
+    has_uv_mod = bool(weights.density.minuv or weights.density.maxuv or weights.taper_arcsec)
+    reuse_band = (
+        sub_idx is not None
+        and nf > len(ref_scales)
+        and not has_uv_mod
+        and weights.density.dropped_fraction == 0.0
+    )
     used_bands = np.unique(sub_idx) if reuse_band else ()
 
     bx, by, bz, perm = baseline_vectors_ordered(run.array)
@@ -269,7 +275,8 @@ def grid_visibilities(
                         if noise:
                             sn += sn_inc
                     else:
-                        gain = weights._sample_gain_scaled(um, vm, f_sc * float(ratio[k]))
+                        d_sc = f_sc * float(ratio[k]) if rescale_gain else f_sc
+                        gain = weights._sample_gain_scaled(um, vm, f_sc, density_scale=d_sc)
                         wt_full = (natb * gain).astype(np.float32, copy=False)
                         sw += float(2.0 * wt_full.sum(dtype=np.float64))
                         if noise:
@@ -332,7 +339,8 @@ def grid_visibilities(
                         if noise:
                             sn += sn_inc
                     else:
-                        gain = weights._sample_gain_scaled(um, vm, f_sc * float(ratio[k]))
+                        d_sc = f_sc * float(ratio[k]) if rescale_gain else f_sc
+                        gain = weights._sample_gain_scaled(um, vm, f_sc, density_scale=d_sc)
                         wt_tile = (natb * gain).astype(np.float32, copy=False)
                         sw += float(2.0 * wt_tile.sum(dtype=np.float64))
                         if noise:

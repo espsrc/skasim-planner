@@ -311,7 +311,7 @@ def _ref_grid_visibilities(
         gain = (
             weights.sample_gain(u, v)
             if ratio[k] == 1
-            else weights.sample_gain(u * ratio[k], v * ratio[k])
+            else weights.sample_gain(u, v, density_scale=ratio[k])
         )
         wt = weights.density.natural * gain
         sw += float(2 * wt.sum())

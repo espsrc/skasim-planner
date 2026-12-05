@@ -138,3 +138,115 @@ def test_m5_weight_flags_python_api_and_diagnostics():
 
     est_bad = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight briggs nope"})
     assert "invalid_wsclean_flag" in [c.code for c in est_bad.checks]
+
+
+def test_m2_uv_cuts_and_taper_in_true_channel_wavelengths():
+    """M2: uv cuts and Gaussian taper apply at true channel wavelengths, not rescaled density uv."""
+    import numpy as np
+
+    from skasim_planner.estimate.psf import grid_visibilities
+    from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples, uv_chunks
+    from skasim_planner.estimate.weighting import compute_weights
+    from skasim_planner.skasim_adapter import resolve_run
+
+    # 1. UV cuts at 55 MHz (nearest density subband 80 MHz, ratio = 1.4545)
+    cfg_cut = {
+        "telescope": "SKA-LOW-AAstar",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {
+            "frequency_mhz": 200.0,
+            "bandwidth_mhz": 300.0,
+            "n_channels": 30,
+            "observation_time_s": 600,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
+        },
+        "imaging": [
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "fov_deg": 4.0,
+                "pixels": 2048,
+                "robust": 5.0,
+                "wsclean_command": "wsclean -minuv-l 1000 -maxuv-l 10000",
+            }
+        ],
+    }
+    run_cut = resolve_run(cfg_cut)
+    wt_cut = compute_weights(run_cut, compute_uv_samples(run_cut), "cube")
+    f_ch0 = float(run_cut.channel_frequencies_mhz[0])
+    f_sub0 = float(wt_cut.frequencies_mhz[0])
+    ratio0 = f_sub0 / f_ch0
+    lim = ARCSEC / (2.0 * run_cut.geometries["cube"].effective_cell_size_arcsec)
+    expected_sw = 0.0
+    for _, u0, v0 in uv_chunks(run_cut, run_cut.n_timesteps, [f_ch0]):
+        q0 = np.hypot(u0, v0)
+        valid = (np.abs(u0) < lim) & (np.abs(v0) < lim) & (q0 >= 1000.0) & (q0 <= 10000.0)
+        nat = np.broadcast_to(wt_cut.density.natural, q0.shape)
+        expected_sw += float(2.0 * nat[valid].sum())
+    _, u_first, v_first = next(uv_chunks(run_cut, run_cut.n_timesteps, [f_ch0]))
+    q_first = np.hypot(u_first, v_first)
+    g_first = wt_cut.sample_gain(u_first, v_first, density_scale=ratio0)
+    assert int(np.count_nonzero((q_first < 1000.0) & (g_first > 0))) == 0
+    assert int(np.count_nonzero((q_first > 10000.0) & (g_first > 0))) == 0
+    in_first = (
+        (np.abs(u_first) < lim)
+        & (np.abs(v_first) < lim)
+        & (q_first >= 1000.0)
+        & (q_first <= 10000.0)
+    )
+    assert int(np.count_nonzero(in_first & (g_first == 0))) == 0
+    _, sw, _, _, _ = grid_visibilities(
+        run_cut,
+        wt_cut,
+        256,
+        np.deg2rad(4.0 / 256),
+        "nearest",
+        False,
+        frequencies_mhz=[f_ch0],
+        n_dumps=run_cut.n_timesteps,
+        rescale_gain=True,
+    )
+    assert sw == pytest.approx(expected_sw, rel=1e-3)
+
+    # 2. Gaussian taper at 55 MHz (natural R=5): total weighted sum matches true 55 MHz taper
+    cfg_tap = {
+        **cfg_cut,
+        "imaging": [
+            {
+                "tag": "cube",
+                "imager": "wsclean",
+                "spectral_mode": "cube",
+                "fov_deg": 4.0,
+                "pixels": 2048,
+                "robust": 5.0,
+                "wsclean_command": "wsclean -taper-gaussian 60asec",
+            }
+        ],
+    }
+    run_tap = resolve_run(cfg_tap)
+    wt_tap = compute_weights(run_tap, compute_uv_samples(run_tap), "cube")
+    alpha = (np.pi * 60.0 / ARCSEC) ** 2 / (4.0 * np.log(2.0))
+    expected_sw_tap = 0.0
+    for _, u0, v0 in uv_chunks(run_tap, run_tap.n_timesteps, [f_ch0]):
+        q0 = np.hypot(u0, v0)
+        inside_tap = (np.abs(u0) < lim) & (np.abs(v0) < lim)
+        nat = np.broadcast_to(wt_tap.density.natural, q0.shape)
+        expected_sw_tap += float(
+            2.0 * np.sum(nat[inside_tap] * np.exp(-alpha * (q0[inside_tap] ** 2)))
+        )
+    _, sw_tap, _, _, _ = grid_visibilities(
+        run_tap,
+        wt_tap,
+        256,
+        np.deg2rad(4.0 / 256),
+        "nearest",
+        False,
+        frequencies_mhz=[f_ch0],
+        n_dumps=run_tap.n_timesteps,
+        rescale_gain=True,
+    )
+    assert sw_tap == pytest.approx(expected_sw_tap, rel=2e-3)

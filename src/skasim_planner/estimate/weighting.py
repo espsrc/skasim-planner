@@ -234,32 +234,103 @@ class Weights:
     weight_histogram: np.ndarray
 
     taper_arcsec: float = 0.0
+    briggs_gain: np.ndarray | None = None
+    fallback_gain: float = 1.0
     sample_baseline_weights: np.ndarray | None = None
     sample_time_weights: np.ndarray | None = None
     sample_uv: object = field(default=None, repr=False)
 
-    def sample_gain(self, u, v):
-        idx, keep, _ = self.density.cells(u, v)
-        if keep.all():
-            return self.gain.ravel()[idx]
+    def sample_gain(self, u, v, *, density_scale: float = 1.0):
+        if density_scale == 1.0:
+            idx, keep, _ = self.density.cells(u, v)
+            if keep.all():
+                return self.gain.ravel()[idx]
+            out = np.zeros(u.shape, dtype=self.gain.dtype)
+            if keep.any():
+                out[keep] = self.gain.ravel()[idx[keep]]
+            return out
+        _, keep_true, _ = self.density.cells(u, v)
         out = np.zeros(u.shape, dtype=self.gain.dtype)
-        if keep.any():
-            out[keep] = self.gain.ravel()[idx[keep]]
+        if not keep_true.any():
+            return out
+        uk = np.asarray(u, dtype=np.float64)[keep_true]
+        vk = np.asarray(v, dtype=np.float64)[keep_true]
+        n = len(self.density.grid)
+        idx_dtype = np.int32 if n <= 32768 else np.intp
+        n_idx = idx_dtype(n)
+        off = n // 2 + 0.5
+        s_ref = density_scale / self.density.du
+        xr = (uk * s_ref + off).astype(idx_dtype)
+        yr = (vk * s_ref + off).astype(idx_dtype)
+        in_ref = (xr > 0) & (xr < n) & (yr > 0) & (yr < n)
+        bg_flat = (self.briggs_gain if self.briggs_gain is not None else self.gain).ravel()
+        g_val = np.full(uk.shape, self.fallback_gain, dtype=np.float64)
+        if in_ref.any():
+            g_ref = bg_flat[yr[in_ref] * n_idx + xr[in_ref]].astype(np.float64, copy=True)
+            if (self.density.minuv or self.density.maxuv) and np.any(g_ref == 0.0):
+                r2_ref = (uk[in_ref] ** 2 + vk[in_ref] ** 2) * (density_scale * density_scale)
+                outside_cut = np.zeros(r2_ref.shape, dtype=bool)
+                if self.density.minuv:
+                    outside_cut |= r2_ref < self.density.minuv**2
+                if self.density.maxuv:
+                    outside_cut |= r2_ref > self.density.maxuv**2
+                g_ref[(g_ref == 0.0) & outside_cut] = self.fallback_gain
+            g_val[in_ref] = g_ref
+        if self.taper_arcsec > 0.0:
+            alpha = (np.pi * self.taper_arcsec / ARCSEC) ** 2 / (4.0 * np.log(2.0))
+            g_val *= np.exp(-alpha * (uk * uk + vk * vk))
+        out[keep_true] = g_val.astype(self.gain.dtype, copy=False)
         return out
 
-    def _sample_gain_scaled(self, um, vm, uv_scale: float):
-        """Sample robust/taper gain directly from baseline-meter coordinates `(um, vm)`."""
+    def _sample_gain_scaled(self, um, vm, uv_scale: float, *, density_scale: float | None = None):
+        """Sample robust/taper gain directly from baseline-meter coordinates `(um, vm)`.
+
+        When ``density_scale`` differs from ``uv_scale``, look up the untapered Briggs gain at
+        ``density_scale`` while applying image Nyquist bounds, UV cuts, and Gaussian taper at the
+        true channel scale ``uv_scale``.
+        """
         n = len(self.density.grid)
-        n_idx = np.int32(n) if n <= 32768 else np.intp(n)
-        x, y, keep, _ = self.density._cells_xy_scaled(um, vm, uv_scale)
-        gain_flat = self.gain.ravel()
-        if keep.all():
-            y *= n_idx
-            y += x
-            return gain_flat[y]
+        idx_dtype = np.int32 if n <= 32768 else np.intp
+        n_idx = idx_dtype(n)
+        if density_scale is None or density_scale == uv_scale:
+            x, y, keep, _ = self.density._cells_xy_scaled(um, vm, uv_scale)
+            gain_flat = self.gain.ravel()
+            if keep.all():
+                y *= n_idx
+                y += x
+                return gain_flat[y]
+            out = np.zeros(um.shape, dtype=self.gain.dtype)
+            if keep.any():
+                out[keep] = gain_flat[y[keep] * n_idx + x[keep]]
+            return out
+        _, _, keep_true, _ = self.density._cells_xy_scaled(um, vm, uv_scale)
         out = np.zeros(um.shape, dtype=self.gain.dtype)
-        if keep.any():
-            out[keep] = gain_flat[y[keep] * n_idx + x[keep]]
+        if not keep_true.any():
+            return out
+        umk = um[keep_true]
+        vmk = vm[keep_true]
+        off = n // 2 + 0.5
+        s_ref = density_scale / self.density.du
+        xr = (umk * s_ref + off).astype(idx_dtype)
+        yr = (vmk * s_ref + off).astype(idx_dtype)
+        in_ref = (xr > 0) & (xr < n) & (yr > 0) & (yr < n)
+        bg_flat = (self.briggs_gain if self.briggs_gain is not None else self.gain).ravel()
+        g_val = np.full(umk.shape, self.fallback_gain, dtype=np.float64)
+        if in_ref.any():
+            g_ref = bg_flat[yr[in_ref] * n_idx + xr[in_ref]].astype(np.float64, copy=True)
+            if (self.density.minuv or self.density.maxuv) and np.any(g_ref == 0.0):
+                r2_ref = (umk[in_ref] ** 2 + vmk[in_ref] ** 2) * (density_scale * density_scale)
+                outside_cut = np.zeros(r2_ref.shape, dtype=bool)
+                if self.density.minuv:
+                    outside_cut |= r2_ref < self.density.minuv**2
+                if self.density.maxuv:
+                    outside_cut |= r2_ref > self.density.maxuv**2
+                g_ref[(g_ref == 0.0) & outside_cut] = self.fallback_gain
+            g_val[in_ref] = g_ref
+        if self.taper_arcsec > 0.0:
+            alpha = (np.pi * self.taper_arcsec / ARCSEC) ** 2 / (4.0 * np.log(2.0))
+            g_val *= np.exp(-(alpha * uv_scale * uv_scale) * (umk * umk + vmk * vmk))
+        out[keep_true] = g_val.astype(self.gain.dtype, copy=False)
         return out
 
 
@@ -294,15 +365,20 @@ def compute_weights(run, uv, tag, *, exact=False):
             g = 1.0 / (1.0 + w * f2)
     else:
         g = np.ones_like(w)
+    briggs_gain = np.zeros(d.grid.shape, dtype=np.float32)
+    briggs_gain[y, x] = g
+    fallback_gain = float(np.sum(w * g) / np.sum(w))
     if block.imager == "wsclean" and flags.taper:
         half = len(d.grid) // 2
-        g *= np.exp(
+        g = g * np.exp(
             -((np.pi * flags.taper * d.du / ARCSEC) ** 2)
             * ((x - half) ** 2 + (y - half) ** 2)
             / (4 * np.log(2))
         )
-    gain = np.zeros(d.grid.shape, dtype=np.float32)
-    gain[y, x] = g
+        gain = np.zeros(d.grid.shape, dtype=np.float32)
+        gain[y, x] = g
+    else:
+        gain = briggs_gain
     sg = np.sum(w * g)
     if sg <= 0:
         raise ValueError("The taper removed all visibility weight")
@@ -350,6 +426,8 @@ def compute_weights(run, uv, tag, *, exact=False):
         hist,
         np.empty(0),
         taper_arcsec=flags.taper if block.imager == "wsclean" else 0.0,
+        briggs_gain=briggs_gain,
+        fallback_gain=fallback_gain,
     )
     wt = natural * result.sample_gain(uv.u, uv.v)
     result.weight_histogram = np.bincount(bins[valid], wt[valid], minlength=200)

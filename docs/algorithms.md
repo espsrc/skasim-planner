@@ -374,7 +374,7 @@ At display `size` and `zoom` (`zoom > 0`), the pixel scale is `cs = effective_fo
   T_dirty(k_x, k_y) = N² · (gridded_imaging_weights / Σ_all w_img) · deapod⁻¹ · sinc(k_x) · sinc(k_y)
   ```
   where `Σ_all w_img` is summed before UV clipping to the display Nyquist `1 / (2 cs)` and `sinc(k_x) · sinc(k_y)` is the pixel-box averaging response.
-- **Channel gridding gain rescaling.** Because Briggs gain `g` is tabulated on the density grid of the weights' UV sub-band frequencies, any sample gridded at a different frequency `f` looks up `g(u · f_sub / f, v · f_sub / f)` at its nearest sub-band frequency `f_sub`. Single-channel dirty grids quantise `f` into logarithmic slabs (`0.1%` for sidelobe grids, `0.5%` for dirty cubes) to reuse grids during channel scrubbing.
+- **Channel gridding gain rescaling.** Because Briggs/uniform gain `g_weight` is tabulated on the density grid (`Weights.briggs_gain`) at the weights' UV sub-band frequencies, any sample gridded at a different frequency `f` evaluates image Nyquist bounds, `-minuv-l`/`-maxuv-l` cuts, and `-taper-gaussian` in true channel wavelengths `(u_m, v_m) / λ_ch` while looking up untapered `g_weight(u · f_sub / f, v · f_sub / f)` at its nearest sub-band frequency `f_sub` (`Weights.sample_gain`, `_sample_gain_scaled`). Samples inside true Nyquist whose scaled reference coordinates fall outside the density grid (`~in_ref`) or outside reference UV cuts use the visibility-weighted mean gain `fallback_gain = Σ(W · g_weight) / Σ W` (`1.0` for natural/`oskar-dirty`, `N_occ / Σ W` for uniform). Single-channel dirty grids quantise `f` into logarithmic slabs (`0.1%` for sidelobe grids, `0.5%` for dirty cubes) to reuse grids during channel scrubbing.
 
 ### Sky-anchored thermal noise and reference `σ`
 

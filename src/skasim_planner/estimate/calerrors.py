@@ -458,7 +458,9 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
         vm_f32 = vm.astype(np.float32)
         band_val: dict[int, np.ndarray] = {}
         for band in used_bands:
-            gain = ctx.weights._sample_gain_scaled(um, vm, float(ref_scales[band]))
+            gain = ctx.weights._sample_gain_scaled(
+                um, vm, float(band_mean_scale[band]), density_scale=float(ref_scales[band])
+            )
             wt = nat * gain
             bc = band_counts[band]
             wt_band = wt if bc == 1 else wt * bc
