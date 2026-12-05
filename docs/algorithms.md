@@ -140,7 +140,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
 
 **Provenance.** Radiometer equation and weighting penalty: `Estimate` (inherits `Placeholder` when driven by a placeholder SEFD, `SKASim rule` when noise is disabled, `Full simulation needed` when `rms=true`). Bundled SKASim SEFD tables: `SKASim rule`; SKA-LOW `braun2019_anchored` and SKA-MID Bands 3–4: `Placeholder`.
 
-**Code.** `registry.py::station_sefds`, `pick_band`; `estimate/sensitivity.py::sigma_natural_jy`, `weighted_rms`, `range_rms_jy`, `brightness_temp_k`, `solve_time_for_rms`; `estimate/weighting.py::visibility_natural_weights`, `compute_density_grid`, `compute_weights`; `estimate/__init__.py::_sensitivity`.
+**Code.** `registry.py::station_sefds`, `pick_band`; `estimate/sensitivity.py::sigma_natural_jy`, `weighted_rms`, `range_rms_jy`, `range_channel_rms_jy`, `brightness_temp_k`, `solve_time_for_rms`; `estimate/weighting.py::visibility_natural_weights`, `compute_density_grid`, `compute_weights`; `estimate/__init__.py::_sensitivity`.
 
 ### Thermal noise and SEFD models
 
@@ -155,10 +155,12 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   σ_chan = σ_cont · sqrt(n)
   ```
   where `F_wt` is the weighting penalty below. For SKA-LOW with `low_model="braun2019_anchored"` (the only model with `sefd.formula` populated; `registry.py::station_sefds`), `σ_chan` is recomputed at `ν_center` (or at `f_channel` when `channel` is given) using that channel's own SEFD and width `df · 10⁶` Hz (`estimate/__init__.py::_sensitivity`). Both `skasim_flat` and `poc_v21` scale `σ_chan = σ_cont · sqrt(n)` from the band-centre SEFD.
-- **OSKAR noise ramp (`range_rms_jy`).** When `noise_rms_start = a` and `noise_rms_end = b` (Jy per visibility, ramped linearly across channels):
+- **OSKAR noise ramp (`range_rms_jy`, `range_channel_rms_jy`).** Matching OSKAR's discrete channel ramp `r_j = a + j · (b − a) / n` (`0 ≤ j < n`, where `a = noise_rms_start`, `b = noise_rms_end` in Jy per visibility):
   ```text
-  σ_nat = sqrt( (a² + a·b + b²) / (6 · N_b · N_t · n) )
+  σ_nat,j = r_j / sqrt( 2 · N_b · N_t )
+  σ_nat   = sqrt( (1 / n) · Σ_{j=0}^{n−1} r_j² / (2 · N_b · N_t · n) )
   ```
+  Single-channel estimates (`_sensitivity(..., channel=j)`) and 3-D FITS cube exports use `σ_nat,j` directly; channel RMS without a selected channel reports the RMS-mean `σ_cont · √n`.
 - **Brightness temperature (`brightness_temp_k`) and time solver (`solve_time_for_rms`).**
   ```text
   Ω_b = π · θ_maj · θ_min / (4 ln 2)   [rad²]

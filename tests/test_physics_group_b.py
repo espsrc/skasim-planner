@@ -381,3 +381,44 @@ def test_f01_elongated_ew_psf_no_aliasing():
     assert psf.image.shape == (512, 512)
     # Display PSF grid must not alias E-W baselines modulo grid Nyquist
     assert ARCSEC / (2.0 * psf.cell_arcsec) >= float(u_ew.max())
+
+
+def test_f03_oskar_noise_rms_ramp_discrete_and_per_channel():
+    """F-03: OSKAR noise_rms_start..end uses r[j]=a+j(b-a)/n and channel j in channel_rms."""
+    # n_channels=1: OSKAR sets r[0] = start regardless of end
+    cfg1 = _mid_config(
+        observation={"n_channels": 1, "observation_time_s": 48},
+        noise_injection={"enabled": False},
+        noise_rms_start=1.0,
+        noise_rms_end=3.0,
+    )
+    est1_ramp = estimate_observation(cfg1, tag="cont")
+    est1_flat = estimate_observation({**cfg1, "noise_rms_end": 1.0}, tag="cont")
+    assert est1_ramp.natural_rms_jy == pytest.approx(est1_flat.natural_rms_jy, rel=1e-12)
+
+    # n_channels=2, start=1, end=3 -> r = [1.0, 2.0]
+    cfg2 = _mid_config(
+        observation={"n_channels": 2, "observation_time_s": 48},
+        noise_injection={"enabled": False},
+        noise_rms_start=1.0,
+        noise_rms_end=3.0,
+    )
+    est2_ch0 = estimate_observation(cfg2, tag="cont", channel=0)
+    est2_ch1 = estimate_observation(cfg2, tag="cont", channel=1)
+    assert est2_ch1.channel_rms_jy / est2_ch0.channel_rms_jy == pytest.approx(2.0, rel=1e-6)
+    # Continuum natural RMS matches sqrt(mean([1^2, 2^2]) / (2 * nb * nt * 2))
+    nb = 144 * 143 // 2
+    nt = est2_ch0.n_timesteps
+    expected_nat = math.sqrt(2.5 / (2 * nb * nt * 2))
+    assert est2_ch0.natural_rms_jy == pytest.approx(expected_nat, rel=1e-6)
+
+    # n_channels=10: channel 9 / channel 0 scales as r[9]/r[0] = (1 + 9*0.2) / 1.0 = 2.8
+    cfg10 = _mid_config(
+        observation={"n_channels": 10, "observation_time_s": 48},
+        noise_injection={"enabled": False},
+        noise_rms_start=1.0,
+        noise_rms_end=3.0,
+    )
+    e0 = estimate_observation(cfg10, tag="cont", channel=0)
+    e9 = estimate_observation(cfg10, tag="cont", channel=9)
+    assert e9.channel_rms_jy / e0.channel_rms_jy == pytest.approx(2.8, rel=1e-6)

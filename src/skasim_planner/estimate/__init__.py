@@ -20,7 +20,13 @@ from .preview import SkyPreview, render_sky_preview
 from .primary_beam import DEFAULT_PB_CUTOFF, resolve_primary_beam
 from .psf import Gridding, PSFDetail, compute_psf
 from .residuals import outside_source_check
-from .sensitivity import brightness_temp_k, range_rms_jy, sigma_natural_jy, weighted_rms
+from .sensitivity import (
+    brightness_temp_k,
+    range_channel_rms_jy,
+    range_rms_jy,
+    sigma_natural_jy,
+    weighted_rms,
+)
 from .smearing import Detectability, fidelity_checks, model_detectability, ms_size_bytes, smearing
 from .track import ElevationTrack, compute_elevation_track
 from .uv import UVSamples, compute_uv_samples
@@ -95,9 +101,10 @@ def _sensitivity(run, weights, channel=None):
             return None, None, None
         return 0.0, 0.0, 0.0
     if cfg.noise_rms_start is not None:
+        end = cfg.noise_rms_end if cfg.noise_rms_end is not None else cfg.noise_rms_start
         natural = range_rms_jy(
             cfg.noise_rms_start,
-            cfg.noise_rms_end if cfg.noise_rms_end is not None else cfg.noise_rms_start,
+            end,
             len(weights.density.natural),
             run.n_timesteps,
             run.grid.n_channels,
@@ -110,6 +117,16 @@ def _sensitivity(run, weights, channel=None):
             cfg.noise_injection.eta_c,
         )
     continuum, channel_rms = weighted_rms(natural, weights.penalty, run.grid.n_channels)
+    if cfg.noise_rms_start is not None and channel is not None:
+        end = cfg.noise_rms_end if cfg.noise_rms_end is not None else cfg.noise_rms_start
+        channel_rms = weights.penalty * range_channel_rms_jy(
+            cfg.noise_rms_start,
+            end,
+            len(weights.density.natural),
+            run.n_timesteps,
+            run.grid.n_channels,
+            channel,
+        )
     if (
         run.array.instrument == "LOW"
         and run.sefd

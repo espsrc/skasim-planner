@@ -19,8 +19,16 @@ def weighted_rms(natural_jy, penalty, n_channels):
     return continuum, continuum * np.sqrt(n_channels)
 
 
+def range_channel_rms_jy(start, end, n_baselines, n_timesteps, n_channels, channel):
+    # OSKAR oskar_telescope_set_noise_rms: inc = (end - start) / n; r[j] = start + j * inc.
+    r_j = start + channel * ((end - start) / n_channels)
+    return float(r_j / np.sqrt(2 * n_baselines * n_timesteps))
+
+
 def range_rms_jy(start, end, n_baselines, n_timesteps, n_channels):
-    return np.sqrt((start**2 + start * end + end**2) / (6 * n_baselines * n_timesteps * n_channels))
+    j = np.arange(n_channels, dtype=float)
+    r = start + j * ((end - start) / n_channels)
+    return float(np.sqrt(np.mean(r * r) / (2 * n_baselines * n_timesteps * n_channels)))
 
 
 def brightness_temp_k(sigma_jy, freq_hz, maj_arcsec, min_arcsec):

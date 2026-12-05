@@ -22,7 +22,7 @@ from .primary_beam import (
 )
 from .projection import lm_to_radec, off_deg, wcs_icrs_deg_to_pixel, wcs_pixel_to_icrs_deg
 from .psf import grid_visibilities, gridding_response
-from .sensitivity import sigma_natural_jy
+from .sensitivity import range_channel_rms_jy, sigma_natural_jy
 from .smearing import (
     _block_reduce,
     _cap_splat_pair,
@@ -1581,6 +1581,18 @@ def render_sky_preview_fits(
                         run.config.noise_injection.eta_c,
                     )
                     for fc in all_freqs
+                ],
+                dtype=np.float64,
+            )
+        elif use_noise and run.config.noise_rms_start is not None:
+            start = run.config.noise_rms_start
+            end = run.config.noise_rms_end if run.config.noise_rms_end is not None else start
+            nb = len(weights.density.natural)
+            chan_rms_arr = np.array(
+                [
+                    weights.penalty
+                    * range_channel_rms_jy(start, end, nb, run.n_timesteps, n_chan, ch_i)
+                    for ch_i in range(n_chan)
                 ],
                 dtype=np.float64,
             )

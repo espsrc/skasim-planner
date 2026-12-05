@@ -90,7 +90,8 @@ def test_frequency_and_adaptive_sampling():
 
 def test_thermal_noise_limits():
     assert sigma_natural_jy([100, 400], 10, 1000, 1) == pytest.approx(1)
-    assert range_rms_jy(1, 3, 10, 5, 4) == pytest.approx(np.sqrt(13 / 1200))
+    # OSKAR discrete ramp r[j] = 1 + j*(3-1)/4 = [1.0, 1.5, 2.0, 2.5]; mean(r^2) = 13.5/4.
+    assert range_rms_jy(1, 3, 10, 5, 4) == pytest.approx(np.sqrt(13.5 / 1600))
     assert brightness_temp_k(1, 1e9, 1, 1) == pytest.approx(1.222e6, rel=0.001)
     assert solve_time_for_rms(100, 2, 1) == 400
     assert solve_time_for_rms(100, 2, 1e-8) == 30 * 86400
@@ -166,7 +167,8 @@ def test_range_noise_in_observation_summary():
     cfg.update(noise_rms_start=1.0, noise_rms_end=3.0, noise_injection={"enabled": False})
     est = estimate_observation(cfg, gridding="nearest")
     nb = run.array.n_stations * (run.array.n_stations - 1) // 2
-    expected = np.sqrt((1 + 3 + 9) / 3 / (2 * nb * run.n_timesteps * run.grid.n_channels))
+    r = 1.0 + np.arange(run.grid.n_channels) * (2.0 / run.grid.n_channels)
+    expected = np.sqrt(np.mean(r * r) / (2 * nb * run.n_timesteps * run.grid.n_channels))
     assert est.natural_rms_jy == pytest.approx(expected)
     assert est.channel_rms_jy == pytest.approx(expected * est.weighting_factor * np.sqrt(500))
 
