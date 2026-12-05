@@ -578,3 +578,22 @@ def test_f07_nit3_binned_cube_slab_bw_frac_in_off_view_rms():
         ctx_native, split_native, sky, cal, size=size, cs=cs, cl=0.0, cm=0.0
     )
     assert meta_slab.layer_rms_jy < meta_native.layer_rms_jy
+
+
+def test_f13_followup_residuals_smearing_uses_effective_dump():
+    """F-13 follow-up: residuals._smearing_sigma_arcsec uses effective_dump_time_s(run)."""
+    from skasim_planner.estimate.preview import FWHM_TO_SIGMA
+    from skasim_planner.estimate.residuals import _smearing_sigma_arcsec
+    from skasim_planner.estimate.smearing import smearing
+
+    # T = 2 s < nominal 8 s -> N_t = 1 -> effective dump interval is 2 s, not 8 s
+    cfg_2s = _mid_config(observation={"observation_time_s": 2, "n_channels": 8})
+    run_2s = resolve_run(cfg_2s)
+    r_arcsec = 1800.0
+    freq_mhz = 1393.24
+    beam_arcsec = 2.5
+
+    got = float(_smearing_sigma_arcsec(run_2s, r_arcsec, freq_mhz, beam_arcsec))
+    bw, tm_2s = smearing(r_arcsec, beam_arcsec, 25.0 / 8.0, freq_mhz, dump_s=2.0)
+    expected_2s = beam_arcsec * float(np.sqrt(1.0 / (bw * tm_2s) - 1.0)) * FWHM_TO_SIGMA
+    assert got == pytest.approx(expected_2s, rel=1e-9)

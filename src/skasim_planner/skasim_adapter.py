@@ -945,6 +945,8 @@ def _hour_angle(
     if start_time is None:
         return -sweep / 2 if track_mode == "centred" else 0.0
     # Use the packaged Earth rotation data without a network request during planning.
+    # Matches SKASim/OSKAR un-precessed interferometer coordinates (GMST(UTC) - alpha_ICRS;
+    # ref-pipeline.py:850-870 passes ICRS RA/Dec directly to Karabo/OSKAR without TETE precession).
     with iers.conf.set_temp("auto_download", False):
         lst = Time(start_time, scale="utc").sidereal_time("mean", longitude=longitude_deg * u.deg)
     return float((lst - center.icrs.ra).wrap_at(180 * u.deg).rad)

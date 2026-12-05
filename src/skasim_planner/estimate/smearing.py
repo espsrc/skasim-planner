@@ -1352,11 +1352,27 @@ def _fit_uv_velocity_2x2(
     return 0.0, 0.0
 
 
+def effective_dump_time_s(run) -> float:
+    """Return OSKAR's actual integration interval ``T / N_t`` (ref-pipeline.py:859-866).
+
+    Honours synthetic ``replace(run, dump_time_s=...)`` overrides in tests where
+    ``run.n_timesteps`` was not recomputed for a tiny ``dump_time_s``.
+    """
+    t_obs = float(run.config.observation.observation_time_s)
+    nom = float(run.dump_time_s)
+    if nom <= 0.0:
+        return 0.0
+    expected_nt = max(1, int(t_obs / nom))
+    if run.n_timesteps == expected_nt:
+        return t_obs / run.n_timesteps
+    return min(nom, t_obs / max(1, run.n_timesteps))
+
+
 def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> SmearingModel:
     """Fit variance-preserving 2-branch UV velocity `(du/dH, dv/dH)` (cached per weights & freq)."""
     f_mhz = float(eff_freq_mhz if eff_freq_mhz is not None else run.channel_frequencies_mhz.mean())
     df_mhz = float(run.grid.channel_width_mhz)
-    tau_s = float(run.dump_time_s)
+    tau_s = effective_dump_time_s(run)
     dec_rad = float(run.center.dec.rad)
     cache_key = (
         id(weights),

@@ -29,7 +29,14 @@ from .sensitivity import (
     sigma_natural_jy,
     weighted_rms,
 )
-from .smearing import Detectability, fidelity_checks, model_detectability, ms_size_bytes, smearing
+from .smearing import (
+    Detectability,
+    effective_dump_time_s,
+    fidelity_checks,
+    model_detectability,
+    ms_size_bytes,
+    smearing,
+)
 from .track import ElevationTrack, compute_elevation_track
 from .uv import UVSamples, compute_uv_samples
 from .weighting import compute_weights
@@ -241,8 +248,9 @@ def estimate_observation(
     radii = {"primary_beam_half_power": pb * 1800}
     radii.update({f"image_edge_{t}": g.effective_fov_deg * 1800 for t, g in run.geometries.items()})
     beam = np.sqrt(psf.maj_arcsec * psf.min_arcsec)
+    eff_dump_s = effective_dump_time_s(run)
     smear = {
-        k: smearing(r, beam, run.grid.channel_width_mhz, f, dump_s=run.dump_time_s)
+        k: smearing(r, beam, run.grid.channel_width_mhz, f, dump_s=eff_dump_s)
         for k, r in radii.items()
     }
     for location, (bw_peak, time_peak) in smear.items():

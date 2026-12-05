@@ -44,6 +44,7 @@ from .smearing import (
     _next_smooth_even,
     build_smearing_model,
     compact_spectrum_anisotropic,
+    effective_dump_time_s,
     smear_plane_batched,
     smearing,
     stokes_flux_columns,
@@ -362,7 +363,7 @@ def _run_key(run) -> tuple:
         round(float(run.center.ra.deg), 10),
         round(float(run.center.dec.deg), 10),
         repr(run.beam),
-        _q(run.dump_time_s, 12),
+        _q(effective_dump_time_s(run), 12),
         _q(run.grid.channel_width_mhz, 12),
         int(run.n_timesteps),
         _q(run.hour_angle_start_rad, 12),
@@ -1204,7 +1205,11 @@ def _compact_spectrum(n, x, y, flux, sigma_px):
 def _smearing_sigma_arcsec(run, r_arcsec, freq_mhz, psf_beam_arcsec):
     """Gaussian blur with the Bridle & Schwab peak loss of time and bandwidth smearing."""
     bw, tm = smearing(
-        r_arcsec, psf_beam_arcsec, run.grid.channel_width_mhz, freq_mhz, dump_s=run.dump_time_s
+        r_arcsec,
+        psf_beam_arcsec,
+        run.grid.channel_width_mhz,
+        freq_mhz,
+        dump_s=effective_dump_time_s(run),
     )
     peak = np.clip(bw * tm, 1e-3, 1.0)
     return psf_beam_arcsec * np.sqrt(1.0 / peak - 1.0) * FWHM_TO_SIGMA

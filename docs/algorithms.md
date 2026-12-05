@@ -48,11 +48,11 @@ The mean of `f_k` equals `ν_center` (matching SKASim `1294878`). Passing `legac
   ```text
   N_t = max(1, floor(T / τ))
   ```
-  with hard cap `N_t ≤ 1,000,000`. The planner defaults to `τ = 8.0 s` (`DUMP_TIME_S`, configurable via `dump_time_s`). SKASim 0.5's pipeline hardcodes `SKASIM_PIPELINE_DUMP_S = 7.997 s`; the planner emits an info check (`custom_dump_time`) when `τ` is outside `[7.5, 8.5] s` and a warning (`short_observation`) when `T < τ`.
+  with hard cap `N_t ≤ 1,000,000`, giving effective OSKAR integration interval `τ_eff = T / N_t` (`estimate/smearing.py::effective_dump_time_s`). The planner defaults to `τ = 8.0 s` (`DUMP_TIME_S`, configurable via `dump_time_s`). SKASim 0.5's pipeline hardcodes `SKASIM_PIPELINE_DUMP_S = 7.997 s`; the planner emits an info check (`custom_dump_time`) when `τ` is outside `[7.5, 8.5] s` and a warning (`short_observation`) when `T < τ`.
 - **Track hour angles.** With sidereal day `T_sid = 86,164.0905 s`, the hour-angle sweep is `ΔH_track = 2π · T / T_sid` rad:
   - `centred` (planner default, `Estimate`): `H_start = −ΔH_track / 2`, `H_end = +ΔH_track / 2`. Emits warning `centred_track` because SKASim 0.5 starts at culmination when `start_time` is absent. (Note: `export.py::build_summary_dict` and `render_summary_markdown` currently tag the combined `observation` / `Integration` summary row as `SKASim rule` regardless of `track_mode`.)
   - `skasim_culmination_start` (`SKASim rule`): `H_start = 0`, `H_end = ΔH_track`.
-  - `explicit_start` (`SKASim rule`): when `observation.start_time` (UTC) is given, `H_start = wrap(LST(start_time, lon) − RA, ±180°)` using astropy's packaged IERS table (`auto_download=False`).
+  - `explicit_start` (`SKASim rule`): when `observation.start_time` (UTC) is given, `H_start = wrap(GMST(start_time) + lon − α_ICRS, ±180°)` using astropy's packaged IERS table (`auto_download=False`) without J2000→of-date precession (`~0.28°` / `68 s` HA and `~7′` Dec offset in 2025 vs TETE, matching SKASim/OSKAR's un-precessed interferometer coordinates).
 
 ### Image geometry (`SKASim rule`)
 
@@ -444,19 +444,19 @@ Each level uses a `PAD = 5` view-widths padded grid (`N_pad = 5 · size`) render
 
 **Provenance.** `Estimate`.
 
-**Code.** `estimate/smearing.py::smearing`, `exact_boxcar_retention`, `exact_2d_boxcar_retention`, `SmearingModel`, `build_smearing_model`, `smear_plane_batched`, `compact_spectrum_anisotropic`; `estimate/preview.py::_smeared_restored_plane`.
+**Code.** `estimate/smearing.py::effective_dump_time_s`, `smearing`, `exact_boxcar_retention`, `exact_2d_boxcar_retention`, `SmearingModel`, `build_smearing_model`, `smear_plane_batched`, `compact_spectrum_anisotropic`; `estimate/preview.py::_smeared_restored_plane`.
 
 ### Headline smearing check (`smearing`, `estimate/__init__.py`)
 
-Evaluated at radius `r` (arcsec) for geometric-mean PSF `θ = √(θ_maj θ_min)` (arcsec), channel width `df` (MHz), frequency `ν` (MHz), and nominal dump time `τ = run.dump_time_s` (s), following Bridle & Schwab (1999, ASP Conf. Ser. 180, Ch. 18):
+Evaluated at radius `r` (arcsec) for geometric-mean PSF `θ = √(θ_maj θ_min)` (arcsec), native MS channel width `df` (MHz), frequency `ν` (MHz), and OSKAR effective dump interval `τ_eff = T / N_t` (`effective_dump_time_s(run)` in s, also used in `build_smearing_model` and `residuals._smearing_sigma_arcsec`), following Bridle & Schwab (1999, ASP Conf. Ser. 180, Ch. 18):
 
 ```text
 β = (df / ν) · (r / θ)
 R_bw(β) = min( 1, 1.0645 · erf(0.8326 · β) / β )    (1 for β ≤ 1e-6)
-R_time  = max( 0, 1 − 1.22 × 10⁻⁹ · (r / θ)² · τ² )
+R_time  = max( 0, 1 − 1.22 × 10⁻⁹ · (r / θ)² · τ_eff² )
 ```
 
-`R_time` is the leading-order Taylor expansion of the **circumpolar (`|δ₀| = 90°`), tangential** time-averaging boxcar (`(ln 2 / 3) ω_E² ≈ 1.2286 × 10⁻⁹ s⁻²`), clamped at `0`. Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`. Because `R_time` ignores declination/azimuth foreshortening and clamps to `0` at large loss, use the per-sample anisotropic smearing model in the preview (**Realistic smearing**, `SmearingModel` below) for declination-aware exact-boxcar retention. Both `smearing` and `build_smearing_model` use the nominal `τ = run.dump_time_s`, so neither is right when `T < τ` or `τ` does not divide `T` (OSKAR then integrates `T / N_t` per dump; see [Assumptions and trade-offs](assumptions.md#8-smearing)).
+`R_time` is the leading-order Taylor expansion of the **circumpolar (`|δ₀| = 90°`), tangential** time-averaging boxcar (`(ln 2 / 3) ω_E² ≈ 1.2286 × 10⁻⁹ s⁻²`), clamped at `0`. Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`. Because `R_time` ignores declination/azimuth foreshortening and clamps to `0` at large loss, use the per-sample anisotropic smearing model in the preview (**Realistic smearing**, `SmearingModel` below) for declination-aware exact-boxcar retention (see [Assumptions and trade-offs](assumptions.md#8-smearing)).
 
 ### Realistic anisotropic smearing (`SmearingModel`, `build_smearing_model`)
 
