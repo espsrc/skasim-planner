@@ -1638,13 +1638,12 @@ def render_sky_preview_fits(
             and run.sefd.formula
             and run.config.noise_rms_start is None
         ):
-            obs_cfg = run.config.observation
             chan_rms_arr = np.array(
                 [
                     weights.penalty
                     * sigma_natural_jy(
                         station_sefds(run.array, float(fc), df_out_mhz, run.low_model),
-                        obs_cfg.observation_time_s,
+                        run.on_source_time_s,
                         df_out_mhz * 1e6,
                         run.config.noise_injection.eta_c,
                     )
@@ -1660,7 +1659,7 @@ def render_sky_preview_fits(
                 [
                     weights.penalty
                     * range_slab_rms_jy(
-                        start, end, nb, run.n_timesteps, run.grid.n_channels, n_chan, ch_i
+                        start, end, nb, run.n_timesteps_up, run.grid.n_channels, n_chan, ch_i
                     )
                     for ch_i in range(n_chan)
                 ],

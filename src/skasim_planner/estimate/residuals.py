@@ -368,6 +368,7 @@ def _run_key(run) -> tuple:
         int(run.n_timesteps),
         _q(run.hour_angle_start_rad, 12),
         _q(run.hour_angle_end_rad, 12),
+        tuple(_q(ha, 12) for segment in run.up_segments_rad for ha in segment),
     )
 
 
@@ -1089,9 +1090,11 @@ def sidelobe_sampling(run, n, channel_freq_mhz=None):
     Within the sample budget, time is sampled TIME_OVERSAMPLE times finer than that: far
     sidelobes average over the track, and too few dumps leave errors of several percent.
     """
-    sweep_rad = abs(run.hour_angle_end_rad - run.hour_angle_start_rad)
-    nt_min = max(1, min(run.n_timesteps, int(np.ceil(1.5 * sweep_rad * n / 4))))
-    nt = max(1, min(run.n_timesteps, int(np.ceil(TIME_OVERSAMPLE * 1.5 * sweep_rad * n / 4))))
+    run.check_track()
+    sweep_rad = run.up_sweep_rad  # only the time above the elevation limit is sampled
+    n_up = run.n_timesteps_up
+    nt_min = max(1, min(n_up, int(np.ceil(1.5 * sweep_rad * n / 4))))
+    nt = max(1, min(n_up, int(np.ceil(TIME_OVERSAMPLE * 1.5 * sweep_rad * n / 4))))
     nb = len(run.array.e) * (len(run.array.e) - 1) // 2
     if channel_freq_mhz is not None:
         # The budget is a hard cap: on very large arrays it wins over the anti-grating minimum.
@@ -1131,7 +1134,7 @@ def _sidelobe_transfer(ctx: SplitContext, n, cs):
         # Exact mode grids every dump, within the same sample budget as the adaptive sampling.
         nb = len(run.array.e) * (len(run.array.e) - 1) // 2
         cap = max(1, MAX_SAMPLES // max(1, len(freqs) * nb))
-        nt = min(run.n_timesteps, cap)
+        nt = min(run.n_timesteps_up, cap)
 
     def build():
         g, sw, _, _, _ = grid_visibilities(

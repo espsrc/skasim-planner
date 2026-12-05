@@ -98,7 +98,7 @@ def test_f02_fits_reprojection_conserves_flux_at_wide_offset_and_nonsquare_pixel
 
 def test_f10_fits_export_lonpole_at_north_pole_and_stokes_roundtrip():
     cfg = {
-        "telescope": "SKA-MID-AAstar",
+        "telescope": "VLA",
         "center": "10h00m00s +90d00m00s",
         "observation": {
             "frequency_mhz": 1400.0,

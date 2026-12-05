@@ -67,6 +67,7 @@ from ..skasim_adapter import (
     _config_center,
     export_skasim_config,
     import_skasim_config,
+    observation_time_for_on_source,
     resolve_run,
 )
 from .schemas import (
@@ -346,6 +347,7 @@ def _uv_key(run: ResolvedRun) -> tuple[Any, ...]:
         run.dump_time_s,
         run.hour_angle_start_rad,
         run.hour_angle_end_rad,
+        run.min_el_deg,
     )
 
 
@@ -635,6 +637,7 @@ def _resolve_from_request(
             allow_external_paths=allow_external_paths,
             extra_flags=req.extra_flags,
             legacy_half_channel_offset=req.legacy_half_channel_offset,
+            min_el_deg=req.min_el_deg,
         )
     except (ValidationError, ValueError, KeyError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1064,6 +1067,7 @@ def build_router() -> APIRouter:
                         beam_model=req.beam_model,
                         models=tuple(m.descriptor for m in stored),
                         allow_external_paths=trusted_local,
+                        min_el_deg=req.min_el_deg,
                     )
                 except (ValidationError, ValueError, KeyError) as exc:
                     raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -1412,6 +1416,9 @@ def build_router() -> APIRouter:
                 "provenance": Provenance.SKASIM_RULE.value,
             },
             "n_timesteps": run.n_timesteps,
+            "n_timesteps_up": run.n_timesteps_up,
+            "on_source_time_s": run.on_source_time_s,
+            "min_el_deg": run.min_el_deg,
             "dump_time_s": run.dump_time_s,
             "track_mode": run.track_mode,
             "diffraction_fov_deg": run.diffraction_fov_deg,
@@ -1462,7 +1469,6 @@ def build_router() -> APIRouter:
                 gridding=req.gridding,
                 exact=req.exact,
                 precomputed=precomputed,
-                min_el_deg=req.min_el_deg,
                 channel=req.channel,
                 effective_beam=primary,
             )
@@ -1680,6 +1686,8 @@ def build_router() -> APIRouter:
             },
             "sampling": {
                 "n_timesteps": est.n_timesteps,
+                "n_timesteps_up": est.n_timesteps_up,
+                "on_source_time_s": est.on_source_time_s,
                 "dump_time_s": run.dump_time_s,
                 "density_timesteps": est.density_timesteps,
                 "psf_timesteps": est.psf_timesteps,
@@ -1702,7 +1710,11 @@ def build_router() -> APIRouter:
                 "elevation_deg": est.track.elevation_deg.tolist(),
                 "transit_deg": est.track.transit_deg,
                 "fraction_below_limit": est.track.fraction_below_limit,
-                "min_el_deg": req.min_el_deg,
+                "min_el_deg": run.min_el_deg,
+                "on_source_time_s": est.on_source_time_s,
+                "up_segments_ha_hours": [
+                    [lo * 12.0 / np.pi, hi * 12.0 / np.pi] for lo, hi in run.up_segments_rad
+                ],
                 "track_mode": run.track_mode,
             },
             "primary_beam_curve": {
@@ -1773,7 +1785,6 @@ def build_router() -> APIRouter:
                 gridding=req.gridding,
                 exact=req.exact,
                 precomputed=_cached_uv_weights_psf(run, tag, req.gridding, req.exact),
-                min_el_deg=req.min_el_deg,
                 channel=req.channel,
             )
         except (ValueError, KeyError, StopIteration) as exc:
@@ -1788,13 +1799,13 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 422, "Solving integration time requires a known positive noise level."
             )
-        solved_s = solve_time_for_rms(
-            run.config.observation.observation_time_s,
-            current_rms,
-            req.target_rms_jy,
-        )
+        # The noise integrates only the time above the elevation limit: scale the on-source
+        # time, then find the track duration (same start rule) that contains it.
+        on_source_s = solve_time_for_rms(run.on_source_time_s, current_rms, req.target_rms_jy)
+        solved_s = observation_time_for_on_source(run, on_source_s)
         return {
             "duration_s": int(round(solved_s)),
+            "on_source_time_s": on_source_s,
             "current_rms_jy": current_rms,
             "target_rms_jy": req.target_rms_jy,
             "mode": effective_mode,
@@ -2647,7 +2658,6 @@ def build_router() -> APIRouter:
                 gridding=req.gridding,
                 exact=req.exact,
                 precomputed=_cached_uv_weights_psf(run, tag, req.gridding, req.exact),
-                min_el_deg=req.min_el_deg,
                 channel=req.channel,
             )
         except (ValueError, KeyError, StopIteration) as exc:

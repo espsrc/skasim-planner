@@ -15,12 +15,14 @@ export interface SolveTimeResponse {
   target_rms_jy: number;
   /** effective mode actually used (auto resolved server-side) */
   mode: "continuum" | "channel";
+  /** Time above the minimum elevation that the solved duration contains (s). */
+  on_source_time_s?: number;
   provenance?: Provenance;
 }
 
 /** Outcome reported back to the Setup panel for inline feedback. */
 export type SolveOutcome =
-  | { ok: true; durationS: number; mode: "continuum" | "channel"; targetRmsJy: number }
+  | { ok: true; durationS: number; mode: "continuum" | "channel"; targetRmsJy: number; onSourceS?: number }
   | { ok: false; error: string };
 
 export interface HealthInfo {
@@ -307,7 +309,12 @@ export interface EstimateResponse {
     ms_size_bytes: TaggedMetric;
   };
   sampling: {
+    /** Dumps in the full track (what SKASim simulates and writes). */
     n_timesteps: number;
+    /** Dumps above the minimum elevation: the only ones the estimates integrate. */
+    n_timesteps_up?: number;
+    /** Track time above the minimum elevation (s). */
+    on_source_time_s?: number;
     dump_time_s?: number;
     density_timesteps: number;
     psf_timesteps: number;
@@ -329,6 +336,9 @@ export interface EstimateResponse {
     transit_deg: number;
     fraction_below_limit: number;
     min_el_deg: number;
+    on_source_time_s?: number;
+    /** Hour-angle intervals (h) of the track at or above the minimum elevation. */
+    up_segments_ha_hours?: Array<[number, number]>;
     track_mode: string;
   };
   beam_model: BeamModel;
@@ -687,6 +697,7 @@ export const api = {
     beam_model?: BeamModel;
     flagged_stations?: number[];
     low_model?: PlannerState["low_model"];
+    min_el_deg?: number;
     center_ra_deg?: number;
     center_dec_deg?: number;
     frequency_mhz?: number;

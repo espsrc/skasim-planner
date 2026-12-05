@@ -24,7 +24,7 @@ $$
 
 ### Natural Stokes-I image noise
 
-For an array of $N_{\mathrm{stat}}$ active stations with System Equivalent Flux Densities $\mathrm{SEFD}_i$ (in Jy), total integration time $T$ (s), total bandwidth $B_{\mathrm{Hz}}$ (Hz), and correlator efficiency $\eta_c$ (default $0.88$ for SKASim parity), the natural-weighted Stokes-I continuum RMS (Jy/beam) is the inverse-variance baseline sum (Thompson, Moran & Swenson 2017):
+For an array of $N_{\mathrm{stat}}$ active stations with System Equivalent Flux Densities $\mathrm{SEFD}_i$ (in Jy), on-source integration time $T$ (s; the track time above the minimum elevation, see [Time sampling & elevation limit](#time-sampling-elevation-limit)), total bandwidth $B_{\mathrm{Hz}}$ (Hz), and correlator efficiency $\eta_c$ (default $0.88$ for SKASim parity), the natural-weighted Stokes-I continuum RMS (Jy/beam) is the inverse-variance baseline sum (Thompson, Moran & Swenson 2017):
 
 $$
 \sigma_{\mathrm{nat}} = \frac{1}{2\,\eta_c \sqrt{T \, B_{\mathrm{Hz}} \displaystyle\sum_{0 \le i < j < N_{\mathrm{stat}}} \frac{1}{\mathrm{SEFD}_i \, \mathrm{SEFD}_j}}}
@@ -53,7 +53,7 @@ Per-channel RMS for `braun2019_anchored` evaluates the inverse-square band mean 
 
 ### OSKAR visibility noise ramp
 
-When **OSKAR visibility noise range** (`noise_rms_start = a`, `noise_rms_end = b`, Jy per visibility) is active, OSKAR assigns a discrete per-channel ramp $r_j = a + j(b - a)/n$ ($0 \le j < n$) across $N_b$ baselines and $N_t$ dumps:
+When **OSKAR visibility noise range** (`noise_rms_start = a`, `noise_rms_end = b`, Jy per visibility) is active, OSKAR assigns a discrete per-channel ramp $r_j = a + j(b - a)/n$ ($0 \le j < n$) across $N_b$ baselines and $N_t$ dumps (the dumps above the minimum elevation):
 
 $$
 \sigma_{\mathrm{nat},j} = \frac{r_j}{\sqrt{2 N_b N_t}}, \qquad
@@ -69,7 +69,7 @@ $$
 T_{\mathrm{new}} = \mathrm{clip}\!\left(T \left(\frac{\sigma}{\sigma_{\mathrm{target}}}\right)^2,\ 1\ \mathrm{s},\ 30\ \mathrm{d}\right)
 $$
 
-where $\sigma = \sigma_{\mathrm{chan}}$ in `cube` mode and $\sigma = \sigma_{\mathrm{cont}}$ in `continuum` mode.
+where $\sigma = \sigma_{\mathrm{chan}}$ in `cube` mode and $\sigma = \sigma_{\mathrm{cont}}$ in `continuum` mode. Here $T$ and $T_{\mathrm{new}}$ are on-source times: the solver returns the shortest track (same start rule: centred on transit, culmination start, or explicit UTC start) whose time above the minimum elevation reaches $T_{\mathrm{new}}$. If the target sets, this track is longer than $T_{\mathrm{new}}$ and can span several days.
 
 ---
 
@@ -92,6 +92,23 @@ $$
 $$
 
 Hermitian conjugates sit at $(-u, -v)$. All Fourier sky previews are coplanar ($w = 0$).
+
+### Time sampling & elevation limit
+
+The target's elevation at hour angle $H$ is $\sin \mathrm{el}(H) = \sin\phi \sin\delta_0 + \cos\phi \cos\delta_0 \cos H$. With a minimum elevation $\mathrm{el}_{\min}$ (**Min elevation**, default $15^\circ$, Estimate), the target is usable for $|H| \le H_0$ modulo one sidereal turn, where
+
+$$
+\cos H_0 = \frac{\sin \mathrm{el}_{\min} - \sin\phi\sin\delta_0}{\cos\phi\cos\delta_0}
+$$
+
+($\cos H_0 \le -1$: always above the limit; $\cos H_0 \ge 1$: never). The track $[H_{\mathrm{start}}, H_{\mathrm{start}} + 2\pi T_{\mathrm{obs}} / T_{\mathrm{sid}}]$ is intersected with these arcs, giving one or more hour-angle segments (`up_hour_angle_segments`). Every estimate samples only these segments:
+
+- the $N_t$ uv samples of any synthesis (display uv coverage, Briggs/uniform density grid, PSF, sky preview, CLEAN residual sidelobes, calibration-error layer, smearing model, aperture-array beam elevation) are spread uniformly over the time above the limit: sample $k$ sits at a fraction $(k + 0.5)/N_t$ of the concatenated segments. A track that stays above the limit keeps the unmasked rule $H_k = H_{\mathrm{start}} + (k + 0.5)\,\Delta H / N_t$ bit for bit;
+- the exact dump count is the number of full-track dumps (centres $H_{\mathrm{start}} + (k + 0.5)\,\Delta H / N_{\mathrm{dump}}$) at or above the limit;
+- the radiometer time is the on-source time $T = T_{\mathrm{obs}} \sum_s \Delta H_s / \Delta H$;
+- calibration-error gains keep the full-track dump clock (solution intervals start at the beginning of the track), and each uv step averages the gains of its own up-dumps only.
+
+The measurement-set size still counts every dump, because SKASim 0.5 simulates and writes the whole track: OSKAR 2.8.3 zeroes sources below $0^\circ$ (`sky/advanced/apply_horizon_clip`, default on, not overridden by Karabo) but does not flag low-elevation dumps. The planner reports this as the `skasim_low_elevation_dumps` diagnostic.
 
 <figure markdown="span">
   ![Comparison of uv coverage for 15 min snapshot, 1 h track, and 8 h track on SKA-MID AA*](../assets/screenshots/annotated/compare-uv-track.webp){ .screenshot }
@@ -198,7 +215,7 @@ $$
 
 ### Planar aperture-array foreshortening
 
-For planar arrays (**SKA-LOW**, **LOFAR**), projection onto the horizontal plane stretches the elevation FWHM by $1 / \sin(\mathrm{el}_{\mathrm{eff}})$. From above-horizon time weights $w_t$, the planner computes a representative track elevation $\mathrm{el}_{\mathrm{eff}} = \max\bigl(\sum w_t \mathrm{el}_t / \sum w_t,\ 5^\circ\bigr)$ and mean zenith axis parallactic angle $q$:
+For planar arrays (**SKA-LOW**, **LOFAR**), projection onto the horizontal plane stretches the elevation FWHM by $1 / \sin(\mathrm{el}_{\mathrm{eff}})$. From the time weights $w_t$ of the samples above the minimum elevation, the planner computes a representative track elevation $\mathrm{el}_{\mathrm{eff}} = \max\bigl(\sum w_t \mathrm{el}_t / \sum w_t,\ 5^\circ\bigr)$ and mean zenith axis parallactic angle $q$:
 
 $$
 e_t = \cos\phi \sin H_t, \qquad n_t = \sin\phi \cos\delta_0 - \cos\phi \sin\delta_0 \cos H_t, \qquad

@@ -15,6 +15,10 @@ from pathlib import Path
 
 from . import __version__
 
+# Mirrors skasim_adapter.DEFAULT_MIN_ELEVATION_DEG; not imported here because numpy must load
+# only after the serve thread limits are set.
+_DEFAULT_MIN_EL_DEG = 15.0
+
 _THREAD_ENV_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
 _EXPLICIT_THREAD_ENV_VARS = (*_THREAD_ENV_VARS, "SKASIM_FFT_THREADS")
 
@@ -110,6 +114,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             low_model=args.low_model,
             beam_model=args.beam_model,
             base_dir=path.parent,
+            min_el_deg=args.min_el,
         )
     except Exception as exc:
         if args.json:
@@ -128,6 +133,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             "valid": not has_errors,
             "telescope": run.array.name,
             "n_timesteps": run.n_timesteps,
+            "n_timesteps_up": run.n_timesteps_up,
+            "on_source_time_s": run.on_source_time_s,
+            "min_el_deg": run.min_el_deg,
             "checks": [
                 {
                     "severity": c.severity.value
@@ -172,13 +180,13 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
             low_model=args.low_model,
             beam_model=args.beam_model,
             base_dir=path.parent,
+            min_el_deg=args.min_el,
         )
         est = estimate_observation(
             run,
             tag=args.imaging_pass,
             gridding=args.gridding,
             exact=args.exact,
-            min_el_deg=args.min_el,
         )
     except Exception as exc:
         print(f"Estimate error: {exc}", file=sys.stderr)
@@ -217,6 +225,12 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
             f"LAS: {est.las_arcsec / 60:.2f}' | "
             f"MS size: {est.ms_size_bytes / 1e9:.3g} GB | "
             f"Dumps: {est.n_timesteps}"
+            + (
+                f" ({est.n_timesteps_up} above {est.min_el_deg:g} deg, "
+                f"{est.on_source_time_s / 3600:.3g} h on source)"
+                if est.n_timesteps_up != est.n_timesteps
+                else ""
+            )
         )
     return 0
 
@@ -269,6 +283,12 @@ def build_parser() -> argparse.ArgumentParser:
         choices=("braun2019_anchored", "skasim_flat", "poc_v21"),
     )
     p_val.add_argument("--beam-model", choices=("physical", "skasim"), default="physical")
+    p_val.add_argument(
+        "--min-el",
+        type=float,
+        default=_DEFAULT_MIN_EL_DEG,
+        help="Minimum elevation (deg); the planner excludes track time below it.",
+    )
     p_val.set_defaults(func=_cmd_validate)
 
     p_est = sub.add_parser(
@@ -282,7 +302,12 @@ def build_parser() -> argparse.ArgumentParser:
         default="kaiser_bessel",
         choices=("kaiser_bessel", "nearest"),
     )
-    p_est.add_argument("--min-el", type=float, default=15.0)
+    p_est.add_argument(
+        "--min-el",
+        type=float,
+        default=_DEFAULT_MIN_EL_DEG,
+        help="Minimum elevation (deg); the planner excludes track time below it.",
+    )
     p_est.add_argument(
         "--track-mode",
         default="centred",

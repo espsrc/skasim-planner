@@ -578,12 +578,12 @@ def test_multi_segment_4h_time_smearing_and_faraday_ref_freq():
     np.testing.assert_allclose(q_col[:, 1], [1.0, 1.0], atol=1e-12)
     np.testing.assert_allclose(u_col[:, 1], [0.0, 0.0], atol=1e-12)
 
-    # H1: 4-hour track at +45 deg with 120 s dumps uses multi-segment UV velocity fit
+    # H1: 4-hour track at -45 deg with 120 s dumps uses multi-segment UV velocity fit
     cfg = SimConfig.model_validate(
         {
             "telescope": "SKA-MID-AAstar",
             "telescope_version": "ska-ost-array-config-2.3.1",
-            "center": "10h00m00s +45d00m00s",
+            "center": "10h00m00s -45d00m00s",
             "observation": {
                 "frequency_mhz": 1400.0,
                 "bandwidth_mhz": 0.01,

@@ -26,7 +26,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `GET` | `/api/models/{model_id}/catalogue` | Downloads a stored `component_sky_model` as formatted SKASim JSON. |
 | `POST` | `/api/resolve` | Validates a configuration and returns resolved spectral grid, geometry, active stations, primary beam, and diagnostic checks. |
 | `POST` | `/api/estimate` | Runs full observation estimation (sensitivity KPIs, PSF metrics, PB curve, elevation track, smearing, apparent spectra, detectability, checks). |
-| `POST` | `/api/solve-time` | Solves for the observation duration (`1 s`–`30 d`) required to reach a target continuum or per-channel RMS. |
+| `POST` | `/api/solve-time` | Solves for the observation duration (`1 s`–`30 d`) required to reach a target continuum or per-channel RMS; only time above `min_el_deg` integrates, and the response includes `on_source_time_s`. |
 | `POST` | `/api/psf` | Computes the 512² synthesised PSF image, display patch, principal-axis cuts, fitted ellipse, and radial UV weight histogram. |
 | `POST` | `/api/uv` | Computes the display `(u, v)` coverage sample set and active baseline range. |
 | `POST` | `/api/preview` | Renders an interactive `float32` Fourier sky preview (`restored`, `dirty`, `apparent`, `model`) with optional smearing, CLEAN residuals, calibration errors, and PB correction. |
@@ -60,6 +60,7 @@ Validates a SKASim JSON configuration file and prints checks (exits `0` if valid
 
 ```text
 skasim-planner validate [--json]
+                        [--min-el DEG]
                         [--track-mode {centred,skasim_culmination_start}]
                         [--low-model {braun2019_anchored,skasim_flat,poc_v21}]
                         [--beam-model {physical,skasim}]
@@ -69,7 +70,7 @@ skasim-planner validate [--json]
 
 ### `skasim-planner estimate`
 
-Computes sensitivity, PSF, PB FWHM, LAS, and MS size for a SKASim JSON config:
+Computes sensitivity, PSF, PB FWHM, LAS, and MS size for a SKASim JSON config. `--min-el DEG` (default `15`, both commands) is the minimum elevation: track time below it is excluded from every estimate, and a track entirely below it is an error:
 
 ```text
 skasim-planner estimate [--pass TAG] [--exact]

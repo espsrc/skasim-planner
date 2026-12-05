@@ -149,6 +149,9 @@ def build_summary_dict(
         "track": {
             "transit_elevation_deg": est.track.transit_deg,
             "fraction_below_limit": est.track.fraction_below_limit,
+            "min_elevation_deg": est.min_el_deg,
+            "on_source_time_s": est.on_source_time_s,
+            "n_timesteps_up": est.n_timesteps_up,
             "provenance": Provenance.ESTIMATE.value,
         },
         "smearing": {
@@ -246,7 +249,11 @@ def render_summary_markdown(
         f"| Primary beam FWHM | {_fmt_angle_arcsec(est.pb_fwhm_deg * 3600)} | {pb_provenance} |",
         f"| Largest angular scale | {_fmt_angle_arcsec(est.las_arcsec)} | Estimate |",
         f"| Transit elevation | {est.track.transit_deg:.1f}° "
-        f"({est.track.fraction_below_limit:.1%} below limit) | Estimate |",
+        f"({est.track.fraction_below_limit:.1%} below the {est.min_el_deg:g}° limit) "
+        "| Estimate |",
+        f"| On-source time above {est.min_el_deg:g}° | "
+        f"{est.on_source_time_s / 3600:.3g} h ({est.n_timesteps_up} of "
+        f"{est.n_timesteps} dumps; noise, uv coverage and PSF use only these) | Estimate |",
         f"| Shadowed weight | {est.shadow_fraction:.2%} | Estimate |",
         f"| Estimated MS size | {_fmt_bytes(est.ms_size_bytes)} | Estimate |",
     ]

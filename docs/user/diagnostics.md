@@ -25,8 +25,10 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 
 | Code | Severity | Meaning & how to resolve |
 | --- | --- | --- |
-| `never_rises` | Error | Target transit elevation $90^\circ - \lvert\phi - \delta_0\rvert \le 0^\circ$ from the array site. Choose a reachable declination or another observatory. |
-| `low_elevation` | Warning | Part of the track falls below **Min elevation (°)** (default `15°`). Shorten the track, adjust **Start time (UTC)**, or check the **Beam & track** plot. |
+| `never_rises` | Error | Target transit elevation $90^\circ - \lvert\phi - \delta_0\rvert \le 0^\circ$ from the array site: no observable time, so the estimates stop with this message. Choose a reachable declination or another observatory. |
+| `track_below_min_elevation` | Error | The target rises, but the whole track is below **Min elevation (°)**: no observable time. Lower the limit below the transit elevation, centre the track on transit, or pick a **Start time (UTC)** when the target is up. |
+| `low_elevation` | Warning | Part of the track falls below **Min elevation (°)** (default `15°`). The planner excludes that time from every estimate (uv coverage, PSF, noise, preview) and reports the on-source time and the longest time per day above the limit. Shorten the track or adjust **Start time (UTC)** to keep the target up. |
+| `skasim_low_elevation_dumps` | Warning (SKASim runtime) | SKASim 0.5 simulates every dump of its track and does not flag low elevations (OSKAR only zeroes sources below $0^\circ$). Part of SKASim's track (which starts at culmination when `start_time` is absent) is below the limit, so SKASim images would include those dumps unless they are flagged before imaging. |
 | `centred_track` | Warning | Without `observation.start_time`, the planner centres the track on transit while SKASim 0.5 starts *at* transit. Set an explicit UTC **Start time** in **Beam & track** to align both tools. |
 | `custom_dump_time` | Info | `Dump τ` is outside `[7.5, 8.5] s`; SKASim 0.5's pipeline hardcodes `7.997 s` dumps. |
 | `short_observation` | Warning | Observation duration $T < \tau$ (yields only 1 dump). |

@@ -141,7 +141,7 @@ def density_subband_freqs(run: ResolvedRun, du: float):
     bw, n, _ = run.grid
     nf = min(5, n) if bw / freq > 0.02 else 1
     if nf == 1 and n > 1:
-        sweep = abs(run.hour_angle_end_rad - run.hour_angle_start_rad)
+        sweep = run.up_sweep_rad
         u_max_est = run.array.bmax_m * (freq * 1e6 / C_M_S)
         if sweep < 0.05 and du > 0 and (bw / freq) * u_max_est > du:
             nf = min(5, n)
@@ -150,18 +150,21 @@ def density_subband_freqs(run: ResolvedRun, du: float):
 
 
 def dump_count(run, exact, budget):
+    """Time samples for a synthesis: every dump above the elevation limit, or fewer."""
+    run.check_track()
+    n_up = run.n_timesteps_up
     width = len(baseline_vectors(run.array)[0]) * len(uv_subband_freqs(run))
     if exact:
-        total_vis = run.n_timesteps * width
+        total_vis = n_up * width
         if total_vis > MAX_EXACT_VISIBILITIES:
             raise ValueError(
                 f"Exact synthesis requires {total_vis:,} visibility samples "
                 f"(limit {MAX_EXACT_VISIBILITIES:,}); use Fast mode or increase dump_time_s."
             )
-        return run.n_timesteps
-    if run.n_timesteps * width <= EXACT_LIMIT:
-        return run.n_timesteps
-    return max(1, min(run.n_timesteps, budget // width))
+        return n_up
+    if n_up * width <= EXACT_LIMIT:
+        return n_up
+    return max(1, min(n_up, budget // width))
 
 
 def uvw(baselines, ha_rad, dec_rad):
@@ -173,18 +176,17 @@ def uvw(baselines, ha_rad, dec_rad):
 
 
 def uv_chunks(run, nt, frequencies, *, cancel_event=None):
-    """Yield (frequency index, u, v) arrays shaped (time, baseline), in wavelengths."""
+    """Yield (frequency index, u, v) arrays shaped (time, baseline), in wavelengths.
+
+    The ``nt`` samples cover only the time above the run's elevation limit.
+    """
     x, y, z = baseline_vectors(run.array)
     step = max(1, 131072 // len(x))
-    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
     for start in range(0, nt, step):
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("Synthesis cancelled by newer request")
-        h = (
-            run.hour_angle_start_rad
-            + (np.arange(start, min(start + step, nt))[:, None] + 0.5) * sweep / nt
-        )
+        h = run.sample_hour_angles(np.arange(start, min(start + step, nt))[:, None], nt)
         sh, ch = np.sin(h), np.cos(h)
         u, v = sh * x + ch * y, -sd * (ch * x - sh * y) + cd * z
         for k, f in enumerate(frequencies):
@@ -203,10 +205,12 @@ class UVSamples:
 
 
 def compute_uv_samples(run):
+    """Display uv samples over the time above the run's elevation limit."""
+    run.check_track()
     nb = len(baseline_vectors(run.array)[0])
     frequencies = uv_subband_freqs(run)
     nf = max(1, min(len(frequencies), 1_200_000 // (8 * nb)))
-    nt = max(1, min(96, run.n_timesteps, 1_200_000 // (nb * nf)))
+    nt = max(1, min(96, run.n_timesteps_up, 1_200_000 // (nb * nf)))
     frequencies = frequencies.mean() + ((np.arange(nf) + 0.5) / nf - 0.5) * run.grid.bandwidth_mhz
     u, v = (np.empty((nt, nf, nb), np.float32) for _ in range(2))
     offsets = np.zeros(nf, int)

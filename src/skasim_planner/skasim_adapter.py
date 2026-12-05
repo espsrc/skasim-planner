@@ -8,7 +8,7 @@ import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Annotated, Any, Literal, NamedTuple, Self
 
@@ -66,6 +66,10 @@ MAX_N_CHANNELS = 65_536
 MAX_N_TIMESTEPS = 1_000_000
 MAX_OBSERVATION_TIME_S = 30 * 86400
 TOLERANCE = 1e-6
+# Planner (Estimate) elevation limit: the PoC and interface default. Neither SKASim 0.5 nor the
+# registry defines a per-telescope limit; OSKAR only clips sources below 0 deg (see
+# up_hour_angle_segments).
+DEFAULT_MIN_ELEVATION_DEG = 15.0
 
 CatalogName = Literal["MIGHTEE", "GLEAM", "SKAMid"]
 SkyFormat = Literal["auto", "fits", "json", "pickle", "random"]
@@ -561,6 +565,93 @@ class SimConfig(_ConfigModel):
         return self
 
 
+def up_hour_angle_segments(
+    ha_start_rad: float,
+    ha_end_rad: float,
+    lat_deg: float,
+    dec_deg: float,
+    min_el_deg: float,
+) -> tuple[tuple[float, float], ...]:
+    """Hour-angle intervals of ``[ha_start_rad, ha_end_rad]`` where the target is at or above
+    ``min_el_deg`` (Estimate).
+
+    ``el >= L`` is ``sin(lat) sin(dec) + cos(lat) cos(dec) cos(H) >= sin(L)``, i.e. ``|H| <= H0``
+    modulo one sidereal turn. A target that stays above the limit returns the whole track as one
+    segment with the exact input end points, so every consumer reproduces the unmasked sampling
+    bit for bit. Tracks longer than a day can give several segments.
+
+    SKASim 0.5 does not flag low elevations: OSKAR 2.8.3 (``sky/advanced/apply_horizon_clip``,
+    default true) zeroes sources below 0 deg at each time step but writes every dump.
+    """
+    lat, dec, lim = (math.radians(float(x)) for x in (lat_deg, dec_deg, min_el_deg))
+    offset = math.sin(lat) * math.sin(dec)
+    amplitude = math.cos(lat) * math.cos(dec)
+    threshold = math.sin(lim)
+    full = ((float(ha_start_rad), float(ha_end_rad)),)
+    if amplitude <= 1e-15:  # target at the celestial pole: constant elevation
+        return full if offset >= threshold else ()
+    x = (threshold - offset) / amplitude
+    if x <= -1.0:
+        return full
+    if x >= 1.0:
+        return ()
+    h0 = math.acos(x)
+    segments: list[tuple[float, float]] = []
+    k = math.floor((ha_start_rad - h0) / math.tau)
+    while k * math.tau - h0 < ha_end_rad:
+        lo = max(float(ha_start_rad), k * math.tau - h0)
+        hi = min(float(ha_end_rad), k * math.tau + h0)
+        if hi - lo > 1e-12:
+            segments.append((lo, hi))
+        k += 1
+    return tuple(segments)
+
+
+def max_up_time_s(lat_deg: float, dec_deg: float, min_el_deg: float) -> float | None:
+    """Longest continuous time (s) above ``min_el_deg`` per sidereal day; ``None`` if always up."""
+    segments = up_hour_angle_segments(-math.tau, math.tau, lat_deg, dec_deg, min_el_deg)
+    if segments == ((-math.tau, math.tau),):
+        return None
+    if not segments:
+        return 0.0
+    return max(hi - lo for lo, hi in segments) / math.tau * SIDEREAL_DAY_S
+
+
+def observation_time_for_on_source(run: ResolvedRun, on_source_s: float) -> float:
+    """Shortest observation duration (s) of ``run``'s track rule with ``on_source_s`` seconds
+    above its elevation limit, capped at ``MAX_OBSERVATION_TIME_S`` (Estimate).
+
+    The rule is the run's: centred on transit, or a fixed start hour angle (culmination or an
+    explicit UTC start). A duration whose whole track stays up is returned unchanged.
+    """
+    lat, dec = run.array.lat_deg, float(run.center.dec.deg)
+
+    def up_time(t_s: float) -> float:
+        sweep = math.tau * t_s / SIDEREAL_DAY_S
+        start = -sweep / 2 if run.track_mode == "centred" else run.hour_angle_start_rad
+        segments = up_hour_angle_segments(start, start + sweep, lat, dec, run.min_el_deg)
+        if segments == ((start, start + sweep),):
+            return t_s
+        return sum(hi - lo for lo, hi in segments) / sweep * t_s
+
+    target = float(on_source_s)
+    if up_time(target) >= target:
+        return target
+    hi = float(MAX_OBSERVATION_TIME_S)
+    if up_time(hi) < target:
+        return hi
+    lo = target
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if up_time(mid) >= target:
+            hi = mid
+        else:
+            lo = mid
+        if hi - lo < 0.5:
+            break
+    return hi
+
+
 @dataclass(frozen=True, eq=False)
 class ResolvedRun:
     config: SimConfig
@@ -589,6 +680,109 @@ class ResolvedRun:
     band_excluded_stations: tuple[int, ...] = ()
     extra_flags: dict[str, str] = field(default_factory=dict)
     beam_model: BeamModel = "physical"
+    min_el_deg: float = DEFAULT_MIN_ELEVATION_DEG
+
+    # Elevation mask (Estimate). ``n_timesteps`` stays the full track that SKASim simulates and
+    # writes to the measurement set; the estimates integrate only the time above ``min_el_deg``.
+
+    @cached_property
+    def up_segments_rad(self) -> tuple[tuple[float, float], ...]:
+        """Hour-angle intervals of the track at or above ``min_el_deg``."""
+        return up_hour_angle_segments(
+            self.hour_angle_start_rad,
+            self.hour_angle_end_rad,
+            self.array.lat_deg,
+            float(self.center.dec.deg),
+            self.min_el_deg,
+        )
+
+    @property
+    def track_fully_up(self) -> bool:
+        return self.up_segments_rad == ((self.hour_angle_start_rad, self.hour_angle_end_rad),)
+
+    @property
+    def up_sweep_rad(self) -> float:
+        """Hour angle covered above the limit (equals the full sweep when fully up)."""
+        total = 0.0
+        for lo, hi in self.up_segments_rad:
+            total += hi - lo
+        return total
+
+    @property
+    def up_fraction(self) -> float:
+        if self.track_fully_up:
+            return 1.0
+        sweep = self.hour_angle_end_rad - self.hour_angle_start_rad
+        return self.up_sweep_rad / sweep if sweep > 0 else float(bool(self.up_segments_rad))
+
+    @property
+    def on_source_time_s(self) -> float:
+        """Integration time above the elevation limit (the full duration when fully up)."""
+        t_obs = self.config.observation.observation_time_s
+        return t_obs if self.track_fully_up else t_obs * self.up_fraction
+
+    @cached_property
+    def up_dump_indices(self) -> NDArray[np.int64]:
+        """Indices of the full-track dumps whose centres are at or above the limit."""
+        n = self.n_timesteps
+        if self.track_fully_up:
+            return np.arange(n, dtype=np.int64)
+        start = self.hour_angle_start_rad
+        sweep = self.hour_angle_end_rad - start
+        parts = []
+        for lo, hi in self.up_segments_rad:
+            k_lo = max(0, math.ceil((lo - start) * n / sweep - 0.5))
+            k_hi = min(n - 1, math.floor((hi - start) * n / sweep - 0.5))
+            if k_hi >= k_lo:
+                parts.append(np.arange(k_lo, k_hi + 1, dtype=np.int64))
+        if not parts and self.up_segments_rad:
+            # A short visible stretch between dump centres still yields one sample.
+            lo, hi = self.up_segments_rad[0]
+            mid = ((lo + hi) / 2 - start) * n / sweep - 0.5
+            parts.append(np.array([min(n - 1, max(0, round(mid)))], dtype=np.int64))
+        return np.unique(np.concatenate(parts)) if parts else np.zeros(0, dtype=np.int64)
+
+    @property
+    def n_timesteps_up(self) -> int:
+        """Dumps above the elevation limit: the time samples every estimate integrates."""
+        return self.n_timesteps if self.track_fully_up else int(len(self.up_dump_indices))
+
+    def check_track(self) -> None:
+        """Raise ``ValueError`` when no part of the track is above the elevation limit."""
+        if not self.up_segments_rad:
+            transit = 90.0 - abs(self.array.lat_deg - float(self.center.dec.deg))
+            if transit <= 0:
+                why = f"The target never rises at this site (transit elevation {transit:.1f}°)"
+                fix = "choose another target or telescope."
+            else:
+                why = (
+                    f"The whole track is below the {self.min_el_deg:g}° minimum elevation "
+                    f"(transit elevation {transit:.1f}°)"
+                )
+                fix = (
+                    f"lower the minimum elevation below {transit:.1f}°."
+                    if transit < self.min_el_deg
+                    else "centre the track on transit or choose a start time when the target is up."
+                )
+            raise ValueError(f"{why}, so nothing is observed: {fix}")
+
+    def sample_hour_angles(self, t: ArrayLike, nt: int) -> NDArray[np.float64]:
+        """Hour angles of samples ``t`` (indices, any shape) of ``nt`` spread uniformly over
+        the time above the elevation limit.
+
+        A fully visible track gives ``start + (t + 0.5) * sweep / nt``, the unmasked rule.
+        """
+        segments = self.up_segments_rad
+        if len(segments) == 1:
+            lo, hi = segments[0]
+            return lo + (np.asarray(t) + 0.5) * (hi - lo) / nt
+        self.check_track()
+        lengths = np.array([hi - lo for lo, hi in segments])
+        ends = np.cumsum(lengths)
+        x = (np.asarray(t) + 0.5) * ends[-1] / nt
+        idx = np.minimum(np.searchsorted(ends, x, side="right"), len(segments) - 1)
+        starts = np.array([lo for lo, _ in segments])
+        return starts[idx] + (x - (ends - lengths)[idx])
 
     def imaging_geometry(self, tag: str) -> ImageGeometry:
         if tag not in self.geometries:
@@ -1135,6 +1329,115 @@ def _noise_checks(
     ]
 
 
+def _fmt_duration(seconds: float) -> str:
+    if seconds >= 3600:
+        return f"{seconds / 3600:.3g} h"
+    if seconds >= 60:
+        return f"{seconds / 60:.3g} min"
+    return f"{seconds:.3g} s"
+
+
+def _elevation_checks(
+    t_obs_s: float,
+    sweep: float,
+    ha_start: float,
+    array: TelescopeArray,
+    center: SkyCoord,
+    min_el_deg: float,
+    n_timesteps: int,
+    track_mode: TrackMode,
+) -> list[DiagnosticCheck]:
+    """Diagnostics for track time below the planner's elevation limit."""
+    lat, dec = array.lat_deg, float(center.dec.deg)
+    transit = 90.0 - abs(lat - dec)
+    segments = up_hour_angle_segments(ha_start, ha_start + sweep, lat, dec, min_el_deg)
+    full = segments == ((ha_start, ha_start + sweep),)
+    out: list[DiagnosticCheck] = []
+    field_name = "min_el_deg"
+    longest = max_up_time_s(lat, dec, min_el_deg)
+    keep_up = (
+        f"The target is above {min_el_deg:g}° for at most {_fmt_duration(longest)} per day "
+        "(centred on transit): use that duration or less with the track centred on transit"
+        + (" or a start time when the target is up." if track_mode == "explicit_start" else ".")
+        if longest
+        else ""
+    )
+    if not segments:
+        if transit <= 0:
+            out.append(
+                _diagnostic(
+                    Severity.ERROR,
+                    "Planner",
+                    "never_rises",
+                    field_name,
+                    f"The target never rises at the {array.label} site (transit elevation "
+                    f"{transit:.1f}°): there is no observable time. SKASim 0.5 would still "
+                    "simulate the track (OSKAR clips sources below the horizon, so its "
+                    "visibilities hold noise only).",
+                )
+            )
+        else:
+            fix = (
+                f"Lower the minimum elevation below the {transit:.1f}° transit elevation."
+                if transit < min_el_deg
+                else keep_up
+            )
+            out.append(
+                _diagnostic(
+                    Severity.ERROR,
+                    "Planner",
+                    "track_below_min_elevation",
+                    field_name,
+                    f"The whole {_fmt_duration(t_obs_s)} track is below the {min_el_deg:g}° "
+                    f"minimum elevation (transit elevation {transit:.1f}°): there is no "
+                    f"observable time. {fix}",
+                )
+            )
+        return out
+    up_s = sum(hi - lo for lo, hi in segments) / sweep * t_obs_s
+    if not full:
+        out.append(
+            _diagnostic(
+                Severity.WARNING,
+                "Planner",
+                "low_elevation",
+                field_name,
+                f"{_fmt_duration(t_obs_s - up_s)} of the {_fmt_duration(t_obs_s)} track is "
+                f"below the {min_el_deg:g}° minimum elevation. The planner excludes it from "
+                f"the uv coverage, PSF, noise and preview: on-source time "
+                f"{_fmt_duration(up_s)}. {keep_up}".rstrip(),
+            )
+        )
+    # SKASim 0.5 starts at culmination when start_time is None (planner track_mode "centred"
+    # shifts the track); it simulates every dump of its own track.
+    sk_start = 0.0 if track_mode == "centred" else ha_start
+    sk_segments = (
+        segments
+        if track_mode != "centred"
+        else up_hour_angle_segments(sk_start, sk_start + sweep, lat, dec, min_el_deg)
+    )
+    sk_up_s = sum(hi - lo for lo, hi in sk_segments) / sweep * t_obs_s
+    if sk_segments != ((sk_start, sk_start + sweep),):
+        where = (
+            "Its track starts at culmination (start_time=None), so "
+            if track_mode == "centred"
+            else ""
+        )
+        out.append(
+            _diagnostic(
+                Severity.WARNING,
+                "SKASim runtime",
+                "skasim_low_elevation_dumps",
+                field_name,
+                f"SKASim 0.5 simulates all {n_timesteps:,} dumps and does not flag low "
+                f"elevations. {where}{_fmt_duration(t_obs_s - sk_up_s)} of its track is below "
+                f"{min_el_deg:g}°: OSKAR keeps those dumps (it only zeroes sources below 0°), "
+                "so SKASim images include them unless they are flagged before imaging.",
+            )
+        )
+    return out
+
+
 def resolve_run(
     config: SimConfig | Mapping[str, Any],
     *,
@@ -1148,8 +1451,13 @@ def resolve_run(
     extra_flags: Mapping[str, str] | None = None,
     base_dir: str | Path = ".",
     allow_external_paths: bool = True,
+    min_el_deg: float = DEFAULT_MIN_ELEVATION_DEG,
 ) -> ResolvedRun:
-    """Resolve the planner's run parameters without calling OSKAR or WSClean."""
+    """Resolve the planner's run parameters without calling OSKAR or WSClean.
+
+    ``min_el_deg`` is the planner's elevation limit (Estimate): the estimates integrate only
+    the part of the track at or above it. The exported SKASim config is unaffected.
+    """
     if not isinstance(config, SimConfig):
         config = SimConfig.model_validate(config)
     try:
@@ -1168,6 +1476,9 @@ def resolve_run(
     if beam_model not in ("physical", "skasim"):
         raise ValueError(f"Unknown beam model {beam_model!r}; expected 'physical' or 'skasim'.")
     _positive("dump_time_s", dump_time_s)
+    min_el_deg = float(min_el_deg)
+    if not 0.0 <= min_el_deg < 90.0:
+        raise ValueError(f"min_el_deg must be in [0, 90) degrees. Got {min_el_deg:g}.")
     obs = config.observation
     freq = obs.frequency_mhz
     grid = resolve_grid(obs.bandwidth_mhz, obs.n_channels, obs.channel_width_mhz)
@@ -1241,6 +1552,17 @@ def resolve_run(
             "The planner centres the track on culmination. With start_time=None, SKASim "
             "starts at culmination. An explicit UTC start time can align the tracks.",
         )
+    for check in _elevation_checks(
+        obs.observation_time_s,
+        sweep,
+        ha_start,
+        array,
+        center,
+        min_el_deg,
+        times,
+        resolved_track,
+    ):
+        checks.append(check)
     if obs.observation_time_s < dump_time_s:
         add(
             Severity.WARNING,
@@ -1512,6 +1834,7 @@ def resolve_run(
         low_model=low_model,
         legacy_half_channel_offset=legacy_half_channel_offset,
         beam_model=beam_model,
+        min_el_deg=min_el_deg,
         checks=tuple(checks),
     )
     if loaded:

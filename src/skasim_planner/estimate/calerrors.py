@@ -98,6 +98,27 @@ def _solution_at_dump(dump, dump_time, interval):
     return np.floor((np.asarray(dump) + 0.5) * (dump_time / interval)).astype(np.int64)
 
 
+def _step_overlaps(up_dumps, p0, p1, dump_time, interval):
+    """Solution-interval fractions of the dumps ``up_dumps[p0:p1]`` assigned to one UV step.
+
+    Dumps below the elevation limit are excluded, so a step can straddle a gap in the track;
+    each contiguous run of dumps then contributes in proportion to its length.
+    """
+    p1 = min(len(up_dumps), max(p1, p0 + 1))
+    first_dump, end_dump = up_dumps[p0], up_dumps[p1 - 1] + 1
+    if end_dump - first_dump == p1 - p0:
+        return _interval_overlaps(first_dump, end_dump, dump_time, interval)
+    dumps = up_dumps[p0:p1]
+    runs = np.split(dumps, np.flatnonzero(np.diff(dumps) > 1) + 1)
+    parts = [(_interval_overlaps(r[0], r[-1] + 1, dump_time, interval), len(r)) for r in runs]
+    first = min(int(f) for (f, _), _ in parts)
+    last = max(int(f) + len(fr) - 1 for (f, fr), _ in parts)
+    fractions = np.zeros(last - first + 1, dtype=np.float64)
+    for (f, fr), n_run in parts:
+        fractions[int(f) - first : int(f) - first + len(fr)] += fr * (n_run / (p1 - p0))
+    return np.int64(first), fractions
+
+
 def _solution_count(run, interval):
     return int(_solution_at_dump(run.n_timesteps - 1, run.dump_time_s, interval)) + 1
 
@@ -350,7 +371,7 @@ def _sample_rule(ctx, n):
     if ctx.exact:
         stations = run.array.n_stations
         nb = stations * (stations - 1) // 2
-        nt = min(run.n_timesteps, max(1, MAX_SAMPLES // (len(freqs) * nb)))
+        nt = min(run.n_timesteps_up, max(1, MAX_SAMPLES // (len(freqs) * nb)))
     return nt, freqs
 
 
@@ -365,9 +386,11 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
     interval = _interval(run, params)
     gains = _gains(params, _solution_count(run, interval), stations)
     coherence = params.coherence
-    # Assign every physical dump to one of the retained UV steps. This leaves the UV
-    # quadrature unchanged, while gains are averaged over the actual dumps in the step.
-    edges = (np.arange(nt + 1, dtype=np.int64) * run.n_timesteps + nt // 2) // nt
+    # Assign every physical dump above the elevation limit to one of the retained UV steps.
+    # This leaves the UV quadrature unchanged, while gains are averaged over the actual dumps
+    # in the step (on the full-track dump clock, so solution intervals keep their timing).
+    up_dumps = run.up_dump_indices
+    edges = (np.arange(nt + 1, dtype=np.int64) * len(up_dumps) + nt // 2) // nt
     refs = np.asarray(
         ctx.weights.density.frequencies_mhz
         if ctx.weights.density.frequencies_mhz is not None
@@ -409,7 +432,6 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
         lim_outer = sub[0][0]
         box_groups.append((box_rad, lim_outer, sub))
     box_groups.sort(key=lambda item: item[1], reverse=True)
-    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd = math.sin(run.center.dec.rad)
     cd = math.cos(run.center.dec.rad)
     f_mid = (
@@ -431,9 +453,10 @@ def _build_transfers(ctx, params, n, cells, nt, freqs):
         end = min(start + step, nt)
         t_rows = np.arange(start, end)
         overlaps = [
-            _interval_overlaps(edges[t], edges[t + 1], run.dump_time_s, interval) for t in t_rows
+            _step_overlaps(up_dumps, edges[t], edges[t + 1], run.dump_time_s, interval)
+            for t in t_rows
         ]
-        h = run.hour_angle_start_rad + (t_rows[:, None] + 0.5) * sweep / nt
+        h = run.sample_hour_angles(t_rows[:, None], nt)
         sh, ch = np.sin(h), np.cos(h)
         um = sh * bx + ch * by
         mer_m = ch * bx - sh * by

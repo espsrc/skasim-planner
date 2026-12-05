@@ -1325,8 +1325,17 @@ def natural_sefd_baseline_weights(
 
 
 def mean_track_elevation_deg(run: Any, *, n_samples: int = 64) -> float:
-    """Return the mean above-horizon elevation along ``run``'s hour-angle track (degrees)."""
-    ha = np.linspace(run.hour_angle_start_rad, run.hour_angle_end_rad, max(2, n_samples))
+    """Return the mean above-horizon elevation along ``run``'s hour-angle track (degrees).
+
+    Only the time above the run's elevation limit (``run.up_segments_rad``) is averaged.
+    """
+    segments = getattr(run, "up_segments_rad", None)
+    if segments is None or run.track_fully_up:
+        ha = np.linspace(run.hour_angle_start_rad, run.hour_angle_end_rad, max(2, n_samples))
+    elif segments:
+        ha = run.sample_hour_angles(np.arange(max(2, n_samples)), max(2, n_samples))
+    else:
+        return MIN_ELEVATION_DEG
     lat = math.radians(float(run.array.lat_deg))
     dec = math.radians(float(run.center.dec.deg))
     sin_el = np.clip(
@@ -1901,8 +1910,14 @@ def _primary_beam_for_prefiltered_array(
 def _weighted_planar_projection(run, time_weights) -> tuple[float, float]:
     if time_weights is None:
         return mean_track_elevation_deg(run), 0.0
-    span = run.hour_angle_end_rad - run.hour_angle_start_rad
-    ha = run.hour_angle_start_rad + (np.arange(len(time_weights)) + 0.5) * span / len(time_weights)
+    if hasattr(run, "sample_hour_angles"):
+        # The time weights come from uv samples spread over the time above the elevation limit.
+        ha = run.sample_hour_angles(np.arange(len(time_weights)), len(time_weights))
+    else:
+        span = run.hour_angle_end_rad - run.hour_angle_start_rad
+        ha = run.hour_angle_start_rad + (
+            (np.arange(len(time_weights)) + 0.5) * span / len(time_weights)
+        )
     lat, dec = np.deg2rad([run.array.lat_deg, run.center.dec.deg])
     sin_el = np.sin(lat) * np.sin(dec) + np.cos(lat) * np.cos(dec) * np.cos(ha)
     w = np.where(sin_el > 0, time_weights, 0)
@@ -1967,6 +1982,7 @@ def resolve_primary_beam(
             run.hour_angle_end_rad,
             float(run.center.dec.deg),
             run.beam if model == "skasim" else None,
+            getattr(run, "min_el_deg", None),
         )
     )
 

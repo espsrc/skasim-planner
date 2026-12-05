@@ -16,7 +16,7 @@ For measured error bounds, regression test references, and every low-level edge 
 
 ## 2. Thermal noise & SEFD models
 
-**Assumption:** Constant correlator efficiency $\eta_c = 0.88$, no elevation-dependent atmospheric/spillover $T_{\mathrm{sys}}(\mathrm{el})$, no automatic flagging of shadowed or low-elevation visibilities, and fixed packaged SEFD tables:
+**Assumption:** Constant correlator efficiency $\eta_c = 0.88$, no elevation-dependent atmospheric/spillover $T_{\mathrm{sys}}(\mathrm{el})$, no flagging of shadowed visibilities (time below the minimum elevation is excluded, see [§11](#11-elevation-limit)), and fixed packaged SEFD tables:
 
 - **SKA-LOW `braun2019_anchored`:** scales Braun et al. (2019) Table 9 by `2.34×` to anchor to SKASim's `5283.2 Jy` at `200 MHz` and uses inverse-variance spectral weighting $S_{\mathrm{eff}} = \langle S(\nu)^{-2} \rangle^{-1/2}$ (`5791 Jy` across `50–350 MHz`), whereas UV gridding uses equal channel weights (equivalent continuum SEFD `10,281 Jy`).
 - **SKA-MID Bands 3–4:** provisional `350 Jy` per SKA dish.
@@ -105,3 +105,13 @@ For measured error bounds, regression test references, and every low-level edge 
 - Upstream Karabo 0.34.0 `.tm` layouts carry known quirks preserved for SKASim parity: **SMA** has 7 of 8 pads; **CARMA**'s north axis is compressed by $\sin(37.24^\circ) = 0.6051$; **LOFAR** reuses HBA sub-station coordinates for LBA; and **SKASim 0.5 parity** beam mode uses upstream registry diameters (`ALMA = 25 m`, `e-MERLIN = 25 m`, etc. — physical beam mode is unaffected).
 
 **When it fails:** Narrow spectral-line planning ($\Delta v \lesssim 30\ \mathrm{km\,s^{-1}}$) without pre-shifting barycentric/LSRK cubes; diffuse polarised FITS planning; precision CARMA/SMA uv-coverage planning; or using SKASim parity beam mode on ALMA, e-MERLIN, CARMA, or LOFAR ILT.
+
+---
+
+## 11. Elevation limit
+
+**Assumption:** A single hard elevation limit $\mathrm{el}_{\min}$ (**Min elevation**, default $15^\circ$, Estimate) for every telescope. Track time below it is excluded from every estimate (uv coverage, weighting, PSF, noise, smearing, preview, calibration errors), so the radiometer time is the on-source time above the limit ([model](models.md#time-sampling-elevation-limit)). Neither SKASim 0.5 nor the planner's telescope registry defines per-telescope limits; $15^\circ$ is the PoC and interface default and a typical dish lower limit. Data above the limit are used with full weight: no elevation-dependent $T_{\mathrm{sys}}$, atmospheric opacity or shadowing flags.
+
+**SKASim parity:** SKASim 0.5 does not flag low elevations. OSKAR 2.8.3 zeroes sources below $0^\circ$ at each time step (`sky/advanced/apply_horizon_clip`, default on, not overridden by Karabo 0.34) but writes every dump, so a SKASim image of a track that dips below the limit also contains those dumps (noise only below $0^\circ$). The exported config is unchanged; the planner warns (`skasim_low_elevation_dumps`).
+
+**When it fails:** Comparing the planner's numbers directly with an unflagged SKASim run of a track that goes below the limit; aperture arrays (SKA-LOW, LOFAR), whose usable elevation range is set by the element beam and sensitivity loss rather than a mechanical limit (raise **Min elevation** to e.g. $30^\circ\text{–}45^\circ$ for conservative planning); and telescopes whose real limit differs from $15^\circ$ (set it explicitly).

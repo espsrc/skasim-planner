@@ -6,6 +6,10 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ## Recent highlights
 
+### Observation time
+
+- **Minimum elevation excludes low-elevation time:** Track time below **Min elevation** (default `15°`, now also in **Observation time**; API `min_el_deg`, CLI `--min-el`) no longer adds uv coverage, PSF sharpness or sensitivity. The uv plot, weighting, PSF, noise (on-source time), smearing, sky preview, residuals, calibration errors and the aperture-array beam all use only the time above the limit; a 24 h SKA-MID track at Dec −30° now matches an 11.9 h centred track. The Beam & track plot draws the excluded part dashed, **Time for rms** solves for on-source time, and a track entirely below the limit stops with a clear error. SKASim 0.5 still simulates every dump (warning `skasim_low_elevation_dumps`); the exported config is unchanged.
+
 ### Sky models & synthetic background
 
 - **Demo field at the phase centre:** One-click **Add demo field** control in **Target & sky models** placing the three built-in demo models (FR II radio galaxy, field component catalogue, and HI disc galaxy) at the current phase centre (or the centre of the loaded non-demo models; RA 150°, Dec −30° when neither is set). To put it elsewhere, change the phase centre and add it again.

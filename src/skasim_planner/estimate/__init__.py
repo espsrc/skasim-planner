@@ -63,6 +63,9 @@ class ObservationEstimate:
     shadow_fraction: float
     ms_size_bytes: int
     n_timesteps: int
+    n_timesteps_up: int
+    on_source_time_s: float
+    min_el_deg: float
     density_timesteps: int
     psf_timesteps: int
     super_weight: float
@@ -95,6 +98,7 @@ def _details(config, tag, gridding, exact, options, precomputed=None):
     tag = tag or run.config.imaging[0].tag
     run.imaging_geometry(tag)
     run.check_sensitivity()
+    run.check_track()
     if precomputed is not None:
         _, weights, psf = precomputed
         return run, tag, weights, psf
@@ -119,13 +123,14 @@ def _sensitivity(run, weights, channel=None, tag=None):
             cfg.noise_rms_start,
             end,
             len(weights.density.natural),
-            run.n_timesteps,
+            run.n_timesteps_up,
             run.grid.n_channels,
         )
     else:
+        # Only the time above the elevation limit integrates (Estimate).
         natural = sigma_natural_jy(
             run.sefd,
-            cfg.observation.observation_time_s,
+            run.on_source_time_s,
             run.grid.bandwidth_mhz * 1e6,
             cfg.noise_injection.eta_c,
         )
@@ -136,7 +141,7 @@ def _sensitivity(run, weights, channel=None, tag=None):
             cfg.noise_rms_start,
             end,
             len(weights.density.natural),
-            run.n_timesteps,
+            run.n_timesteps_up,
             run.grid.n_channels,
             n_out,
             channel,
@@ -155,7 +160,7 @@ def _sensitivity(run, weights, channel=None, tag=None):
         sefd = station_sefds(run.array, frequency, df_out_mhz, run.low_model)
         channel_rms = weights.penalty * sigma_natural_jy(
             sefd,
-            cfg.observation.observation_time_s,
+            run.on_source_time_s,
             df_out_mhz * 1e6,
             cfg.noise_injection.eta_c,
         )
@@ -185,13 +190,26 @@ def estimate_observation(
     *,
     gridding: Gridding = "kaiser_bessel",
     exact=False,
-    min_el_deg=15.0,
+    min_el_deg=None,
     channel=None,
     precomputed=None,
     effective_beam=None,
     **resolve_options,
 ) -> ObservationEstimate:
-    """Estimate the selected imaging pass (the first pass by default)."""
+    """Estimate the selected imaging pass (the first pass by default).
+
+    ``min_el_deg`` is a resolution option (the elevation limit of the estimates); a
+    ``ResolvedRun`` already carries it.
+    """
+    if min_el_deg is not None:
+        if isinstance(config, ResolvedRun):
+            if float(min_el_deg) != config.min_el_deg:
+                raise ValueError(
+                    f"min_el_deg={min_el_deg:g} differs from the run's "
+                    f"{config.min_el_deg:g}; apply it when constructing the ResolvedRun"
+                )
+        else:
+            resolve_options = {**resolve_options, "min_el_deg": min_el_deg}
     run, tag, wt, psf = _details(config, tag, gridding, exact, resolve_options, precomputed)
     nat, cont, chan = _sensitivity(run, wt, channel, tag=tag)
     obs = run.config.observation
@@ -207,7 +225,7 @@ def estimate_observation(
         run.center.dec.deg,
         obs.observation_time_s,
         run.track_mode,
-        min_el_deg,
+        run.min_el_deg,
         ha_start_rad=run.hour_angle_start_rad,
     )
     run_checks = run.checks
@@ -217,7 +235,8 @@ def estimate_observation(
         run_checks = tuple(c for c in run_checks if c.code != "model_beyond_half_power") + tuple(
             c for c in model_validation_checks(run, primary) if c.code == "model_beyond_half_power"
         )
-    checks = [*run_checks, *track.checks, *fidelity_checks(run, tag)]
+    # The run carries the elevation diagnostics (low_elevation, never_rises, ...).
+    checks = [*run_checks, *fidelity_checks(run, tag)]
     if extrapolated:
         checks.append(
             DiagnosticCheck(
@@ -316,6 +335,9 @@ def estimate_observation(
         wt.shadow_fraction,
         size,
         run.n_timesteps,
+        run.n_timesteps_up,
+        run.on_source_time_s,
+        run.min_el_deg,
         wt.density.n_timesteps,
         psf.n_timesteps,
         wt.density.super_weight,

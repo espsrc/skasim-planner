@@ -224,7 +224,6 @@ def grid_visibilities(
         else None
     )
     nb = len(bx)
-    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
 
     c_cell = n * cell_rad
@@ -239,7 +238,7 @@ def grid_visibilities(
 
     for t0 in range(0, nt, block_t):
         t1 = min(nt, t0 + block_t)
-        h = run.hour_angle_start_rad + (np.arange(t0, t1) + 0.5) * sweep / nt
+        h = run.sample_hour_angles(np.arange(t0, t1), nt)
         sh = np.sin(h)
         ch = np.cos(h)
         for b0 in range(0, nb, block_b):

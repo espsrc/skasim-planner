@@ -2,7 +2,7 @@ import { useEffect, useRef } from "react";
 import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { BufferedNumberInput } from "../BufferedNumberInput";
-import { fmtDeg } from "../../utils/format";
+import { fmtDeg, fmtDuration } from "../../utils/format";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   crisp,
@@ -209,22 +209,36 @@ export function BeamTrackTab({
     }
     ctx.stroke();
 
-    // observed track (wrapped into −12…+12 h)
+    // observed track (wrapped into −12…+12 h); time below the limit is excluded from the
+    // estimates and drawn dashed
     const ha = estimate.track.ha_hours;
     const el = estimate.track.elevation_deg;
-    ctx.strokeStyle = th.primary;
-    ctx.lineWidth = 3.2;
-    ctx.lineCap = "round";
-    ctx.beginPath();
-    let prev: number | null = null;
-    ha.forEach((h, i) => {
-      const w = ((((h + 12) % 24) + 24) % 24) - 12;
-      if (prev == null || Math.abs(w - prev) > 6) ctx.moveTo(xOf(w), yOf(el[i]));
-      else ctx.lineTo(xOf(w), yOf(el[i]));
-      prev = w;
-    });
-    ctx.stroke();
-    ctx.lineCap = "butt";
+    const limit = estimate.track.min_el_deg ?? minElDeg;
+    const drawTrack = (up: boolean) => {
+      ctx.strokeStyle = up ? th.primary : th.red;
+      ctx.lineWidth = up ? 3.2 : 2;
+      ctx.lineCap = "round";
+      ctx.setLineDash(up ? [] : [5, 4]);
+      ctx.beginPath();
+      let prev: number | null = null;
+      ha.forEach((h, i) => {
+        const w = ((((h + 12) % 24) + 24) % 24) - 12;
+        // a sample belongs to this pass if it or its predecessor is on this side of the limit
+        const on = (el[i] >= limit) === up || (i > 0 && (el[i - 1] >= limit) === up);
+        if (!on) {
+          prev = null;
+          return;
+        }
+        if (prev == null || Math.abs(w - prev) > 6) ctx.moveTo(xOf(w), yOf(el[i]));
+        else ctx.lineTo(xOf(w), yOf(el[i]));
+        prev = w;
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.lineCap = "butt";
+    };
+    drawTrack(false);
+    drawTrack(true);
 
     // transit peak
     const transit = estimate.track.transit_deg;
@@ -245,12 +259,14 @@ export function BeamTrackTab({
     ctx.restore();
     drawFrame(ctx, box, th);
     const spanH = ha.length ? ha[ha.length - 1] - ha[0] : 0;
+    const excluded = estimate.track.fraction_below_limit > 0;
     drawLegend(
       ctx,
       box,
       [
         { label: "Target, full sidereal day", color: th.muted, kind: "line" },
         { label: `Observed track (${spanH.toFixed(1)} h${spanH > 24 ? ", wraps" : ""})`, color: th.primary, kind: "line" },
+        ...(excluded ? [{ label: "Excluded: below the limit", color: th.red, kind: "dash" as const }] : []),
         { label: "Transit", color: th.secondary, kind: "marker" },
         { label: "Below elevation limit", color: th.red, kind: "fill", fill: th.redFill },
       ],
@@ -287,7 +303,15 @@ export function BeamTrackTab({
         <span className="stats-line">
           {telescope && <span>site lat <b className="mono">{telescope.lat_deg.toFixed(2)}°</b></span>}
           {estimate && <span>{startTime ? "explicit UTC start" : "track centred on transit"}</span>}
-          {estimate && below > 0 && <span className="badge-warn">{(below * 100).toFixed(0)}% of track below {minElDeg}°</span>}
+          {estimate && below > 0 && (
+            <span
+              className="badge-warn"
+              title="The estimates (uv coverage, PSF, noise, preview) use only the time above the minimum elevation. SKASim 0.5 simulates the whole track."
+            >
+              {(below * 100).toFixed(0)}% of track below {minElDeg}°
+              {estimate.track.on_source_time_s != null && ` · ${fmtDuration(estimate.track.on_source_time_s)} on source`}
+            </span>
+          )}
         </span>
       </div>
 

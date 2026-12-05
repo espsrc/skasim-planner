@@ -100,9 +100,17 @@ Set **Duration** in **s**, **min**, or **h** (`1 s` to `30 d`), or drag the loga
 - Total OSKAR dumps $N_t = \max(1, \lfloor T / \tau \rfloor)$ (capped at $1{,}000{,}000$).
 - Live **PB edge retention (azimuthal mean)** (<span class="prov-badge prov-estimate">Estimate</span>) from the per-sample time-smearing model, highlighted in amber whenever retention drops below `95%`.
 
+### Minimum elevation
+
+**Min elevation** (degrees, default **`15°`**, <span class="prov-badge prov-estimate">Estimate</span>) is the lowest elevation at which the telescope observes. The planner uses only the part of the track at or above it: the uv coverage and its plot, the Briggs/uniform weights, the PSF, the image noise, smearing, the sky preview (dirty, restored, residuals, calibration errors) and the aperture-array beam. The readout underneath shows the **on-source time** above the limit and, when part of the track is below it, how many of the $N_t$ dumps remain. For example, a 24 h SKA-MID track at Dec $-30^\circ$ gives 11.9 h on source above `15°` and the same PSF and noise as an 11.9 h track centred on transit; requesting more time adds nothing until the target rises again.
+
+The same setting appears in the **Beam & track** tab, where the excluded part of the observed track is drawn dashed red. Neither SKASim nor the planner's telescope registry defines per-telescope limits; `15°` suits dishes, and for aperture arrays (SKA-LOW, LOFAR) a higher value such as `30°`–`45°` gives conservative estimates.
+
+If the whole track is below the limit (or the target never rises), the estimates stop with an error (`track_below_min_elevation` or `never_rises`) that says what to change. The exported SKASim config is not affected: SKASim 0.5 simulates every dump of its track (see the caveats below).
+
 ### Time for rms solver
 
-Enter a target image RMS in **µJy/beam**, choose **Auto** (per-channel in `cube` mode, continuum otherwise), **Continuum**, or **Per channel**, and click **Solve**. The backend solves $T_{\mathrm{new}} = T \cdot (\sigma / \sigma_{\mathrm{target}})^2$ (iterating for the exact weighting/track update and clamping to `[1 s, 30 d]`) and updates the plan duration immediately.
+Enter a target image RMS in **µJy/beam**, choose **Auto** (per-channel in `cube` mode, continuum otherwise), **Continuum**, or **Per channel**, and click **Solve**. The backend solves $T_{\mathrm{new}} = T \cdot (\sigma / \sigma_{\mathrm{target}})^2$ for the on-source time $T$ above the minimum elevation, then returns the shortest track (same start rule) that contains $T_{\mathrm{new}}$ above the limit (clamped to `[1 s, 30 d]`), and updates the plan duration immediately. When the target sets, the solved duration is longer than the on-source time, and the message shows both.
 
 ---
 
@@ -114,11 +122,12 @@ $$
 H \in \left[-\frac{\Delta H_{\mathrm{track}}}{2},\ +\frac{\Delta H_{\mathrm{track}}}{2}\right], \qquad \Delta H_{\mathrm{track}} = 2\pi \frac{T}{T_{\mathrm{sid}}}
 $$
 
-To specify an exact UTC start time instead, open the **Beam & track** tab (`4`) and set **Start time (UTC, optional)** (click **Clear (centre on transit)** to return to transit-centred mode). You can also adjust **Min elevation (°)** (default `15°`) to flag tracks that dip below your horizon limit.
+To specify an exact UTC start time instead, open the **Beam & track** tab (`4`) and set **Start time (UTC, optional)** (click **Clear (centre on transit)** to return to transit-centred mode). You can also adjust **Min elevation (°)** (default `15°`): track time below it is excluded from every estimate (see [Minimum elevation](#minimum-elevation)).
 
 !!! warning "Two SKASim 0.5 caveats to be aware of"
     1. **Track start without `start_time`:** SKASim 0.5 starts the observation *at* culmination ($H \in [0, +\Delta H_{\mathrm{track}}]$) when `observation.start_time` is omitted, whereas the planner centres on culmination ($H \in [-\Delta H/2, +\Delta H/2]$). The planner emits warning `centred_track`; **set an explicit UTC start time** in **Beam & track** (or pass `--track-mode skasim_culmination_start` on the CLI) if you need bit-aligned tracks with SKASim 0.5.
     2. **Dump time $\tau$:** SKASim 0.5's pipeline hardcodes `7.997 s` dumps regardless of planner `dump_time_s`. Setting `Dump τ` outside `[7.5, 8.5] s` triggers an informational note (`custom_dump_time`) reminding you of the difference.
+    3. **No elevation flagging:** SKASim 0.5 simulates every dump of its track. OSKAR zeroes sources below the horizon ($0^\circ$) but keeps the dumps, so a SKASim image of a track that dips below the minimum elevation includes them, unlike the planner's estimates. The planner warns with `skasim_low_elevation_dumps`. To keep both in step, choose a duration and start time that keep the target above the limit (the `low_elevation` warning gives the longest such duration).
 
 ---
 

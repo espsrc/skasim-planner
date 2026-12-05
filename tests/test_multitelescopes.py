@@ -410,7 +410,7 @@ def test_standard_receiver_bands_and_continuum_presets(client):
 def test_lofar_multiscale_and_nonelliptical_psf(client, fov_deg, robust):
     cfg = {
         "telescope": "LOFAR",
-        "center": "10h00m00s -30d00m00s",
+        "center": "10h00m00s +50d00m00s",
         "observation": {
             "frequency_mhz": 144.0,
             "bandwidth_mhz": 48.0,

@@ -492,9 +492,13 @@ export const SetupPanel = memo(function SetupPanel({
     }
     // The backend solver caps at 30 d; reaching the cap means the target is impractical.
     const atCap = res.durationS >= MAX_TIME_S;
+    // Only the time above the minimum elevation integrates; say so when it differs.
+    const onSource = res.onSourceS != null && res.durationS - res.onSourceS > 1
+      ? ` (${fmtDuration(res.onSourceS)} above ${state.min_el_deg}°)`
+      : "";
     setSolveStatus({
       kind: atCap ? "err" : "ok",
-      text: `✓ ${atCap ? "≥ " : ""}${fmtDuration(res.durationS)} reaches ${fmtJy(res.targetRmsJy, "/b")} ` +
+      text: `✓ ${atCap ? "≥ " : ""}${fmtDuration(res.durationS)}${onSource} reaches ${fmtJy(res.targetRmsJy, "/b")} ` +
         `${res.mode === "channel" ? "per channel" : "continuum"} rms` +
         (atCap ? " · hit the 30 d solver limit — target rms is impractical with this setup" : ""),
     });
@@ -1592,6 +1596,47 @@ export const SetupPanel = memo(function SetupPanel({
                       </span>
                     )}
                     {(dumpS < 7.5 || dumpS > 8.5) && " · SKASim 0.5 pipeline uses ~8 s dumps"}
+                  </output>
+                </Prop>
+              );
+            })()}
+
+            {(() => {
+              const s = estimate?.sampling;
+              const excluded = s?.n_timesteps_up != null && s.n_timesteps_up !== s.n_timesteps;
+              return (
+                <Prop
+                  label="Min elevation"
+                  title="Elevation limit (Estimate): uv coverage, PSF, noise and preview use only the track time above it. SKASim 0.5 simulates the whole track."
+                >
+                  <div className="inline-fields">
+                    <Unit unit="°" width={64}>
+                      <BufferedNumberInput
+                        min={0}
+                        max={85}
+                        step={5}
+                        value={state.min_el_deg}
+                        data-field="min_el_deg"
+                        aria-label="Minimum elevation in degrees"
+                        onCommit={(v) => onChange((prev) => ({ ...prev, min_el_deg: Math.max(0, Math.min(85, v)) }))}
+                      />
+                    </Unit>
+                  </div>
+                  <output className="derived-value">
+                    {s?.on_source_time_s != null ? (
+                      <>
+                        <ProvenanceBadge provenance="estimate" />{" "}
+                        <strong style={{ color: excluded ? "var(--amber)" : undefined }}>
+                          {fmtDuration(s.on_source_time_s)}
+                        </strong>
+                        {" on source"}
+                        {excluded
+                          ? ` (${s.n_timesteps_up!.toLocaleString()} of ${s.n_timesteps.toLocaleString()} dumps above ${state.min_el_deg}°)`
+                          : ` · whole track above ${state.min_el_deg}°`}
+                      </>
+                    ) : (
+                      "Track time below this limit is excluded"
+                    )}
                   </output>
                 </Prop>
               );

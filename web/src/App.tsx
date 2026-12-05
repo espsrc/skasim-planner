@@ -215,7 +215,7 @@ const checkSections: Partial<Record<string, SetupSection>> = {
   noise_injection: "noise", rms: "noise", noise_rms_start: "noise", noise_rms_end: "noise",
   telescope: "telescope", telescope_version: "telescope",
   observation: "observation", frequency_mhz: "observation",
-  observation_time_s: "time", dump_time_s: "time", start_time: "time",
+  observation_time_s: "time", dump_time_s: "time", start_time: "time", min_el_deg: "time",
   imaging: "imaging", models: "models", sky_file: "models", catalog: "models", fits_image: "models",
   center: "models",
 };
@@ -1034,7 +1034,7 @@ export function App() {
         },
       }));
       const effective = res.mode ?? (mode === "channel" ? "channel" : "continuum");
-      return { ok: true, durationS: res.duration_s, mode: effective, targetRmsJy };
+      return { ok: true, durationS: res.duration_s, mode: effective, targetRmsJy, onSourceS: res.on_source_time_s };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return {
@@ -1733,6 +1733,7 @@ export function App() {
         beam_model: curState.beam_model ?? "physical",
         flagged_stations: flags,
         low_model: curState.low_model,
+        min_el_deg: curState.min_el_deg,
       });
       setSessionId(res.session_id);
       setModels((prev) => {

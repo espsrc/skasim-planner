@@ -108,6 +108,7 @@ class BackgroundSourcesRequest(BaseModel):
     beam_model: BeamModel = "physical"
     flagged_stations: list[int] = Field(default_factory=list)
     low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
+    min_el_deg: float = Field(default=15.0, ge=0.0, lt=90.0, allow_inf_nan=False)
 
 
 class ModelToggleRequest(BaseModel):

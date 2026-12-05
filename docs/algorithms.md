@@ -53,6 +53,7 @@ The mean of `f_k` equals `ν_center` (matching SKASim `1294878`). Passing `legac
   - `centred` (planner default, `Estimate`): `H_start = −ΔH_track / 2`, `H_end = +ΔH_track / 2`. Emits warning `centred_track` because SKASim 0.5 starts at culmination when `start_time` is absent. (Note: `export.py::build_summary_dict` and `render_summary_markdown` currently tag the combined `observation` / `Integration` summary row as `SKASim rule` regardless of `track_mode`.)
   - `skasim_culmination_start` (`SKASim rule`): `H_start = 0`, `H_end = ΔH_track`.
   - `explicit_start` (`SKASim rule`): when `observation.start_time` (UTC) is given, `H_start = wrap(GMST(start_time) + lon − α_ICRS, ±180°)` using astropy's packaged IERS table (`auto_download=False`) without J2000→of-date precession (`~0.28°` / `68 s` HA and `~7′` Dec offset in 2025 vs TETE, matching SKASim/OSKAR's un-precessed interferometer coordinates).
+- **Elevation limit (`Estimate`).** With `min_el_deg = el_min` (default `15°`, `DEFAULT_MIN_ELEVATION_DEG`), the target is up for `|H| ≤ H₀` modulo `2π`, `cos H₀ = (sin el_min − sin φ sin δ₀) / (cos φ cos δ₀)` (`≤ −1`: always up; `≥ 1`: never). `up_hour_angle_segments` intersects `[H_start, H_end]` with these arcs (one segment for centred tracks up to a sidereal day, more for culmination or explicit starts and multi-day tracks). Derived quantities (`ResolvedRun`): `up_sweep_rad = Σ ΔH_s`, `on_source_time_s = T · up_sweep_rad / ΔH_track`, `up_dump_indices` (full-track dumps whose centres `H_start + (k + 1/2) · ΔH_track / N_t` lie in a segment) and `n_timesteps_up`. `N_t` itself is unchanged (SKASim simulates and writes every dump). Checks: `low_elevation` (warning, part of the track below the limit, with the on-source time and the longest up-time per day), `skasim_low_elevation_dumps` (`SKASim runtime` warning: SKASim's own track, culmination start when `start_time` is absent, dips below the limit and is not flagged), `never_rises` / `track_below_min_elevation` (errors; every estimate raises `ValueError` via `ResolvedRun.check_track`).
 
 ### Image geometry (`SKASim rule`)
 
@@ -127,10 +128,11 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   ν_k = ν̄ + ((k + 1/2) / n_f − 1/2) · B,   0 ≤ k < n_f
   ```
   For Briggs density gridding (`density_subband_freqs`, stored on `DensityGrid.frequencies_mhz` and reused by `psf.py`, `smearing.py`, and `calerrors.py`), narrowband (`B / ν_center ≤ 0.02`) short snapshots with hour-angle sweep `< 0.05 rad` (`T ≲ 686 s`) expand to `n_f = min(5, n)` sub-bands when `n > 1` so multi-channel tracks do not collapse into a single radial UV ring in the density grid.
-- **Time sampling (`dump_count`, `uv_chunks`).** Time steps are evaluated at bin midpoints `H_t = H_start + (t + 1/2) · (H_end − H_start) / n_t` for `0 ≤ t < n_t`, streamed in memory-bounded chunks:
-  - **Adaptive mode (`exact=False`, default):** uses all `N_t` dumps whenever `N_t · N_b · n_f ≤ 2.5 × 10⁷`; otherwise thins to `n_t = max(1, min(N_t, floor(budget / (N_b · n_f))))` with `budget = 1.6 × 10⁷` for the density grid and `3.0 × 10⁶` for the PSF and plain preview grids.
-  - **Exact mode (`exact=True`):** uses every physical dump `n_t = N_t`, raising `ValueError` if `N_t · N_b · n_f > 2.5 × 10⁹`.
-  - **Display UV sample (`compute_uv_samples`):** caps `n_f ≤ floor(1.2 × 10⁶ / (8 N_b))` and `n_t ≤ min(96, N_t, floor(1.2 × 10⁶ / (N_b n_f)))` for plots, LAS/shadowing histograms, and initial `u_max`.
+- **Time sampling (`dump_count`, `uv_chunks`, `ResolvedRun.sample_hour_angles`).** The `n_t` time samples are spread uniformly over the time above the elevation limit: sample `t` sits at fraction `(t + 1/2) / n_t` of the concatenated up-segments. When the whole track is above the limit this is exactly `H_t = H_start + (t + 1/2) · (H_end − H_start) / n_t` for `0 ≤ t < n_t`. Samples are streamed in memory-bounded chunks. Below, `N_up = n_timesteps_up` (`= N_t` when the track stays above the limit):
+  - **Adaptive mode (`exact=False`, default):** uses all `N_up` dumps whenever `N_up · N_b · n_f ≤ 2.5 × 10⁷`; otherwise thins to `n_t = max(1, min(N_up, floor(budget / (N_b · n_f))))` with `budget = 1.6 × 10⁷` for the density grid and `3.0 × 10⁶` for the PSF and plain preview grids.
+  - **Exact mode (`exact=True`):** uses every physical dump above the limit, `n_t = N_up`, raising `ValueError` if `N_up · N_b · n_f > 2.5 × 10⁹`.
+  - **Display UV sample (`compute_uv_samples`):** caps `n_f ≤ floor(1.2 × 10⁶ / (8 N_b))` and `n_t ≤ min(96, N_up, floor(1.2 × 10⁶ / (N_b n_f)))` for plots, LAS/shadowing histograms, and initial `u_max`.
+  - The density-grid sub-band rule above uses the up hour-angle sweep `up_sweep_rad` for the `0.05 rad` snapshot test; residual sidelobe sampling (`sidelobe_sampling`) uses it for its anti-grating time step; calibration-error steps average the gains of their own up-dumps on the full-track dump clock.
 
 ---
 
@@ -148,7 +150,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   ```text
   σ_nat = 1 / ( 2 · η_c · sqrt( T · B_Hz · Σ_{i < j} 1 / (SEFD_i · SEFD_j) ) )
   ```
-  where `η_c` is the correlator efficiency (default `0.88` for SKASim parity), `T` is integration time (s), `B_Hz = B · 10⁶` Hz, and `SEFD_i` is station `i`'s system equivalent flux density (Jy).
+  where `η_c` is the correlator efficiency (default `0.88` for SKASim parity), `T` is the on-source integration time (s): the track time above the minimum elevation (`ResolvedRun.on_source_time_s`, equal to `observation_time_s` when the track stays up), `B_Hz = B · 10⁶` Hz, and `SEFD_i` is station `i`'s system equivalent flux density (Jy).
 - **Weighted continuum and channel RMS (`weighted_rms`, `effective_cube_channels`, `output_channel_frequencies_mhz`, `_sensitivity`).**
   ```text
   σ_cont = σ_nat · F_wt
@@ -160,6 +162,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   σ_nat,j = r_j / sqrt( 2 · N_b · N_t )
   σ_nat   = sqrt( (1 / n) · Σ_{j=0}^{n−1} r_j² / (2 · N_b · N_t · n) )
   ```
+  with `N_t = n_timesteps_up`, the dumps above the minimum elevation.
   Single-channel estimates (`_sensitivity(..., channel=k)`) and 3-D FITS cube exports average `r_j²` in quadrature across the MS channels in output slab `k` (`range_slab_rms_jy`, reducing to `σ_nat,j` when `n_out = n`); channel RMS without a selected channel reports the RMS-mean `σ_cont · √n_out`.
 - **Brightness temperature (`brightness_temp_k`) and time solver (`solve_time_for_rms`).**
   ```text
@@ -167,7 +170,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   ΔT_b = σ · 10⁻²⁶ · λ² / (2 · k_B · Ω_b)   [K],   k_B = 1.380649 × 10⁻²³ J/K
   T_new = clip( T · (σ / σ_target)², 1 s, 30 d )
   ```
-  `ΔT_b` uses `σ_chan` in `cube` mode and `σ_cont` in `continuum` mode.
+  `ΔT_b` uses `σ_chan` in `cube` mode and `σ_cont` in `continuum` mode. `T` and `T_new` are on-source times; `/api/solve-time` returns the shortest track with the run's start rule whose time above the limit reaches `T_new` (`skasim_adapter.py::observation_time_for_on_source`, bisection, capped at 30 d), plus `on_source_time_s`.
 
 #### Station SEFD sources (`registry.py::station_sefds`)
 

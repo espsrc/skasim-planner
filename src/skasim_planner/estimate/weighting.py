@@ -103,9 +103,9 @@ def compute_density_grid(run, uv, tag, *, exact=False, frequencies_mhz=None):
         if uv is not None
         else float(run.array.bmax_m * float(fr_override.max()) * 1e6 / C_M_S)
     )
-    step = umax * (run.hour_angle_end_rad - run.hour_angle_start_rad) / nt
+    step = umax * run.up_sweep_rad / nt
     n = min(geo.effective_pixels, 2048)
-    if nt < run.n_timesteps:
+    if nt < run.n_timesteps_up:
         n = min(n, max(128, int(3 * lim / max(step, 1e-9))))
     n = max(2, n - n % 2)
     grid = np.zeros((n, n))
@@ -149,7 +149,6 @@ def compute_density_grid(run, uv, tag, *, exact=False, frequencies_mhz=None):
     n_cells = n * n
     n_idx = np.int32(n) if n <= 32768 else np.intp(n)
 
-    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
     sd, cd = np.sin(run.center.dec.rad), np.cos(run.center.dec.rad)
     nb = len(bx)
     block_t = max(1, min(nt, 512))
@@ -163,7 +162,7 @@ def compute_density_grid(run, uv, tag, *, exact=False, frequencies_mhz=None):
 
     for t0 in range(0, nt, block_t):
         t1 = min(nt, t0 + block_t)
-        h = run.hour_angle_start_rad + (np.arange(t0, t1) + 0.5) * sweep / nt
+        h = run.sample_hour_angles(np.arange(t0, t1), nt)
         sh = np.sin(h)
         ch = np.cos(h)
         for b0 in range(0, nb, block_b):

@@ -1484,6 +1484,7 @@ def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> Sme
         round(float(run.hour_angle_start_rad), 7),
         round(float(run.hour_angle_end_rad), 7),
         int(run.n_timesteps),
+        tuple(round(float(ha), 7) for segment in run.up_segments_rad for ha in segment),
     )
     with _SMEAR_MODEL_LOCK:
         hit = _SMEAR_MODEL_CACHE.get(cache_key)
@@ -1500,9 +1501,12 @@ def build_smearing_model(run, weights, eff_freq_mhz: float | None = None) -> Sme
     x, y, z = baseline_vectors(run.array)
     b_step = max(1, len(x) // 4096)
     xb, yb, zb = x[::b_step], y[::b_step], z[::b_step]
-    sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
-    nt = min(16, max(1, run.n_timesteps))
-    h = run.hour_angle_start_rad + (np.arange(nt)[:, None] + 0.5) * (sweep / nt)
+    nt = min(16, max(1, run.n_timesteps_up))
+    if run.track_fully_up:
+        sweep = run.hour_angle_end_rad - run.hour_angle_start_rad
+        h = run.hour_angle_start_rad + (np.arange(nt)[:, None] + 0.5) * (sweep / nt)
+    else:  # sample only the time above the elevation limit
+        h = run.sample_hour_angles(np.arange(nt)[:, None], nt)
     sh, ch = np.sin(h), np.cos(h)
 
     scale = f_mhz * 1e6 / C_M_S

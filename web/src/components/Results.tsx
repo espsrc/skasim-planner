@@ -118,7 +118,7 @@ function resultItems(estimate: EstimateResponse | null, siteLabel?: string): Res
         ? track.transit_deg <= 0
           ? `Target never rises above the horizon${at || " at this site"}`
           : track.fraction_below_limit > 0
-            ? `${(track.fraction_below_limit * 100).toFixed(0)}% of the track is below the ${track.min_el_deg}° elevation limit${at}`
+            ? `${(track.fraction_below_limit * 100).toFixed(0)}% of the track is below the ${track.min_el_deg}° elevation limit${at}; the estimates exclude it${track.on_source_time_s != null ? ` (on source ${fmtDuration(track.on_source_time_s)})` : ""}`
             : `Whole track above the ${track.min_el_deg}° elevation limit${at}`
         : "Maximum elevation at transit",
     },
@@ -402,6 +402,15 @@ function detailGroups(e: EstimateResponse): Array<{ title: string; rows: DetailR
         { label: "Transit elevation", value: `${e.track.transit_deg.toFixed(1)}°`, provenance: "estimate" },
         { label: "Shadowed weight", value: `${(k.shadow_fraction.value * 100).toFixed(2)}%`, provenance: "estimate" },
         { label: "OSKAR dumps", value: `${e.sampling.n_timesteps.toLocaleString()} (τ ${e.sampling.dump_time_s ?? DEFAULT_DUMP_S} s)`, provenance: "estimate" },
+        ...(e.sampling.n_timesteps_up != null && e.sampling.n_timesteps_up !== e.sampling.n_timesteps
+          ? [
+              {
+                label: `Above ${e.track.min_el_deg}° elevation`,
+                value: `${e.sampling.n_timesteps_up.toLocaleString()} dumps · ${fmtDuration(e.sampling.on_source_time_s ?? 0)} on source`,
+                provenance: "estimate" as const,
+              },
+            ]
+          : []),
         { label: "MS size", value: fmtBytes(k.ms_size_bytes.value), provenance: "estimate" },
         { label: "Engine sampling", value: `${e.sampling.exact ? "Exact" : "Adaptive"} (${e.sampling.gridding})` },
       ],
@@ -449,7 +458,10 @@ export const ResultsRail = memo(function ResultsRail({
       label: `Dumps · τ ${estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s`,
       value: estimate.sampling.n_timesteps.toLocaleString(),
       provenance: "estimate",
-      hint: "OSKAR correlator dumps in the full SKASim run",
+      hint:
+        estimate.sampling.n_timesteps_up != null && estimate.sampling.n_timesteps_up !== estimate.sampling.n_timesteps
+          ? `OSKAR correlator dumps in the full SKASim run; ${estimate.sampling.n_timesteps_up.toLocaleString()} are above the ${estimate.track.min_el_deg}° elevation limit and used by the estimates`
+          : "OSKAR correlator dumps in the full SKASim run",
     });
   }
   const k = estimate?.kpis;
