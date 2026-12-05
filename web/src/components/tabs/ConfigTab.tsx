@@ -9,8 +9,11 @@ import {
   type EstimateResponse,
   type ExportFile,
   type PlannerState,
+  type WscleanCommandsResponse,
+  type WscleanPassCommand,
 } from "../../api/client";
 import { downloadTextFile } from "../../utils/canvasExport";
+import { copyText } from "../../utils/clipboard";
 import { fmtBytes } from "../../utils/format";
 import { BufferedNumberInput, BufferedTextInput } from "../BufferedNumberInput";
 import { Icon, type IconName } from "../Icons";
@@ -23,10 +26,14 @@ const BUNDLE_FOLDER = "skasim-plan";
 const UNZIP_COMMAND = `unzip ${BUNDLE_FOLDER}.zip`;
 const CD_COMMAND = `cd ${BUNDLE_FOLDER}`;
 const RUN_COMMAND = `skasim --config ${CONFIG_FILENAME}`;
+const WSCLEAN_SCRIPT = "wsclean_commands.sh";
+const WSCLEAN_RUN_COMMAND = `OUTPUT_DIR=/path/to/run sh ${WSCLEAN_SCRIPT}`;
 
 interface Props {
   state: PlannerState;
   estimate: EstimateResponse | null;
+  /** Planner request (config, flags, models, title) for /api/wsclean-commands; null: not ready. */
+  wscleanRequest: Record<string, unknown> | null;
   sessionId: string | null;
   modelIds: string[];
   allowLocalPaths: boolean;
@@ -99,18 +106,31 @@ function jsonError(text: string): { message: string; line: number | null } | nul
   }
 }
 
+/** `copied` is the key of the last copy for a moment; "!key" when the browser refused it. */
 function useCopy(): [string | null, (key: string, text: string) => void] {
   const [copied, setCopied] = useState<string | null>(null);
   const copy = (key: string, text: string) => {
-    void navigator.clipboard.writeText(text).then(() => {
-      setCopied(key);
-      setTimeout(() => setCopied((c) => (c === key ? null : c)), 1300);
+    void copyText(text).then((ok) => {
+      const mark = ok ? key : `!${key}`;
+      setCopied(mark);
+      setTimeout(() => setCopied((c) => (c === mark ? null : c)), ok ? 1300 : 2500);
     });
   };
   return [copied, copy];
 }
 
-function CmdLine({ cmd, copied, onCopy }: { cmd: string; copied: boolean; onCopy: () => void }) {
+function copyIcon(copied: string | null, key: string): IconName {
+  return copied === key ? "check" : copied === `!${key}` ? "error" : "copy";
+}
+
+function passSummary(p: WscleanPassCommand): string {
+  const parts = [p.imager === "wsclean" ? "WSClean" : "OSKAR dirty", p.spectral_mode];
+  if (p.pixels) parts.push(`${p.pixels} px`);
+  if (p.cell_arcsec) parts.push(`cell ${p.cell_arcsec.toPrecision(3)}″`);
+  return parts.join(" · ");
+}
+
+function CmdLine({ cmd, icon, onCopy }: { cmd: string; icon: IconName; onCopy: () => void }) {
   return (
     <div className="cmd-line">
       <span className="cmd-prompt" aria-hidden>
@@ -118,7 +138,7 @@ function CmdLine({ cmd, copied, onCopy }: { cmd: string; copied: boolean; onCopy
       </span>
       <code className="mono">{cmd}</code>
       <button className="btn btn-ghost btn-icon btn-sm" onClick={onCopy} title="Copy the command" aria-label="Copy the command">
-        <Icon name={copied ? "check" : "copy"} size={14} />
+        <Icon name={icon} size={14} />
       </button>
     </div>
   );
@@ -143,6 +163,7 @@ function CardHead({ icon, title, aside }: { icon: IconName; title: string; aside
 export function ConfigTab({
   state,
   estimate,
+  wscleanRequest,
   sessionId,
   modelIds,
   allowLocalPaths,
@@ -202,6 +223,30 @@ export function ConfigTab({
       active = false;
     };
   }, [state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues]);
+
+  // WSClean commands (SKASim rule), refreshed with the plan.
+  const [ws, setWs] = useState<WscleanCommandsResponse | null>(null);
+  const [wsErr, setWsErr] = useState<string | null>(null);
+  useEffect(() => {
+    if (!wscleanRequest) return;
+    let active = true;
+    setWsErr(null);
+    api
+      .wscleanCommands(wscleanRequest)
+      .then((res) => {
+        if (active) setWs(res);
+      })
+      .catch((e) => {
+        if (!active) return;
+        setWs(null);
+        setWsErr(e instanceof Error ? e.message : String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [wscleanRequest]);
+  const wsCount = ws ? ws.passes.filter((p) => p.argv).length : 0;
+  const downloadWsclean = () => ws && downloadTextFile(ws.script, ws.filename, "text/x-shellscript");
 
   const text = draft ?? exportedJson;
   const dirty = draft !== null && draft !== exportedJson;
@@ -587,15 +632,15 @@ export function ConfigTab({
             <ol className="cfg-steps">
               <li>
                 <span>Unzip the run bundle</span>
-                <CmdLine cmd={UNZIP_COMMAND} copied={copied === "unzip"} onCopy={() => copy("unzip", UNZIP_COMMAND)} />
+                <CmdLine cmd={UNZIP_COMMAND} icon={copyIcon(copied, "unzip")} onCopy={() => copy("unzip", UNZIP_COMMAND)} />
               </li>
               <li>
                 <span>Go into its folder</span>
-                <CmdLine cmd={CD_COMMAND} copied={copied === "cd"} onCopy={() => copy("cd", CD_COMMAND)} />
+                <CmdLine cmd={CD_COMMAND} icon={copyIcon(copied, "cd")} onCopy={() => copy("cd", CD_COMMAND)} />
               </li>
               <li>
                 <span>Run SKASim</span>
-                <CmdLine cmd={RUN_COMMAND} copied={copied === "cmd"} onCopy={() => copy("cmd", RUN_COMMAND)} />
+                <CmdLine cmd={RUN_COMMAND} icon={copyIcon(copied, "cmd")} onCopy={() => copy("cmd", RUN_COMMAND)} />
               </li>
             </ol>
             <p className="cfg-note">
@@ -616,6 +661,82 @@ export function ConfigTab({
             )}
           </div>
         </section>
+
+        {/* 5. WSClean commands --------------------------------------- */}
+        <section className="cfg-card" id="wsclean-commands">
+          <CardHead icon="code" title="WSClean commands" aside={<ProvenanceBadge provenance="skasim_rule" showText />} />
+          <div className="cfg-body">
+            <p className="cfg-note">
+              The WSClean call SKASim {ws?.skasim_version ?? ""} makes for each imaging pass, run inside{" "}
+              <code title={ws?.placeholders["<output_dir>"]}>&lt;output_dir&gt;/&lt;tag&gt;/</code>.{" "}
+              <code>&lt;output_dir&gt;</code> is the SKASim run directory, known only when SKASim runs.
+            </p>
+            {wsErr && (
+              <div className="cfg-result sev-error">
+                <Icon name="error" size={15} />
+                <span>{wsErr}</span>
+              </div>
+            )}
+            {ws ? (
+              <ul className="ws-list">
+                {ws.passes.map((p) => (
+                  <li key={p.tag} className="ws-pass">
+                    <div className="ws-pass-head">
+                      <span className="ws-tag mono">{p.tag}</span>
+                      <span className="ws-meta">{passSummary(p)}</span>
+                      {p.command_lines && (
+                        <button
+                          className="btn btn-ghost btn-icon btn-sm"
+                          onClick={() => copy(`ws:${p.tag}`, p.command_lines ?? "")}
+                          title={copied === `!ws:${p.tag}` ? "The browser blocked the clipboard" : `Copy the ${p.tag} command`}
+                          aria-label={`Copy the ${p.tag} command`}
+                        >
+                          <Icon name={copyIcon(copied, `ws:${p.tag}`)} size={14} />
+                        </button>
+                      )}
+                    </div>
+                    {p.command_lines ? (
+                      <pre className="ws-cmd mono" tabIndex={0} aria-label={`WSClean command for ${p.tag}`}>
+                        {p.command_lines}
+                      </pre>
+                    ) : (
+                      <p className="cfg-note">{p.notes[0]}</p>
+                    )}
+                    {p.argv &&
+                      p.notes.map((n, i) => (
+                        <p key={i} className="cfg-note ws-note">
+                          <Icon name="info" size={13} /> {n}
+                        </p>
+                      ))}
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              !wsErr && <p className="cfg-note">Generating…</p>
+            )}
+            <div className="cfg-buttons">
+              <button
+                className="btn"
+                disabled={!wsCount}
+                onClick={() => ws && copy("ws-all", ws.text)}
+                title={copied === "!ws-all" ? "The browser blocked the clipboard" : "Copy every command, each under a comment naming its pass"}
+              >
+                <Icon name={copyIcon(copied, "ws-all")} size={14} /> {copied === "ws-all" ? "Copied" : "Copy all"}
+              </button>
+              <button className="btn" disabled={!ws} onClick={downloadWsclean} title="A shell script that runs every command on a SKASim run">
+                <Icon name="download" size={14} /> {WSCLEAN_SCRIPT}
+              </button>
+            </div>
+            <div className="ws-run">
+              <span className="cfg-note">After SKASim has run, re-image its Measurement Set with</span>
+              <CmdLine
+                cmd={WSCLEAN_RUN_COMMAND}
+                icon={copyIcon(copied, "ws-run")}
+                onCopy={() => copy("ws-run", WSCLEAN_RUN_COMMAND)}
+              />
+            </div>
+          </div>
+        </section>
       </div>
 
       {/* Config editor ---------------------------------------------------- */}
@@ -632,7 +753,7 @@ export function ConfigTab({
           )}
           <span className="code-head-actions">
             <button className="btn btn-sm" disabled={!text} onClick={() => copy("json", text)}>
-              <Icon name={copied === "json" ? "check" : "copy"} size={13} /> {copied === "json" ? "Copied" : "Copy"}
+              <Icon name={copyIcon(copied, "json")} size={13} /> {copied === "json" ? "Copied" : "Copy"}
             </button>
             <button
               className="btn btn-sm"

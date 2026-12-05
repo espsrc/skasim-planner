@@ -70,6 +70,7 @@ from ..skasim_adapter import (
     observation_time_for_on_source,
     resolve_run,
 )
+from ..wsclean import wsclean_commands_payload
 from .schemas import (
     BackgroundSourcesRequest,
     ConfigBundleRequest,
@@ -2697,5 +2698,16 @@ def build_router() -> APIRouter:
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         return {"state": state}
+
+    @router.post("/wsclean-commands")
+    def api_wsclean_commands(req: ObservationRequest, request: Request) -> dict[str, Any]:
+        """The WSClean command SKASim runs for each imaging pass (SKASim rule), and a script."""
+        store = _store(request)
+        trusted_local = store.allow_local_paths and _is_trusted_loopback_request(request)
+        run, _ = _resolve_from_request(req, store, allow_external_paths=trusted_local)
+        try:
+            return wsclean_commands_payload(run, title=req.title)
+        except (ValidationError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return router

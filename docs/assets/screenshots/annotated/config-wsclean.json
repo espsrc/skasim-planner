@@ -1,0 +1,37 @@
+[
+  {
+    "n": 1,
+    "label": "Provenance: SKASim rule (SKASim's build_wsclean_argv)",
+    "selector": "#wsclean-commands .prov-tag"
+  },
+  {
+    "n": 2,
+    "label": "Pass tag, imager, spectral mode and image size",
+    "selector": "#wsclean-commands .ws-pass-head >> nth=0"
+  },
+  {
+    "n": 3,
+    "label": "Copy one pass's command",
+    "selector": "#wsclean-commands [aria-label=\"Copy the cont command\"]"
+  },
+  {
+    "n": 4,
+    "label": "The full WSClean command, one flag per line",
+    "selector": "#wsclean-commands .ws-cmd >> nth=0"
+  },
+  {
+    "n": 5,
+    "label": "Copy every command, under its pass tag",
+    "selector": "#wsclean-commands button:has-text(\"Copy all\")"
+  },
+  {
+    "n": 6,
+    "label": "Download wsclean_commands.sh (runs every pass on a SKASim run)",
+    "selector": "#wsclean-commands button:has-text(\"wsclean_commands.sh\")"
+  },
+  {
+    "n": 7,
+    "label": "How to run the script after SKASim",
+    "selector": "#wsclean-commands .ws-run .cmd-line"
+  }
+]

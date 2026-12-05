@@ -235,6 +235,34 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_wsclean_commands(args: argparse.Namespace) -> int:
+    from .skasim_adapter import import_skasim_config, resolve_run
+    from .wsclean import wsclean_commands_payload
+
+    path = Path(args.config)
+    if not path.is_file():
+        print(f"Error: config file not found: {path}", file=sys.stderr)
+        return 2
+    try:
+        cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
+        run = resolve_run(cfg, base_dir=path.parent)
+        payload = wsclean_commands_payload(run, title=cfg.title or path.stem)
+    except Exception as exc:
+        print(f"WSClean commands error: {exc}", file=sys.stderr)
+        return 1
+    if args.json:
+        text = json.dumps(payload, indent=2) + "\n"
+    elif args.text:
+        text = payload["text"]
+    else:
+        text = payload["script"]
+    if args.output:
+        Path(args.output).write_text(text, encoding="utf-8")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="skasim-planner",
@@ -323,7 +351,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_est.add_argument("--beam-model", choices=("physical", "skasim"), default="physical")
     p_est.set_defaults(func=_cmd_estimate)
 
-    for command in (p_serve, p_val, p_est):
+    p_ws = sub.add_parser(
+        "wsclean-commands",
+        help="Print the WSClean command SKASim runs for each imaging pass of a config.",
+    )
+    p_ws.add_argument("config", help="Path to SKASim JSON config.")
+    p_ws_fmt = p_ws.add_mutually_exclusive_group()
+    p_ws_fmt.add_argument(
+        "--json", action="store_true", help="Emit JSON (argv and command for each pass)."
+    )
+    p_ws_fmt.add_argument(
+        "--text", action="store_true", help="Emit only the commands, without the script lines."
+    )
+    p_ws.add_argument(
+        "-o", "--output", default=None, help="Write to this file instead of standard output."
+    )
+    p_ws.set_defaults(func=_cmd_wsclean_commands)
+
+    for command in (p_serve, p_val, p_est, p_ws):
         command.add_argument(
             "--tm-dir", help="Search path for OSKAR .tm layouts (colon-separated)."
         )

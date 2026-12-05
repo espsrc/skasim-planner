@@ -32,6 +32,7 @@ interface Props {
   onExportSummaryMd: () => void;
   onExportSummaryJson: () => void;
   onExportSession: () => void;
+  onExportWsclean: () => void;
   /** Open a planner session or a SKASim config (detected from the file). */
   onOpenFile: (file: File) => void;
   onResetAll: () => void;
@@ -60,6 +61,7 @@ export const Header = memo(function Header({
   onExportSummaryMd,
   onExportSummaryJson,
   onExportSession,
+  onExportWsclean,
   onOpenFile,
   onResetAll,
 }: Props) {
@@ -236,6 +238,12 @@ export const Header = memo(function Header({
             <strong className="popover-title">For SKASim</strong>
             <MenuItem icon="download" title="Run bundle (.zip)" note="Config and all sky-model files, ready to run" onClick={run(onExportBundle)} />
             <MenuItem icon="download" title="Config only (.json)" note="The SKASim input file" onClick={run(onExportConfig)} />
+            <MenuItem
+              icon="code"
+              title="WSClean commands (.sh)"
+              note="The WSClean call SKASim makes for each imaging pass"
+              onClick={run(onExportWsclean)}
+            />
             <strong className="popover-title">Report</strong>
             <MenuItem icon="download" title="Observation summary (.md)" note="The plan and its estimates, readable" onClick={run(onExportSummaryMd)} />
             <MenuItem icon="download" title="Observation summary (.json)" note="The same, machine-readable" onClick={run(onExportSummaryJson)} />

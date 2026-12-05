@@ -765,6 +765,10 @@ def shot_menu_export(r: Runner, shot: Shot) -> None:
         C("Export button (opens this menu)", button, "top"),
         C("Run bundle (.zip): SKASim config plus every sky-model file", item("Run bundle")),
         C("Config only (.json): the SKASim input file", item("Config only")),
+        C(
+            "WSClean commands (.sh): the WSClean call SKASim makes for each pass",
+            item("WSClean commands"),
+        ),
         C("Observation summary (.md): readable report", item("Observation summary (.md)")),
         C(
             "Observation summary (.json): machine-readable report",
@@ -1107,7 +1111,7 @@ def shot_sky_viewer(r: Runner, shot: Shot) -> None:
     # below the image label. The view is centred on the phase centre at 1x.
     radius = r.meta["pb_fwhm_deg"] / 2 / r.meta["fov_deg"] * w
     pb_x = 6.0
-    pb_y = h / 2 - math.sqrt(radius**2 - (w / 2 - pb_x)**2)
+    pb_y = h / 2 - math.sqrt(radius**2 - (w / 2 - pb_x) ** 2)
     # Canvas overlays are placed with the constants of SkyPreviewTab.tsx (compass at
     # (W-26, 34), beam ellipse at (30, H-30), scale bar from x = 52 at H-16).
     callouts = [
@@ -1387,6 +1391,31 @@ def shot_tab_config(r: Runner, shot: Shot) -> None:
         C("Copy or download the JSON", f'{w} .code-head button:has-text("Copy")', "b"),
     ]
     r.annotated(shot, page, r.region(page, w, (0, 0, 0, 0)), callouts, legend="bottom")
+
+
+def shot_config_wsclean(r: Runner, shot: Shot) -> None:
+    """The WSClean commands card of the Config tab, for the two-pass HI example."""
+    page = r.fresh(height=1350)
+    load_hi_example(page)
+    tab(page, "Config")
+    card = "#wsclean-commands"
+    page.locator(card).scroll_into_view_if_needed()
+    page.wait_for_selector(f"{card} .ws-cmd")
+    wait_idle(page, pre_ms=300, extra_ms=400)
+    callouts = [
+        C("Provenance: SKASim rule (SKASim's build_wsclean_argv)", f"{card} .prov-tag", "r"),
+        C("Pass tag, imager, spectral mode and image size", f"{card} .ws-pass-head >> nth=0", "l"),
+        C("Copy one pass's command", f'{card} [aria-label="Copy the cont command"]', "r"),
+        C("The full WSClean command, one flag per line", f"{card} .ws-cmd >> nth=0", "l"),
+        C("Copy every command, under its pass tag", f'{card} button:has-text("Copy all")', "l"),
+        C(
+            "Download wsclean_commands.sh (runs every pass on a SKASim run)",
+            f'{card} button:has-text("wsclean_commands.sh")',
+            "r",
+        ),
+        C("How to run the script after SKASim", f"{card} .ws-run .cmd-line", "l"),
+    ]
+    r.annotated(shot, page, r.region(page, card, 8), callouts, legend="right")
 
 
 # --------------------------------------------------------------------------------------
@@ -2043,6 +2072,13 @@ SHOTS = [
         "user/sessions-export.md",
         "Live JSON editor (skasim-plan.json)",
         shot_tab_config,
+    ),
+    Shot(
+        "config-wsclean",
+        "WSClean commands card",
+        "user/imaging-passes.md",
+        "Exporting the WSClean commands",
+        shot_config_wsclean,
     ),
     Shot(
         "compare-pb-correction",

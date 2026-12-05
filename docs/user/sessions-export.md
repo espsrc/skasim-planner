@@ -56,10 +56,11 @@ Under **Export for SKASim** (in the **Config** tab) — or from the top-right **
 1. **Export button** — opens this menu from any workspace tab.
 2. **Run bundle (`.zip`)** — SKASim config plus every sky-model file.
 3. **Config only (`.json`)** — the SKASim input file alone.
-4. **Observation summary (`.md`)** — human-readable Markdown report.
-5. **Observation summary (`.json`)** — machine-readable JSON report.
-6. **Save session (`.json`)** — saves full planner state to reopen later.
-7. **Open…** — loads a planner session or a SKASim config JSON.
+4. **WSClean commands (`.sh`)** — `wsclean_commands.sh`, the WSClean command SKASim runs for each imaging pass (see [Exporting the WSClean commands](imaging-passes.md#exporting-the-wsclean-commands)).
+5. **Observation summary (`.md`)** — human-readable Markdown report.
+6. **Observation summary (`.json`)** — machine-readable JSON report.
+7. **Save session (`.json`)** — saves full planner state to reopen later.
+8. **Open…** — loads a planner session or a SKASim config JSON.
 
 <!-- -->
 
@@ -74,6 +75,7 @@ Under **Export for SKASim** (in the **Config** tab) — or from the top-right **
 | --- | --- | --- |
 | **Download run bundle (`.zip`)** | `skasim-plan.zip` containing `skasim-plan/skasim-plan.json` plus every relative sky-model file (`models/*.json`, `models/*.fits`, etc.) | Moving a complete, self-contained simulation to a cluster or workstation running `skasim[sim]`. |
 | **Config only (`.json`)** | `skasim-plan.json` | Updating just the configuration when sky-model files are already on disk. |
+| **WSClean commands (`.sh`)** | `wsclean_commands.sh` | Re-imaging the Measurement Set of a finished SKASim run by hand, or checking which WSClean flags SKASim will use. |
 
 !!! warning "Server-local model files in bundles"
     Sky models attached via absolute **server-local paths** (rather than uploaded or generated in the session) are referenced by their absolute path in `skasim-plan.json` and marked **`not bundled`** in the bundle preview. Run SKASim on a machine that can read those paths, or upload the files into the session so they are packaged inside the `.zip`.

@@ -21,6 +21,8 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ### Default start, receiver bands & UI polish
 
+- **Export the WSClean commands:** The **Config** tab has a **WSClean commands** card, and **Export** has **WSClean commands (.sh)**. They show, copy, or save as `wsclean_commands.sh` the exact WSClean command SKASim 0.5 runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv` with a parity test). The same output is available from `POST /api/wsclean-commands` and `skasim-planner wsclean-commands config.json`.
+
 - **Continuum default start:** The planner opens on SKA-MID AA\* Band 2 continuum (`1355 MHz` centre, `810 MHz` bandwidth, 64 channels, one `cont` pass). The HI example moved to **Quick setup → MID AA\* HI** (`hi_state` in `GET /api/presets`; `default_state` is the continuum plan).
 - **Band-aware observatory switching:** Switching observatory resets the bandwidth to the new observatory's continuum preset for the receiver band that holds the current frequency (e.g. VLA L-band `1000 MHz` instead of a carried-over `25 MHz`); **Spectrum**-tab band clicks use the active observatory's presets.
 - **ATCA, ALMA, SMA & CARMA receiver bands:** Added official receiver bands and continuum presets for the four observatories (ten observatories now have receiver bands).

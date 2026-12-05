@@ -500,6 +500,10 @@ export function App() {
     () => (coreRequest ? { ...coreRequest, channel: activeChannel } : null),
     [coreRequest, activeChannel],
   );
+  const wscleanRequest = useMemo(
+    () => (coreRequest ? { ...coreRequest, title: state?.title } : null),
+    [coreRequest, state?.title],
+  );
 
   useEffect(() => {
     if (channel !== activeChannel) setChannel(activeChannel);
@@ -1321,6 +1325,18 @@ export function App() {
     }
   }, [showError]);
 
+  /** wsclean_commands.sh: the WSClean command SKASim runs for each imaging pass. */
+  const handleExportWsclean = useCallback(async () => {
+    const { baseRequest: bReq, state: st } = cbDepsRef.current;
+    if (!bReq) return;
+    try {
+      const res = await api.wscleanCommands({ ...bReq, title: st?.title });
+      downloadTextFile(res.script, res.filename, "text/x-shellscript");
+    } catch (e) {
+      showError("other", e);
+    }
+  }, [showError]);
+
   const handleExportSession = useCallback(async () => {
     const { state: st, flaggedStations: fSt } = cbDepsRef.current;
     if (!st) return;
@@ -1637,6 +1653,7 @@ export function App() {
   const handleExportSummaryMd = useCallback(() => void handleExportSummary("markdown"), [handleExportSummary]);
   const handleExportSummaryJson = useCallback(() => void handleExportSummary("json"), [handleExportSummary]);
   const handleExportSessionClick = useCallback(() => void handleExportSession(), [handleExportSession]);
+  const handleExportWscleanClick = useCallback(() => void handleExportWsclean(), [handleExportWsclean]);
   const handleResetAllClick = useCallback(() => void handleResetAll(), [handleResetAll]);
 
   const handleToggleModel = useCallback(async (mid: string, enabled: boolean) => {
@@ -1816,6 +1833,7 @@ export function App() {
         onExportSummaryMd={handleExportSummaryMd}
         onExportSummaryJson={handleExportSummaryJson}
         onExportSession={handleExportSessionClick}
+        onExportWsclean={handleExportWscleanClick}
         onOpenFile={handleOpenFileClick}
         onResetAll={handleResetAllClick}
       />
@@ -2087,6 +2105,7 @@ export function App() {
               <ConfigTab
                 state={state}
                 estimate={estimate}
+                wscleanRequest={wscleanRequest}
                 sessionId={sessionId}
                 modelIds={enabledModelIds}
                 allowLocalPaths={allowLocalPaths}

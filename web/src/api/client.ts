@@ -259,6 +259,39 @@ export interface ExportFile {
   bytes: number | null;
 }
 
+/** One imaging pass in /api/wsclean-commands. `argv` is null for a pass that runs no WSClean. */
+export interface WscleanPassCommand {
+  tag: string;
+  imager: "wsclean" | "oskar-dirty";
+  spectral_mode: string;
+  pixels: number | null;
+  cell_arcsec: number | null;
+  /** Where SKASim runs the command: "<output_dir>/<tag>". */
+  work_dir: string;
+  argv: string[] | null;
+  /** Shell-quoted, one line. */
+  command: string | null;
+  /** The same command, one flag per line continued with " \\". */
+  command_lines: string | null;
+  notes: string[];
+  provenance: Provenance;
+}
+
+export interface WscleanCommandsResponse {
+  provenance: Provenance;
+  skasim_version: string;
+  rule: string;
+  /** Placeholder -> what it stands for (e.g. "<output_dir>"). */
+  placeholders: Record<string, string>;
+  output_dir: string | null;
+  passes: WscleanPassCommand[];
+  /** Every command under a comment naming its pass, for the clipboard. */
+  text: string;
+  /** Runnable POSIX shell script (wsclean_commands.sh). */
+  script: string;
+  filename: string;
+}
+
 export interface PresetsResponse {
   /** Continuum band presets keyed by instrument (only "MID" and "LOW" are guaranteed). */
   continuum: Partial<Record<string, Record<string, { freq_mhz: number; bandwidth_mhz: number }>>>;
@@ -1000,6 +1033,14 @@ export const api = {
     });
     return textOrThrow(res);
   },
+
+  /** The WSClean command SKASim runs for each imaging pass, and a shell script of them. */
+  wscleanCommands: (body: Record<string, unknown>) =>
+    jsonReq<WscleanCommandsResponse>("/api/wsclean-commands", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }),
 
   exportSession: (state: Record<string, unknown>) =>
     jsonReq<{ json: string }>("/api/session/export", {

@@ -105,3 +105,45 @@ When the same flag appears more than once, **the last occurrence wins**.
 
 - **Managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`):** SKASim appends these flags after `wsclean_command` at runtime. Entering them in extra flags triggers a `managed_wsclean_flag` warning reminding you to set them via the imaging fields instead.
 - **Implicit SKASim defaults:** Unless explicitly disabled or overridden, SKASim adds `-local-rms`, `-auto-threshold 0.3`, `-auto-mask 3.0`, `-multiscale` (continuum mode), and `-join-channels` (continuum/multi-channel). The planner reports active implicit defaults as an informational `wsclean_defaults` check (<span class="prov-badge prov-skasim">SKASim rule</span>).
+
+---
+
+## Exporting the WSClean commands
+
+The **WSClean commands** card at the bottom of the **Config** tab (`5`) shows the exact WSClean command SKASim 0.5 runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>). The planner builds it with the same rules as SKASim's `build_wsclean_argv`, after merging the extra WSClean flags into the exported config, so it matches the command SKASim writes to its log. A test checks the result against SKASim's own code.
+
+<figure markdown="span">
+  ![Annotated WSClean commands card showing the cont and hi passes, copy buttons, and the script download](../assets/screenshots/annotated/config-wsclean.webp){ .screenshot }
+  <figcaption><strong>WSClean commands</strong> for the MID AA* HI quick setup: one command per pass, ready to copy or save as a script.</figcaption>
+</figure>
+
+1. **Provenance** — the commands follow SKASim's rule (`skasim/imaging.py`, `build_wsclean_argv`).
+2. **Pass** — tag, imager, spectral mode, image size, and cell.
+3. **Copy** — copies this pass's command.
+4. **Command** — the full WSClean command, one flag per line.
+5. **Copy all** — copies every command, each under a comment naming its pass.
+6. **`wsclean_commands.sh`** — downloads a shell script that runs every pass's command.
+7. **Run the script** — the command to run it on a finished SKASim run.
+
+The **Export** menu has the same script as **WSClean commands (`.sh`)**.
+
+### What the commands contain
+
+In SKASim's order: the `wsclean_command` text with the extra flags (for example `-taper-gaussian 6asec`), then `-weight briggs <robust>`, `-size`, `-scale` (FoV / pixels, in arcsec to six decimals), `-niter`, `-mgain`, `-auto-threshold`, `-auto-mask`, `-channels-out`, `-name <tag>_wsclean`, then `-multiscale` (and `-multiscale-scales`), `-local-rms`, and `-join-channels` unless they are off, `-padding`, `-j`, and the Measurement Set last.
+
+- **Cube** passes have no `-multiscale` and no `-join-channels`, and `-channels-out` is `channels_out` or the number of MS channels.
+- **Continuum** passes write one image (`-channels-out 1`, no `-join-channels`) unless `channels_out` is set. **Auto** passes that resolve to continuum keep the defaults: `-channels-out` is the number of MS channels, with `-join-channels`.
+- **OSKAR dirty** passes run no WSClean command; the card and the script list them with a note.
+- `-weight natural` or `-weight uniform` in the extra flags change the planner's estimates, but SKASim always runs `-weight briggs` with the pass robust. The card shows a note when this happens.
+
+### The `<output_dir>` placeholder
+
+SKASim chooses the run directory when it runs: the config's `output_dir` made absolute, or `<YYYYmmdd_HHMMSS>_<telescope>` in the directory where SKASim is launched when `output_dir` is unset. The commands therefore read the Measurement Set from `<output_dir>/visibilities.MS`, and each runs inside `<output_dir>/<tag>/`, as SKASim does.
+
+The script replaces `<output_dir>` with the `OUTPUT_DIR` variable. It defaults to the config's `output_dir`, if set; otherwise the script stops until you set it:
+
+```bash
+OUTPUT_DIR=/path/to/run sh wsclean_commands.sh
+```
+
+The script creates and enters `<output_dir>/<tag>/` for each pass and sets `OPENBLAS_NUM_THREADS=1`, as SKASim does. The same output is available from `POST /api/wsclean-commands` and `skasim-planner wsclean-commands config.json` (see [HTTP API, CLI & Schema Reference](../reference/api-cli.md)).

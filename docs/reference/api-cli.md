@@ -38,6 +38,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `POST` | `/api/export/summary` | Generates a formatted Markdown (`.md`) or structured JSON (`.json`) observation summary report. |
 | `POST` | `/api/session/export` | Serialises the full planner state (including planner-only options) to a saveable session JSON file. |
 | `POST` | `/api/session/import` | Validates and restores a previously saved planner session JSON file. |
+| `POST` | `/api/wsclean-commands` | Returns the WSClean command SKASim 0.5 runs for each imaging pass (<span class="prov-badge prov-skasim">SKASim rule</span>, ported from `build_wsclean_argv`). Takes the same body as `/api/estimate` plus `title`. Each entry of `passes` has `tag`, `imager`, `spectral_mode`, `work_dir`, `argv` (list, `null` for `oskar-dirty` passes), `command` (one shell-quoted line, `shlex.join`), `command_lines` (one flag per line), and `notes`. Also returns `text` (all commands, for the clipboard), `script` (`wsclean_commands.sh`), and `placeholders`: `<output_dir>` stands for the SKASim run directory. |
 
 ---
 
@@ -83,6 +84,20 @@ skasim-planner estimate [--pass TAG] [--exact]
                         [--tm-dir PATHS]
                         config
 ```
+
+### `skasim-planner wsclean-commands`
+
+Prints the WSClean command SKASim runs for each imaging pass of a SKASim JSON config. By default it prints the `wsclean_commands.sh` script (exits `0` on success, `1` on errors, `2` if the file is not found):
+
+```text
+skasim-planner wsclean-commands [--json | --text] [-o FILE]
+                                [--tm-dir PATHS]
+                                config
+```
+
+- `--json`: the same JSON as `POST /api/wsclean-commands` (`argv` and `command` per pass).
+- `--text`: only the commands, each under a comment naming its pass.
+- `-o FILE`: write to `FILE` instead of standard output.
 
 ---
 

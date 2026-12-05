@@ -16,21 +16,26 @@
   },
   {
     "n": 4,
+    "label": "WSClean commands (.sh): the WSClean call SKASim makes for each pass",
+    "selector": ".popover-export .menu-item:has-text(\"WSClean commands\")"
+  },
+  {
+    "n": 5,
     "label": "Observation summary (.md): readable report",
     "selector": ".popover-export .menu-item:has-text(\"Observation summary (.md)\")"
   },
   {
-    "n": 5,
+    "n": 6,
     "label": "Observation summary (.json): machine-readable report",
     "selector": ".popover-export .menu-item:has-text(\"Observation summary (.json)\")"
   },
   {
-    "n": 6,
+    "n": 7,
     "label": "Save session (.json): reopen this plan in the planner later",
     "selector": ".popover-export .menu-item:has-text(\"Save session\")"
   },
   {
-    "n": 7,
+    "n": 8,
     "label": "Open…: load a planner session or a SKASim config",
     "selector": ".popover-export .menu-item:has-text(\"Open…\")"
   }
