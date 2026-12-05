@@ -494,3 +494,46 @@ def test_f04_heterogeneous_oskar_dirty_unweighted():
     est_mid = estimate_observation(cfg_mid, tag="dirty")
     assert est_mid.dropped_fraction == 0.0
     assert est_mid.continuum_rms_jy / est_mid.natural_rms_jy == pytest.approx(1.0433, rel=2e-3)
+
+
+def test_f05_resolve_sefds_honours_bundled_sefd_file():
+    """F-05: _resolve_sefds honours bundled noise_injection.sefd_file when station counts match."""
+    from skasim_planner.skasim_adapter import resolve_run
+
+    cfg_mismatch = _mid_config(
+        observation={"observation_time_s": 48},
+        noise_injection={
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-mid-aastar-band1-sefd.json",
+            "eta_c": 0.88,
+        },
+    )
+    run = resolve_run(cfg_mismatch)
+    assert run.sefd is not None
+    assert float(run.sefd.value.min()) == pytest.approx(538.2269, rel=1e-4)
+    assert "sefd_band_mismatch" in [c.code for c in run.checks]
+    est = estimate_observation(run, tag="cont")
+    assert est.natural_rms_jy == pytest.approx(92.36e-6, rel=2e-3)
+
+    # SKA-LOW with braun2019_anchored still intentionally overrides flat LOW_SEFD_FILE
+    cfg_low = {
+        "telescope": "SKA-LOW-AAstar",
+        "telescope_version": "ska-ost-array-config-2.3.1",
+        "center": "10h00m00.00s -30d00m00.0s",
+        "observation": {
+            "frequency_mhz": 200.0,
+            "bandwidth_mhz": 300.0,
+            "n_channels": 8,
+            "observation_time_s": 14400,
+        },
+        "noise_injection": {
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-low-aastar-200mhz-300mhzbw-sefd.json",
+            "eta_c": 0.88,
+        },
+        "imaging": [{"tag": "cont", "imager": "wsclean", "fov_deg": 4.0, "pixels": 4096}],
+    }
+    run_low = resolve_run(cfg_low, low_model="braun2019_anchored")
+    assert run_low.sefd is not None
+    assert float(run_low.sefd.value[0]) == pytest.approx(5790.88, rel=1e-3)
+    assert "low_flat_noise" in [c.code for c in run_low.checks]

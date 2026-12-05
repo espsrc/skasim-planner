@@ -285,3 +285,27 @@ def test_m2_followup_out_of_ref_fallback_all_weight_modes():
         l2_err = float(np.linalg.norm(p_cube.image - p_true.image) / np.linalg.norm(p_true.image))
         assert float(p_cube.image.min()) > -0.35
         assert l2_err < 1.0
+
+
+def test_f05_followup_matching_band_preserves_per_dish_sefd_note():
+    """F-05 follow-up: matching bundled SEFD table keeps the per-dish SEFD note."""
+    from skasim_planner.api.routes import _default_worked_example
+
+    mid_state = _default_worked_example()
+    run_match = resolve_run(mid_state["config"], extra_flags=mid_state["extra_flags"])
+    assert run_match.sefd is not None
+    assert "Band 2 uses" in run_match.sefd.note
+    assert "MeerKAT dishes use" in run_match.sefd.note
+
+    # Mismatched Band 1 table on Band 2 still honours the bundled table
+    cfg_mismatch = _mid_config(
+        noise_injection={
+            "enabled": True,
+            "sefd_file": "data/sefd/ska-mid-aastar-band1-sefd.json",
+            "eta_c": 0.88,
+        }
+    )
+    run_mis = resolve_run(cfg_mismatch)
+    assert run_mis.sefd is not None
+    assert float(run_mis.sefd.value.min()) == pytest.approx(538.2269, rel=1e-4)
+    assert "bundled SKASim table" in run_mis.sefd.note

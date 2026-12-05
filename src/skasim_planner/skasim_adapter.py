@@ -38,6 +38,7 @@ from .registry import (
     C_M_S,
     DEFAULT_SEFD_FILES,
     LOW_SEFD_FILE,
+    MID_SEFD,
     LowModel,
     ReceiverBand,
     StationSEFDs,
@@ -973,11 +974,12 @@ def _resolve_sefds(
     sefd_path = config.noise_injection.sefd_file
     if raw_array.freq_range_mhz and band is None:
         return None
+    bundled = skasim_metadata()["sefd_tables"]
     if (
         config.noise_injection.enabled
         and allow_external_paths
         and sefd_path
-        and sefd_path not in skasim_metadata()["sefd_tables"]
+        and sefd_path not in bundled
         and (local_path := _path_in(sefd_path, base_dir)).is_file()
     ):
         table = _ExternalSEFD.model_validate_json(local_path.read_bytes())
@@ -989,6 +991,40 @@ def _resolve_sefds(
             source=sefd_path,
             provenance=Provenance.SKASIM_RULE,
             note=f"Station SEFDs from {sefd_path}.",
+            skasim_file=sefd_path,
+        )
+    elif (
+        config.noise_injection.enabled
+        and sefd_path
+        and sefd_path in bundled
+        and not (
+            band is not None
+            and raw_array.instrument == "MID"
+            and band.id in MID_SEFD
+            and MID_SEFD[band.id].file == sefd_path
+        )
+        and not (sefd_path == LOW_SEFD_FILE and raw_array.instrument == "LOW")
+        and not (band is None and sefd_path == raw_array.default_sefd_file)
+        and bundled[sefd_path]["n_stations"] == raw_array.n_stations
+    ):
+        # SKASim's inject_noise unconditionally loads config.noise_injection.sefd_file
+        # (ref-pipeline.py:1003-1026), even if its band disagrees with observation.frequency_mhz.
+        btable = bundled[sefd_path]
+        count = btable["n_stations"]
+        values = (
+            np.asarray(btable["sefd_jy"], dtype=float)
+            if btable["sefd_jy"]
+            else np.full(count, btable["uniform_sefd_jy"], dtype=float)
+        )
+        names = btable["antenna_names"]
+        sefd = StationSEFDs(
+            value=values,
+            antenna_names=tuple(names) if names else None,
+            band=band or ReceiverBand("custom", freq, freq),
+            unit="Jy",
+            source=sefd_path,
+            provenance=Provenance.SKASIM_RULE,
+            note=f"Station SEFDs from bundled SKASim table {sefd_path}.",
             skasim_file=sefd_path,
         )
     elif band:
