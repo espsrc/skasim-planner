@@ -23,10 +23,10 @@ DATA_DIR = REPO_ROOT / "tests" / "data"
 BLAS_THREAD_ENV_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
 PINNED_BLAS_THREADS = 1
 
-CALERRORS_COMMIT = "29245ea"
-CALERRORS_FIXTURE = DATA_DIR / "calerrors_29245ea_parity.json"
+CALERRORS_COMMIT = "40f6eff4b930431b662780f36faa1f83b57b3c74"
+CALERRORS_FIXTURE = DATA_DIR / "calerrors_parity.json"
 
-INTEGRATION_COMMIT = "a164384"
+INTEGRATION_COMMIT = "40f6eff4b930431b662780f36faa1f83b57b3c74"
 INTEGRATION_FIXTURE = DATA_DIR / "primary_beam_phase2_parity.json"
 
 _COMMON_CHILD_PREAMBLE = """
@@ -177,7 +177,7 @@ for zoom, view, smearing, residuals in itertools.product(
     (1, 4), ("model", "apparent", "restored", "dirty"), (False, True), (False, True)
 ):
     preview = render_sky_preview(
-        run,
+        replace(run, beam_model="skasim"),
         "cont",
         psf,
         weights,

@@ -462,8 +462,9 @@ def test_measured_dr_consistent_across_zooms(compact_array):
     assert all(abs(d - mean_dr) / mean_dr < 0.20 for d in drs)
 
 
-# Byte-for-byte reference digests and noise summaries captured from commit 29245ea.
-_PARITY_29245EA_FILE = Path(__file__).parent / "data" / "calerrors_29245ea_parity.json"
+# Byte-for-byte reference digests and noise summaries captured from commit
+# 40f6eff4b930431b662780f36faa1f83b57b3c74 with beam_model="skasim".
+_PARITY_FILE = Path(__file__).parent / "data" / "calerrors_parity.json"
 
 
 @pytest.mark.parametrize(
@@ -472,10 +473,10 @@ _PARITY_29245EA_FILE = Path(__file__).parent / "data" / "calerrors_29245ea_parit
         (1, 4), ("model", "apparent", "restored", "dirty"), (False, True), (False, True)
     ),
 )
-def test_calibration_off_zoom_lt_8_byte_parity_29245ea(
+def test_calibration_off_zoom_lt_8_byte_parity(
     compact_array, require_parity_env, zoom, view, smearing, residuals
 ):
-    reference = json.loads(_PARITY_29245EA_FILE.read_text(encoding="utf-8"))
+    reference = json.loads(_PARITY_FILE.read_text(encoding="utf-8"))
     require_parity_env(reference.get("environment"))
     sky = [catalogue((1.0, 180.0, 90.0), (0.25, 1900.0, 100.0))]
     run, tag, psf, weights = compact_array
