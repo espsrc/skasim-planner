@@ -90,6 +90,7 @@ class DemoLoadRequest(BaseModel):
 
 
 class BackgroundSourcesRequest(BaseModel):
+    extended_agn: bool = True
     session_id: str | None = None
     pb_fraction: float = Field(default=0.1, gt=0.0, le=2.0, allow_inf_nan=False)
     n_sources: int = Field(default=300, ge=1, le=5000)

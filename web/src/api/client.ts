@@ -139,8 +139,16 @@ export interface BackgroundSourcesSummary {
   pb_fwhm_deg: number;
   pb_fraction: number;
   frequency_mhz: number;
+  /** Host galaxies (kept for compatibility; same as n_galaxies). The model record's n_sources counts catalogue rows. */
   n_sources: number;
+  /** Host galaxies generated. */
+  n_galaxies: number;
+  /** Host galaxies requested. */
   n_requested: number;
+  /** Catalogue rows (components); equals the model record's n_sources. */
+  n_components: number;
+  /** Host galaxies split into several components. */
+  n_extended: number;
   seed: number;
   s_min_1400_jy: number;
   s_floor_1400_jy: number;
@@ -148,7 +156,9 @@ export interface BackgroundSourcesSummary {
   floor_hit: boolean;
   expected_at_floor: number;
   message: string;
+  /** Largest integrated host flux. */
   brightest_obs_jy: number;
+  /** Size statistics are per host: major-axis FWHM, or largest component separation for extended hosts. */
   median_major_arcsec: number;
   frac_below_0p5_arcsec: number;
   frac_below_1p0_arcsec: number;
@@ -633,6 +643,7 @@ export const api = {
     }),
 
   generateBackgroundSources: (body: {
+    extended_agn?: boolean;
     session_id: string | null;
     pb_fraction: number;
     n_sources: number;

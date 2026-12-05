@@ -26,11 +26,14 @@ Between table knots, ``S^2 n(S)`` is log-linear (exact piecewise power law in
 
 Spectral scaling
 ----------------
-Each source is assigned a spectral index drawn from ``N(-0.7, 0.2)`` and scaled
+Ordinary single Gaussians use a spectral index drawn from ``N(-0.7, 0.2)`` and scaled
 from 1.4 GHz to the observing frequency: ``S(nu) = S_1.4 * (nu / 1.4 GHz)^alpha``.
 
-Angular sizes
--------------
+Extended radio galaxies split their 1.4 GHz flux among a flat core and steep
+lobes, jets or tails. Each component scales independently.
+
+Single-Gaussian angular sizes
+-----------------------------
 Elliptical Gaussians with median major-axis FWHM following Windhorst, Mathis &
 Neuschaefer (1990, ASP Conf. Ser. 10, 389),
 ``theta_W(S_1.4) = 2.0" * (S_1.4 / 1 mJy)^0.30``, combined in quadrature with a
@@ -256,8 +259,8 @@ def median_angular_size_arcsec(s_14_jy: NDArray[np.float64] | float) -> NDArray[
 def _spherical_offset_deg(
     ra0_deg: float,
     dec0_deg: float,
-    pa_rad: NDArray[np.float64],
-    sep_rad: NDArray[np.float64],
+    pa_rad: NDArray[np.float64] | float,
+    sep_rad: NDArray[np.float64] | float,
 ) -> tuple[NDArray[np.float64], NDArray[np.float64]]:
     """Exact spherical offset (matches ``SkyCoord.directional_offset_by`` to ~1e-14 deg)."""
     dec0 = math.radians(dec0_deg)
@@ -289,9 +292,116 @@ def _fmt_angle_deg(deg: float) -> str:
     return f"{arcsec:.3g}″"
 
 
+# Conditional probabilities are planning priors. See docs/physics/models.md §9.
+def _draw_populations(flux_jy: NDArray[np.float64], rng: np.random.Generator) -> NDArray[np.str_]:
+    p_agn = np.interp(np.log10(flux_jy), [-5, -4, -3, -2], [0.10, 0.40, 0.75, 0.95])
+    is_agn = rng.random(flux_jy.size) < p_agn
+    # Conditional on an AGN: 10% flat singles, 14% extended, the rest compact.
+    subtype = rng.random(flux_jy.size)
+    extended = is_agn & (subtype >= 0.10) & (subtype < 0.24)
+    morphology = rng.choice(["fr_i", "fr_ii", "bent"], size=flux_jy.size, p=[0.57, 0.35, 0.08])
+    return np.select(
+        [extended, is_agn & (subtype < 0.10), is_agn],
+        [morphology, "flat", "compact"],
+        default="sfg",
+    )
+
+
+# Per arm: axial distance (fraction of half-span), major and minor FWHM
+# (fractions of full span), share of arm flux, spectral index.
+_ARM_PROFILES = {
+    "fr_i": ((0.26, 0.27, 0.055, 0.62, -0.83), (0.73, 0.49, 0.18, 0.38, -1.02)),
+    "fr_ii": ((0.68, 0.36, 0.16, 0.70, -1.00), (1.0, 0.055, 0.035, 0.30, -0.80)),
+    "bent": (
+        (0.24, 0.24, 0.060, 0.42, -0.80),
+        (0.61, 0.36, 0.095, 0.34, -0.95),
+        (1.00, 0.48, 0.140, 0.24, -1.10),
+    ),
+}
+
+
+def _radio_galaxy(
+    parent: CatalogSource, flux_14: float, morphology: str, rng: np.random.Generator
+) -> list[CatalogSource]:
+    """Place a compact core at the drawn position and two arms in its tangent plane."""
+    median = 12 * (flux_14 * 1000) ** 0.17 * (1.6 if morphology == "bent" else 1)
+    span = float(np.clip(rng.lognormal(math.log(median), 0.55), 3, 80))
+    axis = math.radians(parent.pa) + rng.choice([0, math.pi])
+    core_share = rng.uniform(0.12, 0.30)
+    arm_share = rng.uniform(0.40, 0.60)
+    asymmetry = rng.uniform(-0.15, 0.15)
+    bend = rng.uniform(0.55, 1.35) if morphology == "bent" else 0
+    spectral_offset = rng.uniform(-0.05, 0.05)
+    frequency_ratio = parent.ref_freq / REF_FREQ_HZ
+
+    def component(ra, dec, share, alpha, major, minor, pa):
+        # Rounded like the single-Gaussian rows; I follows the rounded spectral index.
+        alpha = round(float(alpha), 3)
+        return CatalogSource(
+            ra=float(ra),
+            dec=float(dec),
+            I=float(f"{flux_14 * share * frequency_ratio**alpha:.7g}"),
+            Q=parent.Q,
+            U=parent.U,
+            V=parent.V,
+            ref_freq=parent.ref_freq,
+            spec_index=alpha,
+            rot_meas=parent.rot_meas,
+            major_axis=round(float(major), 3),
+            minor_axis=round(float(minor), 3),
+            pa=round(math.degrees(pa) % 180, 1) % 180,
+            true_redshift=parent.true_redshift,
+            obs_redshift=parent.obs_redshift,
+        )
+
+    core = component(parent.ra, parent.dec, core_share, rng.uniform(-0.3, 0), 0, 0, axis)
+    sources = [core]
+    for side, weight in ((1, arm_share), (-1, 1 - arm_share)):
+        arm = 0.5 * span * (1 + side * asymmetry)
+        for t, major, minor, share, alpha in _ARM_PROFILES[morphology]:
+            # Both tails curve downwind; the Gaussian PA follows the local tangent.
+            along, across = side * t, bend * t**2
+            bearing = axis + math.atan2(across, along)
+            distance = math.radians(arm * math.hypot(along, across) / 3600)
+            ra, dec = _spherical_offset_deg(parent.ra, parent.dec, bearing, distance)
+            tangent = axis + math.atan2(2 * bend * t, side)
+            sources.append(
+                component(
+                    ra,
+                    dec,
+                    (1 - core_share) * weight * share,
+                    alpha + spectral_offset,
+                    span * major,
+                    span * minor,
+                    tangent,
+                )
+            )
+    return sources
+
+
+def _largest_angular_extent_arcsec(parts: list[CatalogSource]) -> float:
+    """Largest great-circle separation between any two component centres of one host."""
+    ra = np.radians([p.ra for p in parts])
+    dec = np.radians([p.dec for p in parts])
+    xyz = np.stack([np.cos(dec) * np.cos(ra), np.cos(dec) * np.sin(ra), np.sin(dec)], axis=1)
+    chord = np.linalg.norm(xyz[:, None, :] - xyz[None, :, :], axis=2).max()
+    return math.degrees(2.0 * math.asin(min(1.0, chord / 2.0))) * 3600.0
+
+
 @dataclass(frozen=True)
 class BackgroundCatalogueResult:
-    """Generated synthetic background catalogue and summary metrics."""
+    """Generated synthetic background catalogue and summary metrics.
+
+    Counts: ``n_sources``, ``n_requested`` and ``expected_at_floor`` count host
+    galaxies; ``n_extended`` counts the hosts split into several components;
+    ``galaxy_types`` has one entry per host. Catalogue rows (components) are
+    ``len(descriptor.sources)``, which exceeds ``n_sources`` when ``n_extended > 0``.
+
+    ``brightest_obs_jy`` is the largest integrated host flux. The size statistics
+    (``median_major_arcsec``, ``frac_below_*``) take one size per host: the
+    major-axis FWHM of a single Gaussian, or for an extended host its largest
+    angular extent (maximum separation between component centres).
+    """
 
     descriptor: SkyModelDescriptor
     field_diameter_deg: float
@@ -300,6 +410,8 @@ class BackgroundCatalogueResult:
     pb_fraction: float
     frequency_mhz: float
     n_sources: int
+    galaxy_types: tuple[str, ...]
+    n_extended: int
     n_requested: int
     seed: int
     s_min_1400_jy: float
@@ -323,6 +435,7 @@ def generate_background_catalogue(
     pb_fraction: float = 0.1,
     n_sources: int = 300,
     seed: int = 1,
+    extended_agn: bool = True,
     s_floor_jy: float = S_FLOOR_JY,
     s_max_jy: float = S_MAX_JY,
 ) -> BackgroundCatalogueResult:
@@ -337,7 +450,7 @@ def generate_background_catalogue(
     the faintest Matthews+2021 bin at ``~12 uJy``) binds, only
     ``round(N(>s_floor_jy) * area)`` sources are generated (at least 1 if
     expected count ``>= 0.5``, else 0). Fluxes are scaled to ``frequency_mhz``
-    with spectral indices ``alpha ~ N(-0.7, 0.2)`` and stored at
+    with individual component spectral indices and stored at
     ``ref_freq = frequency_mhz``.
     """
     if not (-90.0 <= center_dec_deg <= 90.0 and math.isfinite(center_ra_deg)):
@@ -384,6 +497,8 @@ def generate_background_catalogue(
         actual_n = n_requested
 
     obs_freq_hz = frequency_mhz * 1e6
+    galaxy_types = ()
+    n_extended = 0
     if actual_n > 0:
         rng = np.random.default_rng(seed)
 
@@ -412,8 +527,20 @@ def generate_background_catalogue(
         minor_arcsec = major_arcsec * axis_ratio
         pa_deg = rng.uniform(0.0, 180.0, actual_n)
 
-        sources = tuple(
-            CatalogSource(
+        if extended_agn:
+            populations = _draw_populations(s_14_jy, rng)
+            galaxy_types = tuple(populations.tolist())
+            flat = populations == "flat"
+            alpha[flat] = np.round(rng.uniform(-0.3, 0.0, flat.sum()), 3)
+            s_obs_jy[flat] = s_14_jy[flat] * (obs_freq_hz / REF_FREQ_HZ) ** alpha[flat]
+            major_arcsec[flat] = np.clip(rng.lognormal(math.log(0.25), 0.45, flat.sum()), 0.05, 1)
+            minor_arcsec[flat] = major_arcsec[flat] * axis_ratio[flat]
+        else:
+            galaxy_types = ("single",) * actual_n
+
+        rows = []
+        for i, kind in enumerate(galaxy_types):
+            parent = CatalogSource(
                 ra=float(ra_deg[i]),
                 dec=float(dec_deg[i]),
                 I=float(f"{s_obs_jy[i]:.6g}"),
@@ -429,8 +556,15 @@ def generate_background_catalogue(
                 true_redshift=0.0,
                 obs_redshift=0.0,
             )
-            for i in range(actual_n)
-        )
+            if kind in _ARM_PROFILES:
+                parts = _radio_galaxy(parent, float(s_14_jy[i]), kind, rng)
+                rows.extend(parts)
+                n_extended += 1
+                s_obs_jy[i] = sum(part.I for part in parts)
+                major_arcsec[i] = _largest_angular_extent_arcsec(parts)
+            else:
+                rows.append(parent)
+        sources = tuple(rows)
         brightest_obs_jy = float(np.max(s_obs_jy))
         median_major_arcsec = float(np.median(major_arcsec))
         frac_below_0p5_arcsec = float(np.mean(major_arcsec < 0.5))
@@ -459,6 +593,8 @@ def generate_background_catalogue(
     else:
         message = f"{actual_n} {src_word} (S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)})"
 
+    if actual_n and extended_agn:
+        message += f" · {n_extended} extended · {len(sources)} components"
     pb_pct = int(round(pb_fraction * 100))
     freq_label = (
         f"{frequency_mhz / 1e3:.3g} GHz" if frequency_mhz >= 1000.0 else f"{frequency_mhz:.4g} MHz"
@@ -468,9 +604,17 @@ def generate_background_catalogue(
         if floor_hit and actual_n < n_requested
         else (f"; flux floor {_fmt_flux(s_floor_jy)} reached" if floor_hit else "")
     )
+    if extended_agn:
+        model_note = (
+            f"single-Gaussian sizes: {SIZE_REFERENCE}; {n_extended} extended radio galaxies, "
+            f"{len(sources)} components, uniform galaxy positions"
+        )
+    else:
+        model_note = (
+            f"sizes: {SIZE_REFERENCE}; α ~ N({ALPHA_MEAN:g}, {ALPHA_STD:g}), uniform positions"
+        )
     description = (
-        f"Synthetic extragalactic background (counts: {COUNTS_REFERENCE}; "
-        f"sizes: {SIZE_REFERENCE}; α ~ N({ALPHA_MEAN:g}, {ALPHA_STD:g}), uniform positions). "
+        f"Synthetic extragalactic background (counts: {COUNTS_REFERENCE}; {model_note}). "
         f"Field ⌀ {_fmt_angle_deg(field_diameter_deg)} ({pb_pct}% of "
         f"{_fmt_angle_deg(pb_fwhm_deg)} PB), {actual_n} {src_word}{floor_note}, "
         f"S_min(1.4 GHz) = {_fmt_flux(s_min_1400_jy)} (S_max = {_fmt_flux(s_max_jy)}), "
@@ -492,6 +636,8 @@ def generate_background_catalogue(
         pb_fraction=pb_fraction,
         frequency_mhz=frequency_mhz,
         n_sources=actual_n,
+        galaxy_types=galaxy_types,
+        n_extended=n_extended,
         n_requested=n_requested,
         seed=seed,
         s_min_1400_jy=s_min_1400_jy,

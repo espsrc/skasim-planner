@@ -239,6 +239,7 @@ interface Props {
   onDeleteModel: (modelId: string) => Promise<void>;
   onAddDemoField: (decDeg: number) => Promise<void>;
   onAddBackgroundSources: (opts: {
+    extended_agn: boolean;
     pb_fraction: number;
     n_sources: number;
     seed: number;
@@ -365,6 +366,7 @@ export const SetupPanel = memo(function SetupPanel({
   const [demoBusy, setDemoBusy] = useState(false);
   const [bgPbFraction, setBgPbFraction] = useState(0.1);
   const [bgCount, setBgCount] = useState(300);
+  const [bgExtended, setBgExtended] = useState(true);
   const [bgSeed, setBgSeed] = useState(1);
   const [bgBusy, setBgBusy] = useState(false);
   const [bgNotice, setBgNotice] = useState<{
@@ -826,6 +828,7 @@ export const SetupPanel = memo(function SetupPanel({
         pb_fraction: bgPbFraction,
         n_sources: bgCount,
         seed: bgSeed,
+        extended_agn: bgExtended,
       });
       if (summary?.message) {
         setBgNotice({
@@ -1722,6 +1725,10 @@ export const SetupPanel = memo(function SetupPanel({
                   {bgBusy ? "Generating…" : "Add background sources"}
                 </button>
               </div>
+              <label className="check-label" style={{ whiteSpace: "normal" }}>
+                <input type="checkbox" checked={bgExtended} onChange={(e) => setBgExtended(e.target.checked)} />
+                Include extended radio galaxies
+              </label>
               {bgNotice && (
                 <div
                   role="status"

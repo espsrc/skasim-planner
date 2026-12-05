@@ -51,7 +51,7 @@ In **Target & sky models**, the **Demo field** row lets you (re-)add all three d
 
 ## Synthetic extragalactic background sources
 
-The **Background** row generates a realistic extragalactic radio source catalogue centred on your active phase centre in one click (typically `< 10 ms` for 1,000 sources), allowing you to test confusion, CLEAN residuals, calibration scatter, and wide-field sidelobes without preparing an external catalogue.
+The **Background** row generates a realistic extragalactic radio source catalogue centred on your active phase centre, allowing you to test confusion, CLEAN residuals, calibration scatter, and wide-field sidelobes without preparing an external catalogue.
 
 <figure markdown="span">
   ![Target and sky models panel showing Demo field and Background controls with 300 synthetic background sources rendered in the Sky preview](../assets/screenshots/12-sky-background-sources.webp){ .screenshot }
@@ -63,13 +63,17 @@ The **Background** row generates a realistic extragalactic radio source catalogu
 - **Field diameter (fraction of primary-beam FWHM):** `10% PB` (default), `25% PB`, `50% PB`, or `100% PB`.
 - **Source count:** `100 src`, `300 src` (default), or `1000 src`.
 - **Realization seed:** `Seed 1` – `Seed 5` (deterministic: identical inputs and seed yield the exact same catalogue).
+- **Include extended radio galaxies** is on by default. Clear it and regenerate with the same seed to compare the same galaxies and their 1.4 GHz fluxes as single Gaussians.
 - **Add background sources** button: creates or updates a single model named **`Synthetic background (counts: Matthews+2021)`** (`models/synthetic_background.json`). Regenerating with new options replaces the previous synthetic background in place without touching demos or user uploads.
 
 ### Physical model & $1\,\mu\mathrm{Jy}$ flux floor
 
 - **Source counts:** 1.4 GHz piecewise power-law differential counts $n(S)$ from **Matthews, Condon, Cotton & Mauch (2021)** (MeerKAT DEEP2 Table 5 + NVSS Table 6, bright cap $S_{\max} = 1\,\mathrm{Jy}$), with exact inverse-CDF sampling.
 - **Flux cutoff & $1\,\mu\mathrm{Jy}$ floor:** The faint flux limit $S_{\min}(1.4\,\mathrm{GHz})$ is solved analytically so $N(>S_{\min}, <1\,\mathrm{Jy}) \cdot \Omega_{\mathrm{cap}} = N_{\mathrm{req}}$, clamped at a **$1\,\mu\mathrm{Jy}$ floor** ($S_{\mathrm{floor}} = 10^{-6}\,\mathrm{Jy}$, ~1 decade below the faintest direct DEEP2 bin at $11.73\,\mu\mathrm{Jy}$, using Matthews et al. §4's $P(D)$ slope $S^2 n(S) \propto S^{1/2}$). On very narrow fields where reaching $N_{\mathrm{req}}$ would require dipping below $1\,\mu\mathrm{Jy}$ (for example, `10% PB` on e-MERLIN L-band, where $N(>1\,\mu\mathrm{Jy}) \cdot \Omega \approx 37$), the generator clamps $S_{\min} = 1\,\mu\mathrm{Jy}$, emits only $\mathrm{round}(N(>1\,\mu\mathrm{Jy}) \cdot \Omega)$ sources, and displays an amber notice beneath the controls (e.g. *`37 sources (flux floor 1 µJy reached; field too small for 300)`*).
-- **Spectra & sizes:** Each source gets $\alpha \sim \mathcal{N}(-0.7, 0.2)$ scaled to $\nu_{\mathrm{obs}}$ and an elliptical Gaussian size combining Windhorst et al. (1990) with a $1.0''$ faint-end median floor prior to log-normal scatter ($\sigma_{\ln} = 0.45$, clipped to $[0.05'', 120'']$); positions are uniform on the circular spherical cap (no clustering). See [Physical & Mathematical Models — Synthetic background source counts](../physics/models.md#9-synthetic-background-source-counts) for the exact equations.
+
+Most galaxies are single elliptical Gaussians with a faint-end median size near 1″. A small population has two lobes, bright inner jets, or bent tails. The status beneath the generator gives the number of extended systems and the number of catalogue components. An extended galaxy counts once toward the requested source count and contributes five or seven rows to the SKASim export.
+
+At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a bright source with LOFAR international baselines to separate compact knots. A taper blends nearby components and increases sensitivity per beam to diffuse emission. At subarcsecond resolution many ordinary galaxies spread over several beams and can fall below the noise. [Population and spectral model](../physics/models.md#extended-radio-galaxies)
 
 ---
 

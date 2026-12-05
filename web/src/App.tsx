@@ -1669,6 +1669,7 @@ export function App() {
   }, []);
   const handleAddBackgroundSources = useCallback(
     async (opts: {
+      extended_agn: boolean;
       pb_fraction: number;
       n_sources: number;
       seed: number;
@@ -1680,6 +1681,7 @@ export function App() {
         pb_fraction: opts.pb_fraction,
         n_sources: opts.n_sources,
         seed: opts.seed,
+        extended_agn: opts.extended_agn,
         config: curState.config,
         track_mode: curState.track_mode,
         beam_model: curState.beam_model ?? "physical",

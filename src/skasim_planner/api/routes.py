@@ -583,7 +583,12 @@ def _serialize_stored_model(
     d = entry.descriptor
     size_token = ""
     if d.kind == "component_sky_model":
-        size_token = f"{len(d.sources)} src"
+        # Only extended background hosts have zero-size (point core) rows.
+        extended = entry.model_id == "synthetic_background" and any(
+            s.major_axis == 0 for s in d.sources
+        )
+        unit = "components" if extended else "src"
+        size_token = f"{len(d.sources)} {unit}"
     elif d.data is not None:
         size_token = "×".join(str(x) for x in d.data.shape)
     freq_range_mhz: list[float] | None = None
@@ -1054,6 +1059,7 @@ def build_router() -> APIRouter:
                 pb_fwhm_deg=float(pb_fwhm_deg),
                 pb_fraction=req.pb_fraction,
                 n_sources=req.n_sources,
+                extended_agn=req.extended_agn,
                 seed=req.seed,
             )
             if result.n_sources > 0:
@@ -1079,8 +1085,13 @@ def build_router() -> APIRouter:
                 "pb_fwhm_deg": result.pb_fwhm_deg,
                 "pb_fraction": result.pb_fraction,
                 "frequency_mhz": result.frequency_mhz,
+                # Host galaxies. n_sources is the compatibility alias of n_galaxies;
+                # model.n_sources counts catalogue rows (= n_components).
                 "n_sources": result.n_sources,
+                "n_galaxies": result.n_sources,
                 "n_requested": result.n_requested,
+                "n_extended": result.n_extended,
+                "n_components": len(result.descriptor.sources),
                 "seed": result.seed,
                 "s_min_1400_jy": result.s_min_1400_jy,
                 "s_floor_1400_jy": result.s_floor_1400_jy,

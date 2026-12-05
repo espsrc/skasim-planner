@@ -9,7 +9,7 @@ It computes sensitivity, Briggs/tapered weighting, synthesised PSFs, physical an
 In the **Target & sky models** panel you can upload FITS/CASA images, spectral cubes, and JSON/CSV catalogues, or add built-in models that preview and export to SKASim identically:
 
 - **Demo field:** places the three demo models (FR II radio galaxy, field component catalogue, HI disc cube) at RA 150° and a chosen declination (`−80°` to `+80°` in `10°` steps, defaulting near zenith for the active telescope).
-- **Background sources:** generates a deterministic synthetic extragalactic component catalogue around the current phase centre (10–100% of the primary-beam FWHM; 100, 300, or 1000 sources; seeds 1–5) from Matthews et al. (2021) 1.4 GHz source counts, `α ~ N(−0.7, 0.2)`, and Windhorst et al. (1990) angular sizes with a `1″` faint-end median floor (see [docs/assumptions.md](docs/assumptions.md) for limitations).
+- **Background sources** draw 100, 300 or 1,000 galaxies from the Matthews et al. (2021) 1.4 GHz counts. Most are single Gaussians. A minority have steep lobes, jets or bent tails around a flat core. Choose a field diameter and seed, or switch off the extended population for a matched comparison. [Background sky models](docs/user/sky-models.md#synthetic-extragalactic-background-sources)
 
 ## Quick start (development)
 

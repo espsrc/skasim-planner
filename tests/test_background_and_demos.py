@@ -27,6 +27,16 @@ from skasim_planner.models import (
 from skasim_planner.skasim_adapter import resolve_run
 
 
+def _galaxies(result):
+    rows = result.descriptor.sources
+    start = 0
+    for kind in result.galaxy_types:
+        count = {"fr_i": 5, "fr_ii": 5, "bent": 7}.get(kind, 1)
+        yield kind, rows[start : start + count]
+        start += count
+    assert start == len(rows)
+
+
 def test_integral_counts_match_matthews2021_benchmarks():
     """1.4 GHz integral counts match Matthews+2021 values (+-3%) and direct quadrature."""
     n_10u = integral_counts_per_deg2(10e-6)
@@ -89,7 +99,8 @@ def test_background_deterministic_seed_and_realizations():
     r1b = generate_background_catalogue(**kw, seed=2)
     r2 = generate_background_catalogue(**kw, seed=3)
 
-    assert len(r1a.descriptor.sources) == 300
+    assert r1a.n_sources == 300
+    assert r1a.n_extended > 0
     assert r1a.descriptor.catalogue_json() == r1b.descriptor.catalogue_json()
     assert r1a.descriptor.description == r1b.descriptor.description
     assert r1a.descriptor.catalogue_json() != r2.descriptor.catalogue_json()
@@ -111,7 +122,8 @@ def test_background_count_and_positions_inside_field(n_sources):
         n_sources=n_sources,
         seed=1,
     )
-    srcs = res.descriptor.sources
+    groups = list(_galaxies(res))
+    srcs = [rows[0] for _, rows in groups]
     assert len(srcs) == n_sources
     center = SkyCoord(ra0, dec0, unit="deg")
     coords = SkyCoord([s.ra for s in srcs], [s.dec for s in srcs], unit="deg")
@@ -121,11 +133,13 @@ def test_background_count_and_positions_inside_field(n_sources):
     # Uniform cap has median radius ~ R / sqrt(2) (within sampling tolerance).
     assert abs(float(np.median(seps_deg)) / radius_deg - math.sqrt(0.5)) < 0.12
     # Elliptical Gaussian constraints and flux range.
-    for s in srcs:
+    for _, rows in groups:
+        assert res.s_min_1400_jy * (1 - 1e-4) <= sum(s.I for s in rows) <= S_MAX_JY
+    for s in res.descriptor.sources:
         assert 0.0 <= s.ra < 360.0
         assert -90.0 <= s.dec <= 90.0
-        assert res.s_min_1400_jy * (1 - 1e-4) <= s.I <= S_MAX_JY * (1 + 1e-4)
-        assert 0.0 < s.minor_axis <= s.major_axis
+        assert s.I > 0
+        assert 0.0 <= s.minor_axis <= s.major_axis
         assert 0.0 <= s.pa <= 180.0
 
 
@@ -216,6 +230,78 @@ def test_background_frequency_scaling_and_sizes():
     assert base.frac_below_0p5_arcsec < 0.20
 
 
+def test_extended_hosts_conserve_counts_and_change_lobe_contrast():
+    kw = dict(
+        center_ra_deg=359.99,
+        center_dec_deg=89.9,
+        pb_fwhm_deg=2,
+        pb_fraction=0.5,
+        n_sources=1000,
+        seed=3,
+    )
+    legacy = generate_background_catalogue(**kw, frequency_mhz=1400, extended_agn=False)
+    low = generate_background_catalogue(**kw, frequency_mhz=150)
+    high = generate_background_catalogue(**kw, frequency_mhz=9200)
+    mid = generate_background_catalogue(**kw, frequency_mhz=1400)
+    singles = [
+        (original, rows[0])
+        for original, (kind, rows) in zip(legacy.descriptor.sources, _galaxies(mid), strict=True)
+        if kind in ("sfg", "compact")
+    ]
+    assert singles and all(original == row for original, row in singles)
+    # Rows pinned from the single-Gaussian generator at 41c3a78: guards the RNG draw order.
+    for i, expected in (
+        (0, (127.262798521, 89.862544891, 0.000145204, -0.477, 1.075, 0.474, 40.7)),
+        (499, (284.622672873, 89.634541458, 0.000137357, -0.862, 1.271, 0.702, 160.9)),
+        (999, (351.508787050, 89.573140399, 0.000272459, -0.502, 1.932, 0.647, 125.3)),
+    ):
+        s = legacy.descriptor.sources[i]
+        got = (s.ra, s.dec, s.I, s.spec_index, s.major_axis, s.minor_axis, s.pa)
+        assert got == pytest.approx(expected, rel=1e-9)
+    assert "extended" not in legacy.descriptor.description
+    assert "components" not in legacy.descriptor.description
+    # Size statistics are per host: extended hosts contribute their largest extent.
+    sizes = []
+    for _, rows in _galaxies(mid):
+        if len(rows) == 1:
+            sizes.append(rows[0].major_axis)
+        else:
+            pos = SkyCoord([s.ra for s in rows], [s.dec for s in rows], unit="deg")
+            sizes.append(max(pos.separation(p).arcsec.max() for p in pos))
+    assert mid.median_major_arcsec == pytest.approx(np.median(sizes), abs=1e-3)
+    assert mid.frac_below_1p0_arcsec == pytest.approx(np.mean(np.array(sizes) < 1), abs=2e-3)
+    assert low.galaxy_types == high.galaxy_types
+    assert {"fr_i", "fr_ii", "bent"} <= set(low.galaxy_types)
+    assert 0 < low.n_extended < 0.15 * low.n_sources
+    for original, (kind, lo), (_, hi) in zip(
+        legacy.descriptor.sources, _galaxies(low), _galaxies(high), strict=True
+    ):
+        assert (lo[0].ra, lo[0].dec) == (original.ra, original.dec)
+        for group in (lo, hi):
+            recovered = sum(s.I * (1.4e9 / s.ref_freq) ** s.spec_index for s in group)
+            assert recovered == pytest.approx(original.I, rel=1e-5, abs=0)
+        if len(lo) == 1:
+            continue
+        assert lo[0].major_axis == 0 and -0.3 <= lo[0].spec_index <= 0
+        low_ratio = sum(s.I for s in lo[1:]) / lo[0].I
+        high_ratio = sum(s.I for s in hi[1:]) / hi[0].I
+        assert low_ratio > 5 and low_ratio > 8 * high_ratio
+        if kind == "bent":
+            for arm in (lo[1:4], lo[4:]):
+                assert arm[0].spec_index > arm[1].spec_index > arm[2].spec_index
+                assert len({round(s.pa, 2) for s in arm}) == 3
+
+
+def test_agn_incidence_increases_with_flux():
+    from skasim_planner.models.background import _draw_populations
+
+    flux = np.repeat([1e-5, 1e-4, 1e-3, 1e-2], 10000)
+    classes = _draw_populations(flux, np.random.default_rng(42)).reshape(4, -1)
+    np.testing.assert_allclose((classes != "sfg").mean(axis=1), [0.10, 0.40, 0.75, 0.95], atol=0.02)
+    extended = np.isin(classes, ["fr_i", "fr_ii", "bent"])
+    assert extended.sum() / (classes != "sfg").sum() == pytest.approx(0.14, abs=0.01)
+
+
 def test_background_generation_performance():
     t0 = time.perf_counter()
     res = generate_background_catalogue(
@@ -228,7 +314,8 @@ def test_background_generation_performance():
         seed=1,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1e3
-    assert len(res.descriptor.sources) == 1000
+    assert res.n_sources == 1000
+    assert 1000 < len(res.descriptor.sources) <= 1000 + 6 * res.n_extended
     assert elapsed_ms < 100.0
 
 
@@ -257,6 +344,7 @@ def test_api_demo_field_declinations_and_background_end_to_end():
             "/api/models/background",
             json={
                 "session_id": sid,
+                "extended_agn": False,
                 "pb_fraction": 0.1,
                 "n_sources": 300,
                 "seed": 1,
@@ -272,6 +360,10 @@ def test_api_demo_field_declinations_and_background_end_to_end():
         assert model["kind"] == "component_sky_model"
         assert model["demo"] is False
         assert model["n_sources"] == 300
+        assert b1["summary"]["n_extended"] == 0
+        assert b1["summary"]["n_galaxies"] == b1["summary"]["n_components"] == 300
+        assert model["size_token"] == "300 src"
+        assert "extended" not in model["description"]
         assert "Synthetic background" in model["name"]
         assert "Matthews" in model["name"]
         assert model["description"] and "seed 1" in model["description"]
@@ -292,7 +384,11 @@ def test_api_demo_field_declinations_and_background_end_to_end():
         assert bg2.status_code == 200, bg2.text
         b2 = bg2.json()
         assert b2["model"]["model_id"] == "synthetic_background"
-        assert b2["model"]["n_sources"] == 1000
+        assert b2["summary"]["n_sources"] == b2["summary"]["n_galaxies"] == 1000
+        n_components = b2["summary"]["n_components"]
+        assert b2["model"]["n_sources"] == n_components > 1000
+        assert b2["summary"]["n_extended"] > 0
+        assert b2["model"]["size_token"] == f"{n_components} components"
         assert b2["summary"]["s_min_1400_jy"] > b1["summary"]["s_min_1400_jy"]
 
         # 4. Reloading demo field at -30 deg keeps the synthetic background intact.
@@ -305,7 +401,7 @@ def test_api_demo_field_declinations_and_background_end_to_end():
             "/api/models/synthetic_background/catalogue", params={"session_id": sid}
         )
         assert cat_dl.status_code == 200
-        assert len(cat_dl.json()) == 1000
+        assert len(cat_dl.json()) == n_components
 
         # 5. Export bundle and preview work with 1000 background sources.
         exp = client.post(
@@ -335,7 +431,8 @@ def test_api_demo_field_declinations_and_background_end_to_end():
         assert bundle.status_code == 200
         with zipfile.ZipFile(io.BytesIO(bundle.content)) as zf:
             rows = json.loads(zf.read("bg-plan/models/synthetic_background.json"))
-            assert len(rows) == 1000
+            assert rows == cat_dl.json()
+            assert sum(s["major_axis"] == 0 for s in rows) == b2["summary"]["n_extended"]
 
         # Merged export with demo_catalogue + synthetic_background -> combined_catalogue.json.
         exp_merged = client.post(
@@ -350,7 +447,10 @@ def test_api_demo_field_declinations_and_background_end_to_end():
         assert exp_merged.status_code == 200, exp_merged.text
         assert exp_merged.json()["component_catalogue_count"] == 2
         assert "models/combined_catalogue.json" in exp_merged.json()["catalogues"]
-        assert len(exp_merged.json()["catalogues"]["models/combined_catalogue.json"]) == 1160
+        assert (
+            len(exp_merged.json()["catalogues"]["models/combined_catalogue.json"])
+            == n_components + 160
+        )
 
         # Estimate + preview with 1000 background sources.
         req = {
@@ -429,7 +529,7 @@ def test_background_flux_floor_binds_emerlin_10pct_and_not_mid_100pct():
     assert em_res.s_min_1400_jy == pytest.approx(S_FLOOR_JY, rel=1e-12)
     assert em_res.n_requested == 300
     assert 1 <= em_res.n_sources < 300
-    assert len(em_res.descriptor.sources) == em_res.n_sources
+    assert len(list(_galaxies(em_res))) == em_res.n_sources
     expected_n = int(
         math.floor(integral_counts_per_deg2(S_FLOOR_JY) * em_res.solid_angle_deg2 + 0.5)
     )
@@ -437,8 +537,8 @@ def test_background_flux_floor_binds_emerlin_10pct_and_not_mid_100pct():
     assert "flux floor 1 µJy reached" in em_res.message
     assert "for 300" in em_res.message
     # Reconstructed 1.4 GHz flux of every drawn source must respect the 1 uJy floor.
-    for src in em_res.descriptor.sources:
-        s_14 = src.I / ((1510.0 / 1400.0) ** src.spec_index)
+    for _, rows in _galaxies(em_res):
+        s_14 = sum(src.I / ((1510.0 / 1400.0) ** src.spec_index) for src in rows)
         assert s_14 >= S_FLOOR_JY * (1.0 - 1e-4)
 
     mid_run = resolve_run(mid_cfg)
@@ -455,7 +555,7 @@ def test_background_flux_floor_binds_emerlin_10pct_and_not_mid_100pct():
     assert mid_res.floor_hit is False
     assert mid_res.n_sources == 300
     assert mid_res.n_requested == 300
-    assert len(mid_res.descriptor.sources) == 300
+    assert len(list(_galaxies(mid_res))) == 300
     assert mid_res.s_min_1400_jy > S_FLOOR_JY
 
 
@@ -524,7 +624,7 @@ def test_background_flux_floor_boundary_and_api():
         assert body_em["summary"]["s_min_1400_jy"] == pytest.approx(S_FLOOR_JY)
         assert body_em["summary"]["n_requested"] == 300
         assert 1 <= body_em["summary"]["n_sources"] < 300
-        assert body_em["model"]["n_sources"] == body_em["summary"]["n_sources"]
+        assert body_em["model"]["n_sources"] == body_em["summary"]["n_components"]
         assert "flux floor 1 µJy reached" in body_em["summary"]["message"]
 
         # Tiny field -> 0 sources, clears previous synthetic_background, model is None.
@@ -568,7 +668,7 @@ def test_background_flux_floor_boundary_and_api():
         assert body_mid["summary"]["floor_hit"] is False
         assert body_mid["summary"]["n_sources"] == 300
         assert body_mid["summary"]["s_min_1400_jy"] > S_FLOOR_JY
-        assert body_mid["model"]["n_sources"] == 300
+        assert body_mid["model"]["n_sources"] == body_mid["summary"]["n_components"]
 
 
 def test_api_background_blank_center_follows_moved_target():
