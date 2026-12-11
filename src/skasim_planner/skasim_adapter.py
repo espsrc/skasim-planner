@@ -541,17 +541,17 @@ class SimConfig(_ConfigModel):
                 raise ValueError("A model using the deprecated casa_ft backend must be used alone.")
         if self.models or legacy_sources:
             object.__setattr__(self, "source_flux_jy", [])
-            for field in _GENERATED_FIELDS[1:]:
-                object.__setattr__(self, field, None)
+            for name in _GENERATED_FIELDS[1:]:
+                object.__setattr__(self, name, None)
         elif self.source_flux_jy is None:
             object.__setattr__(self, "source_flux_jy", [10.0])
         elif not self.source_flux_jy:
             raise ValueError("Generated source mode requires at least one flux density.")
         else:
-            for field in _GENERATED_FIELDS[1:]:
-                stokes = getattr(self, field)
+            for name in _GENERATED_FIELDS[1:]:
+                stokes = getattr(self, name)
                 if stokes is not None and len(stokes) != len(self.source_flux_jy):
-                    raise ValueError(f"{field} must have as many values as source_flux_jy.")
+                    raise ValueError(f"{name} must have as many values as source_flux_jy.")
         return self
 
     @model_validator(mode="after")
