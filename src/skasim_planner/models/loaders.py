@@ -501,13 +501,12 @@ def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyMod
             )
             raise ValueError(
                 f"{name!r} is a full SKASim observation config, not a source catalogue."
-                f"{model_hint}use 'Export ▾ → Load SKASim config (.json)…' in the top bar "
-                "(or the 'SKASim config' tab) to load the full observation setup."
+                f"{model_hint}use Export > Open… in the top bar to load the full observation setup."
             )
         elif "config" in raw and "active_tag" in raw:
             raise ValueError(
                 f"{name!r} is a saved planner session, not a source catalogue — "
-                "use 'Export ▾ → Load planner session…' in the top bar."
+                "use Export > Open… in the top bar."
             )
         else:
             raise ValueError(
