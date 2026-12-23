@@ -75,6 +75,7 @@ from ..skasim_adapter import (
 )
 from ..wsclean import wsclean_commands_payload
 from .schemas import (
+    MAX_DUMP_TIME_S,
     BackgroundSourcesRequest,
     ConfigBundleRequest,
     ConfigExportRequest,
@@ -2542,16 +2543,19 @@ def build_router() -> APIRouter:
             obs_dict = parsed_raw["observation"]
             if "integration_time_s" in obs_dict:
                 integ = obs_dict.pop("integration_time_s")
+                note = ""
                 if isinstance(integ, (int, float)) and not isinstance(integ, bool) and integ > 0:
-                    dump_time_s = float(integ)
+                    dump_time_s = float(min(integ, MAX_DUMP_TIME_S))
+                    if integ > MAX_DUMP_TIME_S:
+                        note = f", the planner's maximum instead of {integ:g} s,"
                 extra_checks.append(
                     DiagnosticCheck(
                         severity=CheckSeverity.WARNING,
                         source="SKASim config",
                         message=(
                             "observation.integration_time_s is not accepted by SKASim's ObsConfig; "
-                            f"mapped to planner dump time ({dump_time_s or DUMP_TIME_S:g} s) and "
-                            "omitted from SKASim export."
+                            f"mapped to planner dump time ({dump_time_s or DUMP_TIME_S:g} s{note}) "
+                            "and omitted from SKASim export."
                         ),
                         field="observation.integration_time_s",
                         code="ignored_integration_time",

@@ -720,3 +720,16 @@ def test_unreadable_config_path_is_reported(local, tmp_path):
     assert res.status_code == 422 and "File name too long" in res.json()["detail"]
     res = local.post("/api/config/import", json={"raw_json": '{"observation": {"n_channels": 0}}'})
     assert res.json()["detail"].startswith("observation.n_channels: ")
+
+
+@pytest.mark.parametrize(("integration", "dump_time"), [(20, 20.0), (7200, 3600.0), (0, None)])
+def test_imported_integration_time_can_be_estimated(client, integration, dump_time):
+    """An imported value above the API's own limit used to make every later request fail."""
+    config = _default_payload(client)["config"]
+    config["observation"]["integration_time_s"] = integration
+    res = client.post("/api/config/import", json={"raw_json": json.dumps(config)}).json()
+    assert res.get("dump_time_s") == dump_time
+    message = next(c["message"] for c in res["checks"] if c["code"] == "ignored_integration_time")
+    assert ("maximum instead of 7200 s" in message) == (integration == 7200)
+    req = {"config": res["config"], "dump_time_s": res.get("dump_time_s", 8.0)}
+    assert client.post("/api/resolve", json=req).status_code == 200
