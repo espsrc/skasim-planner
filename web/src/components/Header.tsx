@@ -10,6 +10,15 @@ export interface HeaderTab<T extends string = string> {
   icon: IconName;
 }
 
+/** Do the results on screen belong to the plan? "failed": no, and there is nothing to show. */
+export type SyncStatus = "ok" | "busy" | "failed";
+const SYNC_LABEL: Record<SyncStatus, string> = { ok: "Up to date", busy: "Updating", failed: "Not updated" };
+const SYNC_TITLE: Record<SyncStatus, string> = {
+  ok: "Up to date",
+  busy: "Updating estimates…",
+  failed: "There are no results for the current plan",
+};
+
 interface Props {
   title: string;
   onTitleChange: (t: string) => void;
@@ -17,7 +26,9 @@ interface Props {
   activeTab: string;
   onTabChange: (id: string) => void;
   estimate: EstimateResponse | null;
-  busy: boolean;
+  /** Why there is no estimate (shown when `estimate` is null). */
+  missing: string;
+  sync: SyncStatus;
   railOpen: boolean;
   onToggleRail: () => void;
   /** Checks chip with the rail open: scroll the rail to its checks. */
@@ -47,7 +58,8 @@ export const Header = memo(function Header({
   activeTab,
   onTabChange,
   estimate,
-  busy,
+  missing,
+  sync,
   railOpen,
   onToggleRail,
   onShowChecksInRail,
@@ -93,9 +105,10 @@ export const Header = memo(function Header({
 
   const checks = estimate?.checks ?? [];
   const n = checkCounts(checks);
-  const chipTone = n.error > 0 ? "err" : n.warning > 0 ? "warn" : "ok";
-  const chipText =
-    n.error > 0
+  const chipTone = !estimate ? "none" : n.error > 0 ? "err" : n.warning > 0 ? "warn" : "ok";
+  const chipText = !estimate
+    ? sync === "failed" ? "Not checked" : "Checking…"
+    : n.error > 0
       ? `${n.error} ${n.error === 1 ? "error" : "errors"}`
       : n.warning > 0
         ? `${n.warning} ${n.warning === 1 ? "warning" : "warnings"}`
@@ -160,13 +173,13 @@ export const Header = memo(function Header({
 
       <div className="header-actions" ref={actionsRef}>
         <span
-          className={`sync-dot ${busy ? "busy" : ""}`}
+          className={`sync-dot ${sync}`}
           role="status"
           aria-live="polite"
-          title={busy ? "Updating estimates…" : "Up to date"}
+          title={SYNC_TITLE[sync]}
         >
           <i aria-hidden />
-          <span className="sync-label">{busy ? "Updating" : "Up to date"}</span>
+          <span className="sync-label">{SYNC_LABEL[sync]}</span>
         </span>
 
         <button
@@ -175,7 +188,7 @@ export const Header = memo(function Header({
           title={railOpen ? "Show the checks in the results column" : "Show the checks"}
           aria-expanded={railOpen ? undefined : pop === "checks"}
         >
-          <Icon name={chipTone === "err" ? "error" : chipTone === "warn" ? "alert" : "check"} size={14} />
+          <Icon name={chipTone === "err" ? "error" : chipTone === "warn" ? "alert" : chipTone === "ok" ? "check" : "info"} size={14} />
           {chipText}
           {chipExtra && <span className="chip-extra">{chipExtra}</span>}
         </button>
@@ -224,7 +237,8 @@ export const Header = memo(function Header({
           <div className="popover popover-checks">
             <strong className="popover-title">Checks</strong>
             <ChecksList
-              checks={checks}
+              checks={estimate?.checks ?? null}
+              missing={missing}
               onFocusField={(f) => {
                 if (f) setPop(null);
                 onFocusField(f);

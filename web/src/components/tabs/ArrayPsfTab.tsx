@@ -6,6 +6,7 @@ import { INFERNO_LUT, lutIndex, renderWithTransfer } from "../../utils/colormaps
 import { contourPath, strokeWithHalo } from "../../utils/contours";
 import { fmtAngleArcsec, fmtFreq, fmtLambda, fmtLength } from "../../utils/format";
 import { activeBaselineRange, observatoryOf, parseUvCut, stationKindLabel, stationNoun, type UvCut } from "../../utils/planner";
+import { PlotEmpty } from "../PlotEmpty";
 import { UvRangeSlider } from "../UvRangeSlider";
 import { RobustSliderScale } from "../SliderTicks";
 import type { UvRange } from "../../utils/uvRange";
@@ -37,6 +38,8 @@ interface Props {
   psf: PsfResponse | null;
   uv: UvResponse | null;
   estimate: EstimateResponse | null;
+  /** Why there is no PSF and uv coverage (shown when they are null). */
+  missing: string;
   robust: number;
   exact: boolean;
   theme: Theme;
@@ -149,6 +152,7 @@ export function ArrayPsfTab({
   psf,
   uv,
   estimate,
+  missing,
   robust,
   exact,
   theme,
@@ -1010,7 +1014,7 @@ export function ArrayPsfTab({
               }}
             />
           ) : (
-            <span className="section-summary">uv range: computing…</span>
+            <span className="section-summary">uv range: —</span>
           )}
         </div>
         <div className="toolbar-cluster">
@@ -1150,11 +1154,11 @@ export function ArrayPsfTab({
               <span className="section-summary">
                 {uv
                   ? `${nBaselines.toLocaleString()} baselines${haRange ? ` · HA ${haRange[0] >= 0 ? "+" : "−"}${Math.abs(haRange[0]).toFixed(1)} h → ${haRange[1] >= 0 ? "+" : "−"}${Math.abs(haRange[1]).toFixed(1)} h` : ""} · ${uv.n_returned.toLocaleString()} of ${uv.n_total.toLocaleString()} samples`
-                  : "computing…"}
+                  : ""}
               </span>
             </span>
             <span className="head-tools">
-              <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(uvCanvas.current, "skasim-uv.png")}>PNG</button>
+              <button className="btn btn-sm btn-ghost" disabled={!uv} onClick={() => downloadCanvasPng(uvCanvas.current, "skasim-uv.png")}>PNG</button>
             </span>
           </div>
           <div className="plot-canvas-wrap fit-wrap" ref={uvWrap}>
@@ -1175,6 +1179,7 @@ export function ArrayPsfTab({
               </div>
             )}
             <canvas ref={uvCanvas} aria-label="uv coverage — mouse wheel zooms" />
+            {!uv && <PlotEmpty note={missing} />}
           </div>
         </div>
 
@@ -1182,7 +1187,7 @@ export function ArrayPsfTab({
           <div className="plot-card-head">
             <span className="head-title">
               Synthesised PSF{" "}
-              <span className="section-summary">{psf ? `${fmtAngleArcsec(psf.size * psf.cell_arcsec)} across` : "computing…"}</span>
+              <span className="section-summary">{psf ? `${fmtAngleArcsec(psf.size * psf.cell_arcsec)} across` : ""}</span>
             </span>
             <span className="head-tools">
               <span className="seg" title="Display scale">
@@ -1192,11 +1197,12 @@ export function ArrayPsfTab({
                   </button>
                 ))}
               </span>
-              <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(psfCanvas.current, "skasim-psf.png")}>PNG</button>
+              <button className="btn btn-sm btn-ghost" disabled={!psf} onClick={() => downloadCanvasPng(psfCanvas.current, "skasim-psf.png")}>PNG</button>
             </span>
           </div>
           <div className="plot-canvas-wrap fit-wrap" ref={psfWrap}>
             <canvas ref={psfCanvas} aria-label="Synthesised PSF" />
+            {!psf && <PlotEmpty note={missing} />}
           </div>
         </div>
 
@@ -1204,11 +1210,12 @@ export function ArrayPsfTab({
           <div className="plot-card-head">
             <span className="head-title">PSF cuts &amp; uv weights</span>
             <span className="head-tools">
-              <button className="btn btn-sm btn-ghost" onClick={() => downloadCanvasPng(cutsCanvas.current, "skasim-psf-cuts.png")}>PNG</button>
+              <button className="btn btn-sm btn-ghost" disabled={!psf} onClick={() => downloadCanvasPng(cutsCanvas.current, "skasim-psf-cuts.png")}>PNG</button>
             </span>
           </div>
           <div className="plot-canvas-wrap fit-wrap" ref={cutsWrap}>
             <canvas ref={cutsCanvas} aria-label="PSF principal-axis cuts and uv weight distribution" />
+            {!psf && <PlotEmpty note={missing} />}
           </div>
         </div>
       </div>

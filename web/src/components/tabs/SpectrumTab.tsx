@@ -30,6 +30,8 @@ const C_KMS = 299792.458;
 
 interface Props {
   estimate: EstimateResponse | null;
+  /** Why there is no estimate (shown when `estimate` is null). */
+  missing: string;
   bands: ReceiverBand[];
   /** Instrument key of the active array ("MID", "LOW", "VLA", "ALMA", ...): selects its continuum presets. */
   instrument?: string | null;
@@ -210,6 +212,7 @@ function drawLineMarkers(
 
 export function SpectrumTab({
   estimate,
+  missing,
   bands,
   instrument,
   freqRange,
@@ -933,7 +936,7 @@ export function SpectrumTab({
               {nOut !== g.n_channels ? ` (from ${g.n_channels} MS ch)` : ""}
               · per-channel rms {fmtJy(chanRms, "/beam")}
             </>
-          ) : "Computing spectral grid…"}
+          ) : missing}
         </span>
         <span className="toolbar-group">
           <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12 }}>
@@ -1009,7 +1012,7 @@ export function SpectrumTab({
               <canvas ref={zoomOverlay} className="overlay" />
             </>
           ) : (
-            <span className="section-summary">Computing observing band…</span>
+            <span className="section-summary">{missing}</span>
           )}
         </div>
         <div className="hover-readout">

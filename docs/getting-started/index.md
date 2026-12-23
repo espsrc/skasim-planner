@@ -110,7 +110,7 @@ See [HTTP API & CLI Reference](../reference/api-cli.md) for the complete list of
 
 1. **Plan title** — click to edit the name written into summaries and saved sessions.
 2. **Workspace tabs** — switch between **Sky**, **Spectrum**, **Array & PSF**, **Beam & track**, and **Config** (keys `1`–`5`).
-3. **Sync status** — green dot when estimates and sky preview are up to date; animated while computing.
+3. **Sync status** — green dot when estimates and sky preview are up to date; animated while computing; red **Not updated** when the current plan has no results.
 4. **Checks chip** — live count of warnings and errors; click to inspect diagnostics.
 5. **Reset plan** — restores the default worked example.
 6. **Export menu** — download a SKASim run bundle, config JSON, summary report, or save/open a session.

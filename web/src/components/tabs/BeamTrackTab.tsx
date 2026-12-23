@@ -3,6 +3,7 @@ import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { BufferedNumberInput } from "../BufferedNumberInput";
 import { fmtDeg, fmtDuration } from "../../utils/format";
+import { PlotEmpty } from "../PlotEmpty";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
   crisp,
@@ -27,6 +28,8 @@ const DEFAULT_DUMP_S = 8;
 
 interface Props {
   estimate: EstimateResponse | null;
+  /** Why there is no estimate (shown when `estimate` is null). */
+  missing: string;
   telescope: TelescopeInfo | null;
   startTime?: string | null;
   focusStartTime: boolean;
@@ -40,6 +43,7 @@ const RAD = Math.PI / 180;
 
 export function BeamTrackTab({
   estimate,
+  missing,
   telescope,
   startTime,
   focusStartTime,
@@ -327,10 +331,11 @@ export function BeamTrackTab({
                 </span>
               )}
             </span>
-            <button className="btn btn-sm" onClick={() => downloadCanvasPng(pbCanvas.current, "skasim-primary-beam.png")}>PNG</button>
+            <button className="btn btn-sm" disabled={!estimate} onClick={() => downloadCanvasPng(pbCanvas.current, "skasim-primary-beam.png")}>PNG</button>
           </div>
           <div className="plot-canvas-wrap" ref={pbWrap}>
             <canvas ref={pbCanvas} aria-label="Primary beam power versus offset" />
+            {!estimate && <PlotEmpty note={missing} />}
           </div>
         </div>
 
@@ -340,10 +345,11 @@ export function BeamTrackTab({
               Elevation{" "}
               {estimate && <span className="section-summary">Dec {estimate.center_dec_deg.toFixed(2)}° · transit {estimate.track.transit_deg.toFixed(1)}°</span>}
             </span>
-            <button className="btn btn-sm" onClick={() => downloadCanvasPng(elCanvas.current, "skasim-elevation.png")}>PNG</button>
+            <button className="btn btn-sm" disabled={!estimate} onClick={() => downloadCanvasPng(elCanvas.current, "skasim-elevation.png")}>PNG</button>
           </div>
           <div className="plot-canvas-wrap" ref={elWrap}>
             <canvas ref={elCanvas} aria-label="Elevation versus hour angle" />
+            {!estimate && <PlotEmpty note={missing} />}
           </div>
         </div>
       </div>

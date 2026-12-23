@@ -691,17 +691,40 @@ export function formatApiError(body: string, status?: number): string {
   return fmtDetail(parsed) || fallback;
 }
 
-async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, init);
-  if (!res.ok) {
-    throw new Error(formatApiError(await res.text(), res.status));
+/** A request that failed. `status` is null when the server did not answer at all. */
+export class ApiError extends Error {
+  readonly status: number | null;
+
+  constructor(message: string, status: number | null) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
   }
-  return (await res.json()) as T;
+
+  /** Asking again can help: no answer, or a server fault rather than a refused plan. */
+  get temporary(): boolean {
+    return this.status == null || this.status >= 500;
+  }
 }
 
-async function textOrThrow(res: Response): Promise<string> {
-  if (!res.ok) throw new Error(formatApiError(await res.text(), res.status));
-  return res.text();
+/** fetch() that throws a readable ApiError unless the server answered with success. */
+async function request(url: string, init?: RequestInit): Promise<Response> {
+  let res: Response;
+  try {
+    res = await fetch(url, init);
+  } catch (e) {
+    // Browsers report a lost connection as a bare TypeError ("Failed to fetch"). Aborts pass through.
+    if (e instanceof TypeError) {
+      throw new ApiError("The planner server does not answer. Check that it is still running.", null);
+    }
+    throw e;
+  }
+  if (!res.ok) throw new ApiError(formatApiError(await res.text(), res.status), res.status);
+  return res;
+}
+
+async function jsonReq<T>(url: string, init?: RequestInit): Promise<T> {
+  return (await (await request(url, init)).json()) as T;
 }
 
 export const api = {
@@ -939,15 +962,12 @@ export const api = {
     }),
 
   preview: async (body: Record<string, unknown>, signal?: AbortSignal): Promise<PreviewResult> => {
-    const res = await fetch("/api/preview", {
+    const res = await request("/api/preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
       signal,
     });
-    if (!res.ok) {
-      throw new Error(formatApiError(await res.text(), res.status));
-    }
     const metaHeader = res.headers.get("X-Preview-Meta");
     if (!metaHeader) throw new Error("Missing X-Preview-Meta header");
     const meta = JSON.parse(metaHeader) as PreviewMeta;
@@ -961,14 +981,11 @@ export const api = {
   },
 
   previewFits: async (body: Record<string, unknown>): Promise<{ blob: Blob; filename: string }> => {
-    const res = await fetch("/api/preview/fits", {
+    const res = await request("/api/preview/fits", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) {
-      throw new Error(formatApiError(await res.text(), res.status));
-    }
     const cd = res.headers.get("Content-Disposition") ?? "";
     const match = cd.match(/filename="?([^"]+)"?/i);
     const filename = match?.[1] ?? "skasim-preview.fits";
@@ -988,10 +1005,10 @@ export const api = {
     ),
 
   downloadCatalogue: async (modelId: string, sessionId: string): Promise<string> => {
-    const res = await fetch(
+    const res = await request(
       `/api/models/${encodeURIComponent(modelId)}/catalogue?session_id=${encodeURIComponent(sessionId)}`,
     );
-    return textOrThrow(res);
+    return res.text();
   },
 
   exportConfig: (
@@ -1027,12 +1044,11 @@ export const api = {
     config_text?: string;
     folder?: string;
   }): Promise<Blob> => {
-    const res = await fetch("/api/config/bundle", {
+    const res = await request("/api/config/bundle", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new Error(formatApiError(await res.text(), res.status));
     return res.blob();
   },
 
@@ -1062,12 +1078,12 @@ export const api = {
     }),
 
   exportSummary: async (body: Record<string, unknown>): Promise<string> => {
-    const res = await fetch("/api/export/summary", {
+    const res = await request("/api/export/summary", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    return textOrThrow(res);
+    return res.text();
   },
 
   /** The WSClean command SKASim runs for each imaging pass, and a shell script of them. */

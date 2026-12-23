@@ -23,6 +23,7 @@ import { fmtPbPct } from "../../utils/planner";
 import { FONT_FAMILY } from "../../utils/plot";
 import { SkyRasterRenderer } from "../../utils/webglRaster";
 import { Icon } from "../Icons";
+import { PlotEmpty } from "../PlotEmpty";
 import { Switch } from "../Switch";
 
 export type { ScaleMode };
@@ -339,6 +340,8 @@ const GAIN_MAX = 10 ** 0.7;
 
 interface Props {
   preview: PreviewResult | null;
+  /** Why there is no preview (shown when `preview` is null). */
+  missing: string;
   busy: boolean;
   imagingPasses: ImagingPassConfig[];
   activeTag: string;
@@ -418,6 +421,7 @@ const NOOP_UNIT = () => {};
 
 export function SkyPreviewTab({
   preview,
+  missing,
   busy,
   imagingPasses,
   activeTag,
@@ -918,11 +922,7 @@ export function SkyPreviewTab({
     const renderer = rendererRef.current;
     if (!renderer) return;
     if (!preview) {
-      const rc = rasterCanvasRef.current;
-      if (rc) {
-        rc.width = Math.max(1, Math.round(boxPx * dpr));
-        rc.height = Math.max(1, Math.round(boxPx * dpr));
-      }
+      renderer.clear(boxPx, dpr);
       return;
     }
     renderer.render({
@@ -1813,6 +1813,7 @@ export function SkyPreviewTab({
                     Pixel-averaged{canZoomToBeam ? " · click to zoom" : ""}
                   </button>
                 )}
+                {!preview && !busy && <PlotEmpty note={missing} />}
                 {busy && <span className="busy-pill">Rendering…</span>}
 
                 <div className="sky-hud zoom-hud" role="group" aria-label="Zoom" title="Mouse wheel zooms about the cursor · drag to pan · click to recentre">
@@ -1906,7 +1907,7 @@ export function SkyPreviewTab({
                 onDoubleClick={resetScale}
               />
               <div className="cbar-ticks">
-                {cbarTicks.map((tk) => (
+                {preview && cbarTicks.map((tk) => (
                   <span key={`${tk.cls}-${tk.label}-${tk.t.toFixed(4)}`} className={`cbar-tick ${tk.cls}`} style={{ top: `${(1 - tk.t) * 100}%` }}>
                     {tk.label}
                   </span>

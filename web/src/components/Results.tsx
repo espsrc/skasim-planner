@@ -160,15 +160,19 @@ export function checkCounts(checks: DiagnosticCheck[]) {
 }
 
 interface ChecksListProps {
-  checks: DiagnosticCheck[];
+  /** null: the plan has not been checked (see `missing`). */
+  checks: DiagnosticCheck[] | null;
+  /** Why there are no checks: still computing, or the reason the estimate failed. */
+  missing: string;
   onFocusField: (field: string | null) => void;
   /** Extra classes for the list container (e.g. a max-height in the popover). */
   className?: string;
 }
 
 /** Severity filter + check rows. Clicking a row with a field jumps to that setting. */
-export function ChecksList({ checks, onFocusField, className }: ChecksListProps) {
+export function ChecksList({ checks, missing, onFocusField, className }: ChecksListProps) {
   const [filter, setFilter] = useState<CheckFilter>("all");
+  if (!checks) return <div className="checks-empty">{missing}</div>;
   const n = checkCounts(checks);
   const shown = checks.filter((c) => filter === "all" || c.severity === filter);
   const labels: Record<CheckFilter, string> = { all: "All", error: "Errors", warning: "Warnings", info: "Info" };
@@ -420,6 +424,8 @@ function detailGroups(e: EstimateResponse): Array<{ title: string; rows: DetailR
 
 interface RailProps {
   estimate: EstimateResponse | null;
+  /** Why there is no estimate (shown when `estimate` is null). */
+  missing: string;
   passes: ImagingPassConfig[];
   activeTag: string;
   onSelectPass: (tag: string) => void;
@@ -433,6 +439,7 @@ interface RailProps {
 
 export const ResultsRail = memo(function ResultsRail({
   estimate,
+  missing,
   passes,
   activeTag,
   onSelectPass,
@@ -525,11 +532,7 @@ export const ResultsRail = memo(function ResultsRail({
 
       <section className="rail-section" ref={checksRef}>
         <h3>Checks</h3>
-        {estimate ? (
-          <ChecksList checks={estimate.checks} onFocusField={onFocusField} />
-        ) : (
-          <div className="checks-empty">Computing…</div>
-        )}
+        <ChecksList checks={estimate?.checks ?? null} missing={missing} onFocusField={onFocusField} />
       </section>
 
       {estimate && (

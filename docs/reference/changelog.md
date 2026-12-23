@@ -13,6 +13,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Clear messages for files that cannot be read:** Damaged, truncated or unsupported sky-model files (a web page saved as `.fits`, a PNG, a VOTable, a DS9 region file) now get a message that names the file instead of "Internal Server Error". Messages no longer show raw pydantic or Python text.
 - **`serve` checks its port first:** `listening on …` is printed, and the browser opened, only once the port is open; a port already in use gives a clear error. `--host ::1` works, also without `--port`.
 - **`skasim-planner estimate` reports failed checks** (for example a missing sky-model file) on standard error.
+- **No leftover numbers after a failed estimate:** When a plan cannot be computed, the results, plots and checks are cleared and say why, and the header shows **Not updated**. The numbers of the previous plan used to stay on screen under the new telescope's name, marked "Up to date". If the server stops answering, the message says so and offers **Try again**.
 
 ### Robustness
 

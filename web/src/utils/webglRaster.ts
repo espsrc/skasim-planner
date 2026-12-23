@@ -413,6 +413,28 @@ export class SkyRasterRenderer {
     ctx.drawImage(this.offCanvas, tx, ty, drawSide, drawSide);
   }
 
+  /** Blank the canvas: there is no preview for the current plan. (Setting a WebGL canvas to the
+   * size it already has keeps its last image, so it is painted over.) */
+  clear(boxPx: number, dpr: number): void {
+    this.lastParams = null;
+    const side = Math.max(1, Math.round(boxPx * dpr));
+    if (this.canvas.width !== side || this.canvas.height !== side) {
+      this.canvas.width = side;
+      this.canvas.height = side;
+    }
+    if (this.gl) {
+      if (this.contextLost) return;
+      this.gl.clearColor(0x12 / 255, 0x14 / 255, 0x18 / 255, 1); // .sky-canvas-wrap background
+      this.gl.clear(this.gl.COLOR_BUFFER_BIT);
+      return;
+    }
+    const ctx = this.ctx2d;
+    if (!ctx) return;
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.fillStyle = "#121418";
+    ctx.fillRect(0, 0, side, side);
+  }
+
   dispose(): void {
     this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
     this.canvas.removeEventListener("webglcontextrestored", this.onContextRestored);

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   api,
+  ApiError,
   DEFAULT_CALIBRATION,
   type BackgroundSourcesSummary,
   type CalibrationParams,
@@ -21,7 +22,7 @@ import {
   type TelescopeInfo,
   type UvResponse,
 } from "./api/client";
-import { Header, type HeaderTab } from "./components/Header";
+import { Header, type HeaderTab, type SyncStatus } from "./components/Header";
 import { ResultsBand, ResultsRail, type PlanInfo } from "./components/Results";
 import { SetupPanel, type QuickPresetKind, type SetupSection } from "./components/SetupPanel";
 import { SourceBuilderModal } from "./components/SourceBuilderModal";
@@ -93,7 +94,14 @@ const MAX_IMAGE_PX = 16384;
 const COSMOS_CENTER = "10h00m28.60s +02d12m21.0s";
 const COSMOS_RADEC: [number, number] = [150.11917, 2.20583];
 
-type ErrorSource = "estimate" | "preview" | "aux" | "other";
+/** Results shown for the plan, each with its own request ("aux": PSF and uv coverage). */
+type ResultKind = "estimate" | "preview" | "aux";
+type ErrorSource = ResultKind | "other";
+const NO_FAILURES: Record<ResultKind, string | null> = { estimate: null, preview: null, aux: null };
+
+/** What the beam and the track depend on (everything in a config but the imaging passes). */
+const beamKey = (c: SimConfigPayload) =>
+  JSON.stringify([c.telescope, c.telescope_version ?? null, c.observation, c.center ?? null]);
 
 /* View-priority request scheduling (debounce, ms). The visible tab is served first;
  * everything a hidden tab needs is computed lazily when that tab is opened. */
@@ -292,8 +300,11 @@ export function App() {
   // Which request produced the banner, so a later success of that same request clears it
   // (e.g. zooming recovers after a geometry error without waiting for /api/estimate).
   const errorSource = useRef<ErrorSource | null>(null);
+  /** The banner's request can simply be repeated ("Try again"): the server was away or failed. */
+  const [canRetry, setCanRetry] = useState(false);
   const showError = useCallback((source: ErrorSource, e: unknown) => {
     errorSource.current = source;
+    setCanRetry(source !== "other" && e instanceof ApiError && e.temporary);
     setErrorBannerRaw(e instanceof Error ? e.message : String(e));
   }, []);
   const clearError = useCallback((source?: ErrorSource) => {
@@ -303,8 +314,30 @@ export function App() {
   }, []);
   const setErrorBanner = useCallback((msg: string | null) => {
     errorSource.current = msg == null ? null : "other";
+    setCanRetry(false);
     setErrorBannerRaw(msg);
   }, []);
+
+  // Why a result is missing for the current plan (null: up to date, or on its way).
+  const [failures, setFailures] = useState(NO_FAILURES);
+  const resultRequested = useCallback((kind: ResultKind) =>
+    setFailures((prev) => (prev[kind] == null ? prev : { ...prev, [kind]: null })), []);
+  /** A request for the current plan failed. The earlier result belongs to another plan, so it is
+   * dropped instead of staying on screen under the new plan's name. */
+  const resultFailed = useCallback((kind: ResultKind, e: unknown) => {
+    setFailures((prev) => ({ ...prev, [kind]: e instanceof Error ? e.message : String(e) }));
+    if (kind === "estimate") setEstimate(null);
+    else if (kind === "preview") setPreview(null);
+    else {
+      setPsf(null);
+      setUv(null);
+    }
+    showError(kind, e);
+  }, [showError]);
+  const resultArrived = useCallback((kind: ResultKind) => {
+    resultRequested(kind); // a preview from the cache arrives without a request
+    clearError(kind);
+  }, [resultRequested, clearError]);
 
   // Sky preview local view controls
   const [view, setView] = useState<PreviewView>("restored");
@@ -598,6 +631,7 @@ export function App() {
     lastAux.current = null;
     setBusyEstimate(false);
     setBusyPreview(false);
+    setFailures(NO_FAILURES);
     // A request error from before the block is superseded by the calm note.
     if (errorSource.current && errorSource.current !== "other") clearError();
   }, [blocked, coreRequest, clearError]);
@@ -609,6 +643,12 @@ export function App() {
     setPsf(null);
     setUv(null);
   }, [noLayout]);
+  // While an imaging pass is too large the results are hidden, but the setup panel keeps the last
+  // estimate because its Fix button needs the beam. That beam must be of the same setup.
+  const estimateFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (geometryIssue && state && estimateFor.current !== beamKey(state.config)) setEstimate(null);
+  }, [geometryIssue, state]);
 
   // Reset sky pan/zoom only when the target phase centre changes; preserve viewer status
   // across telescope, configuration, band, and imaging-pass switches.
@@ -639,24 +679,26 @@ export function App() {
       const ctrl = new AbortController();
       estAbort.current = ctrl;
       setBusyEstimate(true);
+      resultRequested("estimate");
       api
         .estimate(baseRequest, ctrl.signal)
         .then((res) => {
           if (ctrl.signal.aborted || estAbort.current !== ctrl) return;
+          estimateFor.current = beamKey(coreRequest.config);
           setEstimate(res);
-          clearError("estimate");
+          resultArrived("estimate");
         })
         .catch((e) => {
           if (ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
           if (lastEst.current?.core === coreRequest) lastEst.current = null; // allow a retry
-          if (estAbort.current === ctrl) showError("estimate", e);
+          if (estAbort.current === ctrl) resultFailed("estimate", e);
         })
         .finally(() => {
           if (estAbort.current === ctrl) setBusyEstimate(false);
         });
     }, delay);
     return () => window.clearTimeout(timer);
-  }, [coreRequest, baseRequest, activeChannel, tab, blocked, showError, clearError]);
+  }, [coreRequest, baseRequest, activeChannel, tab, blocked, resultRequested, resultFailed, resultArrived]);
 
   // /api/preview — 32-MiB LRU cache + non-starving channel scrubbing + 120 ms idle adjacent prefetch.
   useEffect(() => {
@@ -788,7 +830,7 @@ export function App() {
       setBusyPreview(false);
       lastPrev.current = key;
       setPreview(cached);
-      clearError("preview");
+      resultArrived("preview");
       scheduleAdjacentPrefetch(activeChannel, stepDir);
       return;
     }
@@ -824,6 +866,7 @@ export function App() {
       const targetKey: PreviewKey = { ...key, channel: targetCh };
       const targetCacheKey = makePreviewCacheKey(baseSig, targetCh);
       setBusyPreview(true);
+      resultRequested("preview");
       api
         .preview(
           {
@@ -848,7 +891,7 @@ export function App() {
           cache.set(targetCacheKey, res);
           lastPrev.current = targetKey;
           setPreview(res);
-          clearError("preview");
+          resultArrived("preview");
 
           const queuedCh = queuedChannelRef.current;
           queuedChannelRef.current = undefined;
@@ -888,7 +931,7 @@ export function App() {
             inFlightPrevRef.current = null;
             lastPrev.current = null;
             setBusyPreview(false);
-            showError("preview", e);
+            resultFailed("preview", e);
           }
         });
     };
@@ -906,7 +949,7 @@ export function App() {
       DEBOUNCE.skyPreview,
     );
     return () => window.clearTimeout(timer);
-  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, correctPreview, requestPbCutoff, blocked, showError, clearError]);
+  }, [coreRequest, coreId, activeChannel, tab, view, previewSize, zoom, centerL, centerM, noiseSeed, residuals, smearing, calibrationOn, calibration, correctPreview, requestPbCutoff, blocked, resultRequested, resultFailed, resultArrived]);
 
   // /api/psf + /api/uv — only while Array & PSF is visible (independent of activeChannel).
   useEffect(() => {
@@ -919,21 +962,22 @@ export function App() {
       auxAbort.current?.abort();
       const ctrl = new AbortController();
       auxAbort.current = ctrl;
+      resultRequested("aux");
       Promise.all([api.psf(coreRequest, ctrl.signal), api.uv(coreRequest, ctrl.signal)])
         .then(([pRes, uRes]) => {
           if (ctrl.signal.aborted || auxAbort.current !== ctrl) return;
           setPsf(pRes);
           setUv(uRes);
-          clearError("aux");
+          resultArrived("aux");
         })
         .catch((e) => {
           if (ctrl.signal.aborted || (e instanceof DOMException && e.name === "AbortError")) return;
           if (lastAux.current === key) lastAux.current = null;
-          if (auxAbort.current === ctrl) showError("aux", e);
+          if (auxAbort.current === ctrl) resultFailed("aux", e);
         });
     }, DEBOUNCE.arrayAux);
     return () => window.clearTimeout(timer);
-  }, [coreRequest, tab, blocked, showError, clearError]);
+  }, [coreRequest, tab, blocked, resultRequested, resultFailed, resultArrived]);
 
   const updateState = useCallback((updater: (prev: PlannerState) => PlannerState) => {
     setState((prev) => (prev ? updater(prev) : prev));
@@ -1260,6 +1304,19 @@ export function App() {
     });
   }, []);
 
+  /** Phase centre of the plan (deg): from the estimate, or from the Phase centre field when the
+   * estimate failed. null when the plan has neither. */
+  const planCentre = useCallback(async (): Promise<[number, number] | null> => {
+    const { estimate: est, state: st } = cbDepsRef.current;
+    if (est && Number.isFinite(est.center_ra_deg) && Number.isFinite(est.center_dec_deg)) {
+      return [est.center_ra_deg, est.center_dec_deg];
+    }
+    const text = st?.config.center?.trim();
+    if (!text) return null;
+    const res = await api.resolveName(text, false);
+    return res.resolved && res.ra_deg != null && res.dec_deg != null ? [res.ra_deg, res.dec_deg] : null;
+  }, []);
+
   const isCompanionName = (name: string) =>
     /(?:alpha|spidx|sp_idx|spectral[_-]?index|(?:[._-]tt1)$)/i.test(name.replace(/\/+$/, ""));
 
@@ -1269,14 +1326,14 @@ export function App() {
       (a, b) => Number(isCompanionName(a.name)) - Number(isCompanionName(b.name)),
     );
     let sid = cbDepsRef.current.sessionId;
-    const est = cbDepsRef.current.estimate;
+    const centre = await planCentre().catch(() => null);
     for (const file of ordered) {
       try {
         const res = await api.uploadModel(file, {
           sessionId: sid,
           attachToModelId: attachToId,
-          centerRaDeg: est?.center_ra_deg,
-          centerDecDeg: est?.center_dec_deg,
+          centerRaDeg: centre?.[0],
+          centerDecDeg: centre?.[1],
         });
         sid = res.session_id;
         applyModelResponse(res);
@@ -1284,7 +1341,7 @@ export function App() {
         setErrorBanner(e instanceof Error ? e.message : String(e));
       }
     }
-  }, [applyModelResponse, setErrorBanner]);
+  }, [applyModelResponse, planCentre, setErrorBanner]);
 
   const handleUploadDirectories = useCallback(async (
     dirBatches: Array<Array<{ file: File; relpath: string }>>,
@@ -1296,15 +1353,15 @@ export function App() {
       (a, b) => Number(isCompanionName(dirNameOf(a))) - Number(isCompanionName(dirNameOf(b))),
     );
     let sid = cbDepsRef.current.sessionId;
-    const est = cbDepsRef.current.estimate;
+    const centre = await planCentre().catch(() => null);
     for (const entries of ordered) {
       if (!entries.length) continue;
       try {
         const res = await api.uploadModelDirectory(entries, {
           sessionId: sid,
           attachToModelId: attachToId,
-          centerRaDeg: est?.center_ra_deg,
-          centerDecDeg: est?.center_dec_deg,
+          centerRaDeg: centre?.[0],
+          centerDecDeg: centre?.[1],
         });
         sid = res.session_id;
         applyModelResponse(res);
@@ -1312,7 +1369,7 @@ export function App() {
         setErrorBanner(e instanceof Error ? e.message : String(e));
       }
     }
-  }, [applyModelResponse, setErrorBanner]);
+  }, [applyModelResponse, planCentre, setErrorBanner]);
 
   const handleAttachLocalPath = useCallback(async (rawPath: string, attachToId?: string): Promise<boolean> => {
     const parts = rawPath
@@ -1344,12 +1401,13 @@ export function App() {
 
   const handleSaveBuilder = async (name: string, sources: InlineSourceInput[]) => {
     const editId = builderTarget && builderTarget !== "new" ? builderTarget.model_id : null;
+    const [centerRa, centerDec] = (await planCentre()) ?? DEMO_CENTER;
     const res = await api.upsertBuilderModel({
       session_id: sessionId,
       model_id: editId,
       name,
-      center_ra_deg: estimate?.center_ra_deg ?? 150.0,
-      center_dec_deg: estimate?.center_dec_deg ?? -30.0,
+      center_ra_deg: centerRa,
+      center_dec_deg: centerDec,
       sources,
     });
     setSessionId(res.session_id);
@@ -1909,30 +1967,30 @@ export function App() {
 
   // Errors propagate to the Sky models section (SetupPanel shows them next to the rows).
   const handleMoveModel = useCallback(async (mid: string, center: string | null) => {
-    const { sessionId: sid, estimate: curEst } = cbDepsRef.current;
+    const { sessionId: sid } = cbDepsRef.current;
     if (!sid) throw new Error("No active session: add a sky model first.");
     const centerStr = center?.trim();
-    const body = centerStr
-      ? { session_id: sid, center: centerStr }
-      : curEst && Number.isFinite(curEst.center_ra_deg) && Number.isFinite(curEst.center_dec_deg)
-        ? { session_id: sid, target_ra_deg: curEst.center_ra_deg, target_dec_deg: curEst.center_dec_deg }
-        : null;
-    if (!body) throw new Error("Model not moved: enter a Phase centre (RA/Dec) first.");
-    const res = await api.moveModel(mid, body);
+    const target = centerStr ? null : await planCentre();
+    if (!centerStr && !target) throw new Error("Model not moved: enter a Phase centre (RA/Dec) first.");
+    const res = await api.moveModel(mid, {
+      session_id: sid,
+      ...(target ? { target_ra_deg: target[0], target_dec_deg: target[1] } : { center: centerStr }),
+    });
     setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
-  }, []);
+  }, [planCentre]);
 
   const handleRestoreModel = useCallback(async (mid: string) => {
-    const { sessionId: sid, estimate: curEst } = cbDepsRef.current;
+    const { sessionId: sid } = cbDepsRef.current;
     if (!sid) throw new Error("No active session.");
+    const centre = await planCentre();
     const res = await api.moveModel(mid, {
       session_id: sid,
       restore: true,
-      center_ra_deg: curEst?.center_ra_deg,
-      center_dec_deg: curEst?.center_dec_deg,
+      center_ra_deg: centre?.[0],
+      center_dec_deg: centre?.[1],
     });
     setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
-  }, []);
+  }, [planCentre]);
 
   const handleDeleteModel = useCallback(async (mid: string) => {
     const sid = cbDepsRef.current.sessionId;
@@ -2050,16 +2108,34 @@ export function App() {
     ? `${observatoryOf(currentTel)} (lat ${currentTel.lat_deg >= 0 ? "+" : "−"}${Math.abs(currentTel.lat_deg).toFixed(1)}°)`
     : undefined;
 
+  // Results on screen always belong to the plan next to them. While requests are paused the last
+  // ones do not, so nothing is shown but the reason.
+  const shownEstimate = blocked ? null : estimate;
+  const pausedNote = noLayout
+    ? "No station layout for this telescope."
+    : geometryIssue
+      ? `Paused: imaging pass “${geometryIssue.tag}” needs too many pixels.`
+      : null;
+  const missingNote = (kind: ResultKind) => pausedNote ?? failures[kind] ?? "Computing…";
+  const syncStatus: SyncStatus =
+    busyEstimate || busyPreview
+      ? "busy"
+      : blocked || failures.estimate != null ||
+          (tab === "sky" && failures.preview != null) || (tab === "array" && failures.aux != null)
+        ? "failed"
+        : "ok";
+
   return (
     <div className="app-shell">
       <Header
         title={state.title}
         onTitleChange={handleTitleChange}
-        estimate={estimate}
+        estimate={shownEstimate}
+        missing={missingNote("estimate")}
         tabs={TABS}
         activeTab={tab}
         onTabChange={handleTabChange}
-        busy={busyEstimate || busyPreview}
+        sync={syncStatus}
         railOpen={railOpen}
         onToggleRail={handleToggleRail}
         onShowChecksInRail={handleShowChecksInRail}
@@ -2156,7 +2232,7 @@ export function App() {
         <main className="workspace">
           {!railOpen && (
             <ResultsBand
-              estimate={estimate}
+              estimate={shownEstimate}
               siteLabel={siteLabel}
               plan={planInfo!}
               showProvText={showProvText}
@@ -2167,6 +2243,17 @@ export function App() {
           {errorBanner && (
             <div className="error-banner" role="alert">
               <span>{errorBanner}</span>
+              {canRetry && (
+                <button
+                  className="btn btn-sm"
+                  onClick={() => {
+                    clearError();
+                    setRequestEpoch((n) => n + 1);
+                  }}
+                >
+                  Try again
+                </button>
+              )}
               <button className="btn btn-sm" onClick={() => clearError()}>
                 Dismiss
               </button>
@@ -2224,7 +2311,8 @@ export function App() {
           <div className={`tab-content tab-${tab}`}>
             {tab === "sky" && (
               <SkyPreviewTab
-                preview={preview}
+                preview={blocked ? null : preview}
+                missing={missingNote("preview")}
                 busy={busyPreview}
                 imagingPasses={state.config.imaging}
                 activeTag={state.active_tag}
@@ -2265,7 +2353,8 @@ export function App() {
 
             {tab === "spectrum" && (
               <SpectrumTab
-                estimate={estimate}
+                estimate={shownEstimate}
+                missing={missingNote("estimate")}
                 bands={displayBandsFor(currentTel, bands)}
                 instrument={currentTel?.instrument ?? skaInstrumentOf(state.config.telescope) ?? null}
                 freqRange={currentTel
@@ -2317,9 +2406,10 @@ export function App() {
             {tab === "array" && (
               <ArrayPsfTab
                 telescope={currentTel}
-                psf={psf}
-                uv={uv}
-                estimate={estimate}
+                psf={blocked ? null : psf}
+                uv={blocked ? null : uv}
+                estimate={shownEstimate}
+                missing={missingNote("aux")}
                 theme={theme}
                 robust={activePass?.robust ?? 0}
                 exact={state.exact}
@@ -2349,7 +2439,8 @@ export function App() {
 
             {tab === "beam" && (
               <BeamTrackTab
-                estimate={estimate}
+                estimate={shownEstimate}
+                missing={missingNote("estimate")}
                 telescope={currentTel}
                 theme={theme}
                 minElDeg={state.min_el_deg}
@@ -2366,7 +2457,7 @@ export function App() {
             {tab === "config" && (
               <ConfigTab
                 state={state}
-                estimate={estimate}
+                estimate={shownEstimate}
                 wscleanRequest={wscleanRequest}
                 sessionId={sessionId}
                 modelIds={enabledModelIds}
@@ -2391,7 +2482,8 @@ export function App() {
 
         {railOpen && (
           <ResultsRail
-            estimate={estimate}
+            estimate={shownEstimate}
+            missing={missingNote("estimate")}
             passes={state.config.imaging}
             activeTag={state.active_tag}
             onSelectPass={handleSelectPass}

@@ -435,8 +435,16 @@ button:focus-visible,
   opacity: 0.6;
   flex: none;
 }
-.sync-dot:not(.busy) .sync-label {
+.sync-dot.ok .sync-label {
   display: none;
+}
+.sync-dot.failed {
+  color: var(--red);
+  font-weight: 600;
+}
+.sync-dot.failed i {
+  background: var(--red);
+  opacity: 1;
 }
 .sync-dot.busy i {
   background: var(--accent-strong);
@@ -478,6 +486,9 @@ button:focus-visible,
   color: var(--red);
   background: var(--red-soft);
   border-color: color-mix(in srgb, var(--red) 35%, transparent);
+}
+.checks-chip.tone-none {
+  color: var(--ink-muted);
 }
 .checks-chip:hover,
 .checks-chip.is-on {
@@ -1114,6 +1125,11 @@ button:focus-visible,
   gap: 12px;
   font-size: 12.5px;
   flex-shrink: 0;
+}
+
+.error-banner > span,
+.info-banner > span {
+  flex: 1;
 }
 
 /* Calm, non-error notice (e.g. telescope without a station layout, oversized image). */
@@ -2699,6 +2715,27 @@ input.switch:focus-visible {
 .plot-canvas-wrap canvas.overlay {
   position: absolute;
   inset: 0;
+  pointer-events: none;
+}
+/* Cover of a plot without data (PlotEmpty). */
+.plot-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px 12%;
+  text-align: center;
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--ink-muted);
+  background: var(--bg);
+}
+/* The sky canvas is dark in both themes and stays usable (zooming out can fix a failed preview). */
+.sky-canvas-wrap .plot-empty {
+  background: none;
+  color: #c9cfdb;
   pointer-events: none;
 }
 
