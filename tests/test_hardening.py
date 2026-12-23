@@ -125,3 +125,12 @@ def test_client_chosen_session_id_not_adopted(client):
 
 def test_default_payload_still_valid(client):
     assert copy.deepcopy(_default_payload(client))["config"]
+
+
+def test_page_is_revalidated_after_an_upgrade():
+    """Only the hashed files under /assets may be reused without asking the server again."""
+    with TestClient(create_app()) as client:
+        for path in ("/", "/some/client/route", "/skasim-logo.png"):
+            res = client.get(path)
+            assert res.status_code == 200
+            assert res.headers["cache-control"] == "no-cache"

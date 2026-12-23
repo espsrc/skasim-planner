@@ -96,10 +96,15 @@ def create_app(
 
     index_file = sdir / "index.html"
 
+    def page(file: Path) -> FileResponse:
+        # The hashed files under /assets never change, but these keep their name across versions:
+        # without this header the browser may go on using the previous version after an upgrade.
+        return FileResponse(file, headers={"Cache-Control": "no-cache"})
+
     @app.get("/", include_in_schema=False)
     def root() -> HTMLResponse:
         if index_file.is_file():
-            return FileResponse(index_file)  # type: ignore[return-value]
+            return page(index_file)  # type: ignore[return-value]
         return HTMLResponse(
             "<h1>SKASim Planner</h1>"
             "<p>API is running. Build the web interface with "
@@ -112,9 +117,9 @@ def create_app(
             raise HTTPException(status_code=404, detail="API endpoint not found")
         candidate = (sdir / full_path).resolve()
         if candidate.is_file() and sdir.resolve() in candidate.parents:
-            return FileResponse(candidate)  # type: ignore[return-value]
+            return page(candidate)  # type: ignore[return-value]
         if index_file.is_file():
-            return FileResponse(index_file)  # type: ignore[return-value]
+            return page(index_file)  # type: ignore[return-value]
         return HTMLResponse("Not found", status_code=404)
 
     return app
