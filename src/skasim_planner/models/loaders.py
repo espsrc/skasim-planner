@@ -442,9 +442,22 @@ def load_spectral_cube(
     return replace(model, checks=tuple(checks))
 
 
+def _converted_catalogue(model: SkyModelDescriptor) -> SkyModelDescriptor:
+    """Mark a catalogue whose file SKASim cannot read, so that exports write its JSON version."""
+    note = _check(
+        model,
+        Severity.INFO,
+        "csv_converted",
+        "SKASim cannot read this file as it is. Exports contain the same sources as SKASim JSON.",
+        "Planner",
+    )
+    return replace(model, converted=True, checks=(*model.checks, note))
+
+
 def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyModelDescriptor:
     """Load the SKASim list of source objects. Every row must contain all source fields."""
     raw = json.loads(text)
+    wrapped = isinstance(raw, dict)
     if isinstance(raw, dict):
         if isinstance(raw.get("sources"), list):
             raw = raw["sources"]
@@ -483,7 +496,8 @@ def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyMod
     sources = _CATALOGUE.validate_python(raw)
     if not sources:
         raise ValueError("A component catalogue requires at least one source.")
-    return SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
+    model = SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
+    return _converted_catalogue(model) if wrapped else model
 
 
 _CSV_ALIASES = {
@@ -549,26 +563,21 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
             except ValueError as exc:
                 raise ValueError(f"Invalid catalogue row {index}. {exc}") from exc
     model = SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
-    return replace(
-        model,
-        checks=(
-            _check(
-                model,
-                Severity.INFO,
-                "csv_converted",
-                "Save the converted SKASim JSON before running.",
-                "Planner",
-            ),
-        ),
-    )
+    return _converted_catalogue(model)
 
 
 def load_catalogue(path: str | Path) -> SkyModelDescriptor:
+    """Load a JSON, CSV or TXT catalogue. ``path`` is the .json file that exports refer to."""
     file = Path(path).expanduser()
     text = file.read_text(encoding="utf-8-sig")
-    if file.suffix.lower() == ".json" or text.lstrip().startswith("["):
-        return replace(load_json_catalogue(text, name=file.name), path=str(file))
-    return replace(load_csv_catalogue(text, name=file.name), path=str(file.with_suffix(".json")))
+    has_json_suffix = file.suffix.lower() == ".json"
+    if not has_json_suffix and not text.lstrip().startswith("["):
+        model = load_csv_catalogue(text, name=file.name)
+    else:
+        model = load_json_catalogue(text, name=file.name)
+        if not has_json_suffix:  # SKASim chooses its reader by the file suffix.
+            model = _converted_catalogue(model)
+    return replace(model, path=str(file if has_json_suffix else file.with_suffix(".json")))
 
 
 def footprint_radius_deg(model: SkyModelDescriptor, center: SkyCoord) -> float:

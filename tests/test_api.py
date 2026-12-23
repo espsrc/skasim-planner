@@ -586,6 +586,69 @@ def test_config_bundle_contains_every_referenced_file():
         assert bad.status_code == 422
 
 
+_CATALOGUE_ROW = {
+    **{k: 0.0 for k in ("Q", "U", "V", "rot_meas", "true_redshift", "obs_redshift")},
+    **{"ra": 150.0, "dec": -30.0, "I": 0.01, "ref_freq": 1.4e9, "spec_index": -0.7},
+    **{"major_axis": 2.0, "minor_axis": 1.0, "pa": 30.0},
+}
+_CSV_ROW = "ra,dec,I,major_axis,minor_axis,pa\n150.0,-30.0,0.01,2.0,1.0,30.0\n"
+
+
+@pytest.mark.parametrize("source", ["upload", "server path"])
+@pytest.mark.parametrize(
+    ("filename", "text"),
+    [
+        ("cat.csv", _CSV_ROW),
+        ("cat.txt", _CSV_ROW.replace(",", " ")),
+        ("cat.txt", json.dumps([_CATALOGUE_ROW])),
+        ("cat.json", json.dumps({"sources": [_CATALOGUE_ROW]})),
+    ],
+    ids=["csv", "txt", "json-in-txt", "json-object"],
+)
+def test_bundle_converts_catalogues_skasim_cannot_read(tmp_path, source, filename, text):
+    """SKASim reads only a list of sources in a .json file, so the bundle has to contain one."""
+    import io
+    import zipfile
+
+    local = source == "server path"
+    app = create_app(allow_local_paths=local)
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://localhost") as client:
+        config = _default_payload(client)["config"]
+        if local:
+            (tmp_path / filename).write_text(text)
+            res = client.post("/api/models/local", json={"path": str(tmp_path / filename)})
+        else:
+            res = client.post("/api/models", files={"file": (filename, text.encode())})
+        assert res.status_code == 200, res.text
+        req = {"config": config, "session_id": res.json()["session_id"]}
+
+        exported = client.post("/api/config/export", json=req).json()
+        assert [f["path"] for f in exported["files"]] == ["models/cat.json"]
+        assert exported["external_files"] == []
+        bundle = client.post("/api/config/bundle", json=req)
+        assert bundle.status_code == 200, bundle.text
+        with zipfile.ZipFile(io.BytesIO(bundle.content)) as zf:
+            cfg = json.loads(zf.read("skasim-plan/skasim-plan.json"))
+            rows = json.loads(zf.read("skasim-plan/models/cat.json"))
+    assert cfg["models"] == [{"type": "component_sky_model", "path": "models/cat.json"}]
+    assert rows == [_CATALOGUE_ROW]
+
+
+def test_bundle_copies_catalogues_skasim_can_read(tmp_path):
+    """A SKASim JSON catalogue is copied as it is, with any extra keys the user keeps in it."""
+    import io
+    import zipfile
+
+    text = json.dumps([{**_CATALOGUE_ROW, "name": "NVSS J100000-300000"}], indent=1)
+    with TestClient(create_app(allow_local_paths=False)) as client:
+        res = client.post("/api/models", files={"file": ("cat.json", text.encode())})
+        config = _default_payload(client)["config"]
+        req = {"config": config, "session_id": res.json()["session_id"]}
+        bundle = client.post("/api/config/bundle", json=req)
+        with zipfile.ZipFile(io.BytesIO(bundle.content)) as zf:
+            assert zf.read("skasim-plan/models/cat.json").decode() == text
+
+
 def test_preview_grid_cache_counts_bare_arrays():
     """The CLEAN split's PSF grids are cached as bare arrays; they count towards the budget."""
     from skasim_planner.api.routes import _grid_tuple_bytes

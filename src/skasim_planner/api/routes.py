@@ -2384,8 +2384,10 @@ def build_router() -> APIRouter:
                     path, d_single, entry_single = components[0]
                     if entry_single.is_moved:
                         catalogues[path] = d_single.catalogue_json()  # claimed by moved_path
-                    elif entry_single.file_path is None:
-                        path = claim(path)
+                    elif entry_single.file_path is None or d_single.converted:
+                        # No file on disk that SKASim can read: write the catalogue here.
+                        name = Path(path).name
+                        path = claim(f"models/{name}" if Path(path).is_absolute() else path)
                         catalogues[path] = d_single.catalogue_json()
                     else:
                         path = ref(entry_single, d_single.path, d_single)

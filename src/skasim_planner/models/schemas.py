@@ -116,6 +116,9 @@ class SkyModelDescriptor:
     checks: tuple[DiagnosticCheck, ...] = ()
     demo: bool = False
     description: str | None = None
+    #: SKASim cannot read the file on disk (CSV, TXT, a JSON object around the list), so exports
+    #: write ``catalogue_json()`` instead of copying or referencing it.
+    converted: bool = False
     _source_columns: SourceColumns | None = field(
         default=None, init=False, repr=False, compare=False
     )
