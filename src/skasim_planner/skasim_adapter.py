@@ -1264,6 +1264,9 @@ def _noise_checks(
     config: SimConfig,
     sefd: StationSEFDs | None,
     low_model: LowModel,
+    array: TelescopeArray,
+    grid: SpectralGrid,
+    dump_time_s: float,
 ) -> list[DiagnosticCheck]:
     field = "noise_injection"
     if config.noise_injection.enabled:
@@ -1309,7 +1312,21 @@ def _noise_checks(
                     "Specify a finite positive noise_rms_start.",
                 )
             ]
-        return []
+        start = config.noise_rms_start
+        end = start if config.noise_rms_end is None else config.noise_rms_end
+        level = f"{start:g} Jy" if end == start else f"{start:g} to {end:g} Jy"
+        return [
+            _diagnostic(
+                Severity.INFO,
+                "Planner",
+                "fixed_visibility_noise",
+                "noise_rms_start",
+                f"The noise is fixed at {level} per visibility and does not follow the channel "
+                "width or the dump time. Make sure it suits "
+                f"{array.label} with {grid.channel_width_mhz * 1000:.4g} kHz channels and "
+                f"{dump_time_s:g} s dumps.",
+            )
+        ]
     if config.rms:
         return [
             _diagnostic(
@@ -1320,15 +1337,13 @@ def _noise_checks(
                 "The OSKAR telescope model supplies the noise level. Check the simulation output.",
             )
         ]
-    return [
-        _diagnostic(
-            Severity.WARNING,
-            "Planner",
-            "no_noise",
-            field,
-            "No thermal noise is configured. SKASim will simulate noiseless visibilities.",
+    message = "No thermal noise is configured. SKASim will simulate noiseless visibilities."
+    if array.instrument not in ("MID", "LOW") and not array.default_sefd_file:
+        message += (
+            f" SKASim has no SEFD table for {array.name}, so there is no sensitivity until you "
+            "give a station SEFD table or a noise level per visibility."
         )
-    ]
+    return [_diagnostic(Severity.WARNING, "Planner", "no_noise", field, message)]
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -1765,7 +1780,7 @@ def resolve_run(
                         f"[{block.tag}] Band {sefd.band.id} uses 1e12 Jy for MeerKAT. "
                         "OSKAR dirty imaging does not apply the post-simulation injection weights.",
                     )
-    checks.extend(_noise_checks(config, sefd, low_model))
+    checks.extend(_noise_checks(config, sefd, low_model, raw_array, grid, dump_time_s))
 
     continuum_refs = {
         model.reference_frequency_hz

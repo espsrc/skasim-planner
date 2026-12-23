@@ -40,6 +40,8 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `receiver_band_straddle` | Warning | Observed band spans across two SKA-MID receiver bands. Narrow $B$ or shift $\nu_{\mathrm{center}}$ into a single band. |
 | `sefd_band_mismatch` | Warning | Selected `sefd_file` belongs to a different band than $\nu_{\mathrm{center}}$ (loaded verbatim to match SKASim). Pick the matching band SEFD or regenerate one. |
 | `missing_sefd_file` | Error | Local `sefd_file` path does not exist on disk (for observatories without a bundled SEFD table, switch to **OSKAR visibility noise range** or provide a valid JSON file). |
+| `no_noise` | Warning | No thermal noise is configured: SKASim simulates noiseless visibilities, and the planner shows no sensitivity. For **LOFAR**, **ATCA**, **ALMA**, **CARMA** and **SMA**, which have no SEFD table, give a station SEFD table or a noise level per visibility. |
+| `fixed_visibility_noise` | Info | The noise is a fixed level per visibility. It does not follow the channel width or the dump time, so check that it suits them. |
 | `external_paths_unchecked` | Info | Server is running with local path checks disabled (`--disable-local-paths` or non-loopback host); local file paths are not verified on disk. |
 
 ### Imaging geometry, weighting & WSClean flags

@@ -405,6 +405,35 @@ def test_standard_receiver_bands_and_continuum_presets(client):
     assert "lofar_lba_aperture" in codes_lba
 
 
+@pytest.mark.parametrize("name", ["LOFAR", "ATCA", "ALMA", "CARMA", "SMA"])
+def test_no_sensitivity_without_noise_data(client, name):
+    """SKASim has no SEFD table for these: no rms until the user gives a noise level (H2)."""
+    cfg = config(name)
+    noiseless = client.post("/api/estimate", json={"config": cfg}).json()
+    check = next(c for c in noiseless["checks"] if c["code"] == "no_noise")
+    assert check["severity"] == "warning"
+    assert f"SKASim has no SEFD table for {name}" in check["message"]
+    natural = noiseless["kpis"]["natural_rms_jy"]
+    assert natural["value"] == 0 and natural["formula"] == "No thermal noise in this plan"
+    summary = client.post("/api/export/summary", json={"config": cfg, "format": "markdown"}).text
+    assert "| Continuum rms | None (no thermal noise in this plan) |" in summary
+
+    # A level per visibility is the user's own number: say what it is, and quote no SEFD.
+    fixed = client.post("/api/estimate", json={"config": {**cfg, "noise_rms_start": 0.2}}).json()
+    natural = fixed["kpis"]["natural_rms_jy"]
+    assert natural["value"] > 0 and "SEFD" not in natural["formula"]
+    check = next(c for c in fixed["checks"] if c["code"] == "fixed_visibility_noise")
+    assert "0.2 Jy per visibility" in check["message"] and "kHz channels" in check["message"]
+    assert not any(c["code"] == "no_noise" for c in fixed["checks"])
+
+
+def test_noiseless_plan_with_noise_data_does_not_ask_for_a_table(client):
+    cfg = {**config("VLA"), "noise_injection": {"enabled": False}}
+    checks = client.post("/api/estimate", json={"config": cfg}).json()["checks"]
+    message = next(c["message"] for c in checks if c["code"] == "no_noise")
+    assert "SEFD table" not in message
+
+
 @pytest.mark.parametrize("fov_deg", [0.04, 0.7, 4.0])
 @pytest.mark.parametrize("robust", [-2.0, 0.0, 0.5, 2.0])
 def test_lofar_multiscale_and_nonelliptical_psf(client, fov_deg, robust):

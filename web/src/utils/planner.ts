@@ -335,9 +335,9 @@ export function defaultSefdFor(t: TelescopeInfo | undefined, observatory: string
 
 /** Switch the plan to another observatory: select its default configuration, retune the
  * receiver when the current frequency is outside `arr.freq_range_mhz` (or crossing between
- * SKA-Low/LOFAR <=350 MHz and GHz-band SKASim examples) and pick the SKASim noise model
- * (bundled SEFD table, or visibility rms when SKASim bundles none). Imaging passes, FoV,
- * pixels and WSClean flags are never touched. */
+ * SKA-Low/LOFAR <=350 MHz and GHz-band SKASim examples) and pick the bundled SEFD table. Without
+ * one, no noise is set: there is no sensitivity until the user gives a noise level. Imaging
+ * passes, FoV, pixels and WSClean flags are never touched. */
 export type ContinuumPresetTable = Record<string, { freq_mhz: number; bandwidth_mhz: number }>;
 
 /** Continuum preset of `table` for receiver band `band`: the entry with the band's id (SKA-Low
@@ -428,7 +428,7 @@ export function switchObservatory(
   const eta_c = prev.config.noise_injection?.eta_c ?? 0.88;
   const noise = sefd
     ? { noise_injection: { enabled: true, sefd_file: sefd, eta_c }, rms: false, noise_rms_start: null, noise_rms_end: null }
-    : { noise_injection: { enabled: false, sefd_file: null, eta_c }, rms: false, noise_rms_start: 0.2, noise_rms_end: 0.2 };
+    : { noise_injection: { enabled: false, sefd_file: null, eta_c }, rms: false, noise_rms_start: null, noise_rms_end: null };
   return {
     ...prev,
     config: {

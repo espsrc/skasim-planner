@@ -14,6 +14,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **`serve` checks its port first:** `listening on …` is printed, and the browser opened, only once the port is open; a port already in use gives a clear error. `--host ::1` works, also without `--port`.
 - **`skasim-planner estimate` reports failed checks** (for example a missing sky-model file) on standard error.
 - **No leftover numbers after a failed estimate:** When a plan cannot be computed, the results, plots and checks are cleared and say why, and the header shows **Not updated**. The numbers of the previous plan used to stay on screen under the new telescope's name, marked "Up to date". If the server stops answering, the message says so and offers **Try again**.
+- **No made-up sensitivity:** LOFAR, ATCA, ALMA, CARMA and SMA have no noise data in SKASim. The planner used to assume 0.2 Jy per visibility for all of them, which made LOFAR look about eight times too sensitive. Their rms now shows `—` until you give a station SEFD table or a noise level per visibility, and a check says so. A level per visibility gets its own note and formula, and a noiseless plan shows `—` instead of 0 Jy/beam.
 
 ### Robustness
 

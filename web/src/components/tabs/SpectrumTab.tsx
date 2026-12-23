@@ -934,7 +934,7 @@ export function SpectrumTab({
               </b>{" "}
               · {nOut} {nOut !== g.n_channels ? "output " : ""}channels of {Number((outChw * 1000).toPrecision(4))} kHz ({chanVel.toPrecision(3)} km/s)
               {nOut !== g.n_channels ? ` (from ${g.n_channels} MS ch)` : ""}
-              · per-channel rms {fmtJy(chanRms, "/beam")}
+              {chanRms > 0 && <> · per-channel rms {fmtJy(chanRms, "/beam")}</>}
             </>
           ) : missing}
         </span>

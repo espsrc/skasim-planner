@@ -67,6 +67,7 @@ from ..registry import BANDS, C_M_S, array_configurations, get_array, list_teles
 from ..skasim_adapter import (
     DUMP_TIME_S,
     ResolvedRun,
+    SimConfig,
     _config_center,
     export_skasim_config,
     import_skasim_config,
@@ -290,6 +291,15 @@ def _residual_meta(layer: Any) -> dict[str, Any] | None:
         "defaults_provenance": depth.defaults_provenance.value,
         "uncleaned_fraction": num(layer.uncleaned_fraction),
     }
+
+
+def _natural_rms_formula(config: SimConfig) -> str:
+    """How the natural-weighting rms follows from the plan's noise settings."""
+    if config.noise_rms_start is not None:
+        return "rms(noise per visibility) / sqrt(2 * N_baselines * N_dumps * N_channels)"
+    if config.noise_injection.enabled:
+        return "1 / (2 * eta_c * sqrt(T * BW * sum(1/(SEFD_i * SEFD_j))))"
+    return "Set by the OSKAR telescope model" if config.rms else "No thermal noise in this plan"
 
 
 def _image_sigma_jy(
@@ -1671,7 +1681,7 @@ def build_router() -> APIRouter:
                     "value": est.natural_rms_jy,
                     "unit": "Jy/beam",
                     "provenance": est.sensitivity_provenance.value,
-                    "formula": "1 / (2 * eta_c * sqrt(T * BW * sum(1/(SEFD_i * SEFD_j))))",
+                    "formula": _natural_rms_formula(run.config),
                 },
                 "weighting_factor": {
                     "value": est.weighting_factor,

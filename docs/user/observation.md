@@ -154,11 +154,12 @@ The **Noise & engine** section controls both the SKASim thermal-noise configurat
 | **SEFD injection (SKASim)** | `noise_injection.enabled = true`, `sefd_file`, `eta_c` (default `0.88`) | <span class="prov-badge prov-skasim">SKASim rule</span> for bundled tables; <span class="prov-badge prov-placeholder">Placeholder</span> for provisional bands/models |
 | **OSKAR visibility noise range** | `noise_rms_start`, `noise_rms_end` (Jy per visibility across channel ramp) | <span class="prov-badge prov-estimate">Estimate</span> |
 | **OSKAR telescope-model noise** | `rms = true` (delegated to OSKAR's `.tm` noise files) | <span class="prov-badge prov-fullsim">Full simulation needed</span> (sensitivity KPIs show `—`) |
-| **Noiseless** | All noise fields disabled | <span class="prov-badge prov-skasim">SKASim rule</span> |
+| **Noiseless** | All noise fields disabled | No sensitivity: the rms tiles show `—` |
 
 - **SKA-LOW SEFD model:** Choose between **Braun 2019 (anchored)** (default, <span class="prov-badge prov-placeholder">Placeholder</span> — tracks the Galactic noise slope from 50–350 MHz anchored to SKASim's `5283.2 Jy` at 200 MHz) and **SKASim flat 5283 Jy** (<span class="prov-badge prov-skasim">SKASim rule</span>).
 - **Generate & download SEFD JSON:** Generates a SKASim-compatible station SEFD JSON file for the active array and frequency (useful when running SKASim on bands without a bundled table, such as SKA-MID Bands 3–4 or SKA-LOW at non-200 MHz frequencies).
-- **Observatories without bundled SEFD tables** (**LOFAR**, **ATCA**, **ALMA**, **CARMA**, **SMA**): default to **OSKAR visibility noise range**, or you can provide a custom local `sefd_file` JSON path.
+- **Observatories without bundled SEFD tables** (**LOFAR**, **ATCA**, **ALMA**, **CARMA**, **SMA**): the planner has no noise data for them, so it shows no sensitivity until you give a local `sefd_file` JSON path or a noise level per visibility (**OSKAR visibility noise range**).
+- **A level per visibility is fixed:** it does not follow the channel width or the dump time. Splitting the same band into four times more channels would halve the image rms, which is not physical. Set the level again when you change either of them.
 
 ### Planner engine settings
 

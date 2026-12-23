@@ -800,13 +800,15 @@ export const SetupPanel = memo(function SetupPanel({
         ? "oskar"
         : "none";
   const sefdFile = state.config.noise_injection?.sefd_file ?? null;
+  /** SKASim has no SEFD table for this telescope: the noise level has to come from the user. */
+  const noSefdData = !isSka && !defaultSefdFor(currentTel, observatory);
   const noiseSummary = {
     inject: isBundledSefd(sefdFile)
       ? "SEFD (bundled)"
       : isSka ? "SEFD (generated table)" : sefdFile ? "SEFD (custom table)" : "SEFD (no table)",
     range: "σ range",
     oskar: "OSKAR model",
-    none: "Noiseless",
+    none: noSefdData ? "Not set" : "Noiseless",
   }[noiseMode];
 
   const changeNoiseMode = (mode: string, file?: string) => {
@@ -2714,16 +2716,20 @@ export const SetupPanel = memo(function SetupPanel({
                   </span>
                 </div>
               ) : (
-                <div className={`inline-hint ${noiseMode === "inject" ? "" : "info"}`} role="note">
+                <div className={`inline-hint ${noiseMode === "range" || noiseMode === "oskar" ? "info" : ""}`} role="note">
                   <span>
                     {noiseMode === "inject" && <b>SEFD injection needs a station table. </b>}
-                    SKASim bundles no SEFD table for {currentTel?.label ?? state.config.telescope}: thermal noise uses the
-                    OSKAR visibility noise range, or enter the path of your own station SEFD JSON above.
+                    SKASim has no SEFD table for {currentTel?.label ?? state.config.telescope}
+                    {noiseMode === "range"
+                      ? ". The level below is fixed per visibility: change it when you change the channel width or the dump time."
+                      : noiseMode === "oskar"
+                        ? "."
+                        : ", so there is no sensitivity yet. Enter the path of your own station SEFD JSON above, or a noise level per visibility."}
                   </span>
-                  {noiseMode === "inject" && (
+                  {(noiseMode === "inject" || noiseMode === "none") && (
                     <div className="hint-actions">
                       <button className="btn btn-sm" onClick={() => changeNoiseMode("range")}>
-                        Use visibility noise range
+                        Set noise per visibility
                       </button>
                     </div>
                   )}

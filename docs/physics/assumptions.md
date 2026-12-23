@@ -21,7 +21,7 @@ For measured error bounds, regression test references, and every low-level edge 
 - **SKA-LOW `braun2019_anchored`:** scales Braun et al. (2019) Table 9 by `2.34×` to anchor to SKASim's `5283.2 Jy` at `200 MHz` and uses inverse-variance spectral weighting $S_{\mathrm{eff}} = \langle S(\nu)^{-2} \rangle^{-1/2}$ (`5791 Jy` across `50–350 MHz`), whereas UV gridding uses equal channel weights (equivalent continuum SEFD `10,281 Jy`).
 - **SKA-MID Bands 3–4:** provisional `350 Jy` per SKA dish.
 - **MeerKAT / VLA / e-MERLIN outside L-band:** reuses the bundled L-band SEFD table unless a custom `sefd_file` is supplied.
-- **LOFAR, ATCA, ALMA, CARMA, SMA:** no bundled SEFD table (use **OSKAR visibility noise range** or supply a local `sefd_file`).
+- **LOFAR, ATCA, ALMA, CARMA, SMA:** no bundled SEFD table and therefore no sensitivity, until you supply a local `sefd_file` or a noise level per visibility (**OSKAR visibility noise range**).
 
 **When it fails:** Absolute SKA-LOW sensitivity budgeting (until the `2.34×` SKASim/Braun discrepancy is resolved upstream), wide-band SKA-LOW continuum where 50–80 MHz Galactic noise dominates equal-weight images, low-elevation tracks ($\mathrm{el} < 30^\circ$), and high-frequency VLA/e-MERLIN bands without a custom SEFD table.
 

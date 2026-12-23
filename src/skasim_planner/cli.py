@@ -239,6 +239,8 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
         )
         if est.continuum_rms_jy is None:
             print("  Noise level requires an OSKAR simulation.")
+        elif not est.continuum_rms_jy:
+            print("  No thermal noise in this plan, so no sensitivity.")
         else:
             print(
                 f"  Natural rms: {est.natural_rms_jy * 1e6:.3g} uJy/beam | "

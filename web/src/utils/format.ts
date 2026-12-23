@@ -10,6 +10,12 @@ export function fmtJy(val: number | null | undefined, suffix = ""): string {
   return `${val.toPrecision(3)} Jy${suffix}`;
 }
 
+/** Image noise per beam: "—" when unknown, and when the plan has no thermal noise (0 Jy is what
+ * SKASim simulates then, but it is not a sensitivity). */
+export function fmtRms(jy: number | null | undefined): string {
+  return jy ? fmtJy(jy, "/b") : "—";
+}
+
 export function fmtAngleArcsec(arcsec: number | null | undefined): string {
   if (arcsec == null || !Number.isFinite(arcsec)) return "—";
   const a = Math.abs(arcsec);

@@ -18,11 +18,14 @@ SUPPORTED_SESSION_VERSIONS = (1, 2)
 MAX_SESSION_SKY_MODELS = 256
 
 
-def _fmt_jy(val: float | None) -> str:
+def _fmt_rms(val: float | None) -> str:
+    """Image noise per beam. A plan without thermal noise has no sensitivity to report."""
     if val is None:
         return "Requires OSKAR simulation"
-    if val <= 0:
-        return "0 Jy"
+    return f"{_fmt_jy(val)}/beam" if val else "None (no thermal noise in this plan)"
+
+
+def _fmt_jy(val: float) -> str:
     if val < 1e-6:
         return f"{val * 1e9:.3g} nJy"
     if val < 1e-3:
@@ -200,11 +203,8 @@ def render_summary_markdown(
     tel = s["telescope"]
     ap = s["active_pass"]
     kpi = s["kpis"]
-    temperature = (
-        f"{est.brightness_temp_k:.3g} K"
-        if est.brightness_temp_k is not None
-        else "Requires OSKAR simulation"
-    )
+    t_b = est.brightness_temp_k
+    temperature = f"{t_b:.3g} K" if t_b else _fmt_rms(t_b)
     provenance_label = {
         Provenance.SKASIM_RULE: "SKASim rule",
         Provenance.ESTIMATE: "Estimate",
@@ -240,11 +240,10 @@ def render_summary_markdown(
         "",
         "| Metric | Value | Provenance |",
         "|---|---|---|",
-        f"| Continuum rms | {_fmt_jy(kpi['continuum_rms_jy']['value'])}/beam | "
+        f"| Continuum rms | {_fmt_rms(kpi['continuum_rms_jy']['value'])} | "
         f"{sensitivity_provenance} |",
-        f"| Channel rms | {_fmt_jy(kpi['channel_rms_jy']['value'])}/beam | "
-        f"{sensitivity_provenance} |",
-        f"| Natural rms | {_fmt_jy(kpi['natural_rms_jy']['value'])}/beam "
+        f"| Channel rms | {_fmt_rms(kpi['channel_rms_jy']['value'])} | {sensitivity_provenance} |",
+        f"| Natural rms | {_fmt_rms(kpi['natural_rms_jy']['value'])} "
         f"(weighting ×{kpi['weighting_factor']['value']:.2f}) | "
         f"{sensitivity_provenance} |",
         f"| Synthesised PSF | {est.maj_arcsec:.2f}″ × {est.min_arcsec:.2f}″ "

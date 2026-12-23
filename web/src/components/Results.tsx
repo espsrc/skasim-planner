@@ -12,7 +12,7 @@ import type {
   SimConfigPayload,
   TelescopeInfo,
 } from "../api/client";
-import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtKelvin, fmtLength, fmtRaDecShort } from "../utils/format";
+import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtDuration, fmtFreq, fmtKelvin, fmtLength, fmtRaDecShort, fmtRms } from "../utils/format";
 import { observatoryOf } from "../utils/planner";
 import { Icon } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
@@ -47,8 +47,13 @@ function Value({ value }: { value: string }) {
   );
 }
 
+/** The plan simulates no thermal noise, so it has no sensitivity. */
+const isNoiseless = (estimate: EstimateResponse | null) => estimate?.kpis.continuum_rms_jy.value === 0;
+const NOISELESS_HINT = "No thermal noise in this plan, so no sensitivity: set a noise level in Noise & engine";
+
 function resultItems(estimate: EstimateResponse | null, siteLabel?: string): ResultItem[] {
   const k = estimate?.kpis;
+  const noiseless = isNoiseless(estimate);
   const track = estimate?.track;
   const transitTone = !track ? null : track.transit_deg <= 0 ? "err" : track.fraction_below_limit > 0 ? "warn" : null;
   const at = siteLabel ? ` at ${siteLabel}` : "";
@@ -56,18 +61,20 @@ function resultItems(estimate: EstimateResponse | null, siteLabel?: string): Res
     {
       id: "cont",
       label: "Continuum rms",
-      value: k ? fmtJy(k.continuum_rms_jy.value, "/b") : "—",
-      provenance: k?.continuum_rms_jy.provenance,
-      formula: k?.continuum_rms_jy.formula,
-      hint: "Weighted continuum image rms over the full band (pass weighting included)",
+      value: fmtRms(k?.continuum_rms_jy.value),
+      provenance: noiseless ? undefined : k?.continuum_rms_jy.provenance,
+      formula: noiseless ? undefined : k?.continuum_rms_jy.formula,
+      hint: noiseless ? NOISELESS_HINT : "Weighted continuum image rms over the full band (pass weighting included)",
     },
     {
       id: "chan",
       label: "Channel rms",
-      value: k ? fmtJy(k.channel_rms_jy.value, "/b") : "—",
-      provenance: k?.channel_rms_jy.provenance,
-      formula: k?.channel_rms_jy.formula,
-      hint: estimate
+      value: fmtRms(k?.channel_rms_jy.value),
+      provenance: noiseless ? undefined : k?.channel_rms_jy.provenance,
+      formula: noiseless ? undefined : k?.channel_rms_jy.formula,
+      hint: noiseless
+        ? NOISELESS_HINT
+        : estimate
         ? `Per-channel image rms (Δν = ${Number(((estimate.grid.output_channel_width_mhz ?? estimate.grid.channel_width_mhz) * 1000).toPrecision(4))} kHz)`
         : "Per-channel image rms",
     },
@@ -78,10 +85,12 @@ function resultItems(estimate: EstimateResponse | null, siteLabel?: string): Res
           ΔT<sub>b</sub>
         </span>
       ),
-      value: k ? fmtKelvin(k.brightness_temp_k.value) : "—",
-      provenance: k?.brightness_temp_k.provenance,
-      formula: k?.brightness_temp_k.formula,
-      hint: "Brightness-temperature rms of the image noise: ΔT_b = σ λ² / (2 k_B Ω_beam), Ω_beam = 1.133 θ_maj θ_min",
+      value: noiseless ? "—" : fmtKelvin(k?.brightness_temp_k.value),
+      provenance: noiseless ? undefined : k?.brightness_temp_k.provenance,
+      formula: noiseless ? undefined : k?.brightness_temp_k.formula,
+      hint: noiseless
+        ? NOISELESS_HINT
+        : "Brightness-temperature rms of the image noise: ΔT_b = σ λ² / (2 k_B Ω_beam), Ω_beam = 1.133 θ_maj θ_min",
     },
     {
       id: "psf",
@@ -391,11 +400,11 @@ function detailGroups(e: EstimateResponse): Array<{ title: string; rows: DetailR
     {
       title: "Sensitivity",
       rows: [
-        { label: "Natural-weighting rms", value: fmtJy(k.natural_rms_jy.value, "/b"), provenance: k.natural_rms_jy.provenance, formula: k.natural_rms_jy.formula },
+        { label: "Natural-weighting rms", value: fmtRms(k.natural_rms_jy.value), provenance: k.natural_rms_jy.provenance, formula: k.natural_rms_jy.formula },
         { label: "Weighting factor", value: `×${k.weighting_factor.value.toFixed(2)}`, provenance: k.weighting_factor.provenance, formula: k.weighting_factor.formula },
-        { label: "Continuum rms", value: fmtJy(k.continuum_rms_jy.value, "/b"), provenance: k.continuum_rms_jy.provenance },
-        { label: "Channel rms", value: fmtJy(k.channel_rms_jy.value, "/b"), provenance: k.channel_rms_jy.provenance },
-        { label: "Brightness temp. rms", value: fmtKelvin(k.brightness_temp_k.value), provenance: k.brightness_temp_k.provenance, formula: k.brightness_temp_k.formula },
+        { label: "Continuum rms", value: fmtRms(k.continuum_rms_jy.value), provenance: k.continuum_rms_jy.provenance },
+        { label: "Channel rms", value: fmtRms(k.channel_rms_jy.value), provenance: k.channel_rms_jy.provenance },
+        { label: "Brightness temp. rms", value: isNoiseless(e) ? "—" : fmtKelvin(k.brightness_temp_k.value), provenance: k.brightness_temp_k.provenance, formula: k.brightness_temp_k.formula },
       ],
     },
     {
@@ -509,9 +518,16 @@ export const ResultsRail = memo(function ResultsRail({
         <div className="rail-hero-value">
           <Value value={hero.value} />
         </div>
-        {k && k.natural_rms_jy.value != null && (
+        {isNoiseless(estimate) ? (
           <div className="rail-hero-sub">
-            natural {fmtJy(k.natural_rms_jy.value, "/b")} × weighting {k.weighting_factor.value.toFixed(2)}
+            No thermal noise in this plan.
+            <button type="button" className="link-btn" onClick={() => onFocusField("noise_injection")}>
+              Set a noise level…
+            </button>
+          </div>
+        ) : k && k.natural_rms_jy.value != null && (
+          <div className="rail-hero-sub">
+            natural {fmtRms(k.natural_rms_jy.value)} × weighting {k.weighting_factor.value.toFixed(2)}
           </div>
         )}
       </div>
