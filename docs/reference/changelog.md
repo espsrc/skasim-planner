@@ -6,6 +6,10 @@ Summary of recent feature milestones, physics improvements, and performance work
 
 ## Recent highlights
 
+### Fixes from the December 2026 audit
+
+- **Start times no longer expire:** A UTC start time is accepted whatever its date. Astropy's age limit on its packaged Earth-rotation table used to reject every date more than a few weeks after that package's release.
+
 ### Robustness
 
 - **Planner sessions keep the display and sky models:** **Save session** now writes format version 2: besides the plan and station flags, the active tab, the whole sky-preview display (view, PB correction and cutoff, channel, resolution, zoom and pan, noise seed, residuals, smearing, calibration errors and their parameters, colour scale, overlays, contours, flux unit), the selected line, the Spectrum and Array & PSF view settings, the Setup panel form values, and a recipe for the sky models (demos with their moves and on/off state, builder catalogues, the synthetic background regenerated identically from its seed and centre). Uploaded and server-path models are saved by name, and a banner lists the ones to add again. Version 1 files still open. The Sky flux unit, **Show OH lines** and the Array & PSF zooms now also survive tab switches.

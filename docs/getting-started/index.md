@@ -126,7 +126,7 @@ See [HTTP API & CLI Reference](../reference/api-cli.md) for the complete list of
 
 - All 59 telescope layouts, receiver bands, bundled SEFD tables, primary-beam tables, and the three demo sky models are packaged inside the wheel (`src/skasim_planner/data/`).
 - The **Phase centre** input includes an offline dictionary of 39 common radio targets and deep fields (e.g. `COSMOS`, `ECDFS`, `Lockman Hole`, `M87`, `Centaurus A`, `3C 286`, `PKS 1934-638`, `Sgr A*`).
-- Astropy's packaged IERS table (`auto_download=False`) is used for explicit UTC start times so no network access is attempted.
+- Astropy's packaged IERS table is used for explicit UTC start times, whatever its age, so no network access is attempted.
 - Online name resolution via CDS Sesame (`SkyCoord.from_name`) is attempted **only** if you enter an unrecognised target name in the **Phase centre** field and fails gracefully if you are offline.
 
 ---

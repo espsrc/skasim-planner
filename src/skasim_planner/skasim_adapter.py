@@ -1141,10 +1141,12 @@ def _hour_angle(
 ) -> float:
     if start_time is None:
         return -sweep / 2 if track_mode == "centred" else 0.0
-    # Use the packaged Earth rotation data without a network request during planning.
+    # Use the packaged Earth rotation data without a network request during planning, whatever its
+    # age: astropy otherwise rejects every date more than a few weeks after that package's release
+    # (SKASim sets the same two options in SkyModel, sky.py).
     # Matches SKASim/OSKAR un-precessed interferometer coordinates (GMST(UTC) - alpha_ICRS;
     # ref-pipeline.py:850-870 passes ICRS RA/Dec directly to Karabo/OSKAR without TETE precession).
-    with iers.conf.set_temp("auto_download", False):
+    with iers.conf.set_temp("auto_download", False), iers.conf.set_temp("auto_max_age", None):
         lst = Time(start_time, scale="utc").sidereal_time("mean", longitude=longitude_deg * u.deg)
     return float((lst - center.icrs.ra).wrap_at(180 * u.deg).rad)
 

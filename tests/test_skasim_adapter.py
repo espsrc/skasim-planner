@@ -1,6 +1,6 @@
 import json
 import math
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from importlib.resources import files
 
 import numpy as np
@@ -239,6 +239,25 @@ def test_json_round_trip_and_explicit_start(tmp_path):
     assert restored.imaging[0].threads == 4
     assert restored.imaging[0].local_rms is False
     assert restored.fits_image == "relative.fits"
+
+
+@pytest.mark.parametrize("days_ahead", [0, 45, 400, 3000])
+def test_future_start_times_do_not_expire(days_ahead):
+    """The packaged Earth rotation table ages; planning for next month or next cycle must not."""
+    start = (datetime.now(UTC) + timedelta(days=days_ahead)).replace(tzinfo=None, microsecond=0)
+    run = resolve_run(
+        {
+            "telescope": "SKA-MID-AAstar",
+            "center": "10h00m00s -30d00m00s",
+            "observation": {"start_time": start.isoformat()},
+        }
+    )
+    # Mean sidereal time from the IAU 1982 polynomial, which needs no Earth rotation table.
+    days = (start - datetime(2000, 1, 1, 12)) / timedelta(days=1)
+    gmst_deg = 280.46061837 + 360.98564736629 * days
+    expected = math.remainder(gmst_deg + run.array.lon_deg - 150.0, 360)
+    # |UT1 - UTC| stays below 0.9 s, that is 0.004 deg.
+    assert math.degrees(run.hour_angle_start_rad) == pytest.approx(expected, abs=0.01)
 
 
 @pytest.mark.parametrize(
