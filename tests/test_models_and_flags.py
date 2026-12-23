@@ -237,6 +237,32 @@ def test_csv_aliases_and_bad_rows():
         load_csv_catalogue("ra,dec,I\n5,-999,2")
 
 
+@pytest.mark.parametrize("blank", [np.nan, np.inf])
+def test_blank_pixels(blank):
+    """Blank borders are normal and count as zero; an image with nothing else is refused."""
+    data = np.full((48, 64), blank)
+    with pytest.raises(ValueError, match="only blank pixels"):
+        load_stokes_i_fits(_fits_bytes(data))
+    data[20:30, 20:30] = 2
+    assert load_stokes_i_fits(_fits_bytes(data)).data.sum() == 200
+
+
+def test_blank_pixels_of_integer_images():
+    header = fits.getheader(BytesIO(_fits_bytes(np.zeros((48, 64)))))
+    header["BLANK"] = -99
+    data = np.full((48, 64), -99, dtype=np.int16)
+
+    def load():
+        buffer = BytesIO()
+        fits.PrimaryHDU(data, header).writeto(buffer)
+        return load_stokes_i_fits(buffer.getvalue())
+
+    with pytest.raises(ValueError, match="only blank pixels"):
+        load()
+    data[0, 0] = 3
+    assert load().data.sum() == 3
+
+
 def test_images_units_wcs_and_footprint():
     stokes = _fits_bytes(np.ones((48, 64)), bunit="Jy/beam")
     model = load_stokes_i_fits(stokes)

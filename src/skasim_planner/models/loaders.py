@@ -118,7 +118,9 @@ def _read_fits(
         blank = hdu.header.get("BLANK")
         data = np.array(raw, dtype=np.float32)
         if blank is not None and np.issubdtype(raw.dtype, np.integer):
-            data[raw == blank] = 0.0
+            data[raw == blank] = np.nan
+        if not np.isfinite(data).any():
+            raise ValueError("The image contains only blank pixels.")
         np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
         return data, hdu.header.copy(), path
 
