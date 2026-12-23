@@ -12,6 +12,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Run bundle with a CSV or TXT catalogue:** The bundle now contains the catalogue as SKASim JSON. It used to fail (upload) or point to a file that did not exist (server path) when that was the only catalogue.
 - **Clear messages for files that cannot be read:** Damaged, truncated or unsupported sky-model files (a web page saved as `.fits`, a PNG, a VOTable, a DS9 region file) now get a message that names the file instead of "Internal Server Error". Messages no longer show raw pydantic or Python text.
 - **`serve` checks its port first:** `listening on …` is printed, and the browser opened, only once the port is open; a port already in use gives a clear error. `--host ::1` works, also without `--port`.
+- **`skasim-planner estimate` reports failed checks** (for example a missing sky-model file) on standard error.
 
 ### Robustness
 

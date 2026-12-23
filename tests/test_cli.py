@@ -291,3 +291,21 @@ def test_cli_serve_reports_a_port_in_use(capsys):
     out, err = capsys.readouterr()
     assert "listening on" not in out
     assert f"cannot listen on 127.0.0.1 port {port}" in err and "--port" in err
+
+
+def test_cli_estimate_reports_failed_checks(tmp_path, capsys):
+    config = tmp_path / "plan.json"
+    config.write_text(
+        json.dumps(
+            {
+                "telescope": "SKA-MID-AA0.5",
+                "telescope_version": "ska-ost-array-config-2.3.1",
+                "center": "10h00m00s -30d00m00s",
+                "models": [{"type": "component_sky_model", "path": "missing.json"}],
+            }
+        )
+    )
+    assert cli.main(["estimate", str(config), "--json"]) == 0
+    out, err = capsys.readouterr()
+    json.loads(out)  # the messages do not end up inside the JSON output
+    assert "[ERROR]" in err and "missing.json" in err

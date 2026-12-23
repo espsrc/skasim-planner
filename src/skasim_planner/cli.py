@@ -146,9 +146,9 @@ def _cmd_validate(args: argparse.Namespace) -> int:
         )
     except Exception as exc:
         if args.json:
-            print(json.dumps({"valid": False, "error": str(exc)}, indent=2))
+            print(json.dumps({"valid": False, "error": error_text(exc)}, indent=2))
         else:
-            print(f"Validation error: {exc}", file=sys.stderr)
+            print(f"Validation error: {error_text(exc)}", file=sys.stderr)
         return 1
 
     all_checks = run.checks
@@ -217,7 +217,7 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
             exact=args.exact,
         )
     except Exception as exc:
-        print(f"Estimate error: {exc}", file=sys.stderr)
+        print(f"Estimate error: {error_text(exc)}", file=sys.stderr)
         return 1
 
     if args.json:
@@ -260,6 +260,11 @@ def _cmd_estimate(args: argparse.Namespace) -> int:
                 else ""
             )
         )
+    # The summaries list the checks too. Failed ones also go to standard error, whatever the format,
+    # so that they are seen when the output is piped or saved.
+    for check in est.checks:
+        if check.severity.value == "error":
+            print(f"[ERROR] ({check.source}) {check.message}", file=sys.stderr)
     return 0
 
 
@@ -276,7 +281,7 @@ def _cmd_wsclean_commands(args: argparse.Namespace) -> int:
         run = resolve_run(cfg, base_dir=path.parent)
         payload = wsclean_commands_payload(run, title=cfg.title or path.stem)
     except Exception as exc:
-        print(f"WSClean commands error: {exc}", file=sys.stderr)
+        print(f"WSClean commands error: {error_text(exc)}", file=sys.stderr)
         return 1
     if args.json:
         text = json.dumps(payload, indent=2) + "\n"

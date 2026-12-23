@@ -72,7 +72,7 @@ skasim-planner validate [--json]
 
 ### `skasim-planner estimate`
 
-Computes sensitivity, PSF, PB FWHM, LAS, and MS size for a SKASim JSON config. `--min-el DEG` (default `15`, both commands) is the minimum elevation: track time below it is excluded from every estimate, and a track entirely below it is an error:
+Computes sensitivity, PSF, PB FWHM, LAS, and MS size for a SKASim JSON config. `--min-el DEG` (default `15`, both commands) is the minimum elevation: track time below it is excluded from every estimate, and a track entirely below it is an error. Checks that fail (for example a sky-model file that does not exist) are printed on standard error, whatever the output format; they do not change the exit code, because the estimates are still valid. Use `validate` for a pass/fail answer:
 
 ```text
 skasim-planner estimate [--pass TAG] [--exact]
