@@ -45,7 +45,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 
 ## Command-line interface (`src/skasim_planner/cli.py`)
 
-Invoking `skasim-planner` with no subcommand (or only `serve` flags) defaults to `skasim-planner serve`.
+Invoking `skasim-planner` with no subcommand (or only `serve` flags) defaults to `skasim-planner serve`. `python -m skasim_planner` is the same command, for environments where the script is not on the `PATH`.
 
 ### `skasim-planner serve`
 

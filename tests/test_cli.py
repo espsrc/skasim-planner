@@ -269,7 +269,7 @@ def test_cli_serve_answers_at_the_url_it_prints(host):
     except OSError:
         pytest.skip(f"{host} is not available on this machine")
     proc = subprocess.Popen(
-        [sys.executable, "-m", "skasim_planner.cli", "serve", "--no-browser", "--host", host],
+        [sys.executable, "-m", "skasim_planner", "serve", "--no-browser", "--host", host],
         stdout=subprocess.PIPE,
         text=True,
     )
