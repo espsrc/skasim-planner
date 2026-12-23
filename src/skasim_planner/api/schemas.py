@@ -91,7 +91,6 @@ class DemoLoadRequest(BaseModel):
     center_ra_deg: float | None = Field(default=None, ge=0.0, lt=360.0, allow_inf_nan=False)
     center_dec_deg: float | None = Field(default=None, ge=-90.0, le=90.0, allow_inf_nan=False)
     config: dict[str, Any] | None = None
-    hi_freq_mhz: float = Field(default=1393.24, gt=0.0, allow_inf_nan=False)
 
 
 class BackgroundSourcesRequest(BaseModel):

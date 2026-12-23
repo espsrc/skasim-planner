@@ -1052,7 +1052,6 @@ def build_router() -> APIRouter:
                 req.session_id,
                 center_ra_deg=float(center_ra),
                 center_dec_deg=float(center_dec),
-                hi_freq_mhz=req.hi_freq_mhz,
             )
         except SessionLimitError as exc:
             raise HTTPException(status_code=413, detail=error_text(exc)) from exc

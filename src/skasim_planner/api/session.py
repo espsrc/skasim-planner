@@ -281,7 +281,6 @@ class SessionStore:
         *,
         center_ra_deg: float = 150.0,
         center_dec_deg: float = -30.0,
-        hi_freq_mhz: float = 1393.24,
     ) -> tuple[str, list[StoredModel]]:
         with self._lock:
             bucket = self.get_or_create(session_id)
