@@ -12,6 +12,8 @@ import threading
 import time
 import zipfile
 from collections import OrderedDict, deque
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from functools import partial
 from pathlib import Path, PurePosixPath
@@ -27,6 +29,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from .. import __version__
+from ..errors import error_text
 from ..estimate import (
     _sensitivity,
     estimate_observation,
@@ -90,6 +93,29 @@ from .schemas import (
     SummaryExportRequest,
 )
 from .session import SessionLimitError, SessionStore, StoredModel
+
+
+@contextmanager
+def model_load_errors(name: str) -> Iterator[None]:
+    """Answer a sky model that cannot be loaded with an HTTP error that names the file."""
+
+    def error(status: int, exc: Exception) -> HTTPException:
+        text = error_text(exc)
+        return HTTPException(status, text if name in text else f"{name}: {text}")
+
+    try:
+        yield
+    except SessionLimitError as exc:
+        raise error(413, exc) from exc
+    except KeyError as exc:  # the model to attach a companion map to
+        raise error(404, exc) from exc
+    except PermissionError as exc:
+        raise error(403, exc) from exc
+    except FileNotFoundError as exc:
+        raise error(404, exc) from exc
+    except (ValueError, OSError) as exc:
+        raise error(400, exc) from exc
+
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "[::1]", "localhost", "testserver", "testclient"})
 
@@ -655,7 +681,7 @@ def _resolve_from_request(
             min_el_deg=req.min_el_deg,
         )
     except (ValidationError, ValueError, KeyError) as exc:
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
+        raise HTTPException(status_code=422, detail=error_text(exc)) from exc
     return run, stored
 
 
@@ -980,7 +1006,7 @@ def build_router() -> APIRouter:
             try:
                 sc = _config_center(req.center.strip()).icrs
             except ValueError as exc:
-                raise HTTPException(status_code=422, detail=str(exc)) from exc
+                raise HTTPException(status_code=422, detail=error_text(exc)) from exc
             center_ra = float(sc.ra.deg % 360.0)
             center_dec = float(sc.dec.deg)
         elif (center_ra is None) != (center_dec is None):
@@ -994,7 +1020,7 @@ def build_router() -> APIRouter:
                 try:
                     sc = _config_center(cfg_center.strip()).icrs
                 except ValueError as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                    raise HTTPException(status_code=422, detail=error_text(exc)) from exc
                 center_ra = float(sc.ra.deg % 360.0)
                 center_dec = float(sc.dec.deg)
             else:
@@ -1028,7 +1054,7 @@ def build_router() -> APIRouter:
                 hi_freq_mhz=req.hi_freq_mhz,
             )
         except SessionLimitError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=413, detail=error_text(exc)) from exc
         return {
             "session_id": sid,
             "center_ra_deg": float(center_ra),
@@ -1085,7 +1111,7 @@ def build_router() -> APIRouter:
                         min_el_deg=req.min_el_deg,
                     )
                 except (ValidationError, ValueError, KeyError) as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                    raise HTTPException(status_code=422, detail=error_text(exc)) from exc
                 if center_ra is None:
                     center_ra = float(run.center.ra.deg)
                 if center_dec is None:
@@ -1132,9 +1158,9 @@ def build_router() -> APIRouter:
                 sid = store.clear_background_catalogue(req.session_id)
                 model_payload = None
         except SessionLimitError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=413, detail=error_text(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         return {
             "session_id": sid,
             "model": model_payload,
@@ -1190,24 +1216,19 @@ def build_router() -> APIRouter:
             if len(content) + len(chunk) > store.max_upload_bytes:
                 raise HTTPException(status_code=413, detail="Upload exceeds the file size limit.")
             content.extend(chunk)
-        try:
+        filename = file.filename or "upload.dat"
+        with model_load_errors(filename):
             sid, entry = await run_in_threadpool(
                 partial(
                     store.add_uploaded_file,
                     session_id,
-                    filename=file.filename or "upload.dat",
+                    filename=filename,
                     content=content,
                     kind=kind,
                     reference_frequency_hz=reference_frequency_hz,
                     attach_to_model_id=attach_to_model_id,
                 )
             )
-        except SessionLimitError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
         models_snapshot = store.list_models(sid) or [entry]
         return {
             "session_id": sid,
@@ -1252,7 +1273,7 @@ def build_router() -> APIRouter:
                     )
                 buf.extend(chunk)
             collected.append((rel, buf))
-        try:
+        with model_load_errors(PurePosixPath(relpaths[0].replace("\\", "/")).parts[0]):
             sid, entry = await run_in_threadpool(
                 partial(
                     store.add_uploaded_directory,
@@ -1263,12 +1284,6 @@ def build_router() -> APIRouter:
                     attach_to_model_id=attach_to_model_id,
                 )
             )
-        except SessionLimitError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
         models_snapshot = store.list_models(sid) or [entry]
         return {
             "session_id": sid,
@@ -1287,7 +1302,7 @@ def build_router() -> APIRouter:
     async def attach_local_model(req: LocalModelRequest, request: Request) -> dict[str, Any]:
         store = _store(request)
         _verify_local_request(request, store)
-        try:
+        with model_load_errors(Path(req.path).name or req.path):
             sid, entry = await run_in_threadpool(
                 partial(
                     store.add_local_path,
@@ -1298,16 +1313,6 @@ def build_router() -> APIRouter:
                     attach_to_model_id=req.attach_to_model_id,
                 )
             )
-        except PermissionError as exc:
-            raise HTTPException(status_code=403, detail=str(exc)) from exc
-        except FileNotFoundError as exc:
-            raise HTTPException(
-                status_code=404, detail="Requested local model path was not found."
-            ) from exc
-        except SessionLimitError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
-        except (ValueError, KeyError) as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
         models_snapshot = store.list_models(sid) or [entry]
         return {
             "session_id": sid,
@@ -1329,9 +1334,9 @@ def build_router() -> APIRouter:
                 model_id=req.model_id,
             )
         except SessionLimitError as exc:
-            raise HTTPException(status_code=413, detail=str(exc)) from exc
+            raise HTTPException(status_code=413, detail=error_text(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+            raise HTTPException(status_code=400, detail=error_text(exc)) from exc
         return {
             "session_id": sid,
             "model": _serialize_stored_model(
@@ -1365,7 +1370,7 @@ def build_router() -> APIRouter:
         try:
             entry = store.set_enabled(req.session_id, model_id, req.enabled)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=error_text(exc)) from exc
         return {"session_id": req.session_id, "model": _serialize_stored_model(entry)}
 
     @router.post("/models/{model_id}/move")
@@ -1376,7 +1381,7 @@ def build_router() -> APIRouter:
             try:
                 entry = store.restore_model(req.session_id, model_id)
             except KeyError as exc:
-                raise HTTPException(status_code=404, detail=str(exc)) from exc
+                raise HTTPException(status_code=404, detail=error_text(exc)) from exc
             return {
                 "session_id": req.session_id,
                 "model": _serialize_stored_model(
@@ -1397,7 +1402,7 @@ def build_router() -> APIRouter:
                 try:
                     sc = _config_center(req.center.strip()).icrs
                 except ValueError as exc:
-                    raise HTTPException(status_code=422, detail=str(exc)) from exc
+                    raise HTTPException(status_code=422, detail=error_text(exc)) from exc
                 target_ra = float(sc.ra.deg % 360.0)
                 target_dec = float(sc.dec.deg)
             else:
@@ -1414,9 +1419,9 @@ def build_router() -> APIRouter:
                 target_dec_deg=target_dec,
             )
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=error_text(exc)) from exc
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         return {
             "session_id": req.session_id,
             "model": _serialize_stored_model(
@@ -1437,7 +1442,7 @@ def build_router() -> APIRouter:
         try:
             store.delete_model(session_id, model_id)
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            raise HTTPException(status_code=404, detail=error_text(exc)) from exc
         return {"deleted": model_id, "session_id": session_id}
 
     @router.post("/resolve")
@@ -1522,7 +1527,7 @@ def build_router() -> APIRouter:
                 effective_beam=primary,
             )
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
 
         freq_mhz = run.config.observation.frequency_mhz
         geo = run.geometries[est.tag]
@@ -1837,7 +1842,7 @@ def build_router() -> APIRouter:
                 channel=req.channel,
             )
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         effective_mode = (
             ("channel" if run.spectral_modes[est.tag] == "cube" else "continuum")
             if req.mode == "auto"
@@ -1878,7 +1883,7 @@ def build_router() -> APIRouter:
         try:
             _, weights, psf = _cached_uv_weights_psf(run, tag, req.gridding, req.exact)
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         # Keep five major-axis beamwidths on either side of the peak.
         full_n = psf.image.shape[0]
         crop_n = min(
@@ -1941,7 +1946,7 @@ def build_router() -> APIRouter:
             run.check_sensitivity()
             uv, qmin, qmax = _cached_uv_samples(run)
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         u_flat = np.asarray(uv.u, dtype=np.float32).ravel()
         v_flat = np.asarray(uv.v, dtype=np.float32).ravel()
         n_total = len(u_flat)
@@ -2017,7 +2022,7 @@ def build_router() -> APIRouter:
                 effective_beam=primary,
             )
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
 
         arr = np.ascontiguousarray(prev.image, dtype=np.float32)
         plan_noise = run.config.noise_injection.enabled or run.config.noise_rms_start is not None
@@ -2164,7 +2169,7 @@ def build_router() -> APIRouter:
                 pb_cutoff=req.pb_cutoff,
             )
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
 
         safe_tag = re.sub(r"[^A-Za-z0-9._-]+", "_", tag).strip("_") or "pass"
         kind = "cube" if is_cube else (f"ch{req.channel + 1}" if req.channel is not None else "2d")
@@ -2212,7 +2217,7 @@ def build_router() -> APIRouter:
             array = get_array(req.telescope, req.telescope_version)
             table = station_sefds(array, req.frequency_mhz, req.bandwidth_mhz, req.low_model)
         except (ValueError, KeyError) as exc:
-            raise HTTPException(422, str(exc)) from exc
+            raise HTTPException(422, error_text(exc)) from exc
         antennas = [
             {
                 "name": table.antenna_names[i - 1] if table.antenna_names else f"station{i:03d}",
@@ -2407,7 +2412,7 @@ def build_router() -> APIRouter:
         try:
             text = export_skasim_config(config, extra_flags=req.extra_flags)
         except (ValidationError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         return {
             "json": text,
             "catalogues": catalogues,
@@ -2472,7 +2477,7 @@ def build_router() -> APIRouter:
                     try:
                         zf.writestr(f"{root}/{path}", model_fits_bytes(src))
                     except ValueError as exc:
-                        raise HTTPException(422, str(exc)) from exc
+                        raise HTTPException(422, error_text(exc)) from exc
                 elif src.is_dir():  # CASA image directories
                     for f in sorted(src.rglob("*")):
                         if f.is_file():
@@ -2507,12 +2512,18 @@ def build_router() -> APIRouter:
         raw_text = req.raw_json
         if req.config_path:
             _verify_local_request(request, store)
-            cfg_file = Path(req.config_path).expanduser().resolve()
-            if not cfg_file.is_file():
-                raise HTTPException(
-                    status_code=404, detail="Requested SKASim config file not found."
-                )
-            raw_text = cfg_file.read_text(encoding="utf-8")
+            try:
+                cfg_file = Path(req.config_path).expanduser().resolve()
+                if not cfg_file.is_file():
+                    raise HTTPException(
+                        status_code=404, detail="Requested SKASim config file not found."
+                    )
+                raw_text = cfg_file.read_text(encoding="utf-8")
+            except UnicodeDecodeError as exc:
+                raise HTTPException(422, f"{cfg_file.name} is not UTF-8 text.") from exc
+            except (OSError, ValueError) as exc:
+                name = Path(req.config_path).name
+                raise HTTPException(422, f"Cannot read {name}: {error_text(exc)}") from exc
             base_dir = cfg_file.parent
         if not raw_text:
             raise HTTPException(status_code=422, detail="Provide raw_json or config_path.")
@@ -2565,7 +2576,7 @@ def build_router() -> APIRouter:
                 allow_external_paths=trusted_local,
             )
         except (ValidationError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         checks = [*extra_checks, *checks]
         config = cfg.model_dump(mode="json", exclude_none=True, exclude_unset=True)
         # Resolve a relative SEFD file on disk if it exists under base_dir.
@@ -2714,7 +2725,7 @@ def build_router() -> APIRouter:
                 channel=req.channel,
             )
         except (ValueError, KeyError, StopIteration) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         if req.format == "json":
             data = build_summary_dict(
                 run, est, title=req.title, exact=req.exact, gridding=req.gridding
@@ -2742,14 +2753,14 @@ def build_router() -> APIRouter:
         try:
             return {"json": serialize_planner_session(req.state, req.ui, req.sky_models)}
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
 
     @router.post("/session/import")
     def api_session_import(req: SessionImportRequest) -> dict[str, Any]:
         try:
             return deserialize_planner_session(req.raw_json)
         except ValueError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
 
     @router.post("/wsclean-commands")
     def api_wsclean_commands(req: ObservationRequest, request: Request) -> dict[str, Any]:
@@ -2760,6 +2771,6 @@ def build_router() -> APIRouter:
         try:
             return wsclean_commands_payload(run, title=req.title)
         except (ValidationError, ValueError) as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
 
     return router

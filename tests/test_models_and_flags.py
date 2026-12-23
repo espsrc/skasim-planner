@@ -214,7 +214,10 @@ def test_inline_sources_and_catalogue_import():
     rows = model.catalogue_json()
     assert load_json_catalogue(json.dumps(rows)).sources == model.sources
     del rows[1]["ref_freq"]
-    with pytest.raises(ValidationError, match="1.ref_freq"):
+    with pytest.raises(ValueError, match="Source 2 lacks ref_freq"):
+        load_json_catalogue(json.dumps(rows))
+    rows[1]["ref_freq"] = -1
+    with pytest.raises(ValueError, match="Source 2, ref_freq: .*greater than or equal to 0"):
         load_json_catalogue(json.dumps(rows))
     with pytest.raises(ValidationError, match="Gaussian"):
         InlineSourceInput(flux_jy=1, major_axis_arcsec=3)

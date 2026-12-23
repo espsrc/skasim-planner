@@ -16,7 +16,7 @@ from astropy.coordinates import SkyCoord, SpectralCoord
 from astropy.io import fits
 from astropy.wcs import WCS
 from numpy.typing import NDArray
-from pydantic import TypeAdapter
+from pydantic import TypeAdapter, ValidationError
 
 from ..provenance import CheckSeverity as Severity
 from ..provenance import DiagnosticCheck, Provenance
@@ -454,6 +454,25 @@ def _converted_catalogue(model: SkyModelDescriptor) -> SkyModelDescriptor:
     return replace(model, converted=True, checks=(*model.checks, note))
 
 
+def _catalogue_error(exc: ValidationError) -> str:
+    """Describe the first bad source of a JSON catalogue in one sentence."""
+    errors = exc.errors(include_url=False, include_context=False, include_input=False)
+    first = errors[0]
+    if not first["loc"]:
+        return "The catalogue must be a list of sources."
+    index = first["loc"][0]
+    missing = [
+        str(e["loc"][1]) for e in errors if e["type"] == "missing" and e["loc"][:1] == (index,)
+    ]
+    if missing:
+        return (
+            f"Source {int(index) + 1} lacks {', '.join(missing)}. SKASim needs all "
+            f"{len(CatalogSource.model_fields)} fields in JSON; in a CSV file most are optional."
+        )
+    field_name = f", {first['loc'][1]}" if len(first["loc"]) > 1 else ""
+    return f"Source {int(index) + 1}{field_name}: {first['msg']}."
+
+
 def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyModelDescriptor:
     """Load the SKASim list of source objects. Every row must contain all source fields."""
     raw = json.loads(text)
@@ -493,7 +512,10 @@ def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyMod
                 f"{name!r} contains a JSON object rather than a list of catalogue sources "
                 '([{"ra": ..., "dec": ..., "I": ...}, ...]).'
             )
-    sources = _CATALOGUE.validate_python(raw)
+    try:
+        sources = _CATALOGUE.validate_python(raw)
+    except ValidationError as exc:
+        raise ValueError(_catalogue_error(exc)) from exc
     if not sources:
         raise ValueError("A component catalogue requires at least one source.")
     model = SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))

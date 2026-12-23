@@ -3,12 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
@@ -33,10 +37,53 @@ from ..models import (
     load_stokes_i_fits,
     move_model_to_center,
 )
+from ..models.loaders import FITSByteLimitError
+
+logger = logging.getLogger(__name__)
 
 
 class SessionLimitError(ValueError):
     """The requested addition exceeds a configured storage limit."""
+
+
+@contextmanager
+def _reading(path: Path, name: str) -> Iterator[None]:
+    """Turn every error a damaged or unsupported file can cause into one readable ValueError."""
+    try:
+        yield
+    except FITSByteLimitError as exc:
+        raise SessionLimitError(str(exc)) from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"{name} is not UTF-8 text.") from exc
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"{name} is not valid JSON: {exc}") from exc
+    except ValueError as exc:
+        if str(path) not in str(exc):
+            raise
+        # The user knows the file by its name, not by the server's temporary path.
+        raise ValueError(str(exc).replace(str(path), name)) from exc
+    except (PermissionError, FileNotFoundError, MemoryError):
+        raise
+    except Exception as exc:  # astropy, zlib and numpy raise many different types here
+        logger.info("Cannot read sky model %s", name, exc_info=True)
+        raise ValueError(
+            f"{name} cannot be read: it is damaged, incomplete or not a supported format. Load a "
+            "FITS image or cube, a CASA image folder, or a JSON, CSV or TXT catalogue."
+        ) from exc
+
+
+def _upload_name(path: Path) -> str:
+    """The user's name for a stored file, without the model ID that add_uploaded_file prepends."""
+    return re.sub(r"^[0-9a-f]{12}_", "", path.name)
+
+
+def _stored_name(name: str, max_bytes: int = 200) -> str:
+    """Shorten a file name that file systems would reject (most allow 255 bytes)."""
+    if len(name.encode()) <= max_bytes:
+        return name
+    suffix = Path(name).suffix[:16]
+    room = max_bytes - len(suffix.encode())
+    return name.encode()[:room].decode(errors="ignore") + suffix
 
 
 @dataclass
@@ -288,7 +335,7 @@ class SessionStore:
                 self._check_size(bucket, [len(content)])
             bucket.active_ops += 1
             sid = bucket.session_id
-            dest = bucket.root_dir / f"{model_id}_{safe_name}"
+            dest = bucket.root_dir / f"{model_id}_{_stored_name(safe_name)}"
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(content)
@@ -360,7 +407,7 @@ class SessionStore:
                 self._check_size(bucket, [total_bytes])
             bucket.active_ops += 1
             sid = bucket.session_id
-            dest_dir = bucket.root_dir / f"{model_id}_{safe_dir}"
+            dest_dir = bucket.root_dir / f"{model_id}_{_stored_name(safe_dir)}"
         try:
             dest_dir.mkdir(parents=True, exist_ok=True)
             for parts, data in normalized:
@@ -460,9 +507,7 @@ class SessionStore:
         alpha_or_tt1_path: Path,
         reference_frequency_hz: float | None,
     ) -> SkyModelDescriptor:
-        from ..models.loaders import FITSByteLimitError
-
-        try:
+        with _reading(alpha_or_tt1_path, _upload_name(alpha_or_tt1_path)):
             if parent_kind == "casa_taylor_terms" or is_casa_image_dir(parent_path):
                 return load_casa_image(
                     parent_path,
@@ -477,8 +522,6 @@ class SessionStore:
                 name=parent_name,
                 max_bytes=self.max_session_bytes,
             )
-        except FITSByteLimitError as exc:
-            raise SessionLimitError(str(exc)) from exc
 
     def _prepare_registration_unlocked(
         self,
@@ -1049,12 +1092,12 @@ def _load_by_kind(
     *,
     max_bytes: int | None = 512 * 1024 * 1024,
 ) -> SkyModelDescriptor:
-    from ..models.loaders import FITSByteLimitError, _first_image_hdu
+    from ..models.loaders import _first_image_hdu
 
-    try:
+    with _reading(path, name):
         if path.is_dir() or kind == "casa_taylor_terms":
             return load_casa_image(path, reference_frequency_hz=reference_frequency_hz, name=name)
-        if name == "table.dat" or name.startswith("table.f"):
+        if re.fullmatch(r"table\.(dat|info|lock|f\d+(_TSM\d+)?)", name):
             raise ValueError(
                 f"{name!r} is an internal file of a CASA image directory — drop the whole .model "
                 "folder, use 'browse folder', or paste the folder path."
@@ -1101,5 +1144,3 @@ def _load_by_kind(
         if reference_frequency_hz is not None and desc.reference_frequency_hz is None:
             return replace(desc, reference_frequency_hz=reference_frequency_hz)
         return desc
-    except FITSByteLimitError as exc:
-        raise SessionLimitError(str(exc)) from exc

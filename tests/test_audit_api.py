@@ -656,3 +656,67 @@ def test_final_astra_and_opus_verification_guards(tmp_path, monkeypatch):
     )
     assert time.perf_counter() - t0 < 1.5
     assert det4k.peak_jy_per_beam == pytest.approx(1.0, rel=0.03)
+
+
+_IMAGE = _fits_bytes(np.ones((32, 32), dtype=np.float32))
+
+
+@pytest.fixture(scope="module")
+def local():
+    """A client on the user's own machine, which may also load files by path."""
+    app = create_app(allow_local_paths=True)
+    with TestClient(app, client=("127.0.0.1", 50000), base_url="http://localhost") as client:
+        yield client
+
+
+@pytest.mark.parametrize("source", ["upload", "server path"])
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("page.fits", b"<!DOCTYPE html><html><body>Not found</body></html>"),
+        ("empty.fits", b""),
+        ("cut_header.fits", _IMAGE[:1000]),
+        ("cut_data.fits", _IMAGE[:4000]),
+        ("broken.fits.gz", b"\x1f\x8b\x08\x00" + bytes(20)),
+        ("plot.png", b"\x89PNG\r\n\x1a\n" + bytes(200)),
+        ("votable.xml", b'<?xml version="1.0"?><VOTABLE version="1.3"/>'),
+        ("ds9.reg", b"# Region file format: DS9\nfk5\ncircle(150,-30,5)\n"),
+        ("binary.csv", bytes(range(256))),
+        ("broken.json", b"{not json"),
+        ("short.json", b'[{"ra": 1, "dec": 2}]'),
+        ("badrow.csv", b"ra,dec,I\n1,2,abc\n"),
+    ],
+)
+def test_unreadable_files_get_a_message_that_names_them(local, tmp_path, source, name, content):
+    """These used to end in a bare "Internal Server Error" or a raw pydantic dump."""
+    if source == "upload":
+        res = local.post("/api/models", files={"file": (name, content)})
+    else:
+        (tmp_path / name).write_bytes(content)
+        res = local.post("/api/models/local", json={"path": str(tmp_path / name)})
+    assert res.status_code == 400, res.text
+    detail = res.json()["detail"]
+    assert detail.startswith(name) or f" {name}" in detail
+    for raw in ("validation error", "pydantic", "Errno", "codec", "skasim_planner_sessions_"):
+        assert raw not in detail
+
+
+def test_unusual_upload_names_are_accepted(client):
+    """File systems allow 255 bytes per name, and table.fits is not a CASA table file."""
+    for name in ("x" * 300 + ".fits", "ñ" * 200 + ".fits", "table.fits"):
+        res = client.post("/api/models", files={"file": (name, _IMAGE)})
+        assert res.status_code == 200, res.text
+        assert res.json()["model"]["name"] == name
+    res = client.post("/api/models", files={"file": ("table.f0", b"junk")})
+    assert res.status_code == 400 and "whole .model folder" in res.json()["detail"]
+
+
+def test_unreadable_config_path_is_reported(local, tmp_path):
+    path = tmp_path / "latin.json"
+    path.write_bytes('{"telescope": "SKA-MID-AAstar"} // señal'.encode("latin-1"))
+    res = local.post("/api/config/import", json={"config_path": str(path)})
+    assert res.status_code == 422 and res.json()["detail"] == "latin.json is not UTF-8 text."
+    res = local.post("/api/config/import", json={"config_path": "/nope/" + "x" * 5000})
+    assert res.status_code == 422 and "File name too long" in res.json()["detail"]
+    res = local.post("/api/config/import", json={"raw_json": '{"observation": {"n_channels": 0}}'})
+    assert res.json()["detail"].startswith("observation.n_channels: ")
