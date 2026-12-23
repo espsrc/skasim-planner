@@ -11,6 +11,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Start times no longer expire:** A UTC start time is accepted whatever its date. Astropy's age limit on its packaged Earth-rotation table used to reject every date more than a few weeks after that package's release.
 - **Run bundle with a CSV or TXT catalogue:** The bundle now contains the catalogue as SKASim JSON. It used to fail (upload) or point to a file that did not exist (server path) when that was the only catalogue.
 - **Clear messages for files that cannot be read:** Damaged, truncated or unsupported sky-model files (a web page saved as `.fits`, a PNG, a VOTable, a DS9 region file) now get a message that names the file instead of "Internal Server Error". Messages no longer show raw pydantic or Python text.
+- **`serve` checks its port first:** `listening on …` is printed, and the browser opened, only once the port is open; a port already in use gives a clear error. `--host ::1` works, also without `--port`.
 
 ### Robustness
 

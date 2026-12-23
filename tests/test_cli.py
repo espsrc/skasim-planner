@@ -5,7 +5,11 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import urllib.request
 
+import pytest
+
+from skasim_planner import cli
 from skasim_planner.cli import main
 
 
@@ -171,7 +175,10 @@ def test_cli_serve_thread_cap_before_numpy_import():
 
             cli._configure_serve_threads = wrapped_cfg
             uv_mod = types.ModuleType("uvicorn")
-            uv_mod.run = lambda app, **kw: state["uvicorn_calls"].append(kw)
+            uv_mod.Config = lambda app, **kw: kw
+            uv_mod.Server = lambda config: types.SimpleNamespace(
+                started=True, run=lambda sockets: state["uvicorn_calls"].append(config)
+            )
             sys.modules["uvicorn"] = uv_mod
             rc = cli.main({argv!r})
             from skasim_planner.estimate.fft import fft_num_threads
@@ -246,8 +253,6 @@ def test_cli_serve_thread_cap_before_numpy_import():
 
 
 def test_cli_serve_threads_rejects_nonpositive():
-    import pytest
-
     from skasim_planner.cli import build_parser
 
     parser = build_parser()
@@ -255,3 +260,34 @@ def test_cli_serve_threads_rejects_nonpositive():
         with pytest.raises(SystemExit) as exc:
             parser.parse_args(["serve", "--threads", bad])
         assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1"])
+def test_cli_serve_answers_at_the_url_it_prints(host):
+    try:
+        cli._listen(host, 0).close()
+    except OSError:
+        pytest.skip(f"{host} is not available on this machine")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "skasim_planner.cli", "serve", "--no-browser", "--host", host],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        url = proc.stdout.readline().split()[-1]
+        assert url.startswith("http://[::1]:" if host == "::1" else "http://127.0.0.1:")
+        # The port is already open when the URL is printed, so there is no need to retry.
+        with urllib.request.urlopen(f"{url}/api/health", timeout=60) as res:
+            assert res.status == 200
+    finally:
+        proc.terminate()
+        proc.communicate(timeout=30)
+
+
+def test_cli_serve_reports_a_port_in_use(capsys):
+    with cli._listen("127.0.0.1", 0) as taken:
+        port = taken.getsockname()[1]
+        assert cli.main(["serve", "--no-browser", "--port", str(port)]) == 1
+    out, err = capsys.readouterr()
+    assert "listening on" not in out
+    assert f"cannot listen on 127.0.0.1 port {port}" in err and "--port" in err

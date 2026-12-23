@@ -14,6 +14,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from . import __version__
+from .errors import error_text
 
 # Mirrors skasim_adapter.DEFAULT_MIN_ELEVATION_DEG; not imported here because numpy must load
 # only after the serve thread limits are set.
@@ -71,10 +72,24 @@ def _is_loopback_host(host: str) -> bool:
         return False
 
 
-def _pick_free_port(host: str) -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind((host, 0))
-        return int(sock.getsockname()[1])
+def _listen(host: str, port: int) -> socket.socket:
+    """Open the server's socket. Port 0 picks a free one; a port already in use raises OSError."""
+    info = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM, flags=socket.AI_PASSIVE)[0]
+    sock = socket.socket(*info[:3])
+    try:
+        if os.name != "nt":  # on Windows this option would let two servers share one port
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind(info[4])
+        sock.listen()
+    except OSError:
+        sock.close()
+        raise
+    return sock
+
+
+def _display_url(host: str, port: int) -> str:
+    host = {"0.0.0.0": "127.0.0.1", "::": "::1"}.get(host, host)
+    return f"http://[{host}]:{port}" if ":" in host else f"http://{host}:{port}"
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
@@ -83,20 +98,33 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     from .api import create_app
 
     host = args.host
-    port = args.port if args.port > 0 else _pick_free_port(host)
+    # Bind first: the address is only announced (and the browser opened) once it is ours.
+    try:
+        sock = _listen(host, args.port)
+    except (OSError, OverflowError) as exc:
+        hint = " Choose another --port, or omit it to use a free one." if args.port > 0 else ""
+        print(
+            f"Error: cannot listen on {host} port {args.port}: {error_text(exc)}.{hint}",
+            file=sys.stderr,
+        )
+        return 1
+    port = int(sock.getsockname()[1])
     allow_local = _is_loopback_host(host) and not args.disable_local_paths
     app = create_app(
         allow_local_paths=allow_local,
         max_upload_bytes=int(args.max_upload_mb * 1024 * 1024),
         session_ttl_seconds=float(args.session_ttl),
     )
-    display_host = "127.0.0.1" if host == "0.0.0.0" else host
-    url = f"http://{display_host}:{port}"
+    url = _display_url(host, port)
     print(f"skasim-planner v{__version__} listening on {url}", flush=True)
     if not args.no_browser and _is_loopback_host(host):
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
-    uvicorn.run(app, host=host, port=port, log_level=args.log_level)
-    return 0
+    server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level=args.log_level))
+    try:
+        server.run(sockets=[sock])
+    except KeyboardInterrupt:
+        pass
+    return 0 if server.started else 1
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
