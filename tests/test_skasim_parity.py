@@ -1,14 +1,17 @@
 """Checks against SKASim's own code, so that the planner follows SKASim instead of a copy of it.
 
 They run when a checkout is available: ``SKASIM_SRC=/path/to/skasim/src``, or ``../skasim/src`` next
-to this repository. Only SKASim's light modules are imported; Karabo and OSKAR are not needed.
+to this repository. CI uses the revision named in ``.github/workflows/ci.yml``. Only SKASim's light
+modules are imported; Karabo and OSKAR are not needed.
 """
 
 from __future__ import annotations
 
 import io
 import json
+import math
 import os
+import random
 import subprocess
 import sys
 import zipfile
@@ -21,8 +24,15 @@ from astropy.io import fits
 from fastapi.testclient import TestClient
 
 from skasim_planner.api import create_app
-from skasim_planner.registry import list_telescopes
-from skasim_planner.skasim_adapter import resolve_run
+from skasim_planner.registry import list_telescopes, skasim_metadata
+from skasim_planner.skasim_adapter import (
+    SKASIM_PIPELINE_DUMP_S,
+    GaussianStationBeam,
+    export_skasim_config,
+    resolve_image_geometry,
+    resolve_run,
+)
+from skasim_planner.wsclean import wsclean_commands
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -362,3 +372,203 @@ from skasim.utils import get_diameter
 print(json.dumps({name: get_diameter(name).value for name in data}))
 """
     assert skasim(code, tmp_path, sorted(arrays)) == arrays
+
+
+# --- the rules in skasim_adapter.py and wsclean.py that are ports of SKASim's own
+
+_GEOMETRY = """
+from skasim.image_geometry import resolve_image_geometry
+out = []
+for case in data:
+    try:
+        g = resolve_image_geometry(**case)
+        out.append([g.effective_fov_deg, g.effective_pixels, g.effective_cell_size_arcsec,
+                    g.pixels_per_beam, g.pixels_rounded_up, len(g.warnings)])
+    except ValueError:
+        out.append(None)
+print(json.dumps(out))
+"""
+
+
+def test_image_geometry(skasim, tmp_path):
+    """Field, pixels and cell from every combination of the three that can be given."""
+    rng = random.Random(1)
+    theirs, ours = [], []
+    for _ in range(1500):
+        freq, bmax = rng.uniform(50, 25000), 10 ** rng.uniform(2, 5.2)
+        diameter = rng.choice([12.0, 13.5, 15.0, 25.0, 38.0])
+        fov = rng.choice([None, 10 ** rng.uniform(-3, 1)])
+        pixels = rng.choice([None, rng.randint(64, 17000)])
+        cell = rng.choice([None, 10 ** rng.uniform(-2.5, 2)])
+        if fov and pixels and cell and rng.random() < 0.7:
+            cell = fov * 3600 / pixels  # three values that agree
+        wavelength = 299792458 / (freq * 1e6)
+        theirs.append(
+            {
+                "fov_deg": fov,
+                "pixels": pixels,
+                "cell_size_arcsec": cell,
+                "diffraction_fov_deg": math.degrees(1.25 * wavelength / diameter),
+                "theoretical_beam_arcsec": math.degrees(wavelength / bmax) * 3600,
+                "reference_frequency_hz": freq * 1e6,
+            }
+        )
+        try:
+            g = resolve_image_geometry(fov, pixels, cell, freq, bmax, diameter)
+            ours.append(
+                [g.effective_fov_deg, g.effective_pixels, g.effective_cell_size_arcsec]
+                + [g.pixels_per_beam, g.pixels_rounded_up, len(g.warnings)]
+            )
+        except ValueError:
+            ours.append(None)
+    expected = skasim(_GEOMETRY, tmp_path, theirs)
+    assert [r is None for r in ours] == [r is None for r in expected]
+    accepted = [(a, b) for a, b in zip(ours, expected, strict=True) if a]
+    assert 300 < len(accepted) < 1500
+    for a, b in accepted:
+        assert a == pytest.approx(b, rel=1e-9)
+
+
+_RUN = """
+from pathlib import Path
+import astropy.units as u
+from skasim import imaging, pipeline
+from skasim.config import SimConfig, resolve_spectral_mode
+out = []
+for raw, bmax in data:
+    config = SimConfig.model_validate(raw)
+    obs, block = config.observation, config.imaging[0]
+    freq = obs.frequency_mhz * u.MHz
+    diffraction = pipeline.compute_fov(config.telescope, None, freq).to(u.deg).value
+    wavelength = freq.to(u.m, equivalencies=u.spectral()).value
+    geometry = block.resolve_geometry(
+        diffraction_fov_deg=diffraction,
+        theoretical_beam_arcsec=(wavelength / bmax * u.rad).to(u.arcsec).value,
+        reference_frequency_hz=freq.to(u.Hz).value,
+    )
+    block = pipeline._effective_img_config(block, geometry)
+    mode = resolve_spectral_mode(block, config)
+    fov = pipeline.compute_fov(config.telescope, block.fov_deg, freq)
+    block = imaging.resolve_wsclean_img_config(block, mode, obs.n_channels)
+    argv = imaging.build_wsclean_argv(block, Path("x.ms"), fov, "a", obs.n_channels)
+    field = pipeline._simulation_fov_deg(diffraction, {"a": geometry})
+    out.append([diffraction, field, argv[:-1]])
+print(json.dumps(out))
+"""
+
+RUN_TELESCOPES = [
+    ("SKA-MID-AAstar", None, 1355.0),
+    ("SKA-LOW-AAstar", None, 150.0),
+    ("VLA", "a", 1500.0),
+    ("MeerKAT", None, 1284.0),
+    ("e-MERLIN", None, 1500.0),
+    ("LOFAR", None, 144.0),
+    ("ALMA", "cycle11.1", 100000.0),
+    ("ATCA", "6a", 2100.0),
+]
+PASS_OPTIONS = {
+    "pixels": [512, 1024, 2048],
+    "robust": [-2.0, -0.5, 0.0, 2.0],
+    "clean_iterations": [0, 1000],
+    "spectral_mode": ["auto", "cube", "continuum"],
+    "mgain": [None, 0.8, 0.95],
+    "multiscale": [None, True, False],
+    "auto_threshold": [None, 1.0],
+    "auto_mask": [None, 5.0],
+    "local_rms": [None, True, False],
+    "join_channels": [None, True, False],
+    "channels_out": [None, 1, 4],
+    "padding": [None, 1.5],
+    "threads": [None, 8],
+    "wsclean_command": [None, "singularity exec img.sif wsclean -mem 50"],
+}
+
+
+def test_field_and_wsclean_command(skasim, tmp_path):
+    """The simulated field and the whole WSClean command line of random imaging passes."""
+    rng = random.Random(3)
+    runs, sent = [], []
+    for i in range(160):
+        telescope, version, freq = RUN_TELESCOPES[i % len(RUN_TELESCOPES)]
+        options = {key: rng.choice(values) for key, values in PASS_OPTIONS.items()}
+        block = {key: value for key, value in options.items() if value is not None}
+        block |= {
+            "tag": "a",
+            "imager": "wsclean",
+            "fov_deg": round(10 ** rng.uniform(-1.5, 0.3), 4),
+        }
+        north = telescope in ("VLA", "e-MERLIN", "LOFAR")
+        config = {
+            "telescope": telescope,
+            "center": f"10h00m00s {'+50' if north else '-30'}d00m00s",
+            "observation": {
+                "frequency_mhz": freq,
+                "bandwidth_mhz": freq * rng.choice([0.01, 0.1]),
+                "n_channels": rng.choice([1, 4, 64]),
+                "observation_time_s": 3600.0,
+            },
+            "imaging": [block],
+        }
+        if version:
+            config["telescope_version"] = version
+        runs.append(resolve_run(config))
+        sent.append([json.loads(export_skasim_config(config)), runs[-1].array.bmax_m])
+    for run, (diffraction, field, argv) in zip(runs, skasim(_RUN, tmp_path, sent), strict=True):
+        assert run.diffraction_fov_deg == pytest.approx(diffraction, rel=1e-9)
+        assert run.simulation_fov_deg == pytest.approx(field, rel=1e-9)
+        ours = list(wsclean_commands(run)[0].argv[:-1])
+        ours[ours.index("-name") + 1] = argv[argv.index("-name") + 1]  # only the file name differs
+        assert ours == argv
+
+
+def test_gaussian_beam(skasim, tmp_path):
+    fields = [(0.5, 1.4e9, 1.2e9), (5.0, 150e6, 120e6), (80.0, 50e6, 45e6)]
+    theta = np.linspace(0, 80, 41)
+    code = """
+import numpy as np
+from skasim.primary_beam import simulation_beam
+fields, theta = data
+print(json.dumps([[simulation_beam(f, ref).power_response(np.array(theta), nu).tolist(),
+                   float(simulation_beam(f, ref).power_fwhm_deg(nu))] for f, ref, nu in fields]))
+"""
+    result = skasim(code, tmp_path, [fields, theta.tolist()])
+    for (field, ref, nu), (power, fwhm) in zip(fields, result, strict=True):
+        beam = GaussianStationBeam(field, ref)
+        np.testing.assert_allclose(beam.power_response(np.radians(theta), nu), power, atol=1e-12)
+        assert beam.power_fwhm_deg(nu) == pytest.approx(fwhm, rel=1e-9)
+
+
+def test_sefd_tables(skasim, tmp_path):
+    """The bundled tables are SKASim's, station by station."""
+    folder = _skasim_src()
+    if folder is None:
+        pytest.skip("no SKASim checkout (set SKASIM_SRC=/path/to/skasim/src)")
+    files = {f"data/sefd/{path.name}": str(path) for path in folder.parent.glob("data/sefd/*.json")}
+    code = """
+from pathlib import Path
+from skasim.noise import load_sefd_file, sefd_values
+print(json.dumps({k: [float(v) for v in sefd_values(load_sefd_file(Path(p)))]
+                  for k, p in data.items()}))
+"""
+    tables = skasim_metadata()["sefd_tables"]
+    theirs = skasim(code, tmp_path, files)
+    assert set(theirs) == set(tables)
+    for name, values in theirs.items():
+        table = tables[name]
+        ours = table["sefd_jy"] or [table["uniform_sefd_jy"]] * table["n_stations"]
+        assert ours == values, name
+
+
+def test_dump_count():
+    """The number of time steps. SKASim computes it inside a long function that needs Karabo, so
+    the test compares with the line of its source."""
+    src = _skasim_src()
+    if src is None:
+        pytest.skip("no SKASim checkout (set SKASIM_SRC=/path/to/skasim/src)")
+    rule = "n_timesteps = max(1, int(seconds / 7.997))"
+    assert rule in (src / "skasim" / "pipeline.py").read_text()
+    config = _image_plan()
+    for seconds in (5.0, 600.0, 3600.0, 14400.0, 41234.0):
+        config["observation"]["observation_time_s"] = seconds
+        run = resolve_run(config, dump_time_s=SKASIM_PIPELINE_DUMP_S)  # the default is 8 s
+        assert run.n_timesteps == max(1, int(seconds / 7.997))

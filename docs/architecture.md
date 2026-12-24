@@ -23,7 +23,7 @@ Compute endpoints are stateless: each request supplies its configuration, planne
 
 ## SKASim integration and telescope discovery
 
-`skasim_adapter.py` and `registry.py` align with audited `espsrc/skasim` `fix/open-issues` revision `fae01dc`. When the upstream Phase 1 core split lands ([Phase 1 RFC](skasim-phase1-rfc.md)), the adapter and registry will import the schema, `resolve(config)`, and telescope data directly from SKASim while the planner retains the independent estimate engine.
+`skasim_adapter.py` and `registry.py` follow SKASim 0.5.0 (`espsrc/skasim`, revision `3c829e9`). The rules copied from it are temporary, and `tests/test_skasim_parity.py` compares them with SKASim's own code: image geometry, simulated field and beam, WSClean command, SEFD tables, dish diameters, time steps and model files. When the upstream Phase 1 core split lands ([Phase 1 RFC](skasim-phase1-rfc.md)), the adapter and registry will import the schema, `resolve(config)`, and telescope data directly from SKASim while the planner retains the independent estimate engine.
 
 `scripts/sync_skasim_telescopes.py` syncs dish diameters and `data/sefd/*.json` from SKASim with Karabo 0.34.0 OSKAR `.tm` layouts. The packaged snapshot contains 59 layouts across 10 observatories (SKA-MID, SKA-LOW, MeerKAT, VLA, LOFAR Dutch/ILT, e-MERLIN, ALMA, ATCA, CARMA, SMA), all with coordinates (`has_layout = True`). Additional `.tm` directories can be discovered at runtime via `SKASIM_KARABO_ROOT`, `SKASIM_TM_DIR`, or `--tm-dir` (each directory requires `position.txt` and `layout.txt`).
 

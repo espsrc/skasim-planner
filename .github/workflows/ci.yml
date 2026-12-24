@@ -8,8 +8,16 @@ on:
 jobs:
   python:
     runs-on: ubuntu-latest
+    env:
+      SKASIM_SRC: ${{ github.workspace }}/.skasim/src
     steps:
       - uses: actions/checkout@v4
+      # The rules in skasim_adapter.py and wsclean.py are compared with this revision of SKASim.
+      - uses: actions/checkout@v4
+        with:
+          repository: espsrc/skasim
+          ref: 3c829e9f3338f40d3afabec2e6d9170460113926
+          path: .skasim
       - uses: astral-sh/setup-uv@v4
       - uses: actions/setup-python@v5
         with:

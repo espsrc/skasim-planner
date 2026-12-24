@@ -104,7 +104,7 @@ skasim-planner wsclean-commands [--json | --text] [-o FILE]
 
 ## Configuration schema pointers (`src/skasim_planner/skasim_adapter.py`)
 
-The planner's Pydantic v2 configuration models mirror `espsrc/skasim` (`fix/open-issues`, audited revision `fae01dc`):
+The planner's Pydantic v2 configuration models mirror SKASim 0.5.0 (`espsrc/skasim`, revision `3c829e9`; compared with its code in `tests/test_skasim_parity.py`):
 
 | Model class | Purpose | Key fields |
 | --- | --- | --- |

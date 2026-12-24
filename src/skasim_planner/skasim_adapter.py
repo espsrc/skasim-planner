@@ -1,4 +1,7 @@
-"""Planning subset of the SKASim config and runtime rules at commit fae01dc."""
+"""Planning subset of the SKASim config and runtime rules at commit 3c829e9 (0.5.0).
+
+Temporary: these rules belong to SKASim. tests/test_skasim_parity.py compares them with its code.
+"""
 
 from __future__ import annotations
 
