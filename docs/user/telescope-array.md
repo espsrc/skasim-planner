@@ -34,7 +34,7 @@ The six core observatories (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-
 4. **Assembly / configuration** — selects the station subset or configuration, showing station count and maximum baseline.
 
 !!! note "Switching observatories preserves your imaging passes"
-    Switching observatory selects its default configuration, resets the spectral setup to the new observatory's continuum preset for the receiver band that holds your current frequency (e.g. VLA L-band `1500 MHz` / `1000 MHz`, e-MERLIN L-band `1510 MHz` / `512 MHz`; it retunes to a default band when no band holds the frequency), and picks an appropriate noise mode. It never overwrites your imaging passes, FoV, pixel count, or WSClean flags — use **Imaging passes → Suggest** if you want to resize the image to the new primary beam and PSF.
+    Switching observatory selects its default configuration, resets the spectral setup to the new observatory's continuum preset for the receiver band that holds your current frequency (e.g. VLA L-band `1500 MHz` / `1000 MHz`, e-MERLIN L-band `1510 MHz` / `512 MHz`; it retunes to a default band when no band holds the frequency), and picks an appropriate noise mode. It never overwrites your imaging passes, FoV, pixel count, or WSClean flags. If the image no longer suits the new telescope (field far from the primary beam, or too few or too many pixels per beam), a note under the telescope offers **Fit the image**, which does the same as **Imaging passes → Suggest**.
 
 ---
 

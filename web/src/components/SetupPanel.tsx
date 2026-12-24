@@ -671,6 +671,7 @@ export const SetupPanel = memo(function SetupPanel({
     const arr = defaultConfigFor(next, group.arrays);
     const continuum = presets?.continuum[arr?.instrument ?? ""] ?? presets?.continuum[next];
     const instBands = bands[arr?.instrument ?? ""] ?? [];
+    setTelescopeChange({ before: estimate });
     onReceiverChange((prev) => switchObservatory(prev, next, arr, continuum, instBands));
   };
 
@@ -678,6 +679,19 @@ export const SetupPanel = memo(function SetupPanel({
   const pbFwhmDeg = estimate?.kpis.pb_fwhm_deg.value ?? 0;
   const fovRatio = geometry && pbFwhmDeg > 0 ? fov / pbFwhmDeg : null;
   const fovMismatch = fovRatio != null && (fovRatio < 0.05 || fovRatio > 5) ? fovRatio : null;
+
+  // After a change of telescope, offer to fit the image; it is never changed silently.
+  // `before` is the estimate of the old telescope: wait for the new one.
+  const [telescopeChange, setTelescopeChange] = useState<{ before: typeof estimate } | null>(null);
+  const overSampled = pxPerBeam != null && pxPerBeam > 20;
+  const oddField = fovRatio != null && (fovMismatch != null || fovRatio > 2);
+  const imageMisfit = telescopeChange && geometry && estimate !== telescopeChange.before
+    && (fovMismatch != null || underSampled || overSampled)
+    ? [
+        oddField ? `the field is ${sig(fovRatio, 2)} times the primary beam` : null,
+        underSampled || overSampled ? `there are ${sig(pxPerBeam, 2)} pixels across the synthesised beam` : null,
+      ].filter(Boolean).join(" and ")
+    : null;
 
   const addPass = () => {
     let index = state.config.imaging.length + 1;
@@ -1108,6 +1122,7 @@ export const SetupPanel = memo(function SetupPanel({
                   onChange={(e) => {
                     const arr = obsArrays.find((t) => telescopeKey(t) === e.target.value);
                     if (!arr) return;
+                    setTelescopeChange({ before: estimate });
                     onReceiverChange((prev) => ({
                       ...prev,
                       config: {
@@ -1173,6 +1188,25 @@ export const SetupPanel = memo(function SetupPanel({
                   )}
                 </select>
               </Prop>
+            )}
+            {imageMisfit && currentTel && activePass && (
+              <div className="inline-hint" role="status" data-testid="fit-image">
+                <span>
+                  <b>The image “{activePass.tag}” does not suit {isSka ? `${observatory} ${currentTel.label}` : currentTel.label}:</b> {imageMisfit}.
+                </span>
+                <div className="hint-actions">
+                  <button
+                    className="btn btn-sm btn-primary"
+                    onClick={suggestPass}
+                    title="Sets the field from the primary beam and the pixels from the synthesised beam"
+                  >
+                    Fit the image
+                  </button>
+                  <button className="btn btn-sm" onClick={() => setTelescopeChange(null)}>
+                    Keep it
+                  </button>
+                </div>
+              </div>
             )}
             {noLayout && currentTel && (
               <div className="inline-hint" role="note">
