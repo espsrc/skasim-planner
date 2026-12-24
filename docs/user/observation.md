@@ -106,7 +106,7 @@ Set **Duration** in **s**, **min**, or **h** (`1 s` to `30 d`), or drag the loga
 
 The same setting appears in the **Beam & track** tab, where the excluded part of the observed track is drawn dashed red. Neither SKASim nor the planner's telescope registry defines per-telescope limits; `15°` suits dishes, and for aperture arrays (SKA-LOW, LOFAR) a higher value such as `30°`–`45°` gives conservative estimates.
 
-If the whole track is below the limit (or the target never rises), the estimates stop with an error (`track_below_min_elevation` or `never_rises`) that says what to change. The exported SKASim config is not affected (see the notes below).
+If the whole track is below the limit (or the target never rises), the estimates stop with an error (`track_below_min_elevation` or `never_rises`) that says what to change. When the target is too low for the telescope all day, the message offers **Move target to Dec …** (same right ascension, 60° high at transit; the demo sky models move with it) and, when the target does rise, **Observe down to …°**. The exported SKASim config is not affected (see the notes below).
 
 ### Time for rms solver
 

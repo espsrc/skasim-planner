@@ -39,6 +39,7 @@ import {
 } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadBlob, downloadTextFile } from "./utils/canvasExport";
+import { fmtSkasimCenter } from "./utils/format";
 import { useUvRange } from "./utils/uvRange";
 import {
   ALL_MANAGED_KEYS,
@@ -83,7 +84,7 @@ import {
 } from "./utils/session";
 import { forgetReloadedPlan, keepPlan, lastPlan, reloadedPlan, type SavedPlan } from "./utils/autosave";
 import { sameJson } from "./utils/mergeConfig";
-import { looksLikeCoordinates } from "./utils/target";
+import { looksLikeCoordinates, lowTarget, type LowTarget } from "./utils/target";
 
 const SETUP_MIN_W = 270;
 const SETUP_MAX_W = 560;
@@ -2362,6 +2363,30 @@ export function App() {
     focusTimer.current = window.setTimeout(() => setFocusedSection(null), 1800);
   }, [updateState]);
 
+  // No estimate because the target is too low for this telescope: what the user could change.
+  const [tooLow, setTooLow] = useState<LowTarget | null>(null);
+  const siteLat = currentTel?.lat_deg;
+  const minElDeg = state?.min_el_deg;
+  useEffect(() => {
+    setTooLow(null);
+    if (failures.estimate == null || siteLat == null || minElDeg == null) return;
+    let active = true;
+    planCentre()
+      .then((centre) => active && setTooLow(centre && lowTarget(siteLat, centre, minElDeg)))
+      .catch(() => undefined); // the position itself is the problem, and the banner says so
+    return () => {
+      active = false;
+    };
+  }, [failures.estimate, siteLat, minElDeg, state?.config.center, planCentre]);
+  /** Same right ascension, a declination this telescope can see. The demo field goes with it. */
+  const moveTarget = (target: LowTarget) => {
+    updateState((prev) => ({
+      ...prev,
+      config: { ...prev.config, center: fmtSkasimCenter(target.raDeg, target.decDeg) },
+    }));
+    void recentreDemos([target.raDeg, target.decDeg]);
+  };
+
   if (!state || reopening) {
     return (
       <div className="app-loading">
@@ -2542,6 +2567,25 @@ export function App() {
                 >
                   Try again
                 </button>
+              )}
+              {tooLow && errorSource.current !== "other" && (
+                <>
+                  <button
+                    className="btn btn-sm btn-primary"
+                    title="Same right ascension; at this declination the target reaches 60° elevation here"
+                    onClick={() => moveTarget(tooLow)}
+                  >
+                    Move target to Dec {tooLow.decDeg < 0 ? "−" : "+"}{Math.abs(tooLow.decDeg)}°
+                  </button>
+                  {tooLow.minElDeg != null && (
+                    <button
+                      className="btn btn-sm"
+                      onClick={() => updateState((prev) => ({ ...prev, min_el_deg: tooLow.minElDeg! }))}
+                    >
+                      Observe down to {tooLow.minElDeg}°
+                    </button>
+                  )}
+                </>
               )}
               <button className="btn btn-sm" onClick={() => clearError()}>
                 Dismiss
