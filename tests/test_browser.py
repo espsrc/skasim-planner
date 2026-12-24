@@ -179,3 +179,22 @@ def test_missing_files_are_asked_for_until_dismissed(page, server):
     page.reload()
     expect(page.locator(RMS)).to_contain_text("Jy/b")
     expect(notice).to_have_count(0)
+
+
+def test_config_draft_and_a_changed_plan(page):
+    editor = page.locator("textarea.code-input").first
+    expect(page.locator(RMS)).to_contain_text("Jy/b")
+    page.get_by_role("tab", name="Config").click()
+    expect(editor).to_have_value(re.compile("SKA-MID-AAstar"))
+    original = editor.input_value()
+    editor.fill(original + " ")
+    editor.fill(original)  # undone by hand: not a draft
+    choose(page, "MeerKAT")
+    expect(editor).to_have_value(re.compile("MeerKAT"))
+
+    editor.fill(editor.input_value().replace('"clean_iterations": 10000', '"clean_iterations": 77'))
+    choose(page, "VLA")
+    page.get_by_role("button", name=re.compile("Download run bundle")).click()
+    expect(page.get_by_text("Apply or discard the edits first")).to_be_visible()
+    page.get_by_role("button", name="Apply to plan").click()
+    expect(editor).to_have_value(re.compile(r'"VLA"[\s\S]*"clean_iterations": 77'))

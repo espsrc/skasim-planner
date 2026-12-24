@@ -14,6 +14,13 @@ test("edits in the Config tab are applied on top of a plan that changed meanwhil
   });
   // The edit wins over a change of the same value; a removed key stays removed.
   assert.deepEqual(mergeEdits({ a: 1, b: 2 }, { a: 3 }, { a: 4, b: 2 }), { a: 3 });
+  // Imaging passes are matched by tag, also after one was added or removed in the plan.
+  const pass = (tag: string, robust = 0) => ({ tag, robust });
+  assert.deepEqual(mergeEdits([pass("a")], [pass("a", 0.5)], [pass("a"), pass("a-copy")]), [pass("a", 0.5), pass("a-copy")]);
+  assert.deepEqual(mergeEdits([pass("a"), pass("b")], [pass("a"), pass("b", 2)], [pass("b"), pass("c")]), [pass("b", 2), pass("c")]);
+  assert.deepEqual(mergeEdits([pass("a"), pass("b")], [pass("b")], [pass("a", 1), pass("b", 1)]), [pass("b", 1)]);
+  assert.deepEqual(mergeEdits([pass("a")], [pass("a"), pass("new")], [pass("a", 1)]), [pass("a", 1), pass("new")]);
+  assert.throws(() => mergeEdits([pass("a"), pass("b")], [pass("a", 2), pass("b")], [pass("b"), pass("c")]), /no longer has it/);
   // Lists of another length cannot be matched item by item.
   assert.deepEqual(mergeEdits([1, 2], [1, 2, 3], [9, 2]), [1, 2, 3]);
   assert.ok(sameJson({ a: 1, b: [1, 2] }, { b: [1, 2], a: 1 }));

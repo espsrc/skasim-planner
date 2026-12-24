@@ -272,8 +272,15 @@ export function ConfigTab({
   const configBytes = useMemo(() => (text ? new Blob([text]).size : 0), [text]);
   const bundleCount = 1 + files.length;
   const bundleBytes = configBytes + files.reduce((n, f) => n + (f.bytes ?? 0), 0);
+  /** The edited text is based on an earlier plan: exporting it would undo the later changes. */
+  const outdatedDraft = () => {
+    if (!planChanged) return false;
+    setBundleErr("The plan has changed since you began editing the config. Apply or discard the edits first.");
+    return true;
+  };
   const downloadConfig = () => downloadTextFile(text, CONFIG_FILENAME, "application/json");
   const downloadBundle = async () => {
+    if (outdatedDraft()) return;
     setBundling(true);
     setBundleErr(null);
     try {
@@ -286,11 +293,14 @@ export function ConfigTab({
   };
 
   const editText = (next: string) => {
-    onDraftChange({ text: next, base: savedDraft?.base ?? exportedJson });
+    const base = savedDraft?.base ?? exportedJson;
+    // Undone by hand: no longer a draft, so the editor follows the plan again.
+    onDraftChange(next === base ? null : { text: next, base });
     setApplyResult(null);
   };
   const discardEdits = () => {
     onDraftChange(null);
+    setBundleErr(null);
     setApplyResult(null);
   };
   const applyEdits = async () => {
@@ -299,13 +309,14 @@ export function ConfigTab({
     const edited = JSON.parse(savedDraft.text) as Record<string, unknown>;
     // Sky models live in the planner session (Target & sky models), not in this JSON.
     const modelsEdited = JSON.stringify(base.models ?? null) !== JSON.stringify(edited?.models ?? null);
-    // The plan may have changed since the editing began: only what was edited here is applied.
-    const merged = exportedJson ? mergeEdits(base, edited, JSON.parse(exportedJson)) : edited;
-    if (typeof merged === "object" && merged !== null) delete (merged as Record<string, unknown>).models;
     setApplying(true);
     try {
+      // The plan may have changed since the editing began: only what was edited here is applied.
+      const merged = exportedJson ? mergeEdits(base, edited, JSON.parse(exportedJson)) : edited;
+      if (typeof merged === "object" && merged !== null) delete (merged as Record<string, unknown>).models;
       const checks = await onApplyEdits(JSON.stringify(merged));
       onDraftChange(null);
+      setBundleErr(null);
       setApplyResult({
         ok: true,
         message: modelsEdited
@@ -590,7 +601,9 @@ export function ConfigTab({
               <button
                 className="btn"
                 disabled={!text || !!parseError}
-                onClick={downloadConfig}
+                onClick={() => {
+                  if (!outdatedDraft()) downloadConfig();
+                }}
                 title="Only the config file; place the sky-model files next to it yourself"
               >
                 Config only
