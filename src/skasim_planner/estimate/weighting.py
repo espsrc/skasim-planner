@@ -309,6 +309,8 @@ class Weights:
     sample_uv: object = field(default=None, repr=False)
     #: Weighted visibilities as (u, v, weight, cell size), or None: use the uv tracks.
     beam_cells: Callable[[], tuple] | None = field(default=None, repr=False)
+    #: Channels in ``beam_cells``.
+    beam_frequencies_mhz: np.ndarray | None = field(default=None, repr=False)
     #: The gains are those of one output channel; others take them at the same baselines.
     per_channel: bool = False
     _channel_psf_cache: dict = field(default_factory=dict, repr=False, compare=False)
@@ -756,6 +758,7 @@ def compute_channel_weights(run, tag, freq_mhz: float, *, exact=False) -> Weight
         briggs_gain=briggs_gain,
         fallback_gain=fallback_gain,
         beam_cells=beam_cells,
+        beam_frequencies_mhz=f_arr,
         per_channel=True,
     )
 
@@ -869,6 +872,7 @@ def compute_weights(run, uv, tag, *, exact=False):
         briggs_gain=briggs_gain,
         fallback_gain=fallback_gain,
         beam_cells=beam_cells,
+        beam_frequencies_mhz=run.channel_frequencies_mhz if reference is None else reference,
         per_channel=reference is not None,
     )
     wt = natural * result.gain_on(uv)

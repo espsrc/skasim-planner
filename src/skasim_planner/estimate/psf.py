@@ -470,8 +470,8 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
         if weights.density.frequencies_mhz is not None
         else uv_subband_freqs(run)
     )
-    if weights.beam_cells is not None and not weights.per_channel:
-        density_freqs = run.channel_frequencies_mhz  # the cells hold every channel
+    if weights.beam_cells is not None:
+        density_freqs = weights.beam_frequencies_mhz
     umax *= np.asarray(density_freqs, dtype=np.float64).max() / uv.frequencies_mhz.max()
     u_active = umax
     wy, wx = np.nonzero(weights.gain)

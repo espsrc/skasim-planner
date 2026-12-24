@@ -235,3 +235,13 @@ def test_simultaneous_requests_keep_their_own_gains(monkeypatch):
 
     monkeypatch.setattr(weighting._FineCells, "uv", interrupted)
     assert np.array_equal(uniform_ish.beam_cells()[2], expected)
+
+
+@pytest.mark.parametrize("robust", [-2.0, 0.0])
+def test_beam_of_one_wide_output_channel_is_that_of_the_band(robust):
+    """The beam image must resolve the fringes of the highest frequency, not of the centre."""
+    case = ("MeerKAT", None, "10h -30d", 1284, 800, 64, 3600, 1.0, 4096)
+    band = compute_psf_detail(_run(case, robust, spectral_mode="continuum"))
+    channel = compute_psf_detail(_run(case, robust, spectral_mode="cube", channels_out=1))
+    assert channel.maj_arcsec == pytest.approx(band.maj_arcsec, rel=0.001)
+    assert channel.min_arcsec == pytest.approx(band.min_arcsec, rel=0.001)
