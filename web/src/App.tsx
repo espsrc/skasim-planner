@@ -79,7 +79,10 @@ import {
   type SessionUi,
   type SetupUi,
   type TabId,
+  SESSION_FORMAT_VERSION,
 } from "./utils/session";
+import { forgetReloadedPlan, keepPlan, lastPlan, reloadedPlan, type SavedPlan } from "./utils/autosave";
+import { sameJson } from "./utils/mergeConfig";
 import { looksLikeCoordinates } from "./utils/target";
 
 const SETUP_MIN_W = 270;
@@ -538,19 +541,35 @@ export function App() {
 
   // Initial bootstrap: health, telescopes, presets, default state + 3 demo models
   const [bootAttempt, setBootAttempt] = useState(0);
+  /** Plan of this tab before the page was reloaded, while it is being opened. */
+  const [reopening, setReopening] = useState<SavedPlan | null>(null);
+  /** Plan of an earlier visit, offered in a banner. */
+  const [offeredPlan, setOfferedPlan] = useState<SavedPlan | null>(null);
   useEffect(() => {
     let active = true;
-    Promise.all([api.health(), api.telescopes(), api.presets(), api.loadDemos(null, 150.0, -30.0)])
+    const kept = reloadedPlan();
+    Promise.all([
+      api.health(), api.telescopes(), api.presets(), kept ? null : api.loadDemos(null, ...DEMO_CENTER),
+    ])
       .then(([health, tel, pre, demoRes]) => {
         if (!active) return;
         setAllowLocalPaths(health.allow_local_paths);
         setTelescopes(tel.telescopes);
         setBands(tel.bands);
         setPresets(pre);
-        setSessionId(demoRes.session_id);
-        setModels(demoRes.models);
         for (const s of [pre.default_state, pre.hi_state]) if (s) PRESET_TITLES.add(s.title);
+        if (kept) {
+          // The page was reloaded: the effect below opens the plan it had.
+          setSessionId(kept.sessionId);
+          setReopening(kept);
+          return;
+        }
+        if (demoRes) {
+          setSessionId(demoRes.session_id);
+          setModels(demoRes.models);
+        }
         setState(pre.default_state);
+        setOfferedPlan(lastPlan());
       })
       .catch((e) => {
         if (active) setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -1902,6 +1921,69 @@ export function App() {
     } : null);
   }, [flagKeyFor, applySessionUi, rebuildSessionModels, centreResetKey, layoutResetKey, uvResetKey, clearError]);
 
+  // After a reload: the plan this tab had. If it cannot be opened, the default plan.
+  useEffect(() => {
+    if (!reopening || !telescopes.length) return;
+    let active = true;
+    importSessionText(reopening.text)
+      .catch(async (e) => {
+        forgetReloadedPlan();
+        const res = await api.loadDemos(null, ...DEMO_CENTER);
+        if (!active) return;
+        setSessionId(res.session_id);
+        setModels(res.models);
+        setState(cbDepsRef.current.presets!.default_state);
+        setErrorBanner(`The plan of this tab could not be opened again: ${e instanceof Error ? e.message : String(e)}`);
+      })
+      .catch((e) => active && setErrorBanner(e instanceof Error ? e.message : String(e)))
+      .finally(() => active && setReopening(null));
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reopening, telescopes]);
+
+  const keepCurrentPlan = useCallback(() => {
+    const { state: st, flaggedStations: fSt, models: ms, demoCenter: dc, presets: pre } = cbDepsRef.current;
+    const ui = sessionUiRef.current;
+    if (!st || !ui) return;
+    const changed = !sameJson(st.config, pre?.default_state.config) || st.title !== pre?.default_state.title ||
+      ms.some((m) => !m.demo);
+    keepPlan({
+      sessionId: sessionRef.current,
+      title: st.title,
+      savedAt: Date.now(),
+      text: JSON.stringify({
+        format: "skasim-planner-session",
+        format_version: SESSION_FORMAT_VERSION,
+        state: { ...st, flagged_stations: fSt },
+        ui: writeSessionUi(ui),
+        sky_models: writeSessionModels(ms, dc),
+      }),
+    }, changed);
+  }, []);
+  // Shortly after every change of the plan, and with the final view when the page goes away.
+  useEffect(() => {
+    if (!state || reopening) return;
+    const timer = window.setTimeout(keepCurrentPlan, 500);
+    window.addEventListener("pagehide", keepCurrentPlan);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pagehide", keepCurrentPlan);
+    };
+  }, [state, flaggedStations, models, sessionId, reopening, keepCurrentPlan]);
+
+  const openOfferedPlan = async (plan: SavedPlan) => {
+    setOfferedPlan(null);
+    // Its uploaded files, if the server still has them.
+    if (plan.sessionId) setSessionId(plan.sessionId);
+    try {
+      await importSessionText(plan.text);
+    } catch (e) {
+      showError("other", e);
+    }
+  };
+
   /** Open a planner session or a SKASim config, telling them apart by the session envelope. */
   const openPlannerFile = useCallback(async (file: File): Promise<{ kind: "session" | "config"; checks: DiagnosticCheck[] }> => {
     const txt = await file.text();
@@ -2280,7 +2362,7 @@ export function App() {
     focusTimer.current = window.setTimeout(() => setFocusedSection(null), 1800);
   }, [updateState]);
 
-  if (!state) {
+  if (!state || reopening) {
     return (
       <div className="app-loading">
         <img src="/skasim-logo.png" alt="SKASim" className="app-loading-logo" />
@@ -2462,6 +2544,22 @@ export function App() {
                 </button>
               )}
               <button className="btn btn-sm" onClick={() => clearError()}>
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {offeredPlan && (
+            <div className="info-banner" role="status" data-testid="last-plan">
+              <span>
+                <b>Your last plan is still here:</b> “{offeredPlan.title}”, {new Date(offeredPlan.savedAt).toLocaleString([], {
+                  day: "numeric", month: "short", year: "numeric", hour: "2-digit", minute: "2-digit",
+                })}.
+              </span>
+              <button className="btn btn-sm btn-primary" onClick={() => void openOfferedPlan(offeredPlan)}>
+                Open it
+              </button>
+              <button className="btn btn-sm" onClick={() => setOfferedPlan(null)}>
                 Dismiss
               </button>
             </div>

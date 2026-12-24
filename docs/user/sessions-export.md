@@ -100,6 +100,10 @@ The **Run the full simulation** card in the **Config** tab also lists any items 
 - **Observation summary (`.json`):** machine-readable structured JSON equivalent of the summary (same structure emitted by `skasim-planner estimate plan.json --json`).
 - **Save planner session (`.json`):** saves the plan, the display and the sky-model recipe (below) so you can reopen it later with **Open…**. It is **not** a SKASim input file.
 
+### The plan in your browser
+
+The plan, the display and the list of sky models of a browser tab are also kept in the browser itself. Reloading the page opens them again. A new visit starts with the default plan and offers **Your last plan** in a banner. Uploaded files are reused while the planner server still has them; after it restarts, the banner names the files to add again. Nothing is sent anywhere, and saving a session file is still the way to keep a plan for good or to share it.
+
 ### What a planner session contains
 
 A session file (`skasim-planner-session.json`, format version 2) has three parts. Opening it restores them in this order: the plan and the display together, then the sky models.

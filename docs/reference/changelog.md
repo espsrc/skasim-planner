@@ -54,6 +54,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Realistic smearing: the transformed sources are kept, so a new image of the same field (another noise seed, robust or colour scale) skips that step.
 - Requests that the browser has already replaced are skipped when they are still waiting; the server never noticed them before.
 - A preview that the browser replaces while it is being computed stops soon after, instead of delaying the next one.
+- The plan survives a reload of the page, and a new visit offers the last plan.
 
 ### Robustness
 
