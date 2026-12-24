@@ -115,10 +115,11 @@ def test_client_chosen_session_id_not_adopted(client):
     r = client.post(
         "/api/models", files={"file": ("sky.csv", raw)}, data={"session_id": "attacker-chosen"}
     )
-    assert r.status_code == 200
-    sid = r.json()["session_id"]
-    assert sid != "attacker-chosen"
-    # The server-issued ID keeps working.
+    assert r.status_code == 410
+    listed = client.get("/api/models", params={"session_id": "attacker-chosen"})
+    assert listed.json()["models"] == []
+    # A server-issued ID works, and keeps working.
+    sid = client.post("/api/models", files={"file": ("sky.csv", raw)}).json()["session_id"]
     r2 = client.post("/api/models", files={"file": ("sky.csv", raw)}, data={"session_id": sid})
     assert r2.json()["session_id"] == sid
 

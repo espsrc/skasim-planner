@@ -34,7 +34,8 @@ interface Props {
   estimate: EstimateResponse | null;
   /** Planner request (config, flags, models, title) for /api/wsclean-commands; null: not ready. */
   wscleanRequest: Record<string, unknown> | null;
-  sessionId: string | null;
+  /** Runs a request on the page's server session, restoring lost sky models if needed. */
+  inSession: <T>(call: (sid: string | null, modelIds: string[]) => Promise<T>) => Promise<T>;
   modelIds: string[];
   allowLocalPaths: boolean;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
@@ -164,7 +165,7 @@ export function ConfigTab({
   state,
   estimate,
   wscleanRequest,
-  sessionId,
+  inSession,
   modelIds,
   allowLocalPaths,
   onChange,
@@ -205,8 +206,7 @@ export function ConfigTab({
     setFiles([]);
     setExternalFiles([]);
     setExportErr(null);
-    api
-      .exportConfig(state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues)
+    inSession((sid, ids) => api.exportConfig(state.config, state.extra_flags, sid, ids, mergeCatalogues))
       .then((res) => {
         if (!active) return;
         setExportedJson(res.json);
@@ -222,7 +222,7 @@ export function ConfigTab({
     return () => {
       active = false;
     };
-  }, [state.config, state.extra_flags, sessionId, modelIds, mergeCatalogues]);
+  }, [state.config, state.extra_flags, inSession, modelIds, mergeCatalogues]);
 
   // WSClean commands (SKASim rule), refreshed with the plan.
   const [ws, setWs] = useState<WscleanCommandsResponse | null>(null);
@@ -231,8 +231,7 @@ export function ConfigTab({
     if (!wscleanRequest) return;
     let active = true;
     setWsErr(null);
-    api
-      .wscleanCommands(wscleanRequest)
+    inSession((sid, ids) => api.wscleanCommands({ ...wscleanRequest, session_id: sid, model_ids: ids }))
       .then((res) => {
         if (active) setWs(res);
       })
@@ -244,7 +243,7 @@ export function ConfigTab({
     return () => {
       active = false;
     };
-  }, [wscleanRequest]);
+  }, [wscleanRequest, inSession]);
   const wsCount = ws ? ws.passes.filter((p) => p.argv).length : 0;
   const downloadWsclean = () => ws && downloadTextFile(ws.script, ws.filename, "text/x-shellscript");
 

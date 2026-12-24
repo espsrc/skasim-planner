@@ -111,6 +111,8 @@ Each model row displays its colour swatch (matching its footprint on the **Sky**
 - **Expand (click model name):** reveals the SKASim type, centre/span (and original centre when moved), detectability summary (**Apparent flux**, **Peak Jy/beam**, **Peak S/N**, count of sources `≥ 5σ`, and **`Larger than LAS`** badge if the source exceeds the array's largest angular scale), plus **Move to phase centre** / **Restore original position**, **Download JSON** (for catalogues), or **Attach α FITS…** / **Attach .tt1 folder…** (for images).
 - **Remove (`✕`):** deletes the model from the current session.
 
+If the server no longer has the page's sky models (it was restarted, or a shared server ended an idle session), the planner rebuilds the demo, background and builder models itself. A banner names the uploaded files to load again, and an export stops until you have seen it.
+
 <figure markdown="span">
   ![Comparison before and after moving the FR II radio galaxy model to the phase centre](../assets/screenshots/annotated/compare-move-to-center.webp){ .screenshot }
   <figcaption><strong>Move model to phase centre</strong> applied to the demo FR II radio galaxy (SKA-MID AA*, Band 2, zoom 2×).</figcaption>

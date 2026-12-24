@@ -2216,7 +2216,7 @@ def build_router() -> APIRouter:
         entries = store.list_models(session_id)
         entry = next((m for m in entries if m.model_id == model_id), None)
         if entry is None:
-            raise HTTPException(404, "Unknown session model")
+            raise HTTPException(404, "This sky model is no longer on the server. Load it again.")
         if entry.descriptor.kind != "component_sky_model":
             raise HTTPException(422, "Only component sky models have a catalogue")
         return entry.descriptor.catalogue_json()

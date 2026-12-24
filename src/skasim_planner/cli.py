@@ -34,6 +34,16 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _seconds(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"invalid number of seconds: {value!r}") from exc
+    if not 0 <= parsed < float("inf"):
+        raise argparse.ArgumentTypeError("must be 0 or a positive number of seconds")
+    return parsed
+
+
 def _default_serve_threads() -> int:
     return max(1, min(8, os.cpu_count() or 1))
 
@@ -109,15 +119,19 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         )
         return 1
     port = int(sock.getsockname()[1])
-    allow_local = _is_loopback_host(host) and not args.disable_local_paths
+    own_machine = _is_loopback_host(host)
+    allow_local = own_machine and not args.disable_local_paths
+    ttl = args.session_ttl
+    if ttl is None:  # on the user's own machine, sessions last as long as the server
+        ttl = 0.0 if own_machine else 3600.0
     app = create_app(
         allow_local_paths=allow_local,
         max_upload_bytes=int(args.max_upload_mb * 1024 * 1024),
-        session_ttl_seconds=float(args.session_ttl),
+        session_ttl_seconds=ttl or None,
     )
     url = _display_url(host, port)
     print(f"skasim-planner v{__version__} listening on {url}", flush=True)
-    if not args.no_browser and _is_loopback_host(host):
+    if not args.no_browser and own_machine:
         threading.Timer(0.8, lambda: webbrowser.open(url)).start()
     server = uvicorn.Server(uvicorn.Config(app, host=host, port=port, log_level=args.log_level))
     try:
@@ -316,7 +330,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="Disable local filesystem model loading even on localhost.",
     )
     p_serve.add_argument("--max-upload-mb", type=float, default=256.0)
-    p_serve.add_argument("--session-ttl", type=float, default=3600.0)
+    p_serve.add_argument(
+        "--session-ttl",
+        type=_seconds,
+        metavar="SECONDS",
+        help="Forget a page's sky models after this idle time; 0 keeps them as long as the server "
+        "runs (default: 0 on localhost, 3600 on other hosts).",
+    )
     p_serve.add_argument("--log-level", default="warning")
     p_serve.add_argument(
         "--threads",

@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -44,6 +44,19 @@ logger = logging.getLogger(__name__)
 
 class SessionLimitError(ValueError):
     """The requested addition exceeds a configured storage limit."""
+
+
+class SessionGoneError(Exception):
+    """A request names a session, or sky models in it, that this server does not have."""
+
+    def __init__(self, missing: Iterable[str] = ()) -> None:
+        self.missing = tuple(missing)
+        super().__init__(
+            f"These sky models are not on the server: {', '.join(self.missing)}. Load them again."
+            if self.missing
+            else "This session has ended on the server (it was idle too long, or the server was "
+            "restarted), so its sky models are gone. Load them again in a new session."
+        )
 
 
 @contextmanager
@@ -145,6 +158,9 @@ class SessionStore:
 
     Designed with zero cross-session shared mutable state so the same FastAPI app
     works both locally and behind a multi-user reverse proxy on espSRC.
+
+    With ``ttl_seconds=None`` sessions never expire. They then share the storage of two full
+    sessions, and the least recently used ones make room for new models.
     """
 
     def __init__(
@@ -153,7 +169,7 @@ class SessionStore:
         max_upload_bytes: int = 256 * 1024 * 1024,
         max_session_bytes: int | None = None,
         max_sessions: int = 64,
-        ttl_seconds: float = 3600.0,
+        ttl_seconds: float | None = 3600.0,
         allow_local_paths: bool = False,
         base_dir: Path | None = None,
     ) -> None:
@@ -164,12 +180,12 @@ class SessionStore:
         self.max_sessions = max_sessions
         if min(self.max_upload_bytes, self.max_session_bytes, self.max_sessions) < 1:
             raise ValueError("Session limits must be positive")
-        self.ttl_seconds = float(ttl_seconds)
+        self.ttl_seconds = None if ttl_seconds is None else float(ttl_seconds)
         self.allow_local_paths = bool(allow_local_paths)
         self._owns_base = base_dir is None
         self._owner_lock_fd: int | None = None
         if base_dir is None:
-            _sweep_orphan_temp_dirs(max_age_s=max(self.ttl_seconds * 2.0, 7200.0))
+            _sweep_orphan_temp_dirs(max_age_s=max((self.ttl_seconds or 0.0) * 2.0, 7200.0))
         self._base_dir = (
             Path(base_dir)
             if base_dir is not None
@@ -207,28 +223,34 @@ class SessionStore:
 
     def cleanup_expired(self) -> int:
         """Remove expired sessions and return how many were purged."""
+        if self.ttl_seconds is None:
+            return 0
         now = time.monotonic()
-        removed = 0
         with self._lock:
             expired = [
-                sid
-                for sid, bucket in self._sessions.items()
+                bucket
+                for bucket in self._sessions.values()
                 if bucket.active_ops == 0 and now - bucket.last_access > self.ttl_seconds
             ]
-            for sid in expired:
-                bucket = self._sessions.pop(sid)
-                shutil.rmtree(bucket.root_dir, ignore_errors=True)
-                removed += 1
-        return removed
+            for bucket in expired:
+                self._drop(bucket)
+        return len(expired)
+
+    def _drop(self, bucket: SessionBucket) -> None:
+        """Forget a session and delete its files."""
+        self._sessions.pop(bucket.session_id, None)
+        shutil.rmtree(bucket.root_dir, ignore_errors=True)
 
     def get_or_create(self, session_id: str | None = None) -> SessionBucket:
-        self.cleanup_expired()
+        """The named session, or a new one when no ID is given.
+
+        IDs are always issued here. An unknown one is refused instead of being replaced by an
+        empty session, in which the caller's other models would be missing without a word.
+        """
         with self._lock:
-            if session_id and session_id in self._sessions:
-                bucket = self._sessions[session_id]
-                bucket.last_access = time.monotonic()
-                return bucket
-            # Only server-issued IDs: an unknown or expired client ID gets a fresh one.
+            if session_id:
+                return self._named(session_id)
+            self.cleanup_expired()
             sid = uuid.uuid4().hex
             if len(self._sessions) >= self.max_sessions:
                 evictable = [b for b in self._sessions.values() if b.active_ops == 0]
@@ -236,9 +258,7 @@ class SessionStore:
                     raise SessionLimitError(
                         "Maximum concurrent active session uploads reached; retry shortly."
                     )
-                oldest = min(evictable, key=lambda item: item.last_access)
-                del self._sessions[oldest.session_id]
-                shutil.rmtree(oldest.root_dir, ignore_errors=True)
+                self._drop(min(evictable, key=lambda item: item.last_access))
             root = self._base_dir / sid
             root.mkdir(parents=True, exist_ok=True)
             bucket = SessionBucket(session_id=sid, root_dir=root)
@@ -255,6 +275,12 @@ class SessionStore:
                 bucket.last_access = time.monotonic()
             return bucket
 
+    def _named(self, session_id: str | None) -> SessionBucket:
+        bucket = self.get(session_id)
+        if bucket is None:
+            raise SessionGoneError
+        return bucket
+
     def list_models(self, session_id: str | None) -> list[StoredModel]:
         with self._lock:
             bucket = self.get(session_id)
@@ -262,7 +288,7 @@ class SessionStore:
 
     def clear_models(self, session_id: str | None) -> SessionBucket:
         with self._lock:
-            bucket = self.get_or_create(session_id)
+            bucket = self.get(session_id) or self.get_or_create()
             for entry in list(bucket.models.values()):
                 for p in (entry.file_path, entry.alpha_path):
                     if p is not None and p.parent == bucket.root_dir:
@@ -272,8 +298,17 @@ class SessionStore:
 
     def _check_size(self, bucket, entries, *, replacing=()):
         used = sum(m.storage_bytes for mid, m in bucket.models.items() if mid not in replacing)
-        if used + sum(entries) > self.max_session_bytes:
+        used += sum(entries)
+        if used > self.max_session_bytes:
             raise SessionLimitError("Models exceed the session storage limit.")
+        if self.ttl_seconds is not None:
+            return
+        # Sessions that never expire: drop the least recently used beyond two full sessions.
+        others = [b for b in self._sessions.values() if b is not bucket]
+        for other in sorted(others, key=lambda b: b.last_access, reverse=True):
+            used += sum(m.storage_bytes for m in other.models.values())
+            if used > 2 * self.max_session_bytes and other.active_ops == 0:
+                self._drop(other)
 
     def load_demos(
         self,
@@ -932,8 +967,8 @@ class SessionStore:
 
     def set_enabled(self, session_id: str, model_id: str, enabled: bool) -> StoredModel:
         with self._lock:
-            bucket = self.get(session_id)
-            if bucket is None or model_id not in bucket.models:
+            bucket = self._named(session_id)
+            if model_id not in bucket.models:
                 raise KeyError(f"Model {model_id!r} not found.")
             entry = bucket.models[model_id]
             entry.enabled = bool(enabled)
@@ -952,16 +987,16 @@ class SessionStore:
             ra_norm = 0.0
         while True:
             with self._lock:
-                bucket = self.get(session_id)
-                if bucket is None or model_id not in bucket.models:
+                bucket = self._named(session_id)
+                if model_id not in bucket.models:
                     raise KeyError(f"Model {model_id!r} not found.")
                 entry = bucket.models[model_id]
                 base = entry.original_descriptor or entry.descriptor
             # The per-source / WCS work runs outside the store-wide lock.
             moved = move_model_to_center(base, target_ra_deg, target_dec_deg)
             with self._lock:
-                bucket = self.get(session_id)
-                if bucket is None or bucket.models.get(model_id) is not entry:
+                bucket = self._named(session_id)
+                if bucket.models.get(model_id) is not entry:
                     raise KeyError(f"Model {model_id!r} not found.")
                 if (entry.original_descriptor or entry.descriptor) is not base:
                     continue  # replaced concurrently (e.g. alpha attached): redo from the new base
@@ -972,8 +1007,8 @@ class SessionStore:
 
     def restore_model(self, session_id: str, model_id: str) -> StoredModel:
         with self._lock:
-            bucket = self.get(session_id)
-            if bucket is None or model_id not in bucket.models:
+            bucket = self._named(session_id)
+            if model_id not in bucket.models:
                 raise KeyError(f"Model {model_id!r} not found.")
             entry = bucket.models[model_id]
             if entry.original_descriptor is not None:
@@ -983,10 +1018,10 @@ class SessionStore:
             return entry
 
     def delete_model(self, session_id: str, model_id: str) -> None:
-        bucket = self.get(session_id)
-        if bucket is None or model_id not in bucket.models:
-            raise KeyError(f"Model {model_id!r} not found.")
         with self._lock:
+            bucket = self._named(session_id)
+            if model_id not in bucket.models:
+                raise KeyError(f"Model {model_id!r} not found.")
             entry = bucket.models.pop(model_id)
             for p in (entry.file_path, entry.alpha_path):
                 if p is not None and p.parent == bucket.root_dir:
@@ -995,16 +1030,19 @@ class SessionStore:
     def selected_entries(
         self, session_id: str | None, model_ids: list[str] | None
     ) -> list[StoredModel]:
+        """The enabled models that a request names (by default all of its session).
+
+        Raises SessionGoneError when the session or one of the models is missing: leaving it out
+        would give results for another sky than the one the caller asked about.
+        """
+        if not (session_id if model_ids is None else model_ids):
+            return []  # nothing is named
         with self._lock:
-            bucket = self.get(session_id)
-            if bucket is None:
-                return []
-            ids = bucket.models if model_ids is None else model_ids
-            return [
-                bucket.models[mid]
-                for mid in ids
-                if mid in bucket.models and bucket.models[mid].enabled
-            ]
+            models = self._named(session_id).models
+            ids = models if model_ids is None else model_ids
+            if missing := [mid for mid in ids if mid not in models]:
+                raise SessionGoneError(missing)
+            return [models[mid] for mid in ids if models[mid].enabled]
 
     def resolve_models(self, session_id, model_ids=None) -> tuple[SkyModelDescriptor, ...]:
         return tuple(entry.descriptor for entry in self.selected_entries(session_id, model_ids))

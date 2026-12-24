@@ -6,7 +6,7 @@ This page lists every HTTP endpoint exposed by `skasim-planner serve`, every CLI
 
 ## HTTP API endpoints (`src/skasim_planner/api/routes.py`)
 
-All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create_app`). Compute endpoints are **stateless** (each request carries the full configuration and planner options), while uploaded/generated sky models are stored per session (`session_id`) with TTL expiry.
+All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create_app`). Compute endpoints are **stateless** (each request carries the full configuration and planner options), while uploaded/generated sky models are stored per session (`session_id`). By default sessions last as long as a server on localhost, and one idle hour on other hosts (`--session-ttl`). A request that names an ended session, or a model that is not in it, gets HTTP 410 with `"code": "session_gone"` and the `missing_models`. Leave out `session_id` to start a new session.
 
 | Method | Path | Purpose |
 | --- | --- | --- |

@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from .. import __version__
 from .routes import build_router
-from .session import SessionStore
+from .session import SessionGoneError, SessionStore
 
 _DEFAULT_STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
 
@@ -30,7 +30,7 @@ def create_app(
     max_upload_bytes: int = 256 * 1024 * 1024,
     max_session_bytes: int | None = None,
     max_sessions: int = 64,
-    session_ttl_seconds: float = 3600.0,
+    session_ttl_seconds: float | None = 3600.0,
     static_dir: Path | None = None,
 ) -> FastAPI:
     """Create a configured FastAPI application instance."""
@@ -70,6 +70,11 @@ def create_app(
     ) -> JSONResponse:
         safe_errors = _sanitize_json_numbers(jsonable_encoder(exc.errors()))
         return JSONResponse(status_code=422, content={"detail": safe_errors})
+
+    @app.exception_handler(SessionGoneError)
+    async def _session_gone_handler(_request: Request, exc: SessionGoneError) -> JSONResponse:
+        content = {"detail": str(exc), "code": "session_gone", "missing_models": exc.missing}
+        return JSONResponse(status_code=410, content=content)
 
     @app.middleware("http")
     async def _early_upload_limit(request: Request, call_next: Any) -> Any:

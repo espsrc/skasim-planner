@@ -553,10 +553,10 @@ def test_final_astra_and_opus_verification_guards(tmp_path, monkeypatch):
     # 2. Active upload pinning prevents max_sessions eviction from deleting in-flight bucket
     pinned_store = SessionStore(max_sessions=1, base_dir=tmp_path / "pinned")
     try:
-        b1 = pinned_store.get_or_create("s1")
+        b1 = pinned_store.get_or_create()
         b1.active_ops = 1
         with pytest.raises(SessionLimitError):
-            pinned_store.get_or_create("s2")
+            pinned_store.get_or_create()
         assert b1.root_dir.exists()
         b1.active_ops = 0
     finally:

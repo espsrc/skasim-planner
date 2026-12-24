@@ -694,11 +694,14 @@ export function formatApiError(body: string, status?: number): string {
 /** A request that failed. `status` is null when the server did not answer at all. */
 export class ApiError extends Error {
   readonly status: number | null;
+  /** The server does not have this page's sky models any more: the session ended, or it was restarted. */
+  readonly sessionGone: boolean;
 
-  constructor(message: string, status: number | null) {
+  constructor(message: string, status: number | null, sessionGone = false) {
     super(message);
     this.name = "ApiError";
     this.status = status;
+    this.sessionGone = sessionGone;
   }
 
   /** Asking again can help: no answer, or a server fault rather than a refused plan. */
@@ -719,7 +722,11 @@ async function request(url: string, init?: RequestInit): Promise<Response> {
     }
     throw e;
   }
-  if (!res.ok) throw new ApiError(formatApiError(await res.text(), res.status), res.status);
+  if (!res.ok) {
+    const body = await res.text();
+    const sessionGone = res.status === 410 && /"code":\s*"session_gone"/.test(body);
+    throw new ApiError(formatApiError(body, res.status), res.status, sessionGone);
+  }
   return res;
 }
 

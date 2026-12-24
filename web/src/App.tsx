@@ -97,6 +97,16 @@ const COSMOS_RADEC: [number, number] = [150.11917, 2.20583];
 /** Results shown for the plan, each with its own request ("aux": PSF and uv coverage). */
 type ResultKind = "estimate" | "preview" | "aux";
 type ErrorSource = ResultKind | "other";
+/** A sky model to rebuild; after a lost session, builder catalogues keep their ID. */
+type SavedModel = SessionSkyModel & { model_id?: string };
+interface RebuiltModels {
+  /** The page's models on the server now. */
+  models: StoredModelInfo[];
+  /** Files the user must add again. */
+  missing: string[];
+  problems: string[];
+}
+
 const NO_FAILURES: Record<ResultKind, string | null> = { estimate: null, preview: null, aux: null };
 
 /** What the beam and the track depend on (everything in a config but the imaging passes). */
@@ -278,7 +288,13 @@ export function App() {
   const [presets, setPresets] = useState<PresetsResponse | null>(null);
   const [state, setState] = useState<PlannerState | null>(null);
 
-  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [sessionId, setSessionIdState] = useState<string | null>(null);
+  /** The same ID without waiting for the next render: several requests can follow each other. */
+  const sessionRef = useRef<string | null>(null);
+  const setSessionId = useCallback((sid: string | null) => {
+    sessionRef.current = sid;
+    setSessionIdState(sid);
+  }, []);
   const [models, setModels] = useState<StoredModelInfo[]>([]);
   const [demoCenter, setDemoCenter] = useState<[number, number]>([150, -30]);
   const [builderTarget, setBuilderTarget] = useState<StoredModelInfo | null | "new">(null);
@@ -318,6 +334,10 @@ export function App() {
     setErrorBannerRaw(msg);
   }, []);
 
+  /** Starts restoring the sky models if `e` says that the server lost them (see restoreModels). */
+  const restoreRef = useRef<((e: unknown, onError: (err: unknown) => void) => boolean) | null>(null);
+  const [restoringModels, setRestoringModels] = useState(false);
+
   // Why a result is missing for the current plan (null: up to date, or on its way).
   const [failures, setFailures] = useState(NO_FAILURES);
   const resultRequested = useCallback((kind: ResultKind) =>
@@ -325,6 +345,8 @@ export function App() {
   /** A request for the current plan failed. The earlier result belongs to another plan, so it is
    * dropped instead of staying on screen under the new plan's name. */
   const resultFailed = useCallback((kind: ResultKind, e: unknown) => {
+    // Sky models gone from the server: once they are restored, the new list repeats the request.
+    if (restoreRef.current?.(e, (err) => resultFailed(kind, err))) return;
     setFailures((prev) => ({ ...prev, [kind]: e instanceof Error ? e.message : String(e) }));
     if (kind === "estimate") setEstimate(null);
     else if (kind === "preview") setPreview(null);
@@ -371,8 +393,8 @@ export function App() {
   const [showOH, setShowOH] = useState(false);
   const [arrayView, setArrayView] = useState<ArrayView>(DEFAULT_ARRAY_VIEW);
   const [setupUi, setSetupUi] = useState<SetupUi>(DEFAULT_SETUP_UI);
-  /** After a session import: the sky models the user must add again (uploads, server paths). */
-  const [importNotice, setImportNotice] = useState<string | null>(null);
+  /** The sky models the user must add again (uploads, server paths), and why. */
+  const [modelNotice, setModelNotice] = useState<{ title: string; text: string } | null>(null);
   const handleArrayViewChange = useCallback((patch: Partial<ArrayView>) =>
     setArrayView((v) => ({ ...v, ...patch })), []);
   const handleSetupUiChange = useCallback((patch: Partial<SetupUi>) =>
@@ -1132,6 +1154,195 @@ export function App() {
     setSetupUi(ui.setup);
   }, []);
 
+  /** Rebuild the sky models a session file lists, in the current server session: demos (centre,
+   * enabled, moves), builder catalogues and the synthetic background (from its exact recipe).
+   * Uploaded files and server paths are only referenced: one still loaded with the same name
+   * is kept, the others are returned so the user can add them again. The model list is
+   * refreshed once, at the end. */
+  const rebuildModels = useCallback(async (saved: SavedModel[]): Promise<RebuiltModels> => {
+    // What the server really has: nothing if the session ended, and then a new one is started.
+    let sid = sessionRef.current;
+    const current = sid ? (await api.listModels(sid)).models : [];
+    if (!current.length) sid = null;
+    const problems: string[] = [];
+    const missing: string[] = [];
+    const note = (what: string, e: unknown) =>
+      problems.push(`${what}: ${e instanceof Error ? e.message : String(e)}`);
+
+    // Uploaded / server-path models still in this session are reused when the file names match.
+    const kept = new Map<SessionSkyModel, StoredModelInfo>();
+    const used = new Set<string>();
+    for (const ref of saved) {
+      if (ref.origin !== "upload" && ref.origin !== "local") continue;
+      const hit = current.find((m) =>
+        !used.has(m.model_id) &&
+        (m.origin === "upload" || m.origin === "local") &&
+        m.name === ref.name &&
+        (ref.origin !== "local" || !ref.path || m.source_path === ref.path));
+      if (hit) {
+        kept.set(ref, hit);
+        used.add(hit.model_id);
+      }
+    }
+    if (sid) {
+      for (const m of current) {
+        if (used.has(m.model_id)) continue;
+        try {
+          await api.deleteModel(m.model_id, sid);
+        } catch {
+          // already gone (e.g. replaced on the server): nothing to remove
+        }
+      }
+    }
+
+    const finish = async (modelId: string, enabled: boolean, movedTo: [number, number] | null, label: string) => {
+      if (!sid) return;
+      try {
+        if (movedTo) {
+          await api.moveModel(modelId, { session_id: sid, target_ra_deg: movedTo[0], target_dec_deg: movedTo[1] });
+        }
+        if (!enabled) await api.toggleModel(modelId, sid, false);
+      } catch (e) {
+        note(label, e);
+      }
+    };
+
+    let demoCentre: [number, number] | null = null;
+    let demosFailed = false;
+    const savedDemoIds = new Set(saved.flatMap((m) => (m.origin === "demo" ? [m.model_id] : [])));
+    for (const m of saved) {
+      if (m.origin === "demo") {
+        if (demosFailed) continue; // one note for the whole demo field
+        if (!demoCentre) {
+          try {
+            const res = await api.loadDemos(sid, m.center[0], m.center[1]);
+            sid = res.session_id;
+            demoCentre = m.center;
+            // Demos the saved session had deleted.
+            for (const d of res.models) {
+              if (!savedDemoIds.has(d.model_id)) await api.deleteModel(d.model_id, sid).catch(() => undefined);
+            }
+          } catch (e) {
+            note("Demo sky models", e);
+            demosFailed = true;
+            continue;
+          }
+        }
+        await finish(m.model_id, m.enabled, m.moved_to, m.model_id);
+      } else if (m.origin === "builder") {
+        try {
+          const res = await api.upsertBuilderModel({
+            session_id: sid,
+            model_id: m.model_id ?? null,
+            name: m.name,
+            center_ra_deg: m.center[0],
+            center_dec_deg: m.center[1],
+            sources: m.sources,
+          });
+          sid = res.session_id;
+          await finish(res.model.model_id, m.enabled, m.moved_to, m.name);
+        } catch (e) {
+          note(m.name, e);
+        }
+      } else if (m.origin === "background") {
+        const r = m.recipe;
+        try {
+          const res = await api.generateBackgroundSources({
+            session_id: sid,
+            center_ra_deg: r.center_ra_deg,
+            center_dec_deg: r.center_dec_deg,
+            frequency_mhz: r.frequency_mhz,
+            ...(r.pb_fwhm_deg != null ? { pb_fwhm_deg: r.pb_fwhm_deg } : {}),
+            ...(r.pb_fraction != null ? { pb_fraction: r.pb_fraction } : {}),
+            ...(r.field_diameter_deg != null ? { field_diameter_deg: r.field_diameter_deg } : {}),
+            ...(r.n_sources != null ? { n_sources: r.n_sources } : {}),
+            ...(r.density_per_deg2 != null ? { density_per_deg2: r.density_per_deg2 } : {}),
+            extended_agn: r.extended_agn,
+            seed: r.seed,
+          });
+          sid = res.session_id;
+          if (res.model) await finish(res.model.model_id, m.enabled, m.moved_to, "Background sources");
+        } catch (e) {
+          note("Background sources", e);
+        }
+      } else {
+        const hit = kept.get(m);
+        if (hit && sid) {
+          if (hit.enabled !== m.enabled) await finish(hit.model_id, m.enabled, null, m.name);
+        } else {
+          missing.push(m.origin === "local" && m.path ? `${m.name} (${m.path})` : m.name);
+        }
+      }
+    }
+
+    const models = sid ? (await api.listModels(sid)).models : [];
+    setSessionId(sid);
+    setModels(models);
+    if (demoCentre) setDemoCenter(demoCentre);
+    return { models, missing, problems };
+  }, [setSessionId]);
+  /** One rebuild at a time: requests that fail meanwhile wait for it instead of starting another. */
+  const rebuilding = useRef<Promise<RebuiltModels> | null>(null);
+  const rebuiltAt = useRef(-Infinity);
+  const rebuildSessionModels = useCallback((saved: SavedModel[]): Promise<RebuiltModels> => {
+    setRestoringModels(true);
+    const run = rebuildModels(saved).finally(() => {
+      rebuiltAt.current = performance.now();
+      rebuilding.current = null;
+      setRestoringModels(false);
+    });
+    rebuilding.current = run;
+    return run;
+  }, [rebuildModels]);
+
+  /** The server lost this page's sky models (its session ended, or it was restarted): rebuild the
+   * demo, builder and background models under the same IDs and name the files to load again. */
+  const restoreModels = useCallback((): Promise<RebuiltModels> => {
+    if (rebuilding.current) return rebuilding.current;
+    const { models: listed, demoCenter: dc } = cbDepsRef.current;
+    const saved = writeSessionModels(listed, dc).map((m, i): SavedModel =>
+      m.origin === "builder" ? { ...m, model_id: listed[i].model_id } : m);
+    return rebuildSessionModels(saved).then((res) => {
+      const text: string[] = [];
+      if (res.missing.length) text.push(`Load these files again: ${res.missing.join(", ")}.`);
+      if (res.problems.length) text.push(`Not restored: ${res.problems.join("; ")}.`);
+      if (text.length) {
+        text.unshift("The page's session ended on the server (idle for too long, or the server was restarted).");
+        setModelNotice({ title: "Sky models lost.", text: text.join(" ") });
+      }
+      return res;
+    });
+  }, [rebuildSessionModels]);
+  /** Restoring helps against this error. Not again right after a rebuild, which cannot have helped. */
+  const canRestore = (e: unknown) =>
+    e instanceof ApiError && e.sessionGone &&
+    (rebuilding.current != null || performance.now() - rebuiltAt.current > 5000);
+  restoreRef.current = (e, onError) => {
+    if (!canRestore(e)) return false;
+    restoreModels().catch(onError);
+    return true;
+  };
+
+  /** Make a request on this page's session with its enabled models. If the server no longer has
+   * them, restore them and ask once more. An export stops when files are missing after that. */
+  const inSession = useCallback(async <T,>(
+    call: (sid: string | null, modelIds: string[]) => Promise<T>,
+    exporting = false,
+  ): Promise<T> => {
+    try {
+      const res = await call(sessionRef.current, cbDepsRef.current.enabledModelIds);
+      if (exporting) clearError("other"); // an earlier attempt's error
+      return res;
+    } catch (e) {
+      if (!canRestore(e)) throw e;
+      const { models: restored, missing } = await restoreModels();
+      if (exporting && missing.length) {
+        throw new Error(`Nothing was exported, because these sky models must be loaded again first: ${missing.join(", ")}. To go without them, export again.`);
+      }
+      return call(sessionRef.current, restored.filter((m) => m.enabled).map((m) => m.model_id));
+    }
+  }, [restoreModels, clearError]);
+
   const handleResolveTarget = useCallback(async (query: string) => {
     const trimmed = query.trim();
     if (!trimmed) {
@@ -1164,7 +1375,8 @@ export function App() {
     }
     const reqCore = cReq;
     try {
-      const res = await api.solveTime({ ...bReq, target_rms_jy: targetRmsJy, mode });
+      const res = await inSession((sid, ids) =>
+        api.solveTime({ ...bReq, session_id: sid, model_ids: ids, target_rms_jy: targetRmsJy, mode }));
       if (coreRequestRef.current !== reqCore) {
         return { ok: false, error: "Observation parameters changed while solving; try again." };
       }
@@ -1228,8 +1440,10 @@ export function App() {
     if (!baseRequest || blocked || fitsBusy) return;
     setFitsBusy(true);
     try {
-      const { blob, filename } = await api.previewFits({
+      const { blob, filename } = await inSession((sid, ids) => api.previewFits({
         ...baseRequest,
+        session_id: sid,
+        model_ids: ids,
         view,
         size: previewSize,
         zoom,
@@ -1241,7 +1455,7 @@ export function App() {
         calibration: calibrationOn && observedView ? calibration : null,
         pb_corrected: correctPreview,
         pb_cutoff: effectivePbCutoff,
-      });
+      }), true);
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
@@ -1275,7 +1489,7 @@ export function App() {
     applySessionUi(DEFAULT_SESSION_UI);
     setBuilderTarget(null);
     setErrorBanner(null);
-    setImportNotice(null);
+    setModelNotice(null);
     setResetKey((k) => k + 1);
     try {
       const res = await api.loadDemos(null, ...DEMO_CENTER);
@@ -1325,17 +1539,15 @@ export function App() {
     const ordered = [...files].sort(
       (a, b) => Number(isCompanionName(a.name)) - Number(isCompanionName(b.name)),
     );
-    let sid = cbDepsRef.current.sessionId;
     const centre = await planCentre().catch(() => null);
     for (const file of ordered) {
       try {
-        const res = await api.uploadModel(file, {
+        const res = await inSession((sid) => api.uploadModel(file, {
           sessionId: sid,
           attachToModelId: attachToId,
           centerRaDeg: centre?.[0],
           centerDecDeg: centre?.[1],
-        });
-        sid = res.session_id;
+        }));
         applyModelResponse(res);
       } catch (e) {
         setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -1352,18 +1564,16 @@ export function App() {
     const ordered = [...dirBatches].sort(
       (a, b) => Number(isCompanionName(dirNameOf(a))) - Number(isCompanionName(dirNameOf(b))),
     );
-    let sid = cbDepsRef.current.sessionId;
     const centre = await planCentre().catch(() => null);
     for (const entries of ordered) {
       if (!entries.length) continue;
       try {
-        const res = await api.uploadModelDirectory(entries, {
+        const res = await inSession((sid) => api.uploadModelDirectory(entries, {
           sessionId: sid,
           attachToModelId: attachToId,
           centerRaDeg: centre?.[0],
           centerDecDeg: centre?.[1],
-        });
-        sid = res.session_id;
+        }));
         applyModelResponse(res);
       } catch (e) {
         setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -1380,16 +1590,14 @@ export function App() {
     const ordered = [...parts].sort(
       (a, b) => Number(isCompanionName(a)) - Number(isCompanionName(b)),
     );
-    let sid = cbDepsRef.current.sessionId;
     let allOk = true;
     for (const path of ordered) {
       try {
-        const res = await api.attachLocalModel({
+        const res = await inSession((sid) => api.attachLocalModel({
           session_id: sid,
           path,
           attach_to_model_id: attachToId ?? null,
-        });
-        sid = res.session_id;
+        }));
         applyModelResponse(res);
       } catch (e) {
         setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -1402,14 +1610,14 @@ export function App() {
   const handleSaveBuilder = async (name: string, sources: InlineSourceInput[]) => {
     const editId = builderTarget && builderTarget !== "new" ? builderTarget.model_id : null;
     const [centerRa, centerDec] = (await planCentre()) ?? DEMO_CENTER;
-    const res = await api.upsertBuilderModel({
-      session_id: sessionId,
+    const res = await inSession((sid) => api.upsertBuilderModel({
+      session_id: sid,
       model_id: editId,
       name,
       center_ra_deg: centerRa,
       center_dec_deg: centerDec,
       sources,
-    });
+    }));
     setSessionId(res.session_id);
     setModels((prev) => {
       const idx = prev.findIndex((m) => m.model_id === res.model.model_id);
@@ -1420,10 +1628,10 @@ export function App() {
 
   /** SKASim config only (.json). */
   const handleExportConfig = useCallback(async () => {
-    const { state: st, sessionId: sid, enabledModelIds: mIds } = cbDepsRef.current;
+    const { state: st } = cbDepsRef.current;
     if (!st) return;
     try {
-      const res = await api.exportConfig(st.config, st.extra_flags, sid, mIds, true);
+      const res = await inSession((sid, ids) => api.exportConfig(st.config, st.extra_flags, sid, ids, true), true);
       downloadTextFile(res.json, "skasim-plan.json", "application/json");
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -1432,16 +1640,16 @@ export function App() {
 
   /** Run bundle (.zip): the config plus every sky-model file it references. Throws on failure. */
   const downloadBundle = useCallback(async (opts: { mergeCatalogues?: boolean; configText?: string } = {}) => {
-    const { state: st, sessionId: sid, enabledModelIds: mIds } = cbDepsRef.current;
+    const { state: st } = cbDepsRef.current;
     if (!st) return;
-    const blob = await api.exportBundle({
+    const blob = await inSession((sid, ids) => api.exportBundle({
       config: st.config,
       extra_flags: st.extra_flags,
       session_id: sid,
-      model_ids: mIds,
+      model_ids: ids,
       merge_catalogues: opts.mergeCatalogues ?? true,
       config_text: opts.configText,
-    });
+    }), true);
     downloadBlob(blob, "skasim-plan.zip");
   }, []);
   const handleExportBundle = useCallback(async () => {
@@ -1456,7 +1664,8 @@ export function App() {
     const { baseRequest: bReq, state: st } = cbDepsRef.current;
     if (!bReq) return;
     try {
-      const txt = await api.exportSummary({ ...bReq, title: st?.title, format });
+      const txt = await inSession((sid, ids) =>
+        api.exportSummary({ ...bReq, session_id: sid, model_ids: ids, title: st?.title, format }), true);
       downloadTextFile(
         txt,
         format === "markdown" ? "observation-summary.md" : "observation-summary.json",
@@ -1472,7 +1681,8 @@ export function App() {
     const { baseRequest: bReq, state: st } = cbDepsRef.current;
     if (!bReq) return;
     try {
-      const res = await api.wscleanCommands({ ...bReq, title: st?.title });
+      const res = await inSession((sid, ids) =>
+        api.wscleanCommands({ ...bReq, session_id: sid, model_ids: ids, title: st?.title }), true);
       downloadTextFile(res.script, res.filename, "text/x-shellscript");
     } catch (e) {
       showError("other", e);
@@ -1544,143 +1754,6 @@ export function App() {
     return res.checks;
   }, [updateState]);
 
-  /** Rebuild the sky models a session file lists, in the current server session: demos (centre,
-   * enabled, moves), builder catalogues and the synthetic background (from its exact recipe).
-   * Uploaded files and server paths are only referenced: one still loaded with the same name
-   * is kept, the others are returned so the user can add them again. The model list is
-   * refreshed once, at the end. */
-  const rebuildSessionModels = useCallback(async (saved: SessionSkyModel[]): Promise<string[]> => {
-    const { sessionId: startSid, models: current } = cbDepsRef.current;
-    let sid = startSid;
-    const problems: string[] = [];
-    const missing: string[] = [];
-    const note = (what: string, e: unknown) =>
-      problems.push(`${what}: ${e instanceof Error ? e.message : String(e)}`);
-
-    // Uploaded / server-path models still in this session are reused when the file names match.
-    const kept = new Map<SessionSkyModel, StoredModelInfo>();
-    const used = new Set<string>();
-    for (const ref of saved) {
-      if (ref.origin !== "upload" && ref.origin !== "local") continue;
-      const hit = current.find((m) =>
-        !used.has(m.model_id) &&
-        (m.origin === "upload" || m.origin === "local") &&
-        m.name === ref.name &&
-        (ref.origin !== "local" || !ref.path || m.source_path === ref.path));
-      if (hit) {
-        kept.set(ref, hit);
-        used.add(hit.model_id);
-      }
-    }
-    if (sid) {
-      for (const m of current) {
-        if (used.has(m.model_id)) continue;
-        try {
-          await api.deleteModel(m.model_id, sid);
-        } catch {
-          // already gone (e.g. replaced on the server): nothing to remove
-        }
-      }
-    }
-
-    const finish = async (modelId: string, enabled: boolean, movedTo: [number, number] | null, label: string) => {
-      if (!sid) return;
-      try {
-        if (movedTo) {
-          await api.moveModel(modelId, { session_id: sid, target_ra_deg: movedTo[0], target_dec_deg: movedTo[1] });
-        }
-        if (!enabled) await api.toggleModel(modelId, sid, false);
-      } catch (e) {
-        note(label, e);
-      }
-    };
-
-    let demoCentre: [number, number] | null = null;
-    let demosFailed = false;
-    const savedDemoIds = new Set(saved.flatMap((m) => (m.origin === "demo" ? [m.model_id] : [])));
-    for (const m of saved) {
-      if (m.origin === "demo") {
-        if (demosFailed) continue; // one note for the whole demo field
-        if (!demoCentre) {
-          try {
-            const res = await api.loadDemos(sid, m.center[0], m.center[1]);
-            sid = res.session_id;
-            demoCentre = m.center;
-            // Demos the saved session had deleted.
-            for (const d of res.models) {
-              if (!savedDemoIds.has(d.model_id)) await api.deleteModel(d.model_id, sid).catch(() => undefined);
-            }
-          } catch (e) {
-            note("Demo sky models", e);
-            demosFailed = true;
-            continue;
-          }
-        }
-        await finish(m.model_id, m.enabled, m.moved_to, m.model_id);
-      } else if (m.origin === "builder") {
-        try {
-          const res = await api.upsertBuilderModel({
-            session_id: sid,
-            model_id: null,
-            name: m.name,
-            center_ra_deg: m.center[0],
-            center_dec_deg: m.center[1],
-            sources: m.sources,
-          });
-          sid = res.session_id;
-          await finish(res.model.model_id, m.enabled, m.moved_to, m.name);
-        } catch (e) {
-          note(m.name, e);
-        }
-      } else if (m.origin === "background") {
-        const r = m.recipe;
-        try {
-          const res = await api.generateBackgroundSources({
-            session_id: sid,
-            center_ra_deg: r.center_ra_deg,
-            center_dec_deg: r.center_dec_deg,
-            frequency_mhz: r.frequency_mhz,
-            ...(r.pb_fwhm_deg != null ? { pb_fwhm_deg: r.pb_fwhm_deg } : {}),
-            ...(r.pb_fraction != null ? { pb_fraction: r.pb_fraction } : {}),
-            ...(r.field_diameter_deg != null ? { field_diameter_deg: r.field_diameter_deg } : {}),
-            ...(r.n_sources != null ? { n_sources: r.n_sources } : {}),
-            ...(r.density_per_deg2 != null ? { density_per_deg2: r.density_per_deg2 } : {}),
-            extended_agn: r.extended_agn,
-            seed: r.seed,
-          });
-          sid = res.session_id;
-          if (res.model) await finish(res.model.model_id, m.enabled, m.moved_to, "Background sources");
-        } catch (e) {
-          note("Background sources", e);
-        }
-      } else {
-        const hit = kept.get(m);
-        if (hit && sid) {
-          if (hit.enabled !== m.enabled) await finish(hit.model_id, m.enabled, null, m.name);
-        } else {
-          missing.push(m.origin === "local" && m.path ? `${m.name} (${m.path})` : m.name);
-        }
-      }
-    }
-
-    if (sid) {
-      const res = await api.listModels(sid);
-      setSessionId(res.session_id);
-      setModels(res.models);
-    } else {
-      setModels([]);
-    }
-    if (demoCentre) setDemoCenter(demoCentre);
-    const notes: string[] = [];
-    if (missing.length) {
-      notes.push(
-        `Add these sky models again (a session file names uploaded files and server paths but does not contain them): ${missing.join(", ")}.`,
-      );
-    }
-    if (problems.length) notes.push(`Not restored: ${problems.join("; ")}.`);
-    return notes;
-  }, []);
-
   /** Restore a saved planner session (throws on failure). The plan and the whole display are
    * applied in one batch, then the sky models are rebuilt. */
   const importSessionText = useCallback(async (txt: string) => {
@@ -1708,11 +1781,18 @@ export function App() {
     });
     applySessionUi(ui);
     setBuilderTarget(null);
-    setImportNotice(null);
+    setModelNotice(null);
     // Version-1 files never listed models: keep the current ones.
     if (res.sky_models == null) return;
-    const notes = await rebuildSessionModels(readSessionModels(res.sky_models));
-    setImportNotice(notes.length ? notes.join(" ") : null);
+    const { missing, problems } = await rebuildSessionModels(readSessionModels(res.sky_models));
+    const notes: string[] = [];
+    if (missing.length) {
+      notes.push(
+        `Add these sky models again (a session file names uploaded files and server paths but does not contain them): ${missing.join(", ")}.`,
+      );
+    }
+    if (problems.length) notes.push(`Not restored: ${problems.join("; ")}.`);
+    setModelNotice(notes.length ? { title: "Session restored.", text: notes.join(" ") } : null);
   }, [flagKeyFor, applySessionUi, rebuildSessionModels, centreResetKey, layoutResetKey, uvResetKey]);
 
   /** Open a planner session or a SKASim config, telling them apart by the session envelope. */
@@ -1744,7 +1824,7 @@ export function App() {
     const dc = cbDepsRef.current.demoCenter;
     if (Math.abs(dc[0] - ra) < 1e-6 && Math.abs(dc[1] - dec) < 1e-6) return;
     try {
-      const res = await api.loadDemos(cbDepsRef.current.sessionId, ra, dec);
+      const res = await inSession((sid) => api.loadDemos(sid, ra, dec));
       setSessionId(res.session_id);
       setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
       setDemoCenter([ra, dec]);
@@ -1955,10 +2035,8 @@ export function App() {
   const handleResetAllClick = useCallback(() => void handleResetAll(), [handleResetAll]);
 
   const handleToggleModel = useCallback(async (mid: string, enabled: boolean) => {
-    const sid = cbDepsRef.current.sessionId;
-    if (!sid) return;
     try {
-      const res = await api.toggleModel(mid, sid, enabled);
+      const res = await inSession((sid) => api.toggleModel(mid, sid!, enabled));
       setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
     } catch (e) {
       showError("other", e);
@@ -1967,51 +2045,49 @@ export function App() {
 
   // Errors propagate to the Sky models section (SetupPanel shows them next to the rows).
   const handleMoveModel = useCallback(async (mid: string, center: string | null) => {
-    const { sessionId: sid } = cbDepsRef.current;
-    if (!sid) throw new Error("No active session: add a sky model first.");
     const centerStr = center?.trim();
     const target = centerStr ? null : await planCentre();
     if (!centerStr && !target) throw new Error("Model not moved: enter a Phase centre (RA/Dec) first.");
-    const res = await api.moveModel(mid, {
-      session_id: sid,
+    const res = await inSession((sid) => api.moveModel(mid, {
+      session_id: sid!,
       ...(target ? { target_ra_deg: target[0], target_dec_deg: target[1] } : { center: centerStr }),
-    });
+    }));
     setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
   }, [planCentre]);
 
   const handleRestoreModel = useCallback(async (mid: string) => {
-    const { sessionId: sid } = cbDepsRef.current;
-    if (!sid) throw new Error("No active session.");
     const centre = await planCentre();
-    const res = await api.moveModel(mid, {
-      session_id: sid,
+    const res = await inSession((sid) => api.moveModel(mid, {
+      session_id: sid!,
       restore: true,
       center_ra_deg: centre?.[0],
       center_dec_deg: centre?.[1],
-    });
+    }));
     setModels((prev) => prev.map((m) => (m.model_id === mid ? res.model : m)));
   }, [planCentre]);
 
   const handleDeleteModel = useCallback(async (mid: string) => {
-    const sid = cbDepsRef.current.sessionId;
-    if (!sid) return;
+    // Off the list first, so that no request names a model the server is deleting.
+    const before = cbDepsRef.current.models;
+    setModels((prev) => prev.filter((m) => m.model_id !== mid));
     try {
-      await api.deleteModel(mid, sid);
-      setModels((prev) => prev.filter((m) => m.model_id !== mid));
+      await api.deleteModel(mid, sessionRef.current!);
     } catch (e) {
+      if (e instanceof ApiError && (e.sessionGone || e.status === 404)) return; // gone already
+      setModels(before);
       showError("other", e);
     }
   }, [showError]);
 
   const handleOpenBuilder = useCallback((m?: StoredModelInfo) => setBuilderTarget(m ?? "new"), []);
   const handleAddDemoField = useCallback(async (center: string | null): Promise<string | null> => {
-    const { sessionId: sid, state: curState } = cbDepsRef.current;
+    const { state: curState } = cbDepsRef.current;
     const centerStr = center?.trim();
     // An empty Phase centre is resolved by the backend from the current config (centre of the
     // non-demo models), never from a possibly stale estimate of an earlier target.
-    const res = centerStr
-      ? await api.loadDemos(sid, undefined, undefined, centerStr)
-      : await api.loadDemos(sid, undefined, undefined, null, curState ? { ...curState.config, center: null } : undefined);
+    const res = await inSession((sid) => centerStr
+      ? api.loadDemos(sid, undefined, undefined, centerStr)
+      : api.loadDemos(sid, undefined, undefined, null, curState ? { ...curState.config, center: null } : undefined));
     const note = res.fallback_center
       ? "Phase centre is empty — placed demo field at RA 150°, Dec −30°."
       : null;
@@ -2029,13 +2105,13 @@ export function App() {
       seed: number;
       center?: string | null;
     }): Promise<BackgroundSourcesSummary | null> => {
-      const { sessionId: sid, state: curState, flaggedStations: flags } = cbDepsRef.current;
+      const { state: curState, flaggedStations: flags } = cbDepsRef.current;
       if (!curState) return null;
       const cfg =
         opts.center !== undefined
           ? { ...curState.config, center: opts.center }
           : curState.config;
-      const res = await api.generateBackgroundSources({
+      const res = await inSession((sid) => api.generateBackgroundSources({
         session_id: sid,
         ...(opts.field_diameter_deg != null
           ? { field_diameter_deg: opts.field_diameter_deg }
@@ -2049,7 +2125,7 @@ export function App() {
         flagged_stations: flags,
         low_model: curState.low_model,
         min_el_deg: curState.min_el_deg,
-      });
+      }));
       setSessionId(res.session_id);
       setModels((prev) => {
         if (!res.model) {
@@ -2118,7 +2194,7 @@ export function App() {
       : null;
   const missingNote = (kind: ResultKind) => pausedNote ?? failures[kind] ?? "Computing…";
   const syncStatus: SyncStatus =
-    busyEstimate || busyPreview
+    busyEstimate || busyPreview || restoringModels
       ? "busy"
       : blocked || failures.estimate != null ||
           (tab === "sky" && failures.preview != null) || (tab === "array" && failures.aux != null)
@@ -2260,15 +2336,15 @@ export function App() {
             </div>
           )}
 
-          {importNotice && (
+          {modelNotice && (
             <div className="info-banner" role="status" data-testid="session-import-notice">
               <span>
-                <b>Session restored.</b> {importNotice}
+                <b>{modelNotice.title}</b> {modelNotice.text}
               </span>
               <button className="btn btn-sm" onClick={() => setFocusedSection({ section: "models", field: "models" })}>
                 Sky models…
               </button>
-              <button className="btn btn-sm" onClick={() => setImportNotice(null)}>
+              <button className="btn btn-sm" onClick={() => setModelNotice(null)}>
                 Dismiss
               </button>
             </div>
@@ -2459,7 +2535,7 @@ export function App() {
                 state={state}
                 estimate={shownEstimate}
                 wscleanRequest={wscleanRequest}
-                sessionId={sessionId}
+                inSession={inSession}
                 modelIds={enabledModelIds}
                 allowLocalPaths={allowLocalPaths}
                 onChange={updateState}
