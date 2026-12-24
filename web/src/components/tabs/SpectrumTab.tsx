@@ -113,20 +113,28 @@ function fluxAt(p: PreparedSpectrum, f: number): number {
 }
 
 /** Log-flux axis limits robust to numerical underflow (e.g. 1e-44 Jy cube tails):
- * the floor never goes below 1e-4 of the peak nor 5% of the 5σ threshold. */
+ * the floor never goes below 1e-4 of the peak nor 5% of the 5σ threshold, but always leaves
+ * the threshold inside the plot (up to 8 decades below the peak). */
 function fluxLimits(values: number[], threshold: number): { minLog: number; maxLog: number; floor: number } {
   let maxFlux = 0;
   for (const v of values) if (v > 0 && Number.isFinite(v) && v > maxFlux) maxFlux = v;
   if (threshold > 0 && Number.isFinite(threshold)) maxFlux = Math.max(maxFlux, threshold);
   if (!(maxFlux > 0)) return { minLog: -6, maxLog: 0, floor: 1e-6 };
-  const floorFlux = Math.max(maxFlux * 1e-4, threshold > 0 ? threshold * 0.05 : 0, 1e-9);
+  const shownThreshold = threshold > maxFlux * 1e-8 ? threshold : 0;
+  const floorFlux = shownThreshold > 0
+    ? Math.max(Math.min(maxFlux * 1e-4, shownThreshold * 0.5), shownThreshold * 0.05)
+    : Math.max(maxFlux * 1e-4, 1e-9);
   let minFlux = Infinity;
   for (const v of values) if (v >= floorFlux && Number.isFinite(v) && v < minFlux) minFlux = v;
-  if (threshold > 0) minFlux = Math.min(minFlux, threshold);
+  if (shownThreshold > 0) minFlux = Math.min(minFlux, shownThreshold);
   minFlux = Math.max(floorFlux, Number.isFinite(minFlux) ? minFlux : floorFlux);
   const maxLog = Math.ceil(Math.log10(maxFlux) + 0.12);
   let minLog = Math.floor(Math.log10(minFlux) - 0.15);
-  minLog = Math.max(minLog, maxLog - 5, Math.floor(Math.log10(floorFlux)));
+  minLog = Math.max(
+    minLog,
+    Math.min(maxLog - 5, shownThreshold > 0 ? Math.floor(Math.log10(shownThreshold) - 0.15) : Infinity),
+    Math.floor(Math.log10(floorFlux)),
+  );
   if (maxLog - minLog < 2) minLog = maxLog - 2;
   return { minLog, maxLog, floor: floorFlux };
 }
@@ -461,7 +469,7 @@ export function SpectrumTab({
     drawXAxis(ctx, flux, xt, th, { title: "Frequency (log scale)" });
 
     // threshold
-    if (threshold > 0) {
+    if (threshold > 0 && yOf(threshold) <= flux.y + flux.h) {
       ctx.strokeStyle = th.amber;
       ctx.setLineDash([5, 3]);
       ctx.lineWidth = 1;
@@ -788,7 +796,7 @@ export function SpectrumTab({
     }
 
     // 5σ per-channel point-source threshold
-    if (threshold > 0) {
+    if (threshold > 0 && yOf(threshold) <= box.y + box.h) {
       const y = crisp(yOf(threshold));
       ctx.strokeStyle = th.amber;
       ctx.setLineDash([6, 4]);

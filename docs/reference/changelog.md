@@ -33,6 +33,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Config editor: edits that are not applied yet survive a change of tab, and Apply keeps what was changed in the setup panel in the meantime.
 - Spectrum: a click on empty space in the upper plot no longer retunes the observation. Drag the observed band, or click a receiver band.
 - SEFD file: applied with Enter or on leaving the field. An empty field goes back to the telescope's own table instead of switching the noise off, and a path entered for a telescope without noise data turns the noise on.
+- Spectrum: the 5σ line is always inside the plots.
 
 ### Robustness
 
