@@ -648,6 +648,10 @@ def _coarse_mean(d, fine, g):
     return np.divide(gained, mass, out=np.zeros(shape), where=mass > 0)
 
 
+def _padding(flags, block):
+    return max(1.0, flags.fields.get("padding") or block.padding or _WSCLEAN_PADDING)
+
+
 def _compute_gain_grid(run, d, block, flags, tag, *, exact=False, frequencies_mhz=None):
     """Apply WSClean FinishGridding() weight mode, Gaussian taper, and UV cuts.
 
@@ -668,7 +672,7 @@ def _compute_gain_grid(run, d, block, flags, tag, *, exact=False, frequencies_mh
         fallback_gain = 1.0
     else:
         geo = run.geometries[tag]
-        padding = max(1.0, flags.fields.get("padding") or block.padding or _WSCLEAN_PADDING)
+        padding = _padding(flags, block)
 
         def density():
             return _fine_density(
@@ -783,6 +787,24 @@ def _reference_channel(run, tag, block, flags):
     count = max(1, len(channels) // effective_cube_channels(run, tag))
     offsets = (np.arange(count) - (count - 1) / 2) * run.grid.channel_width_mhz
     return channels.mean() + offsets
+
+
+def weighting_key(run, tag):
+    """Every setting of the pass, besides its image size, that changes its weights."""
+    block = next(b for b in run.config.imaging if b.tag == tag)
+    flags = _weighting_flags(run, block)
+    cuts = (block.imager, float(flags.minuv), float(flags.maxuv))
+    if block.imager != "wsclean":
+        return cuts
+    robust = block.robust if flags.weight_robust is None else flags.weight_robust
+    reference = _reference_channel(run, tag, block, flags)
+    return (
+        *cuts,
+        float(robust),
+        float(flags.taper),
+        _padding(flags, block),
+        None if reference is None else reference.tobytes(),
+    )
 
 
 def compute_weights(run, uv, tag, *, exact=False):

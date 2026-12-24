@@ -50,7 +50,7 @@ from ..estimate.sensitivity import (
 )
 from ..estimate.smearing import apparent_spectrum
 from ..estimate.uv import UVSamples, compute_uv_samples
-from ..estimate.weighting import Weights, _weighting_flags, compute_weights
+from ..estimate.weighting import Weights, compute_weights, weighting_key
 from ..export import (
     build_summary_dict,
     deserialize_planner_session,
@@ -424,24 +424,12 @@ def _cached_uv_samples(run: ResolvedRun) -> tuple[UVSamples, float, float]:
 def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
     geo = run.imaging_geometry(tag)
     run.check_sensitivity()
-    blk = next(b for b in run.config.imaging if b.tag == tag)
-    wflags = _weighting_flags(run, blk)
-    wflag_tuple = (
-        float(wflags.taper) if blk.imager == "wsclean" else 0.0,
-        float(wflags.minuv),
-        float(wflags.maxuv),
-        float(wflags.weight_robust)
-        if blk.imager == "wsclean" and wflags.weight_robust is not None
-        else None,
-    )
     return (
         *_uv_key(run),
         run.low_model,
         run.config.noise_injection.enabled,
         None if run.sefd is None else run.sefd.value.tobytes(),
-        blk.imager,
-        blk.robust,
-        wflag_tuple,
+        weighting_key(run, tag),
         geo.effective_fov_deg,
         geo.effective_pixels,
         gridding,

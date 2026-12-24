@@ -4,6 +4,7 @@ import math
 
 import numpy as np
 import pytest
+from fastapi.testclient import TestClient
 
 from skasim_planner.estimate import compute_psf_detail
 from skasim_planner.estimate.uv import ARCSEC, compute_uv_samples, enu_to_xyz
@@ -176,3 +177,42 @@ def test_strips_and_cache_do_not_change_the_weights(monkeypatch):
         assert np.array_equal(other.gain, first.gain)
         for a, b in zip(other.beam_cells(), first.beam_cells(), strict=True):
             assert np.array_equal(a, b)
+
+
+def test_passes_with_other_weights_do_not_share_results():
+    """The server keeps weights and beams; a pass must not get those of another one."""
+    from skasim_planner.api import create_app, routes
+
+    observation = {"frequency_mhz": 1284, "bandwidth_mhz": 200, "n_channels": 64}
+    config = {
+        "telescope": "MeerKAT",
+        "center": "10h -30d",
+        "observation": {**observation, "observation_time_s": 600},
+        "imaging": [
+            {"tag": tag, "imager": "wsclean", "fov_deg": 0.5, "pixels": 2048, **settings}
+            for tag, settings in {
+                "cont": {"spectral_mode": "continuum"},
+                "line": {"spectral_mode": "cube"},
+                "wide": {"spectral_mode": "cube", "channels_out": 4},
+                "mf": {"spectral_mode": "cube", "wsclean_command": "wsclean -mf-weighting"},
+                "padded": {"spectral_mode": "continuum", "padding": 2.0},
+            }.items()
+        ],
+    }
+    tags = [block["tag"] for block in config["imaging"]]
+    with TestClient(create_app()) as client:
+
+        def factor(tag):
+            reply = client.post("/api/estimate", json={"config": config, "active_tag": tag})
+            assert reply.status_code == 200, reply.text
+            return reply.json()["kpis"]["weighting_factor"]["value"]
+
+        alone = {}
+        for tag in tags:
+            routes._PSF_CACHE.clear()
+            alone[tag] = factor(tag)
+        routes._PSF_CACHE.clear()
+        assert {tag: factor(tag) for tag in tags} == alone
+        assert {tag: factor(tag) for tag in reversed(tags)} == alone
+    assert len({alone[tag] for tag in ("cont", "line", "wide", "padded")}) == 4
+    assert alone["mf"] == pytest.approx(alone["cont"], rel=1e-9)
