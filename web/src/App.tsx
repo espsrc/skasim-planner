@@ -2639,6 +2639,8 @@ export function App() {
                 extraFlagsForPass={state.extra_flags[state.active_tag] ?? ""}
                 onUvCutChange={setUvCut}
                 uvCutDisabledReason={uvCutDisabledReason}
+                robustDisabledReason={activePass?.imager === "oskar-dirty"
+                  ? "OSKAR dirty images always use natural weighting" : null}
                 uvRange={uvRange}
                 view={arrayView}
                 onViewChange={handleArrayViewChange}

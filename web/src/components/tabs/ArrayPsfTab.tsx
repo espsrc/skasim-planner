@@ -55,6 +55,8 @@ interface Props {
   onUvCutChange: (minUvLambda: number | null, maxUvLambda: number | null) => void;
   /** When set, the uv-range slider is disabled with this explanation. */
   uvCutDisabledReason?: string | null;
+  /** Why the Briggs slider has no effect on the active pass (null: it has). */
+  robustDisabledReason?: string | null;
   /** uv-range slider track ends (shared with the Imaging passes slider); null while unknown. */
   uvRange: UvRange | null;
   /** PSF scale, station-layout and uv zoom. Held by the App, which also resets the zooms when
@@ -164,6 +166,7 @@ export function ArrayPsfTab({
   extraFlagsForPass,
   onUvCutChange,
   uvCutDisabledReason = null,
+  robustDisabledReason = null,
   uvRange,
   view,
   onViewChange,
@@ -975,9 +978,9 @@ export function ArrayPsfTab({
     <div className="array-tab">
       <div className="array-toolbar">
         <div className="toolbar-cluster">
-          <label className="robust-ctl" title="Briggs robust parameter of the active imaging pass">
+          <label className="robust-ctl" title={robustDisabledReason ?? "Briggs robust parameter of the active imaging pass"}>
             <span className="toolbar-label">Briggs robust</span>
-            <strong className="mono">{shownRobust.toFixed(1)}</strong>
+            <strong className="mono">{robustDisabledReason ? "natural" : shownRobust.toFixed(1)}</strong>
             <RobustSliderScale>
               <input
                 type="range"
@@ -986,6 +989,7 @@ export function ArrayPsfTab({
                 step={0.1}
                 value={shownRobust}
                 aria-label="Briggs robust"
+                disabled={robustDisabledReason != null}
                 onChange={(e) => {
                   const val = Number(e.target.value);
                   setRobustDraft(val);

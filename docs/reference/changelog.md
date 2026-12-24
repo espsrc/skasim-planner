@@ -47,6 +47,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Beam & track: plain names in the smearing table and checks, and a UTC start time written as `YYYY-MM-DD HH:MM` whatever the language of the browser.
 - The legend of the elevation plot no longer hides the track, and the primary-beam label no longer covers the N/E compass.
 - A title written by the planner follows the telescope ("ALMA cycle11.1 plan"); a title you wrote stays.
+- Array & PSF: the Briggs slider is disabled for OSKAR dirty passes, which always use natural weighting.
 
 ### Robustness
 
