@@ -39,6 +39,7 @@ import {
 } from "./components/tabs/SkyPreviewTab";
 import { SpectrumTab } from "./components/tabs/SpectrumTab";
 import { downloadBlob, downloadTextFile } from "./utils/canvasExport";
+import { holdSession, takeSession } from "./utils/sessionLock";
 import { fmtSkasimCenter } from "./utils/format";
 import { useUvRange } from "./utils/uvRange";
 import {
@@ -551,8 +552,10 @@ export function App() {
     const kept = reloadedPlan();
     Promise.all([
       api.health(), api.telescopes(), api.presets(), kept ? null : api.loadDemos(null, ...DEMO_CENTER),
+      // A duplicated tab has the same plan as the first one, which goes on using the session.
+      takeSession(kept?.sessionId ?? null),
     ])
-      .then(([health, tel, pre, demoRes]) => {
+      .then(([health, tel, pre, demoRes, keptSession]) => {
         if (!active) return;
         setAllowLocalPaths(health.allow_local_paths);
         setTelescopes(tel.telescopes);
@@ -561,7 +564,7 @@ export function App() {
         for (const s of [pre.default_state, pre.hi_state]) if (s) PRESET_TITLES.add(s.title);
         if (kept) {
           // The page was reloaded: the effect below opens the plan it had.
-          setSessionId(kept.sessionId);
+          setSessionId(keptSession);
           setReopening(kept);
           return;
         }
@@ -1944,6 +1947,10 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reopening, telescopes]);
 
+  useEffect(() => {
+    if (sessionId) void holdSession(sessionId);
+  }, [sessionId]);
+
   const keepCurrentPlan = useCallback(() => {
     const { state: st, flaggedStations: fSt, models: ms, demoCenter: dc, presets: pre } = cbDepsRef.current;
     const ui = sessionUiRef.current;
@@ -1976,8 +1983,9 @@ export function App() {
 
   const openOfferedPlan = async (plan: SavedPlan) => {
     setOfferedPlan(null);
-    // Its uploaded files, if the server still has them.
-    if (plan.sessionId) setSessionId(plan.sessionId);
+    // Its uploaded files, if the server still has them and the plan is not open in another tab.
+    const kept = await takeSession(plan.sessionId);
+    if (kept) setSessionId(kept);
     try {
       await importSessionText(plan.text);
     } catch (e) {

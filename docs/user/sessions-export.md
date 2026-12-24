@@ -102,7 +102,7 @@ The **Run the full simulation** card in the **Config** tab also lists any items 
 
 ### The plan in your browser
 
-The plan, the display and the list of sky models of a browser tab are also kept in the browser itself. Reloading the page opens them again. A new visit starts with the default plan and offers **Your last plan** in a banner. Uploaded files are reused while the planner server still has them; after it restarts, the banner names the files to add again. Nothing is sent anywhere, and saving a session file is still the way to keep a plan for good or to share it.
+The plan, the display and the list of sky models of a browser tab are also kept in the browser itself. Reloading the page opens them again. A new visit starts with the default plan and offers **Your last plan** in a banner. Uploaded files are reused while the planner server still has them; after it restarts, or while the same plan is still open in another tab, the banner names the files to add again. Nothing is sent anywhere, and saving a session file is still the way to keep a plan for good or to share it.
 
 ### What a planner session contains
 

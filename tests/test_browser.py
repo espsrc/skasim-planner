@@ -7,6 +7,7 @@ Needs Playwright: ``pip install -e ".[browser]"`` and ``playwright install chrom
 from __future__ import annotations
 
 import io
+import json
 import os
 import re
 import socket
@@ -67,7 +68,8 @@ def page(server):
             executable_path=os.environ.get("PLANNER_CHROME") or None,
             args=["--no-sandbox", "--disable-dev-shm-usage"],
         )
-        page = browser.new_page(viewport={"width": 1600, "height": 1000}, accept_downloads=True)
+        context = browser.new_context(viewport={"width": 1600, "height": 1000})
+        page = context.new_page()
         page.set_default_timeout(30_000)
         crashes = []
         page.on("pageerror", lambda error: crashes.append(str(error)))
@@ -82,6 +84,14 @@ RMS = ".rail-hero-value"
 
 def choose(page, telescope):
     page.locator("[data-section=telescope]").get_by_role("button", name=telescope).click()
+
+
+def add_file(page):
+    picker = "[data-section=models] input[type=file]:not([webkitdirectory])"
+    if not page.locator(picker).count():
+        page.locator("[data-section=models] .section-head").click()
+    catalogue = {"name": "mine.csv", "mimeType": "text/csv", "buffer": b"ra,dec,i\n150,-30,0.01\n"}
+    page.locator(picker).set_input_files(catalogue)
 
 
 def test_a_failed_estimate_leaves_no_old_numbers(page):
@@ -122,3 +132,31 @@ def test_the_plan_survives_a_reload(page):
     page.reload()
     expect(page.locator(".plan-tel-sub")).to_have_text(re.compile("^64 "))
     expect(page.locator(RMS)).to_contain_text("Jy/b")
+
+
+def test_two_tabs_do_not_share_their_sky_models(page, server):
+    """The last plan is offered while its own tab is still open."""
+    uploaded = page.locator(".model-row", has_text="mine.csv").get_by_role("checkbox")
+    expect(page.locator(RMS)).to_contain_text("Jy/b")
+    add_file(page)
+    expect(uploaded).to_be_checked()
+    page.wait_for_timeout(1000)
+
+    second = page.context.new_page()
+    second.goto(server.url)
+    second.get_by_test_id("last-plan").get_by_role("button", name="Open it").click()
+    expect(second.get_by_test_id("session-import-notice")).to_contain_text("mine.csv")
+    add_file(second)
+    other = second.locator(".model-row", has_text="mine.csv").get_by_role("checkbox")
+    other.click()
+    expect(other).not_to_be_checked()
+    second.wait_for_timeout(1000)
+    sessions = [
+        json.loads(tab.evaluate("sessionStorage.getItem('skasim-planner.plan')"))["sessionId"]
+        for tab in (page, second)
+    ]
+    assert sessions[0] and sessions[1] and sessions[0] != sessions[1]
+    # A reload is still the same tab, with its files.
+    page.reload()
+    expect(uploaded).to_be_checked()
+    expect(page.get_by_test_id("session-import-notice")).to_have_count(0)
