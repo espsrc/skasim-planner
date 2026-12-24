@@ -238,24 +238,22 @@ def test_background_regenerates_identically_from_a_saved_session(client):
     assert again == original
 
 
-def _nested(depth: int):
-    value: object = 1
-    for _ in range(depth):
-        value = {"k": value}
-    return value
+def _nested(depth: int) -> str:
+    """JSON text, because Python 3.11 cannot write such deep objects itself."""
+    return '{"k": ' * depth + "1" + "}" * depth
 
 
 @pytest.mark.parametrize("depth", [500, 5000])
 def test_deeply_nested_session_parts_are_422(client, depth):
-    envelope = {
-        "format": "skasim-planner-session",
-        "format_version": 2,
-        "state": {"title": "x"},
-        "ui": _nested(depth),
-        "sky_models": [],
-    }
-    imp = client.post("/api/session/import", json={"raw_json": json.dumps(envelope)})
+    envelope = (
+        '{"format": "skasim-planner-session", "format_version": 2, "state": {"title": "x"}, '
+        f'"ui": {_nested(depth)}, "sky_models": []}}'
+    )
+    imp = client.post("/api/session/import", json={"raw_json": envelope})
     assert imp.status_code == 422
     assert "deeply" in imp.json()["detail"]
-    exp = client.post("/api/session/export", json={"state": {"title": "x"}, "ui": _nested(depth)})
-    assert exp.status_code == 422
+    body = f'{{"state": {{"title": "x"}}, "ui": {_nested(depth)}}}'
+    headers = {"content-type": "application/json"}
+    exp = client.post("/api/session/export", content=body, headers=headers)
+    # Python 3.11 cannot read 5000 levels at all, and FastAPI answers 400 then.
+    assert exp.status_code in (400, 422)
