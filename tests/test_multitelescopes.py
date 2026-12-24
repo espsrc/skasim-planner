@@ -10,7 +10,9 @@ from fastapi.testclient import TestClient
 from skasim_planner.api import create_app
 from skasim_planner.cli import main
 from skasim_planner.estimate import estimate_observation
-from skasim_planner.estimate.weighting import visibility_natural_weights
+from skasim_planner.estimate.primary_beam import station_beams_for_array
+from skasim_planner.estimate.uv import compute_uv_samples
+from skasim_planner.estimate.weighting import compute_weights, visibility_natural_weights
 from skasim_planner.provenance import Provenance
 from skasim_planner.registry import (
     STATION_SUBSETS,
@@ -114,7 +116,7 @@ def test_vla_versions_and_psf_cache(client):
 )
 def test_lband_sensitivity(name, n, dish, jy, low):
     arr = get_array(name.lower())
-    assert (arr.n_stations, arr.dish_diameter_m) == (n, dish)
+    assert (arr.n_stations, arr.skasim_diameter_m) == (n, dish)
     assert arr.default_sefd_file == f"data/sefd/{name.lower()}-sefd-Lband.json"
     cfg = config(name, noise_injection={"enabled": True, "sefd_file": arr.default_sefd_file})
     run = resolve_run(cfg)
@@ -131,7 +133,7 @@ def test_lband_sensitivity(name, n, dish, jy, low):
 def test_emerlin_discovery_and_preview(client, layout_env, tmp_path):
     arr = get_array("e-merlin")
     assert arr.has_layout
-    assert arr.n_stations == 7 and arr.dish_diameter_m == 25
+    assert arr.n_stations == 7 and arr.skasim_diameter_m == 25
     assert arr.bmin_m == pytest.approx(424.6, abs=1.0)
     assert arr.bmax_m == pytest.approx(217_480.0, rel=1e-3)
     req = {
@@ -171,7 +173,7 @@ def test_emerlin_discovery_and_preview(client, layout_env, tmp_path):
     layout_env.setenv("SKASIM_TM_DIR", str(tmp_path))
     _arrays.cache_clear()
     override_run = resolve_run(req["config"])
-    assert override_run.array.has_layout and override_run.array.dish_diameter_m == 25
+    assert override_run.array.has_layout and override_run.array.skasim_diameter_m == 25
     np.testing.assert_array_equal(override_run.array.e, xyz[:, 0])
 
 
@@ -247,7 +249,7 @@ def test_tm_dir_cli_and_karabo_mapping(tmp_path, layout_env, client):
     file.write_text(json.dumps(config("GMRT")))
     assert main(["estimate", str(file), "--tm-dir", f"{tmp_path}/elsewhere:{tmp_path}/local"]) == 0
     arrays = {a["key"]: a for a in client.get("/api/telescopes").json()["telescopes"]}
-    assert arrays["GMRT"]["dish_diameter_m"] == 45
+    assert arrays["GMRT"]["station_diameters_m"] == [45.0] * arrays["GMRT"]["n_stations"]
     assert arrays["GMRT"]["freq_range_mhz"] is None
     assert arrays["ATCA:extra"]["telescope_version"] == "extra"
     assert "ASKAP" not in arrays
@@ -290,8 +292,8 @@ def test_lofar_dutch_and_ilt_configurations(client):
     assert ilt is get_array("LOFAR:ilt")
     assert dutch.label == "LOFAR Dutch" and ilt.label == "LOFAR ILT"
     assert dutch.n_stations == 62 and ilt.n_stations == 76
-    assert dutch.dish_diameter_m == pytest.approx(30.75)
-    assert ilt.dish_diameter_m == pytest.approx(30.75)
+    assert dutch.skasim_diameter_m == 25.0
+    assert ilt.skasim_diameter_m == 25.0
     assert dutch.bmin_m == pytest.approx(43.5, abs=0.5)
     assert dutch.bmax_m == pytest.approx(120_156.0, rel=1e-3)
     assert ilt.bmax_m == pytest.approx(1_980_459.0, rel=1e-3)
@@ -656,3 +658,48 @@ def test_emerlin_configurations_api_run_and_export(client):
     assert imported_session.status_code == 200
     assert imported_session.json()["state"]["flagged_stations"] == [5]
     assert imported_session.json()["state"]["config"]["telescope"] == "e-MERLIN"
+
+
+def test_shadowing_uses_the_real_dish_sizes():
+    """SKASim's diameters (ALMA 25 m, CARMA 10.4 m) must not raise false shadowing warnings."""
+
+    def shadowed(telescope, version, center, freq_mhz, **options):
+        config = {
+            "telescope": telescope,
+            "telescope_version": version,
+            "center": center,
+            "observation": {"frequency_mhz": freq_mhz, "bandwidth_mhz": 8, "n_channels": 1}
+            | {"observation_time_s": 3600},
+            "imaging": [{"tag": "a", "imager": "wsclean", "pixels": 512, "spectral_mode": "auto"}],
+        }
+        run = resolve_run(config, **options)
+        uv = compute_uv_samples(run)
+        weights = compute_weights(run, uv, "a")
+        beams = station_beams_for_array(
+            run.array, freq_mhz=freq_mhz, prefiltered_excluded=run.flagged_stations
+        )
+        # One baseline at a time, in metres.
+        i, j = np.triu_indices(run.array.n_stations, 1)
+        metres = np.hypot(uv.u, uv.v) * (299.792458 / uv.frequencies_mhz[None, :, None])
+        limit = np.array(
+            [(beams[p].diameter_m + beams[q].diameter_m) / 2 for p, q in zip(i, j, strict=True)]
+        )
+        return weights.shadow_fraction, float(np.mean(metres < limit))
+
+    # 12 m dishes on baselines of 15 m or more, high in the sky.
+    assert shadowed("ALMA", "cycle11.1", "10h -23d", 100e3) == (0.0, 0.0)
+    for flagged in ((), (0, 1)):
+        mixed = shadowed("CARMA", "e", "10h +30d", 100e3, flagged_stations=flagged)
+        assert mixed[0] == pytest.approx(mixed[1], rel=1e-6) and mixed[0] > 0
+    # Stations on the ground do not shadow each other.
+    assert shadowed("SKA-LOW-AAstar", None, "10h -30d", 150)[0] == 0
+
+
+def test_station_diameters_in_the_api(client):
+    arrays = {a["key"]: a for a in client.get("/api/telescopes").json()["telescopes"]}
+    sizes = {key: sorted(set(a["station_diameters_m"])) for key, a in arrays.items()}
+    assert sizes["ALMA:cycle11.1"] == [12.0] and sizes["SMA:compact"] == [6.0]
+    assert sizes["CARMA:a"] == [6.1, 10.4]
+    assert sizes["e-MERLIN"] == [25.0, 31.1, 32.0, 76.2]
+    assert sizes["SKA-MID-AAstar"] == [13.5, 15.0]
+    assert all(len(a["station_diameters_m"]) == a["n_stations"] for a in arrays.values())

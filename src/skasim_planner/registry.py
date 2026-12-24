@@ -141,7 +141,9 @@ class TelescopeArray:
     telescope_version: str | None
     lon_deg: float
     lat_deg: float
-    dish_diameter_m: float
+    #: Diameter in SKASim's DIAMETERS, wrong for some arrays. Only for what SKASim computes with
+    #: it; `primary_beam.station_beams_for_array` has the real station sizes.
+    skasim_diameter_m: float
     freq_range_mhz: tuple[float, float] | None
     n_stations: int
     e: NDArray[np.float64]

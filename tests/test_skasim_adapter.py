@@ -112,7 +112,7 @@ def test_registry_layouts_and_mid_sefd():
     mid = get_array("SKA-MID-AAstar")
     assert mid.n_stations == 144
     assert mid.telescope_version == "ska-ost-array-config-2.3.1"
-    assert mid.dish_diameter_m == 15
+    assert mid.skasim_diameter_m == 15
     assert pick_band("MID", 1750).id == "2"
     assert pick_band("MID", 4800).id == "5a"
     assert pick_band("MID", 300) is None
@@ -128,7 +128,7 @@ def test_registry_layouts_and_mid_sefd():
 
 def test_low_sefd_models_and_band_average():
     low = get_array("SKA-LOW-AAstar")
-    assert low.dish_diameter_m == 38
+    assert low.skasim_diameter_m == 38
     assert low.n_stations == 307
     anchor = station_sefds(low, 200)
     assert anchor.provenance is Provenance.PLACEHOLDER

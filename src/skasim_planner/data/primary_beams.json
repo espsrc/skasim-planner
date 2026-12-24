@@ -4969,7 +4969,7 @@
   "SMA": "Upstream SKASim DIAMETERS['SMA'] = 6.5 m should be 6.0 m (CASA cfg; MacGregor 2015). Karabo SMA layouts have 7 of the 8 antennas (pad 1 at (0,0,0) dropped).",
   "CARMA": "Upstream SKASim DIAMETERS['CARMA'] = 10.4 m; stations 6-14 are 6.1 m BIMA dishes. Karabo CARMA layouts have the north axis compressed by sin(37.2385 deg) = 0.6051 relative to CASA carma.*.cfg (CARMA:e minimum baseline 5.85 m vs 8.33 m).",
   "e-MERLIN": "Upstream SKASim DIAMETERS['e-MERLIN'] = 25.0 m; Lovell is 76.2 m, Cambridge 32 m, Mk2 38.1x25.4 m. Karabo 0.34.0 does not yet ship e-MERLIN.tm; arrays.json uses a temporarily planner-bundled e-merlin.tm (commit 4f7d706).",
-  "LOFAR:ilt": "Upstream SKASim DIAMETERS['LOFAR'] is 25.0 m and Karabo's unversioned LOFAR.tm mixes LBA/HBA/split HBA0-HBA1 stations with u=0. The LOFAR:dutch and LOFAR:ilt 3D ETRS layouts (diameter_m = 30.75 m) are skasim-planner-curated (arrays.json, commit e022a39); the 14 international stations (indices 62-75) are 56.5 m.",
+  "LOFAR:ilt": "Upstream SKASim DIAMETERS['LOFAR'] is 25.0 m and Karabo's unversioned LOFAR.tm mixes LBA/HBA/split HBA0-HBA1 stations with u=0. The LOFAR:dutch and LOFAR:ilt 3D ETRS layouts are skasim-planner-curated (arrays.json, commit e022a39; real core size 30.75 m); the 14 international stations (indices 62-75) are 56.5 m.",
   "parity_note": "SKASim-parity mode must keep the registry/SKASim diameters (including the wrong ones) to reproduce SKASim 0.5 exactly."
  },
  "test_vectors": [

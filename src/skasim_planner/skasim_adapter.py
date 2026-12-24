@@ -1730,8 +1730,8 @@ def resolve_run(
                 "primary beam uses the LBA apertures (LBA_OUTER 81.34 m for Dutch stations, "
                 "LBA_INTL 65 m for international stations)."
                 if beam_model == "physical"
-                else "LOFAR below 100 MHz: SKASim 0.5 parity uses the 30.75 m HBA aperture from "
-                "the layout; real LBA stations (65-81 m) have much narrower primary beams."
+                else "LOFAR below 100 MHz: SKASim 0.5 parity uses a 25 m aperture "
+                "for every station; real LBA stations (65-81 m) have much narrower primary beams."
             ),
         )
 
@@ -1749,7 +1749,7 @@ def resolve_run(
                 block.cell_size_arcsec,
                 freq,
                 array.bmax_m,
-                array.dish_diameter_m,
+                array.skasim_diameter_m,
             )
         except ValueError as exc:
             add(
@@ -1797,7 +1797,7 @@ def resolve_run(
         flag_blocks.append(flag_block)
     checks.extend(extra_checks(flag_blocks))
 
-    diffraction = _diffraction_fov(freq, array.dish_diameter_m)
+    diffraction = _diffraction_fov(freq, array.skasim_diameter_m)
     sim_fov = simulation_fov_deg(diffraction, (g.effective_fov_deg for g in geometries.values()))
     beam = GaussianStationBeam(sim_fov, freq * 1e6)
     if sim_fov > diffraction * 1.0001:

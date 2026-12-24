@@ -250,7 +250,7 @@ export function ArrayPsfTab({
     [types],
   );
   const unit = stationNoun(telescope);
-  const stationKind = (i: number) => stationKindLabel(telescope, types?.[i]);
+  const stationKind = (i: number) => stationKindLabel(telescope, i);
   // Mixed SKA + MeerKAT arrays (SKA-MID AA*, AA4) get a two-entry legend.
   const mixedMeerKat = !!telescope && observatoryOf(telescope) === "SKA-MID" && meerkatIdx.length > 0 &&
     meerkatIdx.length < (telescope.e.length || 0);
@@ -469,7 +469,7 @@ export function ArrayPsfTab({
     ctx.setLineDash([]);
     ctx.globalAlpha = 1;
 
-    const rDot = Math.max(1.8, Math.min(6, (telescope.dish_diameter_m / 2) * scale));
+    const rDot = Math.max(1.8, Math.min(6, (telescope.station_diameters_m[0] / 2) * scale));
     let outside = 0;
     const inView = (px: number, py: number) =>
       px >= box.x - 3 && px <= box.x + box.w + 3 && py >= box.y - 3 && py <= box.y + box.h + 3;

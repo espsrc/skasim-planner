@@ -27,6 +27,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Checks lists the WSClean flags that the estimates do not include,** such as `-super-weight` or a misspelt flag. The double-dash forms (`--weight`) are read like the single-dash ones.
 - **The smearing table shows the image edge of the active pass only.** The rows of the other passes were computed with the active pass's beam: the same edge read 61.7 % or 5.4 % depending on which pass was active.
 - **Time for rms gives a plan that reaches the target.** It repeats the calculation with the weighting of the new track (the result used to miss the target by 9 % for a 39 h VLA-A track), and when 30 days are not enough it says which rms they give.
+- **Real dish sizes for shadowing and on screen.** ALMA was treated as 25 m dishes (12 m), SMA as 6.5 m (6 m) and every CARMA dish as 10.4 m (nine are 6.1 m), which raised false shadowing warnings. SKA-LOW and LOFAR stations no longer count as shadowed: they lie flat on the ground. The simulated field and the default FoV keep SKASim's own diameters, now also for LOFAR (25 m), as a comparison with SKASim's code checks.
 
 ### Robustness
 

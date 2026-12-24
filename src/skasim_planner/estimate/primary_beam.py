@@ -1184,6 +1184,27 @@ def station_types_for_array(
     return telescope, tuple(t for idx, t in enumerate(full_types) if idx not in excluded)
 
 
+def station_beams_for_array(
+    array: TelescopeArray,
+    *,
+    freq_mhz: float | None = None,
+    prefiltered_excluded: Sequence[int] = (),
+) -> tuple[StationBeam, ...]:
+    """The beam model, with the real diameter, of every station of ``array``.
+
+    For an already filtered array, ``prefiltered_excluded`` has the raw indices that were removed.
+    Arrays without cited beam data get SKASim's diameter for all stations.
+    """
+    try:
+        telescope, types, _, _ = _station_types_for_prefiltered_array(
+            array, prefiltered_excluded=prefiltered_excluded, freq_mhz=freq_mhz
+        )
+    except (KeyError, ValueError):  # not in primary_beams.json, or another layout
+        return (_generic_dish_station_beam(array),) * array.n_stations
+    beams = {t: station_beam(telescope, t) for t in set(types)}
+    return tuple(beams[t] for t in types)
+
+
 def _station_types_for_prefiltered_array(
     array: TelescopeArray,
     *,
@@ -1649,8 +1670,8 @@ def _generic_dish_station_beam(array: TelescopeArray) -> StationBeam:
     return StationBeam(
         telescope=array.name,
         station_type=f"{array.name}_GENERIC",
-        name=f"{array.name} {array.dish_diameter_m:g} m (generic tapered dish fallback)",
-        diameter_m=float(array.dish_diameter_m),
+        name=f"{array.name} {array.skasim_diameter_m:g} m (generic tapered dish fallback)",
+        diameter_m=float(array.skasim_diameter_m),
         kind="shaped_fwhm",
         projection="dish",
         valid_freq_mhz=None,

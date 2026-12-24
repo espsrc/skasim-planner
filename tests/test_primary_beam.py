@@ -521,7 +521,7 @@ def test_every_registry_array_mapped_and_citations_valid(monkeypatch):
         key="CUSTOM45",
         name="CUSTOM45",
         observatory="CUSTOM45",
-        dish_diameter_m=45.0,
+        skasim_diameter_m=45.0,
     )
     fallback = primary_beam_for_array(custom, freq_mhz=610.0, use_sefd_weights=False)
     assert fallback.provenance == Provenance.PLACEHOLDER

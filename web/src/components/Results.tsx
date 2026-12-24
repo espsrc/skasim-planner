@@ -13,7 +13,7 @@ import type {
   TelescopeInfo,
 } from "../api/client";
 import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtDuration, fmtFreq, fmtKelvin, fmtLength, fmtRaDecShort, fmtRms } from "../utils/format";
-import { observatoryOf } from "../utils/planner";
+import { observatoryOf, stationSizes } from "../utils/planner";
 import { Icon } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 
@@ -265,15 +265,6 @@ function stationWord(t: TelescopeInfo): string {
   return t.instrument === "LOW" || observatoryOf(t) === "LOFAR" ? "stations" : "dishes";
 }
 
-/** Dish sizes, splitting SKA-MID's MeerKAT (M, 13.5 m) and SKA (S, 15 m) dishes. */
-function dishText(t: TelescopeInfo): string {
-  const types = t.station_types ?? "";
-  const nM = (types.match(/M/g) ?? []).length;
-  const nS = (types.match(/S/g) ?? []).length;
-  if (nM > 0 && nS > 0) return `${nS} × ${t.dish_diameter_m} m + ${nM} × 13.5 m`;
-  return `Ø ${t.dish_diameter_m} m`;
-}
-
 function fmtMHz(mhz: number): string {
   return mhz >= 1000 ? `${Number((mhz / 1000).toPrecision(4))} GHz` : `${Number(mhz.toPrecision(4))} MHz`;
 }
@@ -348,7 +339,7 @@ function PlanCard({ plan, estimate, pass }: { plan: PlanInfo; estimate: Estimate
                 {active < total ? `${active}/${total}` : total} {stationWord(t)}
               </span>
               {" · "}
-              {dishText(t)}
+              {t.station_diameters_m.every((d) => d === t.station_diameters_m[0]) ? "Ø " : ""}{stationSizes(t)}
               {" · "}B<sub>max</sub> {fmtLength(t.bmax_m)}
             </div>
           </div>

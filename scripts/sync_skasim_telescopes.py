@@ -153,7 +153,7 @@ def build_registry_snapshot(
             # Karabo's unversioned LOFAR.tm (which mixes LBA + HBA + HBA0/HBA1 with u=0).
             for lofar_key in ("LOFAR:dutch", "LOFAR:ilt"):
                 if lofar_key in existing:
-                    arrays[lofar_key] = existing[lofar_key]
+                    arrays[lofar_key] = {**existing[lofar_key], "diameter_m": diam}
             continue
 
         multi_version = len(ver_list) > 1 or (

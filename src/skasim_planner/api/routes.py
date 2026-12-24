@@ -36,7 +36,11 @@ from ..estimate import (
 )
 from ..estimate.calerrors import CalibrationErrors
 from ..estimate.preview import preview_beam_profile, render_sky_preview, render_sky_preview_fits
-from ..estimate.primary_beam import DEFAULT_PB_CUTOFF, resolve_primary_beam
+from ..estimate.primary_beam import (
+    DEFAULT_PB_CUTOFF,
+    resolve_primary_beam,
+    station_beams_for_array,
+)
 from ..estimate.psf import PSFDetail, compute_psf, display_psf_patch
 from ..estimate.sensitivity import (
     effective_cube_channels,
@@ -63,7 +67,7 @@ from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
-from ..registry import BANDS, C_M_S, array_configurations, get_array, list_telescopes
+from ..registry import BANDS, array_configurations, get_array, list_telescopes
 from ..skasim_adapter import (
     DUMP_TIME_S,
     ComponentSkyModelEntry,
@@ -984,7 +988,8 @@ def build_router() -> APIRouter:
                     "telescope_version": arr.telescope_version,
                     "lon_deg": arr.lon_deg,
                     "lat_deg": arr.lat_deg,
-                    "dish_diameter_m": arr.dish_diameter_m,
+                    # Real sizes per station; SKASim uses one, not always right, per telescope.
+                    "station_diameters_m": [b.diameter_m for b in station_beams_for_array(arr)],
                     "freq_range_mhz": list(arr.freq_range_mhz) if arr.freq_range_mhz else None,
                     "n_stations": arr.n_stations,
                     "bmin_m": arr.bmin_m,
@@ -1834,15 +1839,6 @@ def build_router() -> APIRouter:
                 "skasim_power": parity_power,
                 "provenance": primary.provenance.value,
                 "valid_down_to_power": primary.valid_down_to_power,
-                "dish_ref_power": np.exp(
-                    -4
-                    * np.log(2)
-                    * (
-                        np.deg2rad(theta_grid)
-                        / (1.2 * C_M_S / (freq_mhz * 1e6 * run.array.dish_diameter_m))
-                    )
-                    ** 2
-                ).tolist(),
             },
             "smearing": {
                 loc: {"bandwidth_peak": float(bw), "time_peak": float(tm)}

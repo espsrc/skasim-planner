@@ -21,6 +21,7 @@ from astropy.io import fits
 from fastapi.testclient import TestClient
 
 from skasim_planner.api import create_app
+from skasim_planner.registry import list_telescopes
 from skasim_planner.skasim_adapter import resolve_run
 
 REPO = Path(__file__).resolve().parents[1]
@@ -348,3 +349,13 @@ def test_flags_in_wsclean_command(skasim, local, tmp_path, command, uv_flags, fi
         for b in (body, {"config": config})
     )
     assert shown == pytest.approx(plain, rel=1e-9)
+
+
+def test_diameters(skasim, tmp_path):
+    """The simulated field and the default FoV follow SKASim's own diameters, right or wrong."""
+    arrays = {arr.name: arr.skasim_diameter_m for arr in list_telescopes()}
+    code = """
+from skasim.utils import get_diameter
+print(json.dumps({name: get_diameter(name).value for name in data}))
+"""
+    assert skasim(code, tmp_path, sorted(arrays)) == arrays

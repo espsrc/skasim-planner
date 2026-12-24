@@ -6,6 +6,7 @@ import numpy as np
 
 from ..flags import extra_from_import, parse_extra
 from ..registry import C_M_S
+from .primary_beam import station_beams_for_array
 from .uv import (
     ARCSEC,
     baseline_vectors_ordered,
@@ -468,6 +469,21 @@ def compute_channel_weights(run, tag, freq_mhz: float, *, exact=False) -> Weight
     )
 
 
+def _shadowed_fraction(run, uv, natural, q):
+    """Share of the natural weight on baselines shorter in projection than the mean of their two
+    dish diameters. Aperture arrays lie flat on the ground and do not shadow each other."""
+    beams = station_beams_for_array(
+        run.array,
+        freq_mhz=run.config.observation.frequency_mhz,
+        prefiltered_excluded=(*run.flagged_stations, *run.band_excluded_stations),
+    )
+    diameters = np.array([0.0 if b.projection == "planar" else b.diameter_m for b in beams])
+    i, j = np.triu_indices(len(diameters), 1)
+    spacing_m = 0.5 * (diameters[i] + diameters[j])
+    limit = spacing_m[None, None, :] * (uv.frequencies_mhz[None, :, None] * 1e6 / C_M_S)
+    return np.sum(natural * (q < limit)) / natural.sum()
+
+
 def compute_weights(run, uv, tag, *, exact=False):
     d = compute_density_grid(run, uv, tag, exact=exact)
     block = next(b for b in run.config.imaging if b.tag == tag)
@@ -505,13 +521,7 @@ def compute_weights(run, uv, tag, *, exact=False):
     if las_hist is not hist:
         q05 = np.clip(q05, d.minuv, d.maxuv or np.inf)
     las = 0.983 * ARCSEC / q05
-    shadow = (
-        np.sum(
-            natural
-            * (q < (run.array.dish_diameter_m * 1e6 / C_M_S * uv.frequencies_mhz[None, :, None]))
-        )
-        / natural.sum()
-    )
+    shadow = _shadowed_fraction(run, uv, natural, q)
     result = Weights(
         d,
         gain,

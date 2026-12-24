@@ -60,7 +60,8 @@ export interface TelescopeInfo {
   default_sefd_file?: string | null;
   lon_deg: number;
   lat_deg: number;
-  dish_diameter_m: number;
+  /** Real diameter of every station. */
+  station_diameters_m: number[];
   /** Receiver coverage enforced by the planner (null: SKASim imposes no frequency wall). */
   freq_range_mhz: [number, number] | null;
   n_stations: number;

@@ -44,6 +44,7 @@ import {
   spectralGrid,
   spectralPair,
   stationNoun,
+  stationSizes,
   stripManagedWscleanFlags,
   switchObservatory,
   telescopeKey,
@@ -1121,7 +1122,7 @@ export const SetupPanel = memo(function SetupPanel({
                 {" · "}
                 {[
                   `${currentTel.n_stations} ${noun}`,
-                  currentTel.dish_diameter_m > 0 ? `D = ${Number(currentTel.dish_diameter_m.toPrecision(3))} m` : null,
+                  `D = ${stationSizes(currentTel)}`,
                   !noLayout && currentTel.bmax_m > 0 ? `B_max ${(currentTel.bmax_m / 1000).toFixed(1)} km` : null,
                   noLayout && defaultSefdFor(currentTel, observatory) ? "SEFD bundled" : null,
                 ].filter(Boolean).join(" · ")}
@@ -1167,7 +1168,7 @@ export const SetupPanel = memo(function SetupPanel({
                 </span>
                 <span>
                   SKASim already defines {currentTel.label}’s{" "}
-                  {currentTel.dish_diameter_m > 0 ? `${Number(currentTel.dish_diameter_m.toPrecision(3))} m ` : ""}
+                  {stationSizes(currentTel)}{" "}
                   {noun}
                   {defaultSefdFor(currentTel, observatory)
                     ? <> and its {currentTel.n_stations}-station SEFD table (<code>{defaultSefdFor(currentTel, observatory)}</code>)</>

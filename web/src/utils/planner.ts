@@ -259,15 +259,27 @@ export function stationNoun(t: TelescopeInfo | null | undefined): "stations" | "
   return "antennas";
 }
 
+const fmtDiameter = (m: number) => `${Number(m.toPrecision(3))} m`;
+
+/** Station sizes: "15 m", or "80 × 15 m + 64 × 13.5 m" when they differ. */
+export function stationSizes(t: TelescopeInfo): string {
+  const count = new Map<number, number>();
+  for (const d of t.station_diameters_m) count.set(d, (count.get(d) ?? 0) + 1);
+  const sizes = [...count].sort((a, b) => b[1] - a[1] || b[0] - a[0]);
+  if (sizes.length < 2) return sizes.map(([d]) => fmtDiameter(d)).join("");
+  return sizes.map(([d, n]) => (n > 1 ? `${n} × ` : "") + fmtDiameter(d)).join(" + ");
+}
+
 /** Short description of one array element (hover tips, flag notes). */
-export function stationKindLabel(t: TelescopeInfo | null | undefined, stationType?: string): string {
+export function stationKindLabel(t: TelescopeInfo | null | undefined, index: number): string {
   if (!t) return "station";
-  if (stationType === "M") return "MeerKAT 13.5 m dish";
+  if (t.station_types?.[index] === "M") return "MeerKAT 13.5 m dish";
   const obs = observatoryOf(t);
   if (obs === "SKA-MID") return "SKA 15 m dish";
   if (obs === "SKA-LOW") return "SKA-Low station";
   if (obs === "LOFAR") return "LOFAR station";
-  const d = t.dish_diameter_m > 0 ? ` ${Number(t.dish_diameter_m.toPrecision(3))} m` : "";
+  const size = t.station_diameters_m[index];
+  const d = size ? ` ${fmtDiameter(size)}` : "";
   return `${obs}${d} ${stationNoun(t) === "dishes" ? "dish" : "antenna"}`;
 }
 
