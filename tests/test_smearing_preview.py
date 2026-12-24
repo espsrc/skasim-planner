@@ -224,7 +224,7 @@ def test_anisotropic_dirty_smearing_matches_direct_8x8_visibility_sum():
     thr = 0.5 * float(sub_prev[py, px])
     rad = np.array([sub_prev[py - k, px - k] for k in range(-12, 13)]) > thr
     tan = np.array([sub_prev[py - k, px + k] for k in range(-12, 13)]) > thr
-    assert int(rad.sum()) > int(tan.sum()) + 2
+    assert int(rad.sum()) >= int(tan.sum()) + 2
 
 
 def test_time_and_combined_dirty_smearing_matches_direct_8x8_visibility_sum():

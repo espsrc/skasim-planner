@@ -1,5 +1,9 @@
 """Briggs visibility density, Gaussian uv taper, and projected baseline statistics."""
 
+import math
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -7,8 +11,10 @@ import numpy as np
 from ..flags import extra_from_import, parse_extra
 from ..registry import C_M_S
 from .primary_beam import station_beams_for_array
+from .sensitivity import effective_cube_channels
 from .uv import (
     ARCSEC,
+    baseline_vectors,
     baseline_vectors_ordered,
     density_subband_freqs,
     dump_count,
@@ -301,7 +307,24 @@ class Weights:
     sample_baseline_weights: np.ndarray | None = None
     sample_time_weights: np.ndarray | None = None
     sample_uv: object = field(default=None, repr=False)
+    #: Weighted visibilities as (u, v, weight, cell size), or None: use the uv tracks.
+    beam_cells: Callable[[], tuple] | None = field(default=None, repr=False)
+    #: The gains are those of one output channel; others take them at the same baselines.
+    per_channel: bool = False
     _channel_psf_cache: dict = field(default_factory=dict, repr=False, compare=False)
+
+    def gain_on(self, uv):
+        """Gain of the display samples ``uv`` (dump, sub-band, baseline)."""
+        if not self.per_channel:
+            return self.sample_gain(uv.u, uv.v)
+        reference = float(self.density.frequencies_mhz[0])
+        return np.stack(
+            [
+                self.sample_gain(uv.u[:, k], uv.v[:, k], density_scale=reference / float(f))
+                for k, f in enumerate(uv.frequencies_mhz)
+            ],
+            axis=1,
+        )
 
     def sample_gain(self, u, v, *, density_scale: float = 1.0):
         if density_scale == 1.0:
@@ -397,26 +420,283 @@ class Weights:
         return out
 
 
-def _compute_gain_grid(d, block, flags, tag):
-    """Apply WSClean FinishGridding() weight mode, Gaussian taper, and UV cuts."""
+# WSClean's default -padding: its weight grid is this much wider than the image.
+_WSCLEAN_PADDING = 1.2
+# Its default weight rank filter: no gain above this multiple of the mean in the window around it.
+_RANK_LEVEL = 3.0
+_RANK_WINDOW = 16  # cells
+_FINE_DEPOSITS_MIN = 5_000_000
+_FINE_DEPOSITS = 150_000_000
+_FINE_MIN_SAMPLES = 256  # per baseline
+_FINE_DEPOSITS_EXACT = 1_000_000_000
+_FINE_CELLS_PER_STRIP = 64_000_000
+# The density does not depend on the robust value, so moving that slider can reuse it.
+_FINE_CACHE_SIZE = 2
+_FINE_CACHE_MAX_CELLS = 20_000_000  # 320 MB with the gains
+_FINE_CACHE: OrderedDict[tuple, "_FineCells"] = OrderedDict()
+_FINE_CACHE_LOCK = threading.Lock()
+
+
+@dataclass
+class _FineCells:
+    """Occupied cells of WSClean's own weight grid (upper half-plane)."""
+
+    n: int  # width of the grid in cells
+    du: float  # wavelengths
+    cell: np.ndarray  # flat index, row * n + column
+    weight: np.ndarray  # natural weight in each cell
+    coarse: np.ndarray  # flat index of the DensityGrid cell that contains it
+    total: float  # natural weight of all visibilities, also those outside the grid
+    last_gain: tuple | None = None  # (weighting, gain per cell) of the latest request
+
+    def uv(self):
+        """Cell centres in wavelengths."""
+        row, column = np.divmod(self.cell, self.n)
+        return (column - self.n // 2 + 0.5) * self.du, (row + 0.5) * self.du
+
+
+def _fine_density(run, d, geo, padding, robust, *, exact, frequencies_mhz=None) -> _FineCells:
+    """Grid every channel the way WSClean's ImageWeights does.
+
+    The cell is 1 / (padded width x pixel scale) and all channels share one grid. Consecutive
+    dumps or channels of a baseline that stay within half a cell are counted once with their
+    summed weight. Only plans that still exceed the budget skip further dumps.
+    """
+    n = math.ceil(geo.effective_pixels * padding)
+    n += -n % 4
+    half = n // 2
+    du = ARCSEC / (n * geo.effective_cell_size_arcsec)
+    channels = run.channel_frequencies_mhz if frequencies_mhz is None else frequencies_mhz
+    channels = np.asarray(channels, dtype=np.float64)
+    nc = len(channels)
+    nt = run.n_timesteps_up
+    n_coarse = len(d.grid)
+    bx, by, bz = baseline_vectors(run.array)
+    length = np.sqrt(bx * bx + by * by + bz * bz)
+    order = np.argsort(length)
+    bx, by, bz, length = (a[order] for a in (bx, by, bz, length))
+    natural = d.natural[order]
+    unit = bool(np.all(natural == 1.0))
+
+    # Strides per block of similar baseline length.
+    nb = len(bx)
+    block_b = max(1, min(nb, 65536 // nt))
+    longest = length[np.minimum(np.arange(0, nb, block_b) + block_b, nb) - 1]
+    per_dump = longest * (channels.max() * 1e6 / C_M_S / du) * run.up_sweep_rad / nt
+    per_channel = longest * ((np.ptp(channels) / max(1, nc - 1)) * 1e6 / C_M_S / du)
+    with np.errstate(divide="ignore"):
+        dump_steps = np.clip(np.floor(0.5 / per_dump), 1, max(1, nt // 4)).astype(int)
+        channel_steps = np.clip(np.floor(0.5 / per_channel), 1, nc).astype(int)
+    deposits = block_b * np.sum(nt / dump_steps * (nc / channel_steps))
+    if exact:
+        excess = math.ceil(deposits / _FINE_DEPOSITS_EXACT)
+    else:
+        # Visibilities in a cell where the gain is one half, from the stored grid. Skipping
+        # dumps is harmless while enough of them remain in such cells.
+        mean = np.sum(d.grid * d.grid) / d.grid.sum() * (du / d.du) ** 2
+        mean *= 2.0 * natural.sum() * nt * nc / d.grid.sum()
+        half_gain = mean / (5.0 * 10.0 ** (-robust)) ** 2
+        excess = math.ceil(max(1.0, min(deposits / _FINE_DEPOSITS_MIN, half_gain / 30.0)))
+        excess = max(excess, math.ceil(deposits / _FINE_DEPOSITS))
+    # Short baselines have few channel groups; too few dumps would pile their weight in a few cells.
+    groups = np.ceil(nc / channel_steps)
+    most = np.maximum(dump_steps, (nt * groups / _FINE_MIN_SAMPLES).astype(int))
+    dump_steps = np.minimum(np.minimum(dump_steps * excess, most), nt)
+
+    h = run.sample_hour_angles(np.arange(nt), nt)
+    arrays = (channels, bx, by, bz, natural, h)
+    key = (n, n_coarse, d.du, du, excess, float(run.center.dec.rad))
+    key += tuple(a.tobytes() for a in arrays)
+    with _FINE_CACHE_LOCK:
+        if key in _FINE_CACHE:
+            _FINE_CACHE.move_to_end(key)
+            return _FINE_CACHE[key]
+
+    sh, ch = np.sin(h).astype(np.float32), np.cos(h).astype(np.float32)
+    sd, cd = np.float32(np.sin(run.center.dec.rad)), np.float32(np.cos(run.center.dec.rad))
+    c_sum = np.concatenate([[0.0], np.cumsum(channels)])
+    rows = max(1, min(half, _FINE_CELLS_PER_STRIP // n))
+    # Single precision counts exactly up to 2^24; small grids can hold more than that per cell.
+    dtype = np.float64 if n * rows <= _FINE_CELLS_PER_STRIP // 2 else np.float32
+    grid = np.zeros(n * rows, dtype=dtype)
+    cells, weights, coarse = [], [], []
+    for row0 in range(0, half, rows):
+        if row0:
+            grid[:] = 0
+        for block, b0 in enumerate(range(0, nb, block_b)):
+            ts, cs = int(dump_steps[block]), int(channel_steps[block])
+            x, y, z = (a[b0 : b0 + block_b, None].astype(np.float32) for a in (bx, by, bz))
+            um = x * sh + y * ch
+            vm = -sd * (x * ch - y * sh) + cd * z
+            flip = np.where(vm < 0, np.float32(-1), np.float32(1))
+            um *= flip
+            vm *= flip
+            for k, c0 in enumerate(range(0, nc, cs)):
+                c1 = min(nc, c0 + cs)
+                scale = np.float32((c_sum[c1] - c_sum[c0]) / (c1 - c0) * 1e6 / C_M_S / du)
+                # Each channel starts at another dump, so that skipped dumps are not aligned.
+                start = int((k * 0.6180339887498949) % 1.0 * ts)
+                uk, vk = um[:, start::ts], vm[:, start::ts]
+                xf = uk * scale + np.float32(half)
+                iy = (vk * scale).astype(np.int32) - row0
+                whole = rows == half and longest[block] * scale < half - 1
+                if not whole:
+                    # Truncation rounds towards zero, so u is tested before the cast.
+                    ok = (xf >= 0) & (xf < n) & (iy >= 0) & (iy < rows) & (iy < half - row0)
+                iy *= n
+                iy += xf.astype(np.int32)
+                index = iy.ravel() if whole else iy[ok]
+                share = (c1 - c0) * nt / uk.shape[1]
+                if unit:
+                    np.add.at(grid, index, dtype(share))
+                else:
+                    w = (share * natural[b0 : b0 + block_b, None]).astype(dtype)
+                    w = np.broadcast_to(w, uk.shape)
+                    np.add.at(grid, index, w.ravel() if whole else w[ok])
+        occupied = np.flatnonzero(grid)
+        iy, ix = np.divmod(occupied, n)
+        cx = np.floor((ix - half + 0.5) * (du / d.du) + n_coarse // 2 + 0.5).astype(np.int32)
+        cy = np.floor((iy + row0 + 0.5) * (du / d.du) + n_coarse // 2 + 0.5).astype(np.int32)
+        flat = cy * n_coarse + cx
+        flat[(cx < 1) | (cx >= n_coarse) | (cy >= n_coarse)] = 0  # row 0 is never sampled
+        cells.append(occupied + row0 * n)
+        weights.append(grid[occupied].astype(np.float32))
+        coarse.append(flat)
+    fine = _FineCells(
+        n,
+        du,
+        np.concatenate(cells),
+        np.concatenate(weights),
+        np.concatenate(coarse),
+        float(natural.sum()) * nt * nc,
+    )
+    if n * half < 2**31:
+        fine.cell = fine.cell.astype(np.int32)
+    if len(fine.weight) <= _FINE_CACHE_MAX_CELLS:
+        with _FINE_CACHE_LOCK:
+            _FINE_CACHE[key] = fine
+            while len(_FINE_CACHE) > _FINE_CACHE_SIZE:
+                _FINE_CACHE.popitem(last=False)
+    return fine
+
+
+def _rank_filter(g, fine):
+    """WSClean's ImageWeights::RankFilter, which stops isolated visibilities from dominating.
+
+    The window is summed in blocks of cells and centred on the cell's block, not on the cell.
+    """
+    blocks = 4 if fine.n <= 5000 else 2  # per window
+    block = _RANK_WINDOW // blocks
+    reach = blocks // 2
+    row, column = np.divmod(fine.cell, fine.n)
+    rows, cols = -(-(fine.n // 2) // block), -(-fine.n // block)
+    index = (row // block) * cols + column // block
+    size = rows * cols
+    total = np.bincount(index, g, minlength=size).reshape(rows, cols)
+    count = np.bincount(index, minlength=size).reshape(rows, cols).astype(np.float64)
+
+    def window(a):
+        for axis in (0, 1):
+            c = np.cumsum(np.insert(a, 0, 0.0, axis=axis), axis=axis)
+            m = a.shape[axis]
+            centre = np.arange(m)
+            # Blocks -reach..reach, the outermost two at half weight: the window's width.
+            wide = np.take(c, np.minimum(centre + reach + 1, m), axis=axis)
+            wide -= np.take(c, np.maximum(centre - reach, 0), axis=axis)
+            narrow = np.take(c, np.minimum(centre + reach, m), axis=axis)
+            narrow -= np.take(c, np.maximum(centre - reach + 1, 0), axis=axis)
+            a = 0.5 * (wide + narrow)
+        return a
+
+    total, count = window(total).ravel(), window(count).ravel()
+    limit = np.divide(total, count, out=np.zeros(size), where=count > 0) * _RANK_LEVEL
+    return np.minimum(g, limit[index])
+
+
+def _fine_gains(fine, robust, taper, minuv, maxuv):
+    """Gain per fine cell, before and after the taper and the uv cuts."""
+    w = fine.weight.astype(np.float64)
+    if robust <= -150.0:  # uniform weighting
+        g = 1.0 / w
+    else:
+        f2 = (5.0 * 10.0 ** (-robust)) ** 2 * w.sum() / np.sum(w * w)
+        g = 1.0 / (1.0 + w * f2)
+    briggs = g = _rank_filter(g, fine)
+    if taper or minuv or maxuv:
+        u, v = fine.uv()
+        r2 = u * u + v * v
+        if taper:
+            g = g * np.exp(-((np.pi * taper / ARCSEC) ** 2) * r2 / (4 * np.log(2)))
+        if minuv:
+            g = np.where(r2 >= minuv**2, g, 0.0)
+        if maxuv:
+            g = np.where(r2 <= maxuv**2, g, 0.0)
+    fine.last_gain = ((robust, taper, minuv, maxuv), g.astype(np.float32))
+    return briggs, g
+
+
+def _coarse_mean(d, fine, g):
+    """Mean gain of the visibilities in each DensityGrid cell; 0 where there are none."""
+    shape, size = d.grid.shape, d.grid.size
+    mass = np.bincount(fine.coarse, fine.weight, minlength=size)
+    gained = np.bincount(fine.coarse, fine.weight * g, minlength=size)
+    mass[0] = gained[0] = 0.0
+    mass, gained = mass.reshape(shape), gained.reshape(shape)
+    # The other half-plane holds the conjugates; the row through the centre holds both.
+    mass[1:, 1:] += mass[:0:-1, :0:-1].copy()
+    gained[1:, 1:] += gained[:0:-1, :0:-1].copy()
+    return np.divide(gained, mass, out=np.zeros(shape), where=mass > 0)
+
+
+def _compute_gain_grid(run, d, block, flags, tag, *, exact=False, frequencies_mhz=None):
+    """Apply WSClean FinishGridding() weight mode, Gaussian taper, and UV cuts.
+
+    The Briggs gain depends on the visibility density in the cells of WSClean's own grid, so it
+    is computed there (:func:`_fine_density`). The stored grid keeps the mean gain of each of its
+    larger cells. The returned penalty is ``None`` when the weighting does not depend on density.
+    """
     y, x = np.nonzero(d.grid)
     w = d.grid[y, x]
     if not len(w):
         raise ValueError(f"No visibilities inside the image uv limits for {tag!r}")
-    if block.imager != "wsclean":
-        g = np.ones_like(w)
-    else:
-        robust = float(block.robust if flags.weight_robust is None else flags.weight_robust)
-        if robust >= 5.0:  # natural weighting
-            g = np.ones_like(w)
-        elif robust <= -150.0:  # uniform weighting
-            g = 1.0 / w
-        else:
-            f2 = (5.0 * 10.0 ** (-robust)) ** 2 * w.sum() / np.sum(w * w)
-            g = 1.0 / (1.0 + w * f2)
+    penalty = beam_cells = None
     briggs_gain = np.zeros(d.grid.shape, dtype=np.float32)
-    briggs_gain[y, x] = g
-    fallback_gain = float(np.sum(w * g) / np.sum(w))
+    robust = float(block.robust if flags.weight_robust is None else flags.weight_robust)
+    if block.imager != "wsclean" or robust >= 5.0:  # natural weighting
+        g = np.ones_like(w)
+        briggs_gain[y, x] = g
+        fallback_gain = 1.0
+    else:
+        geo = run.geometries[tag]
+        padding = max(1.0, flags.fields.get("padding") or block.padding or _WSCLEAN_PADDING)
+
+        def density():
+            return _fine_density(
+                run, d, geo, padding, robust, exact=exact, frequencies_mhz=frequencies_mhz
+            )
+
+        weighting = (robust, flags.taper, d.minuv, d.maxuv)
+        fine = density()
+        briggs, final = _fine_gains(fine, *weighting)
+        w = fine.weight.astype(np.float64)
+        fallback_gain = float(np.sum(w * briggs) / w.sum())
+        kept = float(np.sum(w * final))
+        if kept > 0:
+            penalty = math.sqrt(fine.total * float(np.sum(w * final * final))) / kept
+        mean = _coarse_mean(d, fine, briggs)
+
+        def beam_cells():
+            fine = density()
+            if fine.last_gain is None or fine.last_gain[0] != weighting:
+                _fine_gains(fine, *weighting)
+            return *fine.uv(), fine.weight * fine.last_gain[1], fine.du
+
+        # Cells that only the sub-band samples reach take the average gain.
+        briggs_gain[y, x] = fallback_gain
+        np.copyto(briggs_gain, mean, where=mean > 0, casting="same_kind")
+        y, x = np.nonzero(briggs_gain)
+        w = d.grid[y, x]
+        g = briggs_gain[y, x].astype(np.float64)
     half = len(d.grid) // 2
     tapered = bool(block.imager == "wsclean" and flags.taper)
     if tapered:
@@ -440,7 +720,7 @@ def _compute_gain_grid(d, block, flags, tag):
         gain[y, x] = g
     else:
         gain = briggs_gain
-    return briggs_gain, gain, g, w, y, x, fallback_gain
+    return briggs_gain, gain, g, w, y, x, fallback_gain, penalty, beam_cells
 
 
 def compute_channel_weights(run, tag, freq_mhz: float, *, exact=False) -> Weights:
@@ -449,7 +729,9 @@ def compute_channel_weights(run, tag, freq_mhz: float, *, exact=False) -> Weight
     d = compute_density_grid(run, None, tag, exact=exact, frequencies_mhz=f_arr)
     block = next(b for b in run.config.imaging if b.tag == tag)
     flags = _weighting_flags(run, block)
-    briggs_gain, gain, g, w, _, _, fallback_gain = _compute_gain_grid(d, block, flags, tag)
+    briggs_gain, gain, g, w, _, _, fallback_gain, _, beam_cells = _compute_gain_grid(
+        run, d, block, flags, tag, exact=exact, frequencies_mhz=f_arr
+    )
     if float(np.sum(w * g)) <= 0.0:
         raise ValueError("The taper removed all visibility weight")
     return Weights(
@@ -466,6 +748,8 @@ def compute_channel_weights(run, tag, freq_mhz: float, *, exact=False) -> Weight
         taper_arcsec=flags.taper if block.imager == "wsclean" else 0.0,
         briggs_gain=briggs_gain,
         fallback_gain=fallback_gain,
+        beam_cells=beam_cells,
+        per_channel=True,
     )
 
 
@@ -484,15 +768,38 @@ def _shadowed_fraction(run, uv, natural, q):
     return np.sum(natural * (q < limit)) / natural.sum()
 
 
+def _reference_channel(run, tag, block, flags):
+    """Channel frequencies behind one output image of a cube, moved to the band centre.
+
+    WSClean computes the weights of every output channel from that channel alone. All of them
+    have nearly the same penalty and, scaled by frequency, the same beam. None for images whose
+    weights use the whole band: continuum passes, ``-join-channels`` and ``-mf-weighting``.
+    """
+    if run.spectral_modes.get(tag) != "cube" or block.imager != "wsclean":
+        return None
+    if {"-join-channels", "-mf-weighting"} & set(flags.passthrough):
+        return None
+    channels = run.channel_frequencies_mhz
+    count = max(1, len(channels) // effective_cube_channels(run, tag))
+    offsets = (np.arange(count) - (count - 1) / 2) * run.grid.channel_width_mhz
+    return channels.mean() + offsets
+
+
 def compute_weights(run, uv, tag, *, exact=False):
-    d = compute_density_grid(run, uv, tag, exact=exact)
     block = next(b for b in run.config.imaging if b.tag == tag)
     flags = _weighting_flags(run, block)
-    briggs_gain, gain, g, w, y, x, fallback_gain = _compute_gain_grid(d, block, flags, tag)
+    reference = _reference_channel(run, tag, block, flags)
+    centre = None if reference is None else np.array([reference.mean()])
+    d = compute_density_grid(run, uv, tag, exact=exact, frequencies_mhz=centre)
+    briggs_gain, gain, g, w, y, x, fallback_gain, fine_penalty, beam_cells = _compute_gain_grid(
+        run, d, block, flags, tag, exact=exact, frequencies_mhz=reference
+    )
     sg = np.sum(w * g)
     if sg <= 0:
         raise ValueError("The taper removed all visibility weight")
-    if d.var_grid is not None:
+    if fine_penalty is not None:
+        pen = fine_penalty
+    elif d.var_grid is not None:
         var_kept = float(np.sum(d.var_grid[y, x] * g * g))
         pen = float(np.sqrt(d.total_inv_var_weight * var_kept) / sg)
     else:
@@ -536,8 +843,10 @@ def compute_weights(run, uv, tag, *, exact=False):
         taper_arcsec=flags.taper if block.imager == "wsclean" else 0.0,
         briggs_gain=briggs_gain,
         fallback_gain=fallback_gain,
+        beam_cells=beam_cells,
+        per_channel=reference is not None,
     )
-    wt = natural * result.sample_gain(uv.u, uv.v)
+    wt = natural * result.gain_on(uv)
     result.weight_histogram = np.bincount(bins[valid], wt[valid], minlength=200)
     result.frequencies_mhz = uv_subband_freqs(run)
     result.sample_uv = uv
@@ -549,7 +858,8 @@ def compute_weights(run, uv, tag, *, exact=False):
         by_time = np.zeros(d.n_timesteps, dtype=np.float64)
         offsets = np.zeros(len(result.frequencies_mhz), dtype=np.intp)
         for k, u, v in uv_chunks(run, d.n_timesteps, result.frequencies_mhz):
-            tile = d.natural * result.sample_gain(u, v)
+            scale = 1.0 if centre is None else float(centre[0] / result.frequencies_mhz[k])
+            tile = d.natural * result.sample_gain(u, v, density_scale=scale)
             by_baseline += tile.sum(axis=0)
             end = offsets[k] + len(u)
             by_time[offsets[k] : end] += tile.sum(axis=1)
@@ -559,5 +869,7 @@ def compute_weights(run, uv, tag, *, exact=False):
     result.sample_baseline_weights = by_baseline
     result.sample_time_weights = by_time
     shares = np.array([np.sum(mass * gain.ravel()[cells]) for cells, mass in d.subband_cells])
+    if reference is not None:  # every channel image has the same weight
+        shares = np.ones(len(result.frequencies_mhz))
     result.subband_shares = shares / shares.sum() if shares.size else np.ones(1)
     return result

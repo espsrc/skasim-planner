@@ -180,7 +180,7 @@ def test_m2_uv_cuts_and_taper_in_true_channel_wavelengths():
     run_cut = resolve_run(cfg_cut)
     wt_cut = compute_weights(run_cut, compute_uv_samples(run_cut), "cube")
     f_ch0 = float(run_cut.channel_frequencies_mhz[0])
-    f_sub0 = float(wt_cut.frequencies_mhz[0])
+    f_sub0 = float(wt_cut.density.frequencies_mhz[0])  # the frequency of the gain table
     ratio0 = f_sub0 / f_ch0
     lim = ARCSEC / (2.0 * run_cut.geometries["cube"].effective_cell_size_arcsec)
     expected_sw = 0.0

@@ -27,11 +27,11 @@ For measured error bounds, regression test references, and every low-level edge 
 
 ---
 
-## 3. Adaptive UV thinning & 5-sub-band frequency sampling
+## 3. Briggs weights and UV sampling
 
-**Assumption:** In **Fast** (adaptive) mode, time dumps are thinned when $N_t N_b n_f > 2.5 \times 10^7$ (density-grid budget $1.6 \times 10^7$, PSF/preview budget $3.0 \times 10^6$), and continuum UV coverage uses $n_f = \min(5, n)$ sub-bands (or $n_f = 1$ when $B/\nu \le 2\%$ outside short snapshots with $\Delta H < 0.05\ \mathrm{rad}$). The Briggs density grid is capped at $N_d \le 2048$ cells.
+**Assumption:** The Briggs gain, noise penalty and beam use WSClean's own weight grid: every channel, cells of $1 / (1.2 \times \text{image width})$ and its default weight rank filter. On dense arrays, **Fast** mode skips dumps that hardly change the density. Cube passes use the weights of one output channel at the band centre, because WSClean weights each output channel by itself. Previews sample the $uv$ tracks at up to 5 frequencies.
 
-**When it fails:** Ultra-wideband tracks ($B/\nu > 0.5$) with steep radial UV density gradients, very large images (`8k–16k px`) on sparse arrays (where $N_d \le 2048$ coarsens Briggs cells relative to WSClean), or very long tracks on 307–512 station arrays. Enable **Exact (all dumps)** to remove time thinning.
+**When it fails:** Near-uniform weighting ($R \le -2$) on long SKA-MID tracks in **Fast** mode, where the noise comes out too low (13% at $R = -2$ for 4 h). Enable **Exact (all dumps)**. The far sidelobes in the previews of sparse arrays have the right level but not the right pattern.
 
 ---
 

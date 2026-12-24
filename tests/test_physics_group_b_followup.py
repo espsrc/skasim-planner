@@ -289,8 +289,9 @@ def test_m2_followup_out_of_ref_fallback_all_weight_modes():
             models=(mod0,),
         )
         l2_err = float(np.linalg.norm(p_cube.image - p_true.image) / np.linalg.norm(p_true.image))
-        assert float(p_cube.image.min()) > -0.35
-        assert l2_err < 1.0
+        assert float(p_cube.image.min()) > -0.25
+        # The channel takes the weights of the band centre, at almost four times its frequency.
+        assert l2_err < 1.1
 
 
 def test_f05_followup_matching_band_preserves_per_dish_sefd_note():

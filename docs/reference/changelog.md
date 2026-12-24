@@ -29,6 +29,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Time for rms gives a plan that reaches the target.** It repeats the calculation with the weighting of the new track (the result used to miss the target by 9 % for a 39 h VLA-A track), and when 30 days are not enough it says which rms they give.
 - **Real dish sizes for shadowing and on screen.** ALMA was treated as 25 m dishes (12 m), SMA as 6.5 m (6 m) and every CARMA dish as 10.4 m (nine are 6.1 m), which raised false shadowing warnings. SKA-LOW and LOFAR stations no longer count as shadowed: they lie flat on the ground. The simulated field and the default FoV keep SKASim's own diameters, now also for LOFAR (25 m), as a comparison with SKASim's code checks.
 - **Receiver bands are checked for every telescope,** not only SKA-MID: VLA at 700 MHz or across L and S band, or MeerKAT with 2 GHz of bandwidth, now give a warning with the available bands.
+- Beam and noise with Briggs weighting now follow WSClean's own weight grid: every channel, its cell size and its weight rank filter. They agree with WSClean 3.7 within 1% on five arrays; before, the beam was up to 10% and the noise up to 15% off. Cube passes use per-channel weights.
 
 ### Robustness
 

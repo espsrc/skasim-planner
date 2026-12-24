@@ -121,7 +121,7 @@ The measurement-set size still counts every dump, because SKASim simulates and w
 
 ### Natural weights, Briggs weighting, Gaussian taper & UV cuts
 
-On WSClean passes with SEFD noise injection enabled, each baseline carries natural weight $w_b \propto (\mathrm{SEFD}_i \, \mathrm{SEFD}_j)^{-1}$ normalised to $\max w_b = 1$ (otherwise $w_b = 1$). Visibilities within image pixel Nyquist $u_{\lim} = 1 / (2 \Delta)$ are accumulated onto a density grid of cell sums $W$ (including Hermitian conjugates). Following Briggs (1995) and WSClean's `ImageWeights`, the cell weighting gain $g_{\mathrm{weight}}$ and Gaussian taper $g_{\mathrm{taper}}$ (for image-plane taper FWHM $\theta_{\mathrm{taper}}$ in rad) are:
+On WSClean passes with SEFD noise injection enabled, each baseline carries natural weight $w_b \propto (\mathrm{SEFD}_i \, \mathrm{SEFD}_j)^{-1}$ normalised to $\max w_b = 1$ (otherwise $w_b = 1$). Visibilities within image pixel Nyquist $u_{\lim} = 1 / (2 \Delta)$ are accumulated onto WSClean's weight grid as cell sums $W$, with every channel and its default padding. Following Briggs (1995) and WSClean's `ImageWeights`, the cell weighting gain $g_{\mathrm{weight}}$ and Gaussian taper $g_{\mathrm{taper}}$ (for image-plane taper FWHM $\theta_{\mathrm{taper}}$ in rad) are:
 
 $$
 g_{\mathrm{weight}} =

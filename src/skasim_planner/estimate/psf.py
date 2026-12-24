@@ -435,6 +435,33 @@ def display_psf_patch(psf, crop_n, gridding, *, target_px=12.0, max_size=256):
     return patch, k
 
 
+def _beam_grid(run, weights, n, cell_rad, gridding, exact, *, clip=False):
+    """``(uv grid, sum, n_dumps, image response)`` for a beam image of ``n`` pixels.
+
+    Weights with ``beam_cells`` hold every channel and dump at the centres of WSClean's weight
+    cells; averaging over a cell multiplies the beam by a sinc, which the response takes out. A
+    beam image wider than the padded image would show replicas, so it uses the uv tracks.
+    """
+    coords = np.arange(-(n // 2), n - n // 2)
+    response = gridding_response(coords / n, gridding)
+    if weights.beam_cells is not None:
+        u, v, w, du = weights.beam_cells()
+        if n * cell_rad * du <= 1.0:
+            grid = VisibilityGrid(n, gridding)
+            size = n * cell_rad
+            total = 2.0 * float(w.sum(dtype=np.float64))
+            if clip:
+                keep = np.maximum(np.abs(u), np.abs(v)) * size < (n - 1) // 2 + 0.5
+                u, v, w = u[keep], v[keep], w[keep]
+            if total <= 0.0:
+                raise ValueError("No weighted visibilities on the PSF track")
+            grid.add(u * size, v * size, w)
+            response = response * np.sinc(coords * cell_rad * du)
+            return grid.finish(), total, run.n_timesteps_up, response
+    grid, sw, _, _, nt = grid_visibilities(run, weights, n, cell_rad, gridding, exact, clip=clip)
+    return grid, sw, nt, response
+
+
 def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact=False):
     umax = uv.umax
     # The display sample can omit the outer sub-bands on large arrays.
@@ -443,6 +470,8 @@ def compute_psf(run, uv, weights, *, gridding: Gridding = "kaiser_bessel", exact
         if weights.density.frequencies_mhz is not None
         else uv_subband_freqs(run)
     )
+    if weights.beam_cells is not None and not weights.per_channel:
+        density_freqs = run.channel_frequencies_mhz  # the cells hold every channel
     umax *= np.asarray(density_freqs, dtype=np.float64).max() / uv.frequencies_mhz.max()
     u_active = umax
     wy, wx = np.nonzero(weights.gain)
@@ -581,14 +610,29 @@ def _measure_psf_unaliased(run, weights, cell_init, gridding, exact):
     f_arr = np.asarray(freqs, dtype=np.float64)
     nb = len(weights.density.natural)
     direct_mode = nt * len(f_arr) * nb <= 100_000
+
+    if weights.beam_cells is not None:
+        u_c, v_c, w_c, _ = weights.beam_cells()
+        step = 1_000_000
+        direct_mode = len(w_c) <= 100_000
+
+        def samples():
+            for i in range(0, len(w_c), step):
+                yield u_c[i : i + step], v_c[i : i + step], w_c[i : i + step]
+
+    else:
+
+        def samples():
+            for _, u_b, v_b in uv_chunks(run, nt, f_arr):
+                yield u_b, v_b, weights.density.natural * weights.sample_gain(u_b, v_b)
+
     u_all = v_all = w_all = None
     sw_total = 0.0
     if direct_mode:
         us: list[np.ndarray] = []
         vs: list[np.ndarray] = []
         ws: list[np.ndarray] = []
-        for _, u_b, v_b in uv_chunks(run, nt, f_arr):
-            w_b = weights.density.natural * weights.sample_gain(u_b, v_b)
+        for u_b, v_b, w_b in samples():
             m = w_b > 0
             if m.any():
                 us.append(np.asarray(u_b[m], dtype=np.float64))
@@ -622,8 +666,7 @@ def _measure_psf_unaliased(run, weights, cell_init, gridding, exact):
         # Large-visibility streaming path: 2-pass 2048-bin 1-D projection per angle.
         q_max = np.zeros(n_ang, dtype=np.float64)
         sw_loc = 0.0
-        for _, u_b, v_b in uv_chunks(run, nt, f_arr):
-            w_b = weights.density.natural * weights.sample_gain(u_b, v_b)
+        for u_b, v_b, w_b in samples():
             m = w_b > 0
             if not m.any():
                 continue
@@ -637,8 +680,7 @@ def _measure_psf_unaliased(run, weights, cell_init, gridding, exact):
             raise ValueError("No weighted visibilities on the PSF track")
         n_bins = 2048
         hists = np.zeros((n_ang, n_bins), dtype=np.float64)
-        for _, u_b, v_b in uv_chunks(run, nt, f_arr):
-            w_b = weights.density.natural * weights.sample_gain(u_b, v_b)
+        for u_b, v_b, w_b in samples():
             m = w_b > 0
             if not m.any():
                 continue
@@ -734,24 +776,21 @@ def _measure_psf_unaliased(run, weights, cell_init, gridding, exact):
         disp_cell *= 2.0
     use_clip = disp_cell > cell_init
     try:
-        grid, sw, _, _, nt_grid = (
-            grid_visibilities(run, weights, n, disp_cell, gridding, exact, clip=True)
-            if use_clip
-            else grid_visibilities(run, weights, n, disp_cell, gridding, exact)
+        grid, sw, nt_grid, response = _beam_grid(
+            run, weights, n, disp_cell, gridding, exact, clip=use_clip
         )
     except ValueError:
         disp_cell = float(cell_init)
-        grid, sw, _, _, nt_grid = grid_visibilities(run, weights, n, disp_cell, gridding, exact)
+        grid, sw, nt_grid, response = _beam_grid(run, weights, n, disp_cell, gridding, exact)
     else:
         if use_clip:
             kept_mass = float(grid.sum(dtype=np.float64))
             if kept_mass < 0.20 * sw:
                 disp_cell = float(cell_init)
-                grid, sw, _, _, nt_grid = grid_visibilities(
+                grid, sw, nt_grid, response = _beam_grid(
                     run, weights, n, disp_cell, gridding, exact
                 )
     coords = np.arange(-h, h)
-    response = gridding_response(coords / n, gridding)
     img = np.fft.fftshift(np.fft.fft2(grid).real) / sw / np.outer(response, response)
     peak = float(img[h, h])
     if peak > 0.0 and abs(peak - 1.0) > 1e-6:
@@ -790,9 +829,8 @@ def _measure_psf(run, weights, cell, gridding, exact, *, allow_wide=False):
     h = n // 2
     inner = h // 2
     rmax = h if allow_wide else inner
-    grid, sw, _, _, nt = grid_visibilities(run, weights, n, cell, gridding, exact)
+    grid, sw, nt, response = _beam_grid(run, weights, n, cell, gridding, exact)
     coords = np.arange(-h, h)
-    response = gridding_response(coords / n, gridding)
     img = np.fft.fftshift(np.fft.fft2(grid).real) / sw / np.outer(response, response)
     # Fold Hermitian-symmetric `grid` onto the `rfft` half-plane (cuts cosine count in half).
     half_g = grid[:, : h + 1].copy()

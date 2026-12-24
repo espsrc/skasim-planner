@@ -46,11 +46,13 @@ def reference(low=False, robust=0, hi=False, duration=14400, **options):
 @pytest.mark.parametrize(
     "low,robust,hi,axes,pen,cont,chan",
     [
-        (False, 0, False, (2.23, 1.99), 1.39, 4.66, 104),
-        (False, -1, False, (1.41, 1.31), 2.75, 9.18, 205.3),
+        # The PoC built the Briggs density from one frequency on a 2,048-cell grid. These axes and
+        # penalties come from WSClean's own grid instead (see test_wsclean_weights.py).
+        (False, 0, False, (2.24, 1.99), 1.397, 4.67, 104.5),
+        (False, -1, False, (1.32, 1.18), 3.11, 10.4, 232.5),
         (False, 1, False, (5.69, 5.36), 1.02, 3.42, 76.48),
         (False, 0.5, True, (10.0, 9.42), 1.32, 98.7 / np.sqrt(500), 98.7),
-        (True, 0, False, (12.2, 10.8), 1.37, 9.16, 73.28),
+        (True, 0, False, (13.35, 11.8), 1.358, 9.05, 72.4),
     ],
 )
 def test_reference(low, robust, hi, axes, pen, cont, chan):
@@ -126,7 +128,7 @@ def test_exact_and_adaptive_on_same_low_track():
     run = reference(True, duration=872)
     exact = estimate_observation(run, exact=True, gridding="nearest")
     adaptive = estimate_observation(run, gridding="nearest")
-    assert adaptive.psf_timesteps < adaptive.density_timesteps < run.n_timesteps
+    assert adaptive.density_timesteps < run.n_timesteps
     assert exact.psf_timesteps == exact.density_timesteps == run.n_timesteps
     assert adaptive.super_weight > exact.super_weight
     assert adaptive.maj_arcsec == pytest.approx(exact.maj_arcsec, rel=0.02)
@@ -211,7 +213,10 @@ def test_large_low_nearest_uv_limit():
     uv = compute_uv_samples(run)
     weights = compute_weights(run, uv, "cont")
     psf = compute_psf(run, uv, weights, gridding="nearest")
-    assert psf.cell_arcsec == pytest.approx(ARCSEC / (2.2 * uv.umax * 320 / 200))
+    highest = run.channel_frequencies_mhz.max()
+    assert psf.cell_arcsec == pytest.approx(
+        ARCSEC / (2.2 * uv.umax * highest / uv.frequencies_mhz.max())
+    )
     np.testing.assert_array_equal(psf.natural_weight_histogram, weights.natural_weight_histogram)
 
 
@@ -308,7 +313,7 @@ def test_psf_regrids_when_one_axis_has_no_crossing(monkeypatch):
 
     run = reference(duration=8)
     uv = compute_uv_samples(run)
-    weights = compute_weights(run, uv, "cont")
+    weights = replace(compute_weights(run, uv, "cont"), beam_cells=None)  # use the uv tracks
     calls = 0
     original = psf.grid_visibilities
 

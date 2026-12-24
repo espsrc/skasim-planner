@@ -343,6 +343,8 @@ def test_flags_in_wsclean_command(skasim, local, tmp_path, command, uv_flags, fi
     # The estimates use the weighting of that command.
     robust = float(original["-weight"][1])
     config["imaging"][0] |= {"wsclean_command": f"wsclean {uv_flags}", "robust": robust}
+    if "-padding" in original:
+        config["imaging"][0]["padding"] = float(original["-padding"][0])
     body = {"config": page["config"], "extra_flags": flags}
     shown, plain = (
         local.post("/api/estimate", json=b).json()["kpis"]["weighting_factor"]["value"]

@@ -1323,7 +1323,7 @@ def baseline_class_weights(
 def imaging_pass_baseline_weights(weights: Any, uv: Any) -> NDArray[np.float64]:
     """Compute per-baseline total imaging weights from ``Weights`` and ``UVSamples``."""
     natural = np.asarray(weights.density.natural, dtype=np.float64)
-    gain = np.asarray(weights.sample_gain(uv.u, uv.v), dtype=np.float64)
+    gain = np.asarray(weights.gain_on(uv), dtype=np.float64)
     return np.sum(natural[None, None, :] * gain, axis=(0, 1))
 
 
@@ -2035,7 +2035,7 @@ def _build_run_primary_beam(run, model, weights, uv, flagged_baselines, lofar_mo
             bw = weights.sample_baseline_weights
             time_weights = weights.sample_time_weights
         else:
-            samples = weights.density.natural * weights.sample_gain(uv.u, uv.v)
+            samples = weights.density.natural * weights.gain_on(uv)
             bw = samples.sum(axis=(0, 1))
             time_weights = samples.sum(axis=(1, 2))
     freq_mhz = float(run.config.observation.frequency_mhz)
