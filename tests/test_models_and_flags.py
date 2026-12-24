@@ -264,7 +264,7 @@ def test_blank_pixels_of_integer_images():
 
 
 def test_images_units_wcs_and_footprint():
-    stokes = _fits_bytes(np.ones((48, 64)), bunit="Jy/beam")
+    stokes = _fits_bytes(np.ones((48, 64)), bunit=None)
     model = load_stokes_i_fits(stokes)
     assert model.spatial_shape == (48, 64)
     assert {check.code for check in model.checks} == {"image_bunit", "non_square_image"}
@@ -392,8 +392,9 @@ def test_run_loads_local_models_and_checks_bunit(tmp_path):
         },
         base_dir=tmp_path,
     )
-    assert run.models[0].path == str(path)
-    assert "image_bunit" in {check.code for check in run.checks}
+    assert run.models == ()
+    error = next(check for check in run.checks if check.code == "model_load_error")
+    assert "image.fits is in K" in error.message
     assert "missing_model_file" not in {check.code for check in run.checks}
 
 

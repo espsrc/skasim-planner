@@ -2336,7 +2336,7 @@ def build_router() -> APIRouter:
             files[path] = source
             return path
 
-        def moved_path(
+        def new_path(
             entry: StoredModel, value: str | None, *, suffix: str, extra_tag: str = ""
         ) -> str:
             raw_name = Path(value).name if value else entry.descriptor.name
@@ -2345,7 +2345,8 @@ def build_router() -> APIRouter:
             stem = re.sub(r"[^A-Za-z0-9._-]+", "_", Path(raw_name).stem).strip("._-") or "model"
             if extra_tag and not stem.lower().endswith(extra_tag.lower()):
                 stem = f"{stem}{extra_tag}"
-            base = f"models/{stem}" if stem.endswith("_moved") else f"models/{stem}_moved"
+            moved = entry.is_moved and not stem.endswith("_moved")
+            base = f"models/{stem}_moved" if moved else f"models/{stem}"
             return claim(f"{base}{suffix}")
 
         if not config.get("models") and req.session_id:
@@ -2361,21 +2362,21 @@ def build_router() -> APIRouter:
                     )
                 if d.kind == "component_sky_model":
                     path = (
-                        moved_path(entry, d.path, suffix=".json")
+                        new_path(entry, d.path, suffix=".json")
                         if entry.is_moved
                         else entry.export_path(d.path)
                     )
                     components.append((path, d, entry))
-                elif entry.is_moved:
-                    # Never reference the original on-disk file for a moved model; write a moved
-                    # FITS copy with updated WCS directly into the run bundle.
-                    path = moved_path(entry, d.path, suffix=".fits")
+                elif entry.is_moved or d.converted or (d.alpha is not None and d.alpha.converted):
+                    # The original file has the old position, or is one SKASim cannot read: write a
+                    # new FITS file into the run bundle instead of referring to it.
+                    path = new_path(entry, d.path, suffix=".fits")
                     files[path] = d
                     if d.kind == "spectral_cube":
                         models.append({"type": "spectral_cube", "cube": path})
                     elif d.kind == "continuum_i_alpha":
                         assert d.alpha is not None
-                        alpha_path = moved_path(
+                        alpha_path = new_path(
                             entry, d.alpha.path, suffix=".fits", extra_tag="_alpha"
                         )
                         files[alpha_path] = d.alpha
@@ -2388,7 +2389,7 @@ def build_router() -> APIRouter:
                             }
                         )
                     elif d.kind == "casa_taylor_terms" and d.alpha is not None:
-                        alpha_path = moved_path(
+                        alpha_path = new_path(
                             entry, d.alpha.path, suffix=".fits", extra_tag="_alpha"
                         )
                         files[alpha_path] = d.alpha

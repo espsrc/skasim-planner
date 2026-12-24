@@ -12,12 +12,16 @@ import os
 import subprocess
 import sys
 import zipfile
+from functools import partial
 from pathlib import Path
 
+import numpy as np
 import pytest
+from astropy.io import fits
 from fastapi.testclient import TestClient
 
 from skasim_planner.api import create_app
+from skasim_planner.skasim_adapter import resolve_run
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -159,3 +163,128 @@ def test_a_table_that_cannot_be_read_is_reported(local, tmp_path, trusted):
     assert found["severity"] == ("error" if trusted else "warning")
     assert "gone.json" in found["message"] and "planner's own table" in found["message"]
     assert listed["external_files"] == [str(tmp_path / "gone.json")]
+
+
+# --- sky-model files: whatever the planner loads, SKASim must be able to read from the bundle
+
+
+def _image(shape=(64, 64), bunit="Jy/pixel", *, axes=(), hdu=fits.PrimaryHDU, **cards) -> bytes:
+    """A 1 Jy source in the middle of a FITS image; ``axes`` adds axes of length 1 or more."""
+    data = np.zeros(shape, "f4")
+    data[..., 30:34, 30:34] = 1 / 16
+    header = fits.Header()
+    celestial = [("RA---SIN", 150.0, -1e-3, "deg"), ("DEC--SIN", -30.0, 1e-3, "deg")]
+    for i, (ctype, value, step, unit) in enumerate([*celestial, *axes], 1):
+        header[f"CTYPE{i}"], header[f"CRVAL{i}"], header[f"CDELT{i}"] = ctype, value, step
+        header[f"CRPIX{i}"], header[f"CUNIT{i}"] = (32.5 if i < 3 else 1.0), unit
+    if bunit:
+        header["BUNIT"] = bunit
+    header.update(cards)
+    image = hdu(data, header)
+    hdus = [image] if hdu is fits.PrimaryHDU else [fits.PrimaryHDU(), image]
+    buffer = io.BytesIO()
+    fits.HDUList(hdus).writeto(buffer)
+    return buffer.getvalue()
+
+
+FREQ, STOKES = ("FREQ", 1.4e9, 1e8, "Hz"), ("STOKES", 1.0, 1.0, "")
+CUBE_AXIS = ("FREQ", 1.39e9, 5e6, "Hz")
+BEAM = {"BMAJ": 5e-3, "BMIN": 4e-3, "BPA": 0.0}
+BEAM_PIXELS = np.pi * 5 * 4 / (4 * np.log(2))
+
+LOSSLESS = partial(fits.CompImageHDU, compression_type="GZIP_2", quantize_level=0)
+
+IMAGES = {
+    "plain": (_image(), 1.0, False),
+    "Jy/beam": (_image(bunit="Jy/beam", **BEAM), 1 / BEAM_PIXELS, True),
+    "mJy/beam": (_image(bunit="mJy/beam", **BEAM), 1e-3 / BEAM_PIXELS, True),
+    "beam-1": (_image(bunit="Jy beam-1", **BEAM), 1 / BEAM_PIXELS, True),
+    "uJy/pixel": (_image(bunit="uJy/pixel"), 1e-6, True),
+    "4-D image": (_image((1, 1, 64, 64), axes=(FREQ, STOKES)), 1.0, True),
+    "3-D image": (_image((1, 64, 64), axes=(FREQ,)), 1.0, True),
+    "extension": (_image(hdu=fits.ImageHDU), 1.0, True),
+    "compressed": (_image(hdu=LOSSLESS), 1.0, True),
+    "cube": (_image((5, 64, 64), axes=(CUBE_AXIS,)), 5.0, False),
+    "cube, Jy/beam": (
+        _image((5, 64, 64), "Jy/beam", axes=(CUBE_AXIS,), **BEAM),
+        5 / BEAM_PIXELS,
+        True,
+    ),
+    "cube, extension": (_image((5, 64, 64), axes=(CUBE_AXIS,), hdu=fits.ImageHDU), 5.0, True),
+}
+
+VALIDATE_IMAGES = """
+import numpy as np
+from astropy.io import fits
+from skasim.config import SimConfig
+from skasim.loaders.image_models import fits_io
+config = SimConfig.model_validate_json(open("skasim-plan.json").read())
+(entry,) = config.models
+if entry.type == "spectral_cube":
+    fits_io.validate_spectral_cube(entry, config.observation, config.imaging[0])
+    path = entry.cube
+elif entry.type == "continuum_i_alpha":
+    fits_io.validate_continuum_i_alpha(entry)
+    path = entry.stokes_i
+else:
+    fits_io.validate_static_stokes_maps(entry, config.observation, config.imaging[0])
+    path = entry.stokes_i
+print(json.dumps([path, float(np.sum(fits.getdata(path)))]))
+"""
+
+
+def _image_plan() -> dict:
+    return plan("SKA-MID-AAstar", "data/sefd/ska-mid-aastar-band2-sefd.json")
+
+
+@pytest.mark.parametrize("way", ["upload", "server path", "moved"])
+@pytest.mark.parametrize("case", IMAGES)
+def test_skasim_reads_every_image_of_a_bundle(local, skasim, tmp_path, case, way):
+    raw, flux, converted = IMAGES[case]
+    if way == "server path":
+        (tmp_path / "map.fits").write_bytes(raw)
+        body = local.post("/api/models/local", json={"path": str(tmp_path / "map.fits")}).json()
+    else:
+        body = local.post("/api/models", files={"file": ("map.fits", raw)}).json()
+    session = body["session_id"]
+    codes = [c["code"] for c in body["model"]["checks"]]
+    assert ("image_converted" in codes) == converted and "image_bunit" not in codes
+    if way == "moved":
+        move = {"session_id": session, "target_ra_deg": 151.0, "target_dec_deg": -31.0}
+        mid = body["model"]["model_id"]
+        assert local.post(f"/api/models/{mid}/move", json=move).status_code == 200
+    folder = unpack_bundle(local, tmp_path, _image_plan(), session_id=session)
+    path, total = skasim(VALIDATE_IMAGES, folder)
+    assert total == pytest.approx(flux, rel=1e-5)
+    if way == "server path" and not converted:
+        assert path == str(tmp_path / "map.fits")
+    else:
+        assert path == ("models/map_moved.fits" if way == "moved" else "models/map.fits")
+
+
+@pytest.mark.parametrize("which", ["image", "alpha", "both"])
+def test_skasim_reads_a_converted_image_and_alpha(local, skasim, tmp_path, which):
+    odd = {"axes": (FREQ,)}
+    image = _image((1, 64, 64), **odd) if which != "alpha" else _image()
+    alpha = _image((1, 64, 64), "", **odd) if which != "image" else _image(bunit="")
+    first = local.post("/api/models", files={"file": ("map.fits", image)}).json()
+    session = {"session_id": first["session_id"]}
+    second = local.post("/api/models", files={"file": ("map_alpha.fits", alpha)}, data=session)
+    assert second.json()["model"]["has_alpha"], second.text
+    folder = unpack_bundle(local, tmp_path, _image_plan(), **session)
+    assert skasim(VALIDATE_IMAGES, folder)[1] == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("unit,reason", [("Jy/beam", "BMAJ"), ("K", "is in K"), ("MJy/sr", "MJy")])
+def test_image_without_a_known_flux_scale_is_refused(local, unit, reason):
+    response = local.post("/api/models", files={"file": ("map.fits", _image(bunit=unit))})
+    assert response.status_code == 400
+    assert reason in response.json()["detail"] and "map.fits" in response.json()["detail"]
+
+
+def test_config_naming_a_file_skasim_cannot_read_is_an_error(tmp_path):
+    (tmp_path / "map.fits").write_bytes(IMAGES["4-D image"][0])
+    config = {**_image_plan(), "models": [{"type": "static_stokes_maps", "stokes_i": "map.fits"}]}
+    checks = {c.code: c for c in resolve_run(config, base_dir=tmp_path).checks}
+    assert checks["skasim_cannot_read"].severity.value == "error"
+    assert "map.fits" in checks["skasim_cannot_read"].message

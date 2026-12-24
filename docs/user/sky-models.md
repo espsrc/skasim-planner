@@ -17,6 +17,9 @@ Drag and drop files or folders onto the dropzone, click **browse files** / **fol
 | **CASA image / Taylor-term directory** | `.model`, `.image`, `.tt0`, `.tt1` folder | `static_stokes_maps` / `casa_taylor_terms` | Drop a CASA directory or use **folder** upload. Attach a companion `.tt1` directory via **Attach .tt1 folder…** to evaluate $I(\nu) = \mathrm{tt}_0 + \mathrm{tt}_1 (\nu - \nu_{\mathrm{ref}}) / \nu_{\mathrm{ref}}$. |
 | **FITS spectral cube** | 3-D / 4-D `.fits` with frequency/velocity axis | `spectral_cube` | Channels integrated over each observing channel/slab. Must overlap the observing band within `±1%` of $B$ (`cube_outside_band`). Non-`TOPOCENT` spectral frames trigger `cube_specsys_topocentric` (no Doppler conversion). |
 
+!!! note "Flux units of images and cubes"
+    Images and cubes must be in Jy/pixel (also mJy, µJy or nJy per pixel). An image in Jy/beam is converted to Jy/pixel with the beam in its header (`BMAJ`, `BMIN`, or the CASA restoring beam). Without a beam, or in another unit such as K, the file is refused, because its flux is unknown. An image without a `BUNIT` is taken as Jy/pixel and marked as an error, because SKASim refuses it.
+
 !!! note "Stokes I limitation for image & cube models"
     FITS and CASA images/cubes contribute to **Stokes I** only; non-Stokes-I headers are rejected on load. Full Stokes (`I, Q, U, V` with Faraday rotation measure `RM`) is supported for component catalogues.
 

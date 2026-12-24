@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from collections.abc import Sequence
 from dataclasses import replace
 from io import BytesIO, StringIO
@@ -15,6 +16,7 @@ from astropy import units as u
 from astropy.coordinates import SkyCoord, SpectralCoord
 from astropy.io import fits
 from astropy.wcs import WCS
+from astropy.wcs.utils import proj_plane_pixel_area
 from numpy.typing import NDArray
 from pydantic import TypeAdapter, ValidationError
 
@@ -102,7 +104,8 @@ def _first_image_hdu(hdus: fits.HDUList, *, max_bytes: int | None = None):
 
 def _read_fits(
     source: FITSInput, *, max_bytes: int | None = 512 * 1024 * 1024
-) -> tuple[NDArray[np.float32], fits.Header, str | None]:
+) -> tuple[NDArray[np.float32], fits.Header, str | None, bool]:
+    """Data, header, path, and whether the image is where SKASim looks for it: in the first HDU."""
     path = str(Path(source).expanduser()) if isinstance(source, (str, Path)) else None
     if isinstance(source, bytes):
         stream = BytesIO(source)
@@ -122,7 +125,8 @@ def _read_fits(
         if not np.isfinite(data).any():
             raise ValueError("The image contains only blank pixels.")
         np.nan_to_num(data, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
-        return data, hdu.header.copy(), path
+        plain = hdu is hdus[0] and not isinstance(hdu, fits.CompImageHDU)
+        return data, hdu.header.copy(), path, plain
 
 
 def _celestial_wcs(header: fits.Header) -> WCS:
@@ -130,6 +134,62 @@ def _celestial_wcs(header: fits.Header) -> WCS:
     if celestial.pixel_n_dim != 2 or not celestial.has_celestial:
         raise ValueError("FITS image requires a two-dimensional celestial WCS.")
     return celestial
+
+
+#: Flux units the planner converts: an optional prefix, then Jy per beam or per pixel.
+_FLUX_UNIT = re.compile(
+    r"([muµμn]?)(?:Jy|jy|JY)(?:\s*/\s*|[\s.]+)(?i:(beam)|pixels?|pix|px)(?:\^?-1)?"
+)
+_FLUX_PREFIX = {"": 1.0, "m": 1e-3, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "n": 1e-9}
+
+
+def finish_image(
+    model: SkyModelDescriptor, beam_deg: tuple[float, float] | None, *, plain: bool = True
+) -> SkyModelDescriptor:
+    """Bring an image to Jy/pixel and add its checks.
+
+    ``beam_deg`` is the restoring beam (major, minor FWHM) in the file, if any. ``plain=False``
+    means that SKASim cannot read the file's layout. In both cases exports write a new file.
+    """
+    unit = model.bunit.strip()
+    notes = []
+    if model.kind != "alpha" and unit and unit.lower() not in _JY_PER_PIXEL:
+        match = _FLUX_UNIT.fullmatch(unit)
+        if match is None:
+            raise ValueError(
+                f"{model.name} is in {unit}. Sky models must be in Jy/pixel, or in Jy/beam with "
+                "the beam in the header."
+            )
+        scale = _FLUX_PREFIX[match[1]]
+        note = f"The image was converted from {unit} to Jy/pixel"
+        if match[2]:
+            if beam_deg is None or not min(beam_deg) > 0:
+                raise ValueError(
+                    f"{model.name} is in {unit}, but its header does not give the beam (BMAJ and "
+                    "BMIN), so its flux is unknown. Convert it to Jy/pixel first."
+                )
+            assert model.wcs is not None
+            beam_area = np.pi * beam_deg[0] * beam_deg[1] / (4 * np.log(2))
+            scale *= float(proj_plane_pixel_area(model.wcs.celestial)) / beam_area
+            note += f" with its beam of {beam_deg[0] * 3600:.4g}″ × {beam_deg[1] * 3600:.4g}″"
+        assert model.data is not None
+        data = (model.data * np.float32(scale)).astype(np.float32, copy=False)
+        model = replace(model, data=data, bunit="Jy/pixel")
+        notes.append(f"{note}.")
+    if not plain:
+        notes.append("SKASim cannot read an image stored in this form.")
+    checks = _image_checks(model)
+    if notes:
+        text = " ".join([*notes, "Exports contain a new FITS file."])
+        checks += (_check(model, Severity.INFO, "image_converted", text, "Planner"),)
+    return replace(model, converted=bool(notes), checks=checks)
+
+
+def _header_beam(header: fits.Header) -> tuple[float, float] | None:
+    major, minor = header.get("BMAJ"), header.get("BMIN")
+    if not isinstance(major, (int, float)) or not isinstance(minor, (int, float)):
+        return None
+    return float(major), float(minor)
 
 
 def _image_checks(model: SkyModelDescriptor) -> tuple[DiagnosticCheck, ...]:
@@ -263,7 +323,7 @@ def _load_image(
     *,
     max_bytes: int | None = 512 * 1024 * 1024,
 ) -> SkyModelDescriptor:
-    data, header, path = _read_fits(source, max_bytes=max_bytes)
+    data, header, path, plain = _read_fits(source, max_bytes=max_bytes)
     plane, celestial = _squeeze_image_plane(data, header, kind)
     model = SkyModelDescriptor(
         kind=kind,
@@ -273,7 +333,7 @@ def _load_image(
         wcs=celestial,
         bunit=str(header.get("BUNIT") or ""),
     )
-    return replace(model, checks=_image_checks(model))
+    return finish_image(model, _header_beam(header), plain=plain and data.ndim == 2)
 
 
 def load_stokes_i_fits(
@@ -373,7 +433,7 @@ def load_spectral_cube(
     source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
 ) -> SkyModelDescriptor:
     """Load data as (channel, y, x), preserving ascending or descending order."""
-    data, header, path = _read_fits(source, max_bytes=max_bytes)
+    data, header, path, plain = _read_fits(source, max_bytes=max_bytes)
     if data.ndim not in {3, 4}:
         raise ValueError(f"A spectral cube must be 3D or 4D. Found shape {data.shape}.")
     ctypes = [str(header.get(f"CTYPE{i + 1}", "")).strip().upper() for i in range(data.ndim)]
@@ -430,7 +490,8 @@ def load_spectral_cube(
         frequency_edges_hz=edges,
         specsys=str(header.get("SPECSYS") or "").strip() or None,
     )
-    checks = list(_image_checks(model))
+    model = finish_image(model, _header_beam(header), plain=plain)
+    checks = list(model.checks)
     if velocity:
         checks.append(
             _check(

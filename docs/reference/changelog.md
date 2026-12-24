@@ -19,6 +19,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Importing a config no longer loses sky models without a word:** a config with an unknown telescope is refused and leaves the current models alone, and files that cannot be loaded are named with the reason.
 - **Uploaded catalogues keep their file name** in the model list, without an internal prefix.
 - **Run bundles contain the noise table (SEFD):** SKASim refused to load a bundle with thermal noise from the bundle's own folder, because the table was not in it. Custom tables and the planner's own tables (MID AA2, for example) are included too, and a table that cannot be read is reported.
+- **Images in Jy/beam are converted to Jy/pixel:** they were used as if they were in Jy/pixel, which made the flux too high by the beam area in pixels. Files whose flux scale is unknown are refused. Exports now contain a FITS file that SKASim can read for converted images, images with extra axes, compressed images, images in a FITS extension, and CASA cubes.
 
 ### Robustness
 

@@ -71,6 +71,8 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `cube_outside_band` | Error | Spectral cube frequency axis falls outside the observing band beyond $\pm 1\%$ of $B$. Use **Spectral setup → Line → Match cube**. |
 | `cube_specsys_topocentric` | Warning | Input cube uses a non-`TOPOCENT` spectral frame (`BARYCENT`, `LSRK`); no Doppler conversion is applied. |
 | `multiple_component_models` | Info | More than one component catalogue is active. SKASim accepts one `component_sky_model`, so the export merges them into `models/combined_catalogue.json` (with **Merge component catalogues** off, the export is refused). |
+| `image_converted` | Info | The planner converted the image to Jy/pixel, or SKASim cannot read it in this form (axes of length 1, an image in a FITS extension, a compressed image, a CASA cube). Exports and the run bundle contain a new FITS file. |
+| `skasim_cannot_read` | Error | The config names a file that the planner can read but SKASim cannot. Load it under **Sky models** and export a run bundle. |
 | `csv_converted` | Info | SKASim cannot read this catalogue file (CSV, TXT, or a JSON object around the source list). Exports and the run bundle contain the same sources as SKASim JSON. |
 | `large_measurement_set` | Warning | Estimated uncompressed CASA Measurement Set exceeds `200 GB`. |
 | `low_ionosphere` | Warning | SKA-LOW observation with $\nu < 200\,\mathrm{MHz}$ and $B_{\max} > 10\,\mathrm{km}$; ionospheric phase screens require full simulation. |

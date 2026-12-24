@@ -13,7 +13,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from skasim_planner.api.app import create_app
-from skasim_planner.models import is_casa_image_dir, load_casa_image
+from skasim_planner.models import (
+    is_casa_image_dir,
+    load_casa_image,
+    load_spectral_cube,
+    load_stokes_i_fits,
+)
 
 
 def _aips_str(s: str) -> bytes:
@@ -103,6 +108,7 @@ def write_synthetic_casa_image(
     chan_width_hz: float = 1.0e6,
     tile_xy: tuple[int, int] = (4, 4),
     bunit: str = "Jy/pixel",
+    beam_arcsec: tuple[float, float] | None = None,
 ) -> Path:
     """Write a minimal casacore-compatible pagedimage directory for unit/API testing."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -149,7 +155,12 @@ def write_synthetic_casa_image(
         "pixelmap1": np.array([2], dtype=np.int32),
         "pixelmap2": np.array([3], dtype=np.int32),
     }
-    kw = _encode_record({"units": bunit, "coords": coords})
+    fields: dict[str, Any] = {"units": bunit, "coords": coords}
+    if beam_arcsec is not None:
+        sizes = zip(("major", "minor"), beam_arcsec, strict=True)
+        beam = {key: {"value": float(size), "unit": "arcsec"} for key, size in sizes}
+        fields["imageinfo"] = {"restoringbeam": beam}
+    kw = _encode_record(fields)
     (dest_dir / "table.dat").write_bytes(b"\xbe\xbe\xbe\xbe\x00\x00\x00\x10" + kw)
 
     cube_shape_f = (nx, ny, 1, nchan)
@@ -733,3 +744,50 @@ def test_casa_corrupt_binary_raises_value_error(tmp_path: Path) -> None:
     (trunc / "table.f0").write_bytes((good / "table.f0").read_bytes())
     with pytest.raises(ValueError):
         load_casa_image(trunc)
+
+
+def test_casa_images_in_jy_per_beam_are_converted(tmp_path: Path) -> None:
+    """CLEAN's .image is in Jy/beam. The spectral index is a ratio, so it must not change."""
+    tt0 = np.full((16, 16), 2.0, "f4")
+    pixels = np.pi * 5 * 4 / (4 * np.log(2))  # beam area for 1 arcsec pixels
+    paths = [
+        write_synthetic_casa_image(
+            tmp_path / f"map.image.tt{i}", data, bunit="Jy/beam", beam_arcsec=(5.0, 4.0)
+        )
+        for i, data in enumerate((tt0, -0.7 * tt0))
+    ]
+    model = load_casa_image(paths[0], tt1_dir=paths[1])
+    assert model.converted and model.bunit == "Jy/pixel"
+    np.testing.assert_allclose(model.data, 2.0 / pixels, rtol=1e-5)
+    np.testing.assert_allclose(model.tt1_data, -1.4 / pixels, rtol=1e-5)
+    np.testing.assert_allclose(model.alpha.data, -0.7, rtol=1e-5)
+    unknown = write_synthetic_casa_image(tmp_path / "no.image", tt0, bunit="Jy/beam")
+    with pytest.raises(ValueError, match="does not give the beam"):
+        load_casa_image(unknown)
+
+
+@pytest.mark.parametrize("bunit,kind", [("Jy/pixel", "cube"), ("Jy/beam", "map")])
+def test_casa_images_skasim_cannot_read_are_exported_as_fits(tmp_path, bunit, kind) -> None:
+    import io
+    import zipfile
+
+    data = np.ones((3, 64, 64) if kind == "cube" else (64, 64), "f4")
+    path = write_synthetic_casa_image(
+        tmp_path / "sky.image", data, bunit=bunit, beam_arcsec=(5.0, 4.0)
+    )
+    with TestClient(create_app(allow_local_paths=True)) as client:
+        session = client.post("/api/models/local", json={"path": str(path)}).json()["session_id"]
+        config = client.get("/api/presets").json()["default_state"]["config"]
+        request = {"config": config, "session_id": session}
+        bundle = client.post("/api/config/bundle", json=request)
+        exported = client.post("/api/config/export", json=request).json()
+    (entry,) = exported["parsed"]["models"]
+    assert exported["external_files"] == []
+    name = entry["cube"] if kind == "cube" else entry["stokes_i"]
+    raw = zipfile.ZipFile(io.BytesIO(bundle.content)).read(f"skasim-plan/{name}")
+    load = load_spectral_cube if kind == "cube" else load_stokes_i_fits
+    original = load_casa_image(path)
+    copy = load(raw)
+    np.testing.assert_allclose(copy.data, original.data, rtol=1e-6)
+    if kind == "cube":
+        np.testing.assert_allclose(copy.frequencies_hz, original.frequencies_hz, rtol=1e-12)

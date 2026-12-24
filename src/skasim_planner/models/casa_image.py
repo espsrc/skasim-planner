@@ -449,6 +449,20 @@ def _extract_casa_wcs_and_axes(
     return wcs, x_axis_np, y_axis_np, stokes_axis_np, spec_axis_np, stokes_i_index, spec_rec
 
 
+def _casa_beam(keywords: dict) -> tuple[float, float] | None:
+    """Restoring beam (major, minor FWHM in deg) of a CASA image, if it has a single one."""
+    info = keywords.get("imageinfo")
+    beam = info.get("restoringbeam") if isinstance(info, dict) else None
+    try:
+        major, minor = (
+            u.Quantity(float(beam[key]["value"]), str(beam[key]["unit"])).to_value(u.deg)
+            for key in ("major", "minor")
+        )
+    except (KeyError, TypeError, ValueError):
+        return None
+    return major, minor
+
+
 def load_casa_image(
     source_dir: str | Path,
     *,
@@ -458,7 +472,7 @@ def load_casa_image(
 ) -> SkyModelDescriptor:
     """Load a CASA pagedimage directory (.model, .image, .tt0) as a SkyModelDescriptor."""
     from ..provenance import CheckSeverity as Severity
-    from .loaders import _check, _image_checks, _matching_celestial_wcs
+    from .loaders import _check, _matching_celestial_wcs, finish_image
 
     path = Path(source_dir).expanduser().resolve()
     if not is_casa_image_dir(path):
@@ -472,6 +486,8 @@ def load_casa_image(
     if not isinstance(coords, dict):
         raise ValueError(f"{path} has no CASA coordinate record.")
     bunit = str(kw.get("units") or "Jy/pixel").strip() or "Jy/pixel"
+
+    beam = _casa_beam(kw)
 
     wcs, x_ax, y_ax, stokes_ax, spec_ax, stokes_i, spec_rec = _extract_casa_wcs_and_axes(
         coords, arr.shape
@@ -524,13 +540,26 @@ def load_casa_image(
             frequency_edges_hz=edges,
             specsys=specsys,
         )
-        return replace(model, checks=_image_checks(model))
+        return finish_image(model, beam, plain=False)  # SKASim reads cubes from FITS only
 
     sub_2d = arr[tuple(idx)]
     rem_2d = [ax for ax in range(arr.ndim) if ax in (y_ax, x_ax)]
     if rem_2d != [y_ax, x_ax]:
         sub_2d = sub_2d.T
-    data_2d = np.ascontiguousarray(sub_2d, dtype=np.float32)
+    model = finish_image(
+        SkyModelDescriptor(
+            kind="casa_taylor_terms",
+            name=name or path.name,
+            path=str(path),
+            data=np.ascontiguousarray(sub_2d, dtype=np.float32),
+            wcs=wcs,
+            bunit=bunit,
+            reference_frequency_hz=ref_hz or 1.4e9,
+        ),
+        beam,
+    )
+    data_2d = model.data
+    assert data_2d is not None
 
     alpha_desc: SkyModelDescriptor | None = None
     tt1_clean: NDArray[np.float32] | None = None
@@ -558,17 +587,7 @@ def load_casa_image(
             bunit="",
         )
 
-    model = SkyModelDescriptor(
-        kind="casa_taylor_terms",
-        name=name or path.name,
-        path=str(path),
-        data=data_2d,
-        wcs=wcs,
-        bunit=bunit,
-        alpha=alpha_desc,
-        tt1_data=tt1_clean,
-        reference_frequency_hz=ref_hz or 1.4e9,
-    )
+    model = replace(model, alpha=alpha_desc, tt1_data=tt1_clean)
     if tt1_dir is not None and alpha_desc is not None and alpha_desc.wcs is not None:
         if not _matching_celestial_wcs(wcs, alpha_desc.wcs):
             extra_checks.append(
@@ -579,4 +598,4 @@ def load_casa_image(
                     "CASA tt0 and tt1 require matching celestial WCS.",
                 )
             )
-    return replace(model, checks=(*_image_checks(model), *extra_checks))
+    return replace(model, checks=(*model.checks, *extra_checks))

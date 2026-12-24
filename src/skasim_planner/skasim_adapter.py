@@ -1061,6 +1061,7 @@ def _load_external_models(
     checks: list[DiagnosticCheck],
 ) -> tuple[SkyModelDescriptor, ...]:
     models = list(attached)
+    n_attached = len(attached)
     attached_paths = {model.path for model in attached if model.path is not None}
     for index, entry in enumerate(config.models):
         paths = _entry_paths(entry)
@@ -1115,6 +1116,18 @@ def _load_external_models(
                     str(exc),
                 )
             )
+    checks.extend(
+        _diagnostic(
+            Severity.ERROR,
+            "SKASim runtime",
+            "skasim_cannot_read",
+            "models",
+            f"SKASim cannot read {model.name} as it is. Load the file as a sky model in the "
+            "planner: exports then contain a version that SKASim reads.",
+        )
+        for model in models[n_attached:]
+        if model.converted or (model.alpha is not None and model.alpha.converted)
+    )
     return tuple(models)
 
 
