@@ -152,6 +152,9 @@ function tooltip(it: ResultItem): string | undefined {
 
 type CheckFilter = "all" | "error" | "warning" | "info";
 
+/** Errors first; checks of the same severity keep the order of the server. */
+const SEV_ORDER = { error: 0, warning: 1, info: 2 } as const;
+
 const SEV_ICON = { error: "error", warning: "alert", info: "info" } as const;
 
 /** "[cont] message" → ["cont", "message"]. */
@@ -183,7 +186,9 @@ export function ChecksList({ checks, missing, onFocusField, className }: ChecksL
   const [filter, setFilter] = useState<CheckFilter>("all");
   if (!checks) return <div className="checks-empty">{missing}</div>;
   const n = checkCounts(checks);
-  const shown = checks.filter((c) => filter === "all" || c.severity === filter);
+  const shown = checks
+    .filter((c) => filter === "all" || c.severity === filter)
+    .sort((a, b) => SEV_ORDER[a.severity] - SEV_ORDER[b.severity]);
   const labels: Record<CheckFilter, string> = { all: "All", error: "Errors", warning: "Warnings", info: "Info" };
   return (
     <div className={`checks${className ? ` ${className}` : ""}`}>

@@ -42,6 +42,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Quick setups no longer bring back demo models that were deleted or switched off.
 - A spectral cube that is only partly outside the band gives a warning instead of an error: SKASim simulates the part inside and stops only when there is none.
 - The demo HI galaxy is left out of plans outside its frequency range (with a note), instead of raising an error and making the exported config fail in SKASim.
+- Checks lists errors first, then warnings, then information.
 
 ### Robustness
 
