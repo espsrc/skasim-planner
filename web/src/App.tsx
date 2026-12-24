@@ -2069,7 +2069,7 @@ export function App() {
     }
     updateState((prev) => ({
       ...prev,
-      low_model: "skasim_flat",
+      low_model: "braun2019_anchored",
       title: "SKA-LOW AA* — Full Band 50–350 MHz",
       active_tag: "cont",
       extra_flags: { cont: "" },
