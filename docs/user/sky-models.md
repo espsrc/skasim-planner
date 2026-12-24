@@ -10,7 +10,7 @@ Drag and drop files or folders onto the dropzone, click **browse files** / **fol
 
 | Format | Extensions / structure | SKASim model type | Notes |
 | --- | --- | --- | --- |
-| **JSON component catalogue** | `.json` | `component_sky_model` | Native SKASim component list (`ra`, `dec`, `I`, `Q`, `U`, `V`, `ref_freq`, `spec_index`, `rot_meas`, `major_axis`, `minor_axis`, `pa`, redshifts). |
+| **JSON component catalogue** | `.json` | `component_sky_model` | Native SKASim component list, or one source object per line (`ra`, `dec`, `I`, `Q`, `U`, `V`, `ref_freq`, `spec_index`, `rot_meas`, `major_axis`, `minor_axis`, `pa`, redshifts). |
 | **CSV / text component catalogue** | `.csv`, `.txt` (comma, semicolon, or whitespace delimited) | `component_sky_model` | Requires `ra` (`ra_deg`), `dec` (`dec_deg`), and `I` (`flux`, `s`, `flux_jy`, `stokes_i`) columns in degrees and Jy. Optional columns: `q`, `u`, `v`, `ref_freq`/`freq`, `spec_index`/`alpha`, `rot_meas`/`rm`, `major_axis`/`maj`, `minor_axis`/`min`, `pa`. Defaults: `ref_freq = 1.4 GHz`, `spec_index = -0.7`. Exportable as SKASim JSON. |
 | **FITS Stokes-I image** | `.fits`, `.fit`, `.fts` (2-D or degenerate 3-D/4-D Stokes I) | `static_stokes_maps` | Flux-conserving reprojection supporting SIN, TAN, CAR, and non-ICRS WCS frames. |
 | **FITS continuum + spectral-index ($\alpha$) map** | Stokes-I FITS + companion $\alpha$ FITS | `continuum_i_alpha` | Expand a loaded `static_stokes_maps` model and click **Attach α FITS…** (or pass comma-separated paths `stokes_i.fits,alpha.fits` via server path). Evaluates $I(\nu) = I_0 (\nu / \nu_{\mathrm{ref}})^\alpha$. |

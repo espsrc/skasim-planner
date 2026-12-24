@@ -61,3 +61,14 @@ def test_missing_phase_centre_across_ra_zero():
     assert "skasim_phase_center" not in _codes(with_center, models=[model])
     elsewhere = load_json_catalogue(json.dumps(_catalogue(149.9, 150.1)))
     assert "skasim_phase_center" not in _codes(_config(), models=[elsewhere])
+
+
+def test_catalogue_with_one_source_per_line():
+    rows = _catalogue(150.0, 150.1)
+    lines = "\n".join(json.dumps(row) for row in rows) + "\n"
+    model = load_json_catalogue(lines)
+    assert not model.converted  # SKASim reads the file as it is
+    assert model.sources == load_json_catalogue(json.dumps(rows)).sources
+    assert load_json_catalogue(lines.encode()).sources == model.sources
+    with pytest.raises(json.JSONDecodeError, match="line 3 column 1"):
+        load_json_catalogue('[\n{"ra": 1},\n')

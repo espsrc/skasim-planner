@@ -537,8 +537,18 @@ def _catalogue_error(exc: ValidationError) -> str:
 
 
 def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyModelDescriptor:
-    """Load the SKASim list of source objects. Every row must contain all source fields."""
-    raw = json.loads(text)
+    """Load the SKASim list of source objects, or one object per line, which SKASim reads too.
+
+    Every row must contain all source fields.
+    """
+    try:
+        raw = json.loads(text)
+    except json.JSONDecodeError as exc:
+        lines = [line for line in text.splitlines() if line.strip()]
+        try:
+            raw = [json.loads(line) for line in lines]
+        except json.JSONDecodeError:
+            raise exc from None  # not one object per line either: report the file as a whole
     wrapped = isinstance(raw, dict)
     if isinstance(raw, dict):
         if isinstance(raw.get("sources"), list):
