@@ -40,6 +40,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - The light or dark theme is remembered.
 - The SKA-LOW quick setup uses the Braun (2019) SEFD, the documented default, like the SKA-LOW button (10.1 instead of 9.21 µJy/beam).
 - Quick setups no longer bring back demo models that were deleted or switched off.
+- A spectral cube that is only partly outside the band gives a warning instead of an error: SKASim simulates the part inside and stops only when there is none.
 
 ### Robustness
 

@@ -70,7 +70,7 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `smearing` | Warning | Bandwidth or time-average peak retention drops below `95%` at the PB half-power radius or an imaging-pass edge. Narrow channel width $\Delta\nu$ (more channels) or shorten dump time $\tau$. |
 | `shadowing` | Warning | Projected baseline shadowing fraction exceeds `0.1%` (`0.001`). |
 | `outside_sources` | Info / Warning | Reports catalogue sources outside the imaged FoV and the brightest apparent flux (escalates to Warning when brightest outside source $\ge 1000\,\sigma$). |
-| `cube_outside_band` | Error | Spectral cube frequency axis falls outside the observing band beyond $\pm 1\%$ of $B$. Use **Spectral setup → Line → Match cube**. |
+| `cube_outside_band` | Error / Warning | Error: the spectral cube does not overlap the observing band, and SKASim stops on it. Warning: part of it lies outside the band (by more than $1\%$ of $B$) and is not simulated. Use **Spectral setup → Line → Match cube**. |
 | `cube_specsys_topocentric` | Warning | Input cube uses a non-`TOPOCENT` spectral frame (`BARYCENT`, `LSRK`); no Doppler conversion is applied. |
 | `multiple_component_models` | Info | More than one component catalogue is active. SKASim accepts one `component_sky_model`, so the export merges them into `models/combined_catalogue.json` (with **Merge component catalogues** off, the export is refused). |
 | `image_converted` | Info | The planner converted the image to Jy/pixel, or SKASim cannot read it in this form (axes of length 1, an image in a FITS extension, a compressed image, a CASA cube). Exports and the run bundle contain a new FITS file. |

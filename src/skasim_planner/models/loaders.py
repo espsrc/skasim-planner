@@ -677,6 +677,15 @@ def footprint_radius_deg(model: SkyModelDescriptor, center: SkyCoord) -> float:
     return float(corners.separation(center).deg.max())
 
 
+def cube_misses_band(model: SkyModelDescriptor, frequency_mhz: float, bandwidth_mhz: float) -> bool:
+    """Whether a cube has no frequency in common with the band. SKASim stops on such a cube."""
+    bounds = model.frequency_range_hz if model.kind == "spectral_cube" else None
+    if bounds is None:
+        return False
+    low, high = (edge / 1e6 for edge in bounds)
+    return high <= frequency_mhz - bandwidth_mhz / 2 or low >= frequency_mhz + bandwidth_mhz / 2
+
+
 def validate_models(
     models: Sequence[SkyModelDescriptor],
     *,
@@ -725,16 +734,18 @@ def validate_models(
                 obs_low = frequency_mhz - bandwidth_mhz / 2
                 obs_high = frequency_mhz + bandwidth_mhz / 2
                 tol = 0.01 * bandwidth_mhz
-                if low < obs_low - tol or high > obs_high + tol:
-                    checks.append(
-                        _check(
-                            model,
-                            Severity.ERROR,
-                            "cube_outside_band",
-                            f"Cube range [{low:.6g}, {high:.6g}] MHz extends beyond the "
-                            f"observing band [{obs_low:.6g}, {obs_high:.6g}] MHz.",
-                        )
+                ranges = (
+                    f"Cube range [{low:.6g}, {high:.6g}] MHz {{}} the "
+                    f"observing band [{obs_low:.6g}, {obs_high:.6g}] MHz. {{}}"
+                )
+                if cube_misses_band(model, frequency_mhz, bandwidth_mhz):
+                    text = ranges.format("does not overlap", "SKASim stops on this.")
+                    checks.append(_check(model, Severity.ERROR, "cube_outside_band", text))
+                elif low < obs_low - tol or high > obs_high + tol:
+                    text = ranges.format(
+                        "extends beyond", "The channels outside are not simulated."
                     )
+                    checks.append(_check(model, Severity.WARNING, "cube_outside_band", text))
             edges = model.frequency_edges_hz
             if edges is not None and channel_width_mhz is not None:
                 if channel_width_mhz * 1e6 > np.min(np.abs(np.diff(edges))) * (1 + 1e-6):

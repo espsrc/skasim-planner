@@ -330,9 +330,10 @@ def test_frequency_cubes_and_band_validation(descending):
     assert "cube_outside_band" not in {
         c.code for c in validate_models([cube], frequency_mhz=1400.03, bandwidth_mhz=4)
     }
-    assert "cube_outside_band" in {
-        c.code for c in validate_models([cube], frequency_mhz=1400.05, bandwidth_mhz=4)
-    }
+    # SKASim simulates the part inside the band and stops only when there is none.
+    for frequency, severity in ((1400.05, "warning"), (1403.9, "warning"), (1404.1, "error")):
+        checks = validate_models([cube], frequency_mhz=frequency, bandwidth_mhz=4)
+        assert [c.severity for c in checks if c.code == "cube_outside_band"] == [severity]
     assert "cube_channel_smoothing" in {
         c.code for c in validate_models([cube], channel_width_mhz=2)
     }
