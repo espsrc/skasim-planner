@@ -23,6 +23,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Adding several files at once reports every file that failed,** by name. Only the last error used to be shown.
 - **A session file keeps the moved position of uploaded and server-path sky models.** Add the file again after opening the session and it returns to its saved position and on/off state.
 - **New option `--max-sessions`** for servers with many visitors (default 64, as before).
+- **The estimates use the weighting SKASim runs.** `-weight natural` and `-weight uniform` changed the planner's numbers although SKASim always runs Briggs weighting; now the pass's robust value applies and Checks says so (use `-weight briggs 5` for natural weighting). Flags such as `-weight` or `-niter` inside an imported `wsclean_command`, which SKASim overrides, no longer change the plan either.
 
 ### Robustness
 

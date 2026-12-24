@@ -288,3 +288,63 @@ def test_config_naming_a_file_skasim_cannot_read_is_an_error(tmp_path):
     checks = {c.code: c for c in resolve_run(config, base_dir=tmp_path).checks}
     assert checks["skasim_cannot_read"].severity.value == "error"
     assert "map.fits" in checks["skasim_cannot_read"].message
+
+
+_LAST_FLAGS = """
+from pathlib import Path
+import astropy.units as u
+from skasim.config import SimConfig
+from skasim.imaging import build_wsclean_argv
+out = []
+for config in data:
+    img = SimConfig.model_validate(config).imaging[0]
+    argv = build_wsclean_argv(img, Path("x.ms"), 0.5 * u.deg, "p", 8)
+    last = {}
+    for token in argv[1:-1]:
+        if token[0] == "-" and token[1:2].isalpha():
+            flag = last[token] = []
+        else:
+            flag.append(token)
+    out.append(last)
+print(json.dumps(out))
+"""
+
+
+@pytest.mark.parametrize("extra", ["", "-weight natural", "-weight briggs 1"])
+@pytest.mark.parametrize("fields", [{}, {"robust": -0.5, "clean_iterations": 900, "mgain": 0.6}])
+@pytest.mark.parametrize(
+    ("command", "uv_flags"),
+    [
+        ("-weight natural", "-taper-gaussian 6asec"),
+        ("-weight briggs 2 -niter 7 -channels-out 3", "-minuv-l 100"),
+        ("-mgain 0.3 -auto-threshold 4 -auto-mask 6 -padding 1.8 -j 3", ""),
+    ],
+)
+def test_flags_in_wsclean_command(skasim, local, tmp_path, command, uv_flags, fields, extra):
+    """WSClean gets the same settings from the user's config and from the planner's export."""
+    config = plan("SKA-MID-AAstar", "data/sefd/ska-mid-aastar.json")
+    del config["noise_injection"]
+    config["imaging"] = [
+        {"tag": "cont", "imager": "wsclean", "fov_deg": 0.5, "pixels": 512}
+        | {"wsclean_command": f"wsclean {command} {uv_flags}"}
+        | fields
+    ]
+    page = local.post("/api/config/import", json={"raw_json": json.dumps(config)}).json()
+    flags = {"cont": f"{page['extra_flags']['cont']} {extra}".strip()}
+    exported = local.post(
+        "/api/config/export", json={"config": page["config"], "extra_flags": flags}
+    ).json()
+    original, ours = skasim(_LAST_FLAGS, tmp_path, [config, exported["parsed"]])
+    if extra == "-weight briggs 1":
+        original["-weight"] = ["briggs", "1.0"]
+    assert ours == original
+
+    # The estimates use the weighting of that command.
+    robust = float(original["-weight"][1])
+    config["imaging"][0] |= {"wsclean_command": f"wsclean {uv_flags}", "robust": robust}
+    body = {"config": page["config"], "extra_flags": flags}
+    shown, plain = (
+        local.post("/api/estimate", json=b).json()["kpis"]["weighting_factor"]["value"]
+        for b in (body, {"config": config})
+    )
+    assert shown == pytest.approx(plain, rel=1e-9)

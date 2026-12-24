@@ -760,6 +760,15 @@ function applyManagedValueFlag(
   return false;
 }
 
+/** `-weight briggs R` at `tokens[i]` sets the pass's robust value, which is what SKASim passes on. */
+function applyBriggsFlag(tokens: string[], i: number, patch: Partial<ImagingPassConfig>): boolean {
+  if (!/^--?weight$/i.test(tokens[i]) || tokens[i + 1]?.toLowerCase() !== "briggs") return false;
+  const robust = Number(tokens[i + 2]?.trim() || NaN);
+  if (!Number.isFinite(robust)) return false;
+  patch.robust = robust;
+  return true;
+}
+
 /** Strip specific managed WSClean flags from an extra_flags string so form fields never collide. */
 export function stripManagedWscleanFlags(
   extra: string | null | undefined,
@@ -872,6 +881,10 @@ export function parseWscleanFlagsEditor(
   const kept: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
+    if (applyBriggsFlag(tokens, i, patch)) {
+      i += 2;
+      continue;
+    }
     const low = tok.toLowerCase();
     const valKey = VALUE_FLAG_TO_KEY[low];
     if (valKey) {
@@ -907,6 +920,10 @@ export function syncExtraWscleanFlags(extra: string): {
   const kept: string[] = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
+    if (applyBriggsFlag(tokens, i, patch)) {
+      i += 2;
+      continue;
+    }
     const low = tok.toLowerCase();
     const valKey = VALUE_FLAG_TO_KEY[low];
     if (valKey) {

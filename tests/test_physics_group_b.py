@@ -88,7 +88,7 @@ def test_h7_nyquist_dropped_visibilities_penalty_and_diagnostic():
 
 
 def test_m5_weight_flags_python_api_and_diagnostics():
-    """M5: -weight briggs/natural/uniform and |R|>2 apply in Python API; unsupported values warn."""
+    """M5: -weight briggs R (also |R| > 2) applies; what SKASim does not run is refused aloud."""
     cfg = _mid_config(
         observation={"observation_time_s": 600},
         imaging=[
@@ -120,21 +120,23 @@ def test_m5_weight_flags_python_api_and_diagnostics():
     assert est_rm3.weighting_factor > est_rm1_direct.weighting_factor
     assert est_rp3.weighting_factor < est_r0.weighting_factor
 
-    # -weight natural matches exact natural weighting
-    est_nat = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight natural"})
+    # -weight briggs 5 is natural weighting
+    est_nat = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight briggs 5"})
     expected_nat_pen = 1.0 / math.sqrt(1.0 - est_nat.dropped_fraction)
     assert est_nat.weighting_factor == pytest.approx(expected_nat_pen, rel=1e-6)
 
-    # -weight uniform matches g = 1/W (higher penalty than briggs -1, >= briggs -3)
-    est_uni = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight uniform"})
+    # -weight briggs -5 is uniform weighting, g = 1/W
+    est_uni = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight briggs -5"})
+    est_limit = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight briggs -150"})
+    assert est_uni.weighting_factor == pytest.approx(est_limit.weighting_factor, rel=1e-6)
     assert est_uni.weighting_factor > est_rm1_direct.weighting_factor
     assert est_uni.weighting_factor == pytest.approx(est_rm3.weighting_factor, rel=5e-3)
 
-    # Unsupported / malformed -weight values must produce a diagnostic, never silence
-    est_unsup = estimate_observation(
-        cfg, tag="cont", extra_flags={"cont": "-weight briggsabs -0.5"}
-    )
-    assert "unsupported_wsclean_weight" in [c.code for c in est_unsup.checks]
+    # SKASim always runs -weight briggs <robust>: other weightings change nothing, and say so
+    for spec in ("natural", "uniform", "briggsabs -0.5"):
+        est = estimate_observation(cfg, tag="cont", extra_flags={"cont": f"-weight {spec}"})
+        assert "unsupported_wsclean_weight" in [c.code for c in est.checks]
+        assert est.weighting_factor == pytest.approx(est_r0.weighting_factor, rel=1e-9)
 
     est_bad = estimate_observation(cfg, tag="cont", extra_flags={"cont": "-weight briggs nope"})
     assert "invalid_wsclean_flag" in [c.code for c in est_bad.checks]

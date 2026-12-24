@@ -211,11 +211,6 @@ def _weight_note(run: ResolvedRun, tag: str, robust: float) -> str | None:
     if not extra:
         return None
     parsed = parse_extra(extra)
-    if parsed.weight_mode in ("natural", "uniform"):
-        return (
-            f"The planner's -weight {parsed.weight_mode} is not passed to SKASim: SKASim always "
-            f"runs -weight briggs with the pass robust ({robust:g})."
-        )
     if parsed.unsupported_weight:
         return (
             f"{', '.join(parsed.unsupported_weight)} is not passed to SKASim: SKASim always "

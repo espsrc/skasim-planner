@@ -97,12 +97,16 @@ def pass_run(extra_flags=None, **imaging):
 def test_clean_settings_parse_wsclean_flags():
     run = pass_run(
         imager="wsclean",
-        wsclean_command="wsclean -threshold 0.5mJy -gain 0.2 -auto-threshold 3",
+        wsclean_command="wsclean -threshold 0.5mJy -gain 0.2 -auto-threshold 4 -niter 7",
         clean_iterations=2000,
+        auto_threshold=3,
     )
     s = clean_settings(run, "cont")
     assert (s.cleans, s.niter, s.gain, s.auto_threshold) == (True, 2000, 0.2, 3.0)
     assert s.threshold_jy == pytest.approx(5e-4)
+    # Without the field, SKASim adds its default after the command's -auto-threshold.
+    default = pass_run(imager="wsclean", wsclean_command="wsclean -auto-threshold 4")
+    assert clean_settings(default, "cont").auto_threshold == pytest.approx(0.3)
     assert not clean_settings(pass_run(imager="oskar-dirty"), "cont").cleans
     assert s.multiscale  # SKASim passes -multiscale by default on continuum passes
     assert not clean_settings(pass_run(imager="wsclean", multiscale=False), "cont").multiscale

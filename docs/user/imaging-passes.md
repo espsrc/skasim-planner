@@ -57,7 +57,7 @@ Like the spectral grid, image geometry follows SKASim's two-of-three rule (<span
 
 ## Weighting and uv range
 
-- **Briggs robust** slider (`−2.0` to `+2.0`, step `0.1`; disabled for `oskar-dirty`): `−2` approaches uniform weighting (sharper PSF, higher noise), `0` balances resolution and sensitivity, and `+2` approaches natural weighting (lowest noise, broader PSF). Passing `-weight` in extra flags overrides this slider for both weighting and PSF calculations.
+- **Briggs robust** slider (`−2.0` to `+2.0`, step `0.1`; disabled for `oskar-dirty`): `−2` approaches uniform weighting (sharper PSF, higher noise), `0` balances resolution and sensitivity, and `+2` approaches natural weighting (lowest noise, broader PSF). Typing `-weight briggs <R>` in the extra flags moves this slider.
 - **uv range** dual-handle logarithmic slider (synchronised with the **Array & PSF** toolbar and `-minuv-l` / `-maxuv-l` flags): trims short baselines (`-minuv-l`, suppressing diffuse emission and shrinking LAS) and/or long baselines (`-maxuv-l`, lowering resolution). Baseline lengths are shown in both wavelengths ($\lambda$) and physical metres/kilometres at band centre.
 
 <figure markdown="span">
@@ -90,10 +90,10 @@ When the same flag appears more than once, **the last occurrence wins**.
 
 | Flag | Example | Effect in `skasim-planner` |
 | --- | --- | --- |
-| `-weight` | `-weight briggs -0.5`, `-weight natural`, `-weight uniform` | Overrides pass `robust` in weighting, PSF, sensitivity, and preview (supports any finite Briggs $R$, including $\lvert R\rvert > 2$: $R \ge 150 \to$ natural, $R \le -150 \to$ uniform). Emits `managed_wsclean_flag` warning because SKASim appends `-weight` after `wsclean_command`. |
+| `-weight` | `-weight briggs -0.5` | Sets the pass `robust` (any finite value, also beyond ±2). SKASim always runs `-weight briggs`, so `-weight natural` and `-weight uniform` are not used: the estimates keep the pass `robust`, and Checks says so. Use `-weight briggs 5` for natural and `-weight briggs -5` for uniform weighting. |
 | `-taper-gaussian` | `-taper-gaussian 6asec` (accepts `mas`, `asec`, `arcsec`, `amin`, `arcmin`, `deg`, `"`, `'`) | Applies a Gaussian uv taper in true channel wavelengths; refits per-channel PSF and FITS `BEAMS` across band anchors; updates noise penalty $F_{\mathrm{wt}}$. |
 | `-minuv-l`, `-maxuv-l` | `-minuv-l 100 -maxuv-l 50000` | Applies radial uv cuts (in wavelengths) after Briggs `FinishGridding()`, updating PSF, LAS, sensitivity, uv plots, and previews. |
-| `-channels-out` | `-channels-out 32` | Maps to `channels_out` (bins cube channels when `< n_channels`). Also emits `managed_wsclean_flag` if placed in extra flags instead of the field. |
+| `-channels-out` | `-channels-out 32` | Maps to `channels_out` (bins cube channels when `< n_channels`). |
 | `-primary-beam-limit` | `-primary-beam-limit 0.05` | Sets and locks the **PB cutoff** in the Sky preview **PB corrected** view (strictly in `(0, 1)`; WSClean's own default is `0.005`). |
 | `-beam-size` | `-beam-size 5asec` | Replaces the restoring beam with a circular Gaussian of the given FWHM in restored previews, detectability, and FITS exports. |
 | `-pol` | `-pol I`, `-pol Q`, `-pol U`, `-pol V` | Selects the Stokes parameter evaluated for catalogue models, apparent spectra, detectability, and sky previews (image/cube models are Stokes I only). |
@@ -103,7 +103,7 @@ When the same flag appears more than once, **the last occurrence wins**.
 
 ### SKASim-managed flags & implicit defaults
 
-- **Managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`):** SKASim appends these flags after `wsclean_command` at runtime. Entering them in extra flags triggers a `managed_wsclean_flag` warning reminding you to set them via the imaging fields instead.
+- **Managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`, `-mgain`, `-auto-threshold`, `-auto-mask`):** SKASim adds these itself after `wsclean_command`, and WSClean uses the last value. In the extra flags, `-weight briggs`, `-niter`, `-channels-out`, `-mgain`, `-auto-threshold`, and `-auto-mask` set the matching imaging field; `-size`, `-scale`, and `-name` are not used. Inside the `wsclean_command` of an imported config they have no effect in SKASim, so the planner leaves them out too. A `managed_wsclean_flag` warning names every flag that is not used.
 - **Implicit SKASim defaults:** Unless explicitly disabled or overridden, SKASim adds `-local-rms`, `-auto-threshold 0.3`, `-auto-mask 3.0`, `-multiscale` (continuum mode), and `-join-channels` (continuum/multi-channel). The planner reports active implicit defaults as an informational `wsclean_defaults` check (<span class="prov-badge prov-skasim">SKASim rule</span>).
 
 ---
@@ -134,7 +134,7 @@ In SKASim's order: the `wsclean_command` text with the extra flags (for example 
 - **Cube** passes have no `-multiscale` and no `-join-channels`, and `-channels-out` is `channels_out` or the number of MS channels.
 - **Continuum** passes write one image (`-channels-out 1`, no `-join-channels`) unless `channels_out` is set. **Auto** passes that resolve to continuum keep the defaults: `-channels-out` is the number of MS channels, with `-join-channels`.
 - **OSKAR dirty** passes run no WSClean command; the card and the script list them with a note.
-- `-weight natural` or `-weight uniform` in the extra flags change the planner's estimates, but SKASim always runs `-weight briggs` with the pass robust. The card shows a note when this happens.
+- SKASim always runs `-weight briggs` with the pass robust. The card shows a note when the extra flags ask for another weighting.
 
 ### The `<output_dir>` placeholder
 

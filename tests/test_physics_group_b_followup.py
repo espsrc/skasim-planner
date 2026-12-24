@@ -145,7 +145,6 @@ def test_m5_followup_later_unsupported_weight_resets_earlier_weight():
     from skasim_planner.flags import parse_extra
 
     parsed = parse_extra("-weight briggs -1 -weight briggsabs -0.5")
-    assert parsed.weight_mode is None
     assert parsed.weight_robust is None
     assert "robust" not in parsed.managed_fields
     assert parsed.unsupported_weight == ["-weight briggsabs -0.5"]
@@ -230,7 +229,7 @@ def test_m2_followup_out_of_ref_fallback_all_weight_modes():
     mod0 = SkyModelDescriptor("component_sky_model", "pt1jy", sources=(src0,))
 
     # Natural weighting keeps exact fallback_gain = 1.0
-    r_nat = resolve_run(c_low, extra_flags={"cube": "-weight natural"})
+    r_nat = resolve_run(c_low, extra_flags={"cube": "-weight briggs 5"})
     wt_nat = compute_weights(r_nat, compute_uv_samples(r_nat), "cube")
     f_ch0 = float(r_nat.channel_frequencies_mhz[0])
     f_sub0 = float(wt_nat.frequencies_mhz[0])
@@ -247,7 +246,7 @@ def test_m2_followup_out_of_ref_fallback_all_weight_modes():
     uv_scale = f_ch0 * 1e6 / C_M_S
     ref_scale = f_sub0 * 1e6 / C_M_S
     um0, vm0 = u0 / uv_scale, v0 / uv_scale
-    for extra, max_fb in [("-weight uniform", 0.05), ("-weight briggs -2", 1e-3)]:
+    for extra, max_fb in [("-weight briggs -150", 0.05), ("-weight briggs -2", 1e-3)]:
         r, _, wt, psf = _details(
             c_low, "cube", "kaiser_bessel", False, {"extra_flags": {"cube": extra}}
         )

@@ -137,7 +137,8 @@ def test_flag_diagnostics():
             {
                 "tag": "cube",
                 "imager": "wsclean",
-                "extra": "-niter 2 -mgain no -minuv-l -100 -taper-gaussian 6asec -padding 1.3",
+                "extra": "-niter 2 -size 64 64 -mgain no -minuv-l -100 "
+                "-taper-gaussian 6asec -padding 1.3",
             },
             {"tag": "dirty", "extra": "-j 2"},
             {

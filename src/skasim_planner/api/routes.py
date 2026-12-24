@@ -423,7 +423,6 @@ def _geometry_key(run: ResolvedRun, tag: str, gridding: str, exact: bool):
         float(wflags.taper) if blk.imager == "wsclean" else 0.0,
         float(wflags.minuv),
         float(wflags.maxuv),
-        wflags.weight_mode if blk.imager == "wsclean" else None,
         float(wflags.weight_robust)
         if blk.imager == "wsclean" and wflags.weight_robust is not None
         else None,
@@ -2682,24 +2681,6 @@ def build_router() -> APIRouter:
         for block, imaging in zip(config.get("imaging", []), cfg.imaging, strict=False):
             if imaging.imager == "wsclean":
                 imported = extra_from_import(block)
-                cmd_parsed = parse_extra(imported.extra)
-                if not cmd_parsed.bad and cmd_parsed.managed_fields:
-                    for mk, mv in cmd_parsed.managed_fields.items():
-                        prev_val = block.get(mk)
-                        if prev_val is not None and prev_val != mv:
-                            checks.append(
-                                DiagnosticCheck(
-                                    severity=CheckSeverity.WARNING,
-                                    source="SKASim config",
-                                    message=(
-                                        f"[{imaging.tag}] wsclean_command overrides "
-                                        f"{mk}={prev_val!r} with {mv!r}; synchronized."
-                                    ),
-                                    field=f"imaging.{imaging.tag}.{mk}",
-                                    code="wsclean_command_override",
-                                )
-                            )
-                        block[mk] = mv
                 flags[imaging.tag] = imported.extra
                 if "wsclean_command" in block:
                     block["wsclean_command"] = imported.cmd

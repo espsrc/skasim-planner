@@ -52,8 +52,8 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | --- | --- | --- |
 | Under-sampled / over-sampled cell | Warning | $\theta_{\mathrm{ref}} / \mathrm{cell} < 3$ (under-sampled; use **Imaging passes → Fix (Cell = PSF/5)**) or $> 10$ (over-sampled). |
 | `nyquist_dropped_visibilities` | Warning | More than `5%` of effective visibility weight falls beyond image pixel Nyquist $u_{\lim} = 1/(2\Delta)$ after taper/uv cuts, inflating thermal noise by $1/\sqrt{1 - f_{\mathrm{drop}}}$. Reduce cell size or raise pixel count. |
-| `managed_wsclean_flag` | Warning | Extra flags contain a SKASim-managed flag (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`). SKASim appends its own values after `wsclean_command`; use the structured imaging fields instead. |
-| `unsupported_wsclean_weight` | Warning | `-weight` syntax other than `briggs <R>`, `natural`, or `uniform` is unsupported by the planner; falls back to pass `robust`. |
+| `managed_wsclean_flag` | Warning | A flag is not used because SKASim adds its own value after it: `-size`, `-scale`, or `-name` in the extra flags, or any managed flag (such as `-weight` or `-niter`) inside `wsclean_command`. Use the imaging fields instead. |
+| `unsupported_wsclean_weight` | Warning | `-weight` asks for something other than `briggs <R>`. SKASim always runs Briggs weighting, so the estimates use the pass `robust`. |
 | `invalid_wsclean_flag` | Error | Unparseable flag or invalid value (e.g. non-numeric angle or `-primary-beam-limit` outside `(0, 1)`). |
 | `ignored_wsclean_flags` | Warning | WSClean flags were provided on an `oskar-dirty` pass, which ignores them. |
 | `wsclean_taper` / `mapped_wsclean_fields` | Info | Confirms that `-taper-gaussian` or structured flags (`-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale-scales`) are mapped into planner calculations and SKASim fields. |

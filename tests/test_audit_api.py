@@ -587,7 +587,7 @@ def test_final_astra_and_opus_verification_guards(tmp_path, monkeypatch):
         assert r_spoof["detectability"] == []
         assert len(r_ok["detectability"]) == 1
 
-    # 4. WSClean managed_fields parity & preservation of original wsclean_command fields on export
+    # 4. Adding a flag must not bring back command flags that SKASim overrides (-mgain, -niter)
     base_cfg = {
         "telescope": "SKA-MID-AAstar",
         "center": "10h00m00s -30d00m00s",
@@ -622,8 +622,7 @@ def test_final_astra_and_opus_verification_guards(tmp_path, monkeypatch):
     exp_keep = json.loads(
         export_skasim_config(SimConfig.model_validate(base_cfg), extra_flags={"cont": "-pol Q"})
     )["imaging"][0]
-    assert exp_keep["mgain"] == pytest.approx(0.3)
-    assert exp_keep["clean_iterations"] == 123
+    assert "mgain" not in exp_keep and "clean_iterations" not in exp_keep
     assert exp_keep["padding"] == pytest.approx(1.8)
     assert "-taper-gaussian 5asec" in exp_keep["wsclean_command"]
     assert "-pol Q" in exp_keep["wsclean_command"]

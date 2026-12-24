@@ -22,7 +22,7 @@ from astropy.wcs import WcsError
 from numpy.typing import ArrayLike, NDArray
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from .flags import extra_checks, extra_from_import, parse_extra, split_wsclean_command
+from .flags import extra_checks, extra_from_import, flag_groups, parse_extra, split_wsclean_command
 from .models import (
     SkyModelDescriptor,
     load_casa_image,
@@ -2009,8 +2009,6 @@ def export_skasim_config(
             imported = extra_from_import(block)
             cmd_parsed = parse_extra(imported.extra)
             if not cmd_parsed.bad:
-                for k, v in cmd_parsed.managed_fields.items():
-                    imaging.setdefault(k, v)
                 for k, v in cmd_parsed.fields.items():
                     imaging.setdefault(k, v)
             imaging.update(flags.managed_fields)
@@ -2021,17 +2019,8 @@ def export_skasim_config(
                 () if cmd_parsed.bad else cmd_parsed.passthrough,
                 flags.passthrough,
             ):
-                idx_t = 0
-                while idx_t < len(tokens_src):
-                    fl = tokens_src[idx_t]
-                    idx_t += 1
-                    st = idx_t
-                    while idx_t < len(tokens_src) and not re.match(
-                        r"^-{1,2}(?!(?:inf(?:inity)?|nan)$)[a-z]", tokens_src[idx_t], re.I
-                    ):
-                        idx_t += 1
-                    grp = [fl, *tokens_src[st:idx_t]]
-                    key_fl = fl.lower()
+                for grp in flag_groups(tokens_src):
+                    key_fl = grp[0].lower()
                     if key_fl in seen_flags:
                         merged_groups[seen_flags[key_fl]] = grp
                     else:

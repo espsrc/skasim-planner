@@ -404,27 +404,15 @@ def _compute_gain_grid(d, block, flags, tag):
         raise ValueError(f"No visibilities inside the image uv limits for {tag!r}")
     if block.imager != "wsclean":
         g = np.ones_like(w)
-    elif flags.weight_mode == "natural":
-        g = np.ones_like(w)
-    elif flags.weight_mode == "uniform":
-        g = 1.0 / w
-    elif flags.weight_mode == "briggs":
-        robust = float(flags.weight_robust)
-        if robust <= -150.0:
-            g = 1.0 / w
-        elif robust >= 150.0:
+    else:
+        robust = float(block.robust if flags.weight_robust is None else flags.weight_robust)
+        if robust >= 5.0:  # natural weighting
             g = np.ones_like(w)
+        elif robust <= -150.0:  # uniform weighting
+            g = 1.0 / w
         else:
             f2 = (5.0 * 10.0 ** (-robust)) ** 2 * w.sum() / np.sum(w * w)
             g = 1.0 / (1.0 + w * f2)
-    elif block.robust < 5:
-        if block.robust <= -150.0:
-            g = 1.0 / w
-        else:
-            f2 = (5.0 * 10.0 ** (-block.robust)) ** 2 * w.sum() / np.sum(w * w)
-            g = 1.0 / (1.0 + w * f2)
-    else:
-        g = np.ones_like(w)
     briggs_gain = np.zeros(d.grid.shape, dtype=np.float32)
     briggs_gain[y, x] = g
     fallback_gain = float(np.sum(w * g) / np.sum(w))

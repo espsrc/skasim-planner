@@ -14,6 +14,8 @@ from pydantic import BaseModel
 from .provenance import CheckSeverity, DiagnosticCheck
 
 MANAGED = frozenset({"-weight", "-size", "-scale", "-niter", "-name", "-channels-out"})
+#: Flags `build_wsclean_argv` always adds after `wsclean_command`. WSClean takes the last one.
+_ALWAYS_ADDED = MANAGED | {"-mgain", "-auto-threshold", "-auto-mask"}
 _FIELDS = {
     "-mgain": "mgain",
     "-auto-threshold": "auto_threshold",
@@ -44,8 +46,7 @@ class ParsedExtra:
     minuv: float = 0.0  # wavelengths
     maxuv: float = 0.0  # wavelengths
     pb_limit: float | None = None  # WSClean -primary-beam-limit in (0, 1)
-    weight_mode: str | None = None  # "briggs", "natural", or "uniform"
-    weight_robust: float | None = None  # Briggs R when weight_mode == "briggs"
+    weight_robust: float | None = None  # R of -weight briggs R, exported as the pass's robust
     unsupported_weight: list[str] = field(default_factory=list)
 
 
@@ -54,6 +55,8 @@ class ImportedExtra:
     extra: str
     cmd: str
     keep: dict[str, Any]
+    #: Flags of `wsclean_command` that SKASim's own flags override, such as "-weight natural".
+    overridden: tuple[str, ...] = ()
 
 
 def _mapping(imaging: Mapping[str, Any] | BaseModel) -> Mapping[str, Any]:
@@ -95,6 +98,17 @@ def _field_value(flag: str, value: str) -> FlagValue:
     return _number(value)
 
 
+def flag_groups(tokens: Sequence[str]) -> list[list[str]]:
+    """Split tokens into groups of one flag and its arguments."""
+    groups: list[list[str]] = []
+    for token in tokens:
+        if _FLAG.match(token) or not groups:
+            groups.append([token])
+        else:
+            groups[-1].append(token)
+    return groups
+
+
 def split_wsclean_command(command: str) -> list[str]:
     # Accept bare angular quote suffixes on -taper-gaussian and -beam-size before shlex.
     command = re.sub(
@@ -134,17 +148,11 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
                 if flag == "-weight":
                     if len(args) == 2 and args[0].lower() == "briggs":
                         rob = _number(args[1])
-                        result.weight_mode = "briggs"
                         result.weight_robust = rob
                         result.managed_fields["robust"] = rob
-                    elif len(args) == 1 and args[0].lower() in ("natural", "uniform"):
-                        result.weight_mode = args[0].lower()
-                        result.weight_robust = None
-                        result.managed_fields.pop("robust", None)
                     elif not args:
                         result.bad.append(flag)
-                    else:
-                        result.weight_mode = None
+                    else:  # SKASim runs no other weighting: the pass's robust applies.
                         result.weight_robust = None
                         result.managed_fields.pop("robust", None)
                         result.unsupported_weight.append(shlex.join([flag, *args]))
@@ -202,7 +210,11 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
 
 
 def extra_from_import(imaging: Mapping[str, Any] | BaseModel) -> ImportedExtra:
-    """Recover the editable flag text, executable, and remaining imaging fields."""
+    """Recover the editable flag text, executable, and remaining imaging fields.
+
+    Flags of `wsclean_command` that SKASim always sets itself have no effect there, so they are
+    left out of the text and reported in `overridden`.
+    """
     data = _mapping(imaging)
     command = data.get("wsclean_command") or "wsclean"
     try:
@@ -211,7 +223,9 @@ def extra_from_import(imaging: Mapping[str, Any] | BaseModel) -> ImportedExtra:
         # Keep malformed command text so parse_extra can report its quoting error.
         tokens = []
     first_flag = next((i for i, token in enumerate(tokens) if _FLAG.match(token)), len(tokens))
-    args = tokens[first_flag:]
+    groups = flag_groups(tokens[first_flag:])
+    args = [t for group in groups if group[0] not in _ALWAYS_ADDED for t in group]
+    overridden = tuple(shlex.join(group) for group in groups if group[0] in _ALWAYS_ADDED)
     for flag, name in _FIELDS.items():
         value = data.get(name)
         if value is not None and value != []:
@@ -222,7 +236,7 @@ def extra_from_import(imaging: Mapping[str, Any] | BaseModel) -> ImportedExtra:
     extra = shlex.join(args)
     if not tokens and command.strip():
         extra = f"{command} {extra}".rstrip()
-    return ImportedExtra(extra, shlex.join(tokens[:first_flag]) or "wsclean", keep)
+    return ImportedExtra(extra, shlex.join(tokens[:first_flag]) or "wsclean", keep, overridden)
 
 
 def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[DiagnosticCheck]:
@@ -262,21 +276,33 @@ def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[Diagn
                     "The OSKAR dirty imager ignores WSClean flags.",
                 )
             continue
-        for flag in parsed.managed:
+        for spec in imported.overridden:
             add(
                 CheckSeverity.WARNING,
                 "SKASim runtime",
                 "managed_wsclean_flag",
-                f"SKASim sets {flag} after wsclean_command. Use the imaging fields to change it.",
+                f"{spec!r} in wsclean_command has no effect: SKASim adds its own "
+                f"{spec.split()[0]} after it. Use the imaging fields to change it.",
             )
+        for flag in dict.fromkeys(parsed.managed):
+            if flag in ("-size", "-scale", "-name"):
+                add(
+                    CheckSeverity.WARNING,
+                    "SKASim runtime",
+                    "managed_wsclean_flag",
+                    f"SKASim sets {flag} itself, so the one in the extra flags is not used. "
+                    "Use the imaging fields to change the image size and cell.",
+                )
+        robust = data.get("robust")
+        robust = parsed.managed_fields.get("robust", 0.0 if robust is None else robust)
         for spec in parsed.unsupported_weight:
             add(
                 CheckSeverity.WARNING,
-                "Planner",
+                "SKASim rule",
                 "unsupported_wsclean_weight",
-                f"Unsupported weighting {spec!r}; the planner supports "
-                "-weight briggs <R>, -weight natural, and -weight uniform. "
-                "Falling back to the imaging pass robust value.",
+                f"{spec!r} is not used: SKASim always runs -weight briggs, here with robust "
+                f"{robust:g}, and the estimates do the same. For natural weighting set robust "
+                "to 5, for uniform weighting to -5 (-weight briggs 5 or -5).",
             )
         for flag in parsed.bad:
             add(
@@ -292,8 +318,8 @@ def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[Diagn
                 "wsclean_taper",
                 f"The planner uses a {parsed.taper:g} arcsec Gaussian uv taper for estimates.",
             )
-        if data.get("extra") and parsed.fields:
-            names = ", ".join(parsed.fields)
+        if data.get("extra") and (parsed.fields or parsed.managed_fields):
+            names = ", ".join([*parsed.managed_fields, *parsed.fields])
             add(
                 CheckSeverity.INFO,
                 "Planner",
