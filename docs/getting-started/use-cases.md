@@ -82,7 +82,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 
 1. Select a long-baseline array (e.g. **VLA → VLA-A** or **e-MERLIN**) and a target that transits high (e.g. `Lockman Hole` or `COSMOS`).
 2. Check **Observation time → Dump τ**: read the inline **PB edge retention (azimuthal mean)** readout next to the dump-time buttons (`½`, `1`, `2`, `4`, `8`, `16` s).
-3. Switch to **Beam & track** (`4`) and inspect the **Bandwidth & time smearing** table at `primary_beam_half_power` and `image_edge_<tag>`. Cells below `95%` highlight in amber.
+3. Switch to **Beam & track** (`4`) and inspect the **Bandwidth & time smearing** table at the primary-beam half-power radius and at the edge of the image. Cells below `95%` highlight in amber.
 4. To inspect position-angle anisotropy (e.g. near $\delta = 0^\circ$ where E–W offsets smear far more than N–S offsets), open **Imaging effects** and turn on **Realistic smearing**.
 5. In the **Sky** tab, zoom in on an off-axis compact source and read **min. peak retained** and **max. streak** in the **Imaging effects** summary. Reduce **Dump τ** (e.g. `8 s → 2 s`) or increase **N ch** until retention exceeds your science threshold (typically `≥ 95%`).
 

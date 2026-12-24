@@ -1,7 +1,7 @@
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
-import { BufferedNumberInput } from "../BufferedNumberInput";
+import { BufferedNumberInput, BufferedTextInput } from "../BufferedNumberInput";
 import { fmtDeg, fmtDuration } from "../../utils/format";
 import { PlotEmpty } from "../PlotEmpty";
 import { ProvenanceBadge } from "../ProvenanceBadge";
@@ -41,6 +41,22 @@ interface Props {
 
 const RAD = Math.PI / 180;
 
+/** Name of a row of the smearing table: `primary_beam_half_power` or `image_edge_<tag>`. */
+function locationLabel(key: string): string {
+  return key === "primary_beam_half_power" ? "Primary-beam half power"
+    : key.startsWith("image_edge_") ? `Edge of image “${key.slice("image_edge_".length)}”` : key;
+}
+
+/** "YYYY-MM-DD HH:MM[:SS]" (UTC, with a T or a Z if you like) as ISO text, or null. */
+function parseUtc(text: string): string | null {
+  const m = text.trim().match(/^(\d{4}-\d{2}-\d{2})[ T]+(\d{2}:\d{2})(:\d{2})?\s*(?:Z|UTC)?$/i);
+  if (!m) return null;
+  const date = new Date(`${m[1]}T${m[2]}${m[3] ?? ":00"}Z`);
+  // The round trip refuses days that do not exist, such as 30 February.
+  if (!Number.isFinite(date.getTime()) || !date.toISOString().startsWith(m[1])) return null;
+  return `${date.toISOString().slice(0, 19)}Z`;
+}
+
 export function BeamTrackTab({
   estimate,
   missing,
@@ -60,13 +76,14 @@ export function BeamTrackTab({
   const elW = useElementWidth(elWrap, 460);
   const th = plotTheme(theme);
 
-  const startTimeRef = useRef<HTMLInputElement>(null);
+  const startTimeRef = useRef<HTMLLabelElement>(null);
+  const [startTimeError, setStartTimeError] = useState(false);
   const utcDate = startTime
     ? new Date(/(?:Z|[+-]\d{2}:?\d{2})$/i.test(startTime) ? startTime : `${startTime}Z`)
     : null;
-  const utcInput = utcDate && Number.isFinite(utcDate.getTime()) ? utcDate.toISOString().slice(0, 19) : "";
+  const utcInput = utcDate && Number.isFinite(utcDate.getTime()) ? utcDate.toISOString().slice(0, 19).replace("T", " ") : "";
   useEffect(() => {
-    if (focusStartTime) startTimeRef.current?.focus();
+    if (focusStartTime) startTimeRef.current?.querySelector("input")?.focus();
   }, [focusStartTime]);
 
   // Primary beam power curve
@@ -285,11 +302,24 @@ export function BeamTrackTab({
     <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
       <div className="toolbar" style={{ justifyContent: "space-between" }}>
         <div className="toolbar-group" style={{ gap: 12, flexWrap: "wrap" }}>
-          <label style={{ display: "flex", alignItems: "center", gap: 6 }} title="Optional: leave empty to centre the track on transit (default)">
+          <label ref={startTimeRef} style={{ display: "flex", alignItems: "center", gap: 6 }} title="Optional: leave empty to centre the track on transit (default)">
             Start time (UTC, optional)
-            <input ref={startTimeRef} type="datetime-local" step={1} value={utcInput}
-              onChange={(e) => onStartTimeChange(e.target.value ? `${e.target.value}Z` : null)} />
+            <BufferedTextInput
+              className="mono"
+              data-field="start_time"
+              placeholder="YYYY-MM-DD HH:MM"
+              style={{ width: 168 }}
+              value={utcInput}
+              aria-invalid={startTimeError}
+              onFocus={() => setStartTimeError(false)}
+              onCommit={(text) => {
+                const utc = text.trim() ? parseUtc(text) : null;
+                setStartTimeError(!!text.trim() && !utc);
+                if (utc || !text.trim()) onStartTimeChange(utc);
+              }}
+            />
           </label>
+          {startTimeError && <span className="badge-warn" role="alert">Not changed: write the start as YYYY-MM-DD HH:MM</span>}
           {startTime && <button className="btn btn-sm" onClick={() => onStartTimeChange(null)}>Clear (centre on transit)</button>}
           <label style={{ display: "flex", alignItems: "center", gap: 6 }}>
             Min elevation (°)
@@ -380,7 +410,7 @@ export function BeamTrackTab({
             <tbody>
               {Object.entries(estimate.smearing).map(([loc, v]) => (
                 <tr key={loc}>
-                  <td className="mono">{loc}</td>
+                  <td>{locationLabel(loc)}</td>
                   <td className={v.bandwidth_peak < 0.95 ? "badge-warn" : ""}>{(v.bandwidth_peak * 100).toFixed(1)}%</td>
                   <td className={v.time_peak < 0.95 ? "badge-warn" : ""}>{(v.time_peak * 100).toFixed(1)}%</td>
                 </tr>

@@ -297,10 +297,10 @@ The top toolbar provides live **Briggs robust** and **uv range** sliders (synced
 
 <!-- -->
 
-- **Top toolbar:** optional **Start time (UTC)** picker (clear to centre on transit) and **Min elevation (°)** threshold (default `15°`), with site latitude and a fraction-below-limit badge that also shows the on-source time used by the estimates.
+- **Top toolbar:** optional **Start time (UTC)** as `YYYY-MM-DD HH:MM` (clear to centre on transit) and **Min elevation (°)** threshold (default `15°`), with site latitude and a fraction-below-limit badge that also shows the on-source time used by the estimates.
 - **Primary beam power:** compares the active beam (solid) against the alternative mode (**Physical** vs **SKASim parity**, dashed amber), marking the 50% HWHM and the active pass's FoV edge.
 - **Elevation:** full sidereal-day curve (grey), highlighted observed track (navy/blue), the part of the track below the limit (dashed red, excluded from the estimates), transit peak dot, and red shaded below-limit zone.
-- **Bandwidth & time smearing table:** lists peak retention (%) at `primary_beam_half_power` and every pass's `image_edge_<tag>` for both **Bandwidth** (Bridle & Schwab) and **Time-averaging** (per-sample azimuthal mean), highlighting any value `< 95%` in amber.
+- **Bandwidth & time smearing table:** lists peak retention (%) at the primary-beam half-power radius and at the edge of the active pass's image, for both **Bandwidth** (Bridle & Schwab) and **Time-averaging** (per-sample azimuthal mean), highlighting any value `< 95%` in amber.
 
 ---
 

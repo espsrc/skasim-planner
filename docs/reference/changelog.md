@@ -44,6 +44,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - The demo HI galaxy is left out of plans outside its frequency range (with a note), instead of raising an error and making the exported config fail in SKASim.
 - Checks lists errors first, then warnings, then information.
 - The image-sampling check explains its number: SKASim compares the pixel with λ/Bmax, and the check now also gives the pixels across the fitted beam. It is only a note when that beam is well sampled.
+- Beam & track: plain names in the smearing table and checks, and a UTC start time written as `YYYY-MM-DD HH:MM` whatever the language of the browser.
 
 ### Robustness
 

@@ -301,15 +301,16 @@ def estimate_observation(
         )
         for k, r in radii.items()
     }
-    for location, (bw_peak, time_peak) in smear.items():
+    places = ("At the primary-beam half-power radius", f'At the edge of image "{tag}"')
+    for place, (bw_peak, time_peak) in zip(places, smear.values(), strict=True):
         if min(bw_peak, time_peak) < 0.95:
             checks.append(
                 DiagnosticCheck(
                     severity="warning",
                     code="smearing",
                     source="Planner",
-                    message=f"{location}: bandwidth and time averaging retain {bw_peak:.1%} "
-                    f"and {time_peak:.1%} of the peak, respectively.",
+                    message=f"{place}, bandwidth and time averaging keep {bw_peak:.1%} and "
+                    f"{time_peak:.1%} of the peak of a point source, respectively.",
                 )
             )
     models = tuple(
