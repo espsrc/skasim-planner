@@ -589,15 +589,16 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
     return _converted_catalogue(model)
 
 
-def load_catalogue(path: str | Path) -> SkyModelDescriptor:
+def load_catalogue(path: str | Path, *, name: str | None = None) -> SkyModelDescriptor:
     """Load a JSON, CSV or TXT catalogue. ``path`` is the .json file that exports refer to."""
     file = Path(path).expanduser()
+    name = name or file.name
     text = file.read_text(encoding="utf-8-sig")
     has_json_suffix = file.suffix.lower() == ".json"
     if not has_json_suffix and not text.lstrip().startswith("["):
-        model = load_csv_catalogue(text, name=file.name)
+        model = load_csv_catalogue(text, name=name)
     else:
-        model = load_json_catalogue(text, name=file.name)
+        model = load_json_catalogue(text, name=name)
         if not has_json_suffix:  # SKASim chooses its reader by the file suffix.
             model = _converted_catalogue(model)
     return replace(model, path=str(file if has_json_suffix else file.with_suffix(".json")))

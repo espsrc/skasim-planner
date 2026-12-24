@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 from skasim_planner import cli
 from skasim_planner.api import create_app
 from skasim_planner.api.session import SessionGoneError, SessionStore
+from skasim_planner.models.loaders import CatalogSource
 
 CSV = b"ra,dec,I\n150,-30,1\n"
 
@@ -203,3 +204,13 @@ def test_import_on_a_shared_server_says_it_reads_no_paths(client):
     body = client.post("/api/config/import", json={"raw_json": raw}).json()
     assert body["models_not_loaded"][0]["name"] == "sky.csv"
     assert body["config"]["models"]
+
+
+@pytest.mark.parametrize("name", ["my sky.csv", "my sky.txt", "my sky.json"])
+def test_uploaded_catalogue_keeps_its_name(client, name):
+    raw = CSV
+    if name.endswith("json"):
+        source = dict.fromkeys(CatalogSource.model_fields, 0.0)
+        raw = json.dumps([{**source, "ra": 150.0, "dec": -30.0, "I": 1.0}]).encode()
+    body = client.post("/api/models", files={"file": (name, raw)}).json()
+    assert body["model"]["name"] == name
