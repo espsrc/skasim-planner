@@ -1916,10 +1916,19 @@ export function App() {
   const recentreDemos = useCallback(async ([ra, dec]: [number, number]) => {
     const dc = cbDepsRef.current.demoCenter;
     if (Math.abs(dc[0] - ra) < 1e-6 && Math.abs(dc[1] - dec) < 1e-6) return;
+    const before = new Map(cbDepsRef.current.models.filter((m) => m.demo).map((m) => [m.model_id, m]));
+    if (!before.size) return;
     try {
       const res = await inSession((sid) => api.loadDemos(sid, ra, dec));
       setSessionId(res.session_id);
-      setModels((prev) => [...prev.filter((m) => !m.demo), ...res.models]);
+      // The server adds the whole demo field: demos the user deleted or switched off stay so.
+      const demos: StoredModelInfo[] = [];
+      for (const demo of res.models) {
+        const old = before.get(demo.model_id);
+        if (!old) await api.deleteModel(demo.model_id, res.session_id).catch(() => undefined);
+        else demos.push(old.enabled ? demo : (await api.toggleModel(demo.model_id, res.session_id, false)).model);
+      }
+      setModels((prev) => [...prev.filter((m) => !m.demo), ...demos]);
       setDemoCenter([ra, dec]);
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));

@@ -39,6 +39,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - The keys `+`, `-`, `0` and `d` act only while the Sky tab is open.
 - The light or dark theme is remembered.
 - The SKA-LOW quick setup uses the Braun (2019) SEFD, the documented default, like the SKA-LOW button (10.1 instead of 9.21 µJy/beam).
+- Quick setups no longer bring back demo models that were deleted or switched off.
 
 ### Robustness
 
