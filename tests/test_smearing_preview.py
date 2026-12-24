@@ -1288,3 +1288,23 @@ def test_headline_time_smearing_circumpolar_small_loss_matches_bridle_schwab():
     _, bs_scp = bridle_schwab_smearing(r_loss, beam_scp, 2.5, 1400.0, dump_s=tau_scp)
     assert 0.01 < 1.0 - float(bs_scp) < 0.03
     assert (1.0 - got_scp) == pytest.approx(1.0 - float(bs_scp), rel=0.05)
+
+
+@pytest.mark.parametrize("sigmas", [(0.26, 0.26), (0.0, 0.55), (0.0, 1.27)])
+def test_blurred_points_nufft_matches_the_direct_sum(sigmas):
+    """Resolved sources: a few transforms at fixed widths instead of one sum per sub-point."""
+    from skasim_planner.estimate.smearing import _gaussian_nufft_rfft
+
+    rng = np.random.default_rng(3)
+    n, size = 256, 2000
+    x, y = rng.uniform(0, n, (2, size)).astype(np.float32)
+    flux = rng.exponential(1.0, size).astype(np.float32)
+    sigma = rng.uniform(*sigmas, size)
+    ky, kx = np.fft.fftfreq(n)[:, None], np.fft.rfftfreq(n)[:, None]
+    blur = 2 * np.pi**2 * sigma**2
+    direct = (np.exp(-2j * np.pi * ky * y - blur * ky**2) * flux) @ (
+        np.exp(-2j * np.pi * kx * x - blur * kx**2).T
+    )
+    fast = _gaussian_nufft_rfft(n, x, y, flux, sigma)
+    assert np.linalg.norm(fast - direct) < 4e-4 * np.linalg.norm(direct)
+    assert np.abs(fast - direct).max() < 1e-4 * flux.sum()

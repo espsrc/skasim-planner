@@ -50,6 +50,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Array & PSF: the Briggs slider is disabled for OSKAR dirty passes, which always use natural weighting.
 - No more numbers like "1.1719e+5 kHz", "1.00e+3 nJy" or "09h59m60.0s".
 - Frequency, bandwidth and channel-width fields accept a unit ("1.4 GHz"). Text that is not a number is refused with a message instead of being dropped silently.
+- Realistic smearing is much faster for resolved sources: 400 sources of 6″ × 3″ took 4 s on an idle machine and 33 s on a busy one, and now take 0.6 s; the preview changes by less than 0.02 % of the peak.
 
 ### Robustness
 

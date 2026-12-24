@@ -1193,6 +1193,58 @@ def _nufft_deapod(n: int) -> tuple[int, np.ndarray, np.ndarray]:
     return m, dy_hat, dx_hat
 
 
+@lru_cache(maxsize=16)
+def _gauss_nodes(span: float) -> int:
+    """Chebyshev nodes that interpolate ``exp(-c s)`` in ``s`` over ``span`` px² to 1e-4.
+
+    ``c = 2 pi² |k|²`` is at most ``pi²`` on the grid (``|k|² <= 0.5`` cycles²/px²).
+    """
+    decay = np.exp(-np.linspace(0, math.pi**2, 40)[:, None] * np.linspace(0, span, 101)[None, :])
+    for m in range(1, 33):
+        at, weights = _gauss_interpolation(np.linspace(0, span, 101), 0.0, span, m)
+        nodes = np.exp(-np.linspace(0, math.pi**2, 40)[:, None] * at[None, :])
+        if np.max(np.abs(nodes @ weights - decay)) < 1e-4:
+            return m
+    raise AssertionError("the span of the compact sources is limited to a few px²")
+
+
+def _gauss_interpolation(s: np.ndarray, lo: float, hi: float, m: int):
+    """``m`` Chebyshev nodes on ``[lo, hi]`` and the Lagrange weights ``(m, len(s))`` of ``s``."""
+    at = lo + (hi - lo) * (0.5 - 0.5 * np.cos(math.pi * (np.arange(m) + 0.5) / m))
+    if m == 1:
+        return at, np.ones((1, len(s)))
+    diff = s[None, :] - at[:, None]
+    weights = np.array(
+        [
+            np.prod(np.delete(diff, j, 0) / np.delete(at[j] - at, j)[:, None], axis=0)
+            for j in range(m)
+        ]
+    )
+    return at, weights
+
+
+def _gaussian_nufft_rfft(n: int, x, y, w, sigma) -> np.ndarray:
+    """Spectrum of points blurred with circular Gaussians of different ``sigma`` (px).
+
+    The blur is a factor ``exp(-2 pi² sigma² |k|²)``, smooth in ``sigma²``, so a few transforms
+    at fixed widths give all of them. Points of the same width need a single one.
+    """
+    s = np.asarray(sigma, dtype=np.float64) ** 2
+    lo, hi = float(s.min()), float(s.max())
+    m = _gauss_nodes(float(np.ceil((hi - lo) * 50) / 50)) if hi - lo > 1e-6 else 1
+    at, weights = _gauss_interpolation(s, lo, max(hi, lo + 1e-12), m)
+    ky2 = (np.fft.fftfreq(n) ** 2).astype(np.float32)[:, None]
+    kx2 = (np.fft.rfftfreq(n) ** 2).astype(np.float32)[:, None]
+    out = np.zeros((n, n // 2 + 1), dtype=np.complex64)
+    for node, weight in zip(at, weights, strict=True):
+        spec = _nufft1_2d_rfft(n, x, y, (w * weight).astype(np.float32))
+        c = np.float32(2.0 * math.pi**2 * node)
+        spec *= np.exp(-c * ky2)
+        spec *= np.exp(-c * kx2).T
+        out += spec
+    return out
+
+
 def _nufft1_2d_rfft(n: int, xp: np.ndarray, yp: np.ndarray, wp: np.ndarray) -> np.ndarray:
     """1.5x oversampled 6-tap Kaiser-Bessel Type-1 real NUFFT (`~2e-4` rel L2 error)."""
     m, dy_hat, dx_hat = _nufft_deapod(n)
@@ -1849,9 +1901,10 @@ def compact_spectrum_anisotropic(
 
     Decomposes elliptical Gaussians into an exact isotropic minor-axis factor plus 1D
     Gauss-Hermite quadrature along the major-axis excess `sqrt(a^2 - b^2)`, combined with
-    Gauss-Legendre nodes along the BW and time smearing vectors. Point-like sub-points use a
-    1.5x Kaiser-Bessel Type-1 NUFFT on large grids or `float32` `cgemm` on smaller batches;
-    extreme sources fall back to 32-row-blocked Fourier strips.
+    Gauss-Legendre nodes along the BW and time smearing vectors. The sub-points use a 1.5x
+    Kaiser-Bessel Type-1 NUFFT on large grids (`_gaussian_nufft_rfft` for the blurred ones) or
+    `float32` `cgemm` on smaller batches; extreme sources fall back to 32-row-blocked Fourier
+    strips.
     """
     ky_64 = np.fft.fftfreq(n)
     kx_64 = np.fft.rfftfreq(n)
@@ -1885,7 +1938,8 @@ def compact_spectrum_anisotropic(
     is_point = (b_sig < 1e-4) & (qg_arr == 1)
     n_nodes = q1_arr * q2_max * qg_arr * n_seg
     bounded = (q1_arr <= 128) & (q2_max <= 128) & (s_del <= 1.35)
-    use_sub = bounded & np.where(is_point, n_nodes <= 4096, n_nodes <= 600)
+    large = n >= 1024  # sub-points are cheap there: they go through the NUFFT
+    use_sub = bounded & (n_nodes <= np.where(is_point | large, 4096, 600))
 
     sub_idx = np.flatnonzero(use_sub)
     if len(sub_idx):
@@ -1943,10 +1997,13 @@ def compact_spectrum_anisotropic(
         sp = np.concatenate(sp_parts)
 
         zero_m = sp == 0.0
-        if n >= 1024 and int(np.count_nonzero(zero_m)) > 1200:
+        if large and int(np.count_nonzero(zero_m)) > 1200:
             out += _nufft1_2d_rfft(n, xp[zero_m], yp[zero_m], wp[zero_m])
             rem_m = ~zero_m
             xp, yp, wp, sp = xp[rem_m], yp[rem_m], wp[rem_m], sp[rem_m]
+        if large and len(wp) > 1200:
+            out += _gaussian_nufft_rfft(n, xp, yp, wp, sp)
+            wp = wp[:0]
 
         if len(wp):
             ky_tau = (np.float32(-2.0 * math.pi) * ky_1d)[:, None]
