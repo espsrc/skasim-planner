@@ -34,6 +34,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Spectrum: a click on empty space in the upper plot no longer retunes the observation. Drag the observed band, or click a receiver band.
 - SEFD file: applied with Enter or on leaving the field. An empty field goes back to the telescope's own table instead of switching the noise off, and a path entered for a telescope without noise data turns the noise on.
 - Spectrum: the 5σ line is always inside the plots.
+- Phase centre: pressing Enter on an unknown name now looks it up online (CDS Sesame), as the docs said. Nothing is sent at any other time.
 
 ### Robustness
 

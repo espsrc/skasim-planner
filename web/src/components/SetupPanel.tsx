@@ -55,6 +55,7 @@ import {
 import type { UvRange } from "../utils/uvRange";
 import type { SetupUi, TimeUnit } from "../utils/session";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
+import { looksLikeCoordinates } from "../utils/target";
 import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 import { Icon, type IconName } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
@@ -243,7 +244,7 @@ interface Props {
   sessionId: string | null;
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   /** Resolves and commits the Phase centre; returns the committed centre (null when blank). */
-  onResolveTarget: (query: string) => Promise<string | null>;
+  onResolveTarget: (query: string, online?: boolean) => Promise<string | null>;
   onSolveTime: (targetRmsJy: number, mode: SolveMode) => Promise<SolveOutcome>;
   onUploadFiles: (files: File[], attachToId?: string) => Promise<void>;
   onUploadDirectories: (
@@ -389,6 +390,9 @@ export const SetupPanel = memo(function SetupPanel({
   }, [focusRequest]);
   const [targetInput, setTargetInput] = useState(state.config.center ?? "");
   const [targetMsg, setTargetMsg] = useState<string | null>(null);
+  const [targetLookup, setTargetLookup] = useState<string | null>(null);
+  /** Text that the last lookup could not resolve: leaving the field does not try it again. */
+  const failedTargetRef = useRef<string | null>(null);
   const [flagsDraft, setFlagsDraft] = useState<string>("");
   const [flagsFocused, setFlagsFocused] = useState(false);
   const skipFlagsBlurRef = useRef(false);
@@ -717,7 +721,8 @@ export const SetupPanel = memo(function SetupPanel({
   const pendingTargetRef = useRef<{ text: string; promise: Promise<string | null> } | null>(null);
 
   /** Commit the Phase centre input; resolves to the committed centre, rejects if invalid. */
-  const resolveTargetInput = (raw?: string): Promise<string | null> => {
+  /** `online`: the user pressed Enter, so an unknown name may be looked up on the internet. */
+  const resolveTargetInput = (raw?: string, online = false): Promise<string | null> => {
     const text = (raw ?? targetInput).trim();
     const pending = pendingTargetRef.current;
     if (pending && pending.text === text) return pending.promise;
@@ -726,16 +731,22 @@ export const SetupPanel = memo(function SetupPanel({
       setTargetMsg(null);
       return Promise.resolve(current || null);
     }
-    const promise = onResolveTarget(text).then(
+    failedTargetRef.current = null;
+    if (online && !looksLikeCoordinates(text)) {
+      setTargetMsg(null);
+      setTargetLookup(text);
+    }
+    const promise = onResolveTarget(text, online).then(
       (center) => {
         setTargetMsg(null);
         return center;
       },
       (e: unknown) => {
+        failedTargetRef.current = text;
         setTargetMsg(e instanceof Error ? e.message : "Invalid RA/Dec coordinates");
         throw e;
       },
-    );
+    ).finally(() => setTargetLookup((name) => (name === text ? null : name)));
     const entry = { text, promise };
     pendingTargetRef.current = entry;
     const clear = () => {
@@ -745,9 +756,9 @@ export const SetupPanel = memo(function SetupPanel({
     return promise;
   };
 
-  const commitTargetInput = async (raw?: string) => {
+  const commitTargetInput = async (raw?: string, online = false) => {
     try {
-      await resolveTargetInput(raw);
+      await resolveTargetInput(raw, online);
     } catch {
       // Shown next to the input via targetMsg.
     }
@@ -1736,23 +1747,26 @@ export const SetupPanel = memo(function SetupPanel({
         />
         {open.models && (
           <div className="section-body">
-            <Prop label="Phase centre" title="RA / Dec: press Enter, or use a model's centre button">
+            <Prop label="Phase centre" title="RA / Dec or a name. Enter looks an unknown name up online (CDS Sesame).">
               <input
                 className="mono"
                 aria-label="Phase centre (RA / Dec)"
                 value={targetInput}
                 data-field="center"
                 onChange={(e) => setTargetInput(e.target.value)}
-                onBlur={() => void commitTargetInput()}
+                onBlur={() => {
+                  if (targetInput.trim() !== failedTargetRef.current) void commitTargetInput();
+                }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
+                    void commitTargetInput(e.currentTarget.value, true);
                     e.currentTarget.blur();
-                    void commitTargetInput(e.currentTarget.value);
                   }
                 }}
                 placeholder="10h00m00s -30d00m00s · blank = model centre"
               />
-              {targetMsg && <span className="field-note warn">{targetMsg}</span>}
+              {targetLookup && <span className="field-note" role="status">Looking up “{targetLookup}” online…</span>}
+              {targetMsg && <span className="field-note warn" role="alert">{targetMsg}</span>}
             </Prop>
 
             <div

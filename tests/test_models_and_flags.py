@@ -106,6 +106,13 @@ def test_offline_presets_and_online_fallback(monkeypatch):
     assert not calls
     assert resolve_target_name("online target").source == "sesame"
     assert resolve_target_name("unresolved") is None
+
+    def never(query):
+        raise AssertionError(f"{query!r} was looked up online")
+
+    monkeypatch.setattr(SkyCoord, "from_name", never)
+    for text in ("", " ", "10h00m00s -95d00m00s", "150.0", "10:00:00"):
+        assert resolve_target_name(text) is None
     assert calls == ["online target", "unresolved"]
 
 

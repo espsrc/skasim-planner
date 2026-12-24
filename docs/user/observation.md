@@ -55,7 +55,7 @@ The **Phase centre** input (in **Target & sky models**) accepts:
 - **Sexagesimal ICRS coordinates:** e.g. `10h00m00.00s -30d00m00.0s`, `10:00:00 -30:00:00`, or `10h00m00s -30°00′00″`.
 - **Decimal degrees:** e.g. `150.0 -30.0`.
 - **Offline target names (39 built-in aliases):** e.g. `COSMOS`, `ECDFS`, `Lockman Hole`, `ELAIS-N1`, `M87`, `Centaurus A`, `Cygnus A`, `3C 286`, `PKS 1934-638`, `M82`, `Sgr A*`, `Coma Cluster`.
-- **Online CDS Sesame lookup:** any other catalogue name resolves automatically when online.
+- **Online CDS Sesame lookup:** type any other catalogue name and press `Enter`. This is the only time the planner uses the network, and only the name is sent.
 - **Blank (auto-centre):** leaving **Phase centre** blank centres the observation on the loaded sky models automatically.
 
 You can also point the phase centre directly at any loaded model using its **Fix centre** (crosshair) or **Fix centre & FoV** (viewfinder) buttons.

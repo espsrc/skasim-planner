@@ -89,7 +89,7 @@ At 150 MHz, the steep lobes brighten relative to their flat cores. Zoom in on a 
   <figcaption><strong>Target &amp; sky models</strong> section with the HI disc galaxy moved to the phase centre.</figcaption>
 </figure>
 
-1. **Phase centre (RA / Dec)** — target coordinates, offline target alias, or online Sesame lookup.
+1. **Phase centre (RA / Dec)** — target coordinates, built-in target name, or any other name with `Enter` (online Sesame lookup).
 2. **Drop zone** — drag and drop or browse FITS images, spectral cubes, CASA folders, or JSON/CSV catalogues.
 3. **Server path** — read a sky model directly from a path on the server disk (localhost only).
 4. **Demo field** — click **Add demo field** to place the three demo models at the current phase centre.

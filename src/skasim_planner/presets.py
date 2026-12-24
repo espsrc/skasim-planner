@@ -226,9 +226,13 @@ def parse_center(text: str) -> ResolvedTarget | None:
     return None
 
 
+_COORDINATE_TEXT = re.compile(r"[\d\s+\-−–.,:;/hmsdº°'\"′″]*", re.IGNORECASE)
+
+
 def resolve_target_name(query: str, allow_online: bool = True) -> ResolvedTarget | None:
     target = parse_center(query)
-    if target is not None or not allow_online or not query.strip():
+    # Mistyped coordinates are not a name to ask an online service for.
+    if target is not None or not allow_online or _COORDINATE_TEXT.fullmatch(query):
         return target
     try:
         sky = SkyCoord.from_name(query.strip()).icrs

@@ -78,6 +78,7 @@ import {
   type SetupUi,
   type TabId,
 } from "./utils/session";
+import { looksLikeCoordinates } from "./utils/target";
 
 const SETUP_MIN_W = 270;
 const SETUP_MAX_W = 560;
@@ -1400,8 +1401,11 @@ export function App() {
     }
   }, [restoreModels, clearError]);
 
-  const handleResolveTarget = useCallback(async (query: string) => {
+  const resolveSeq = useRef(0);
+  const handleResolveTarget = useCallback(async (query: string, online = false) => {
     const trimmed = query.trim();
+    const seq = ++resolveSeq.current;
+    const centreBefore = cbDepsRef.current.state?.config.center;
     if (!trimmed) {
       updateState((prev) => ({
         ...prev,
@@ -1409,11 +1413,18 @@ export function App() {
       }));
       return null;
     }
-    const res = await api.resolveName(trimmed, false);
+    const res = await api.resolveName(trimmed, online);
     if (!res.resolved || !res.formatted) {
-      throw new Error("Enter RA/Dec coordinates (e.g. 10h00m00s -30d00m00s or 150.0 -30.0)");
+      const example = "RA/Dec (e.g. 10h00m00s -30d00m00s or 150.0 -30.0)";
+      throw new Error(
+        looksLikeCoordinates(trimmed) ? `“${trimmed}” is not a valid position. Enter ${example}.`
+          : online ? `“${trimmed}” was not found online, or there is no connection. Enter ${example}.`
+            : `“${trimmed}” is not one of the built-in names. Press Enter in Phase centre to look it up online, or enter ${example}.`,
+      );
     }
     const formatted = res.formatted;
+    // An online lookup can take seconds: a target chosen in the meantime stays.
+    if (seq !== resolveSeq.current || cbDepsRef.current.state?.config.center !== centreBefore) return formatted;
     updateState((prev) => ({
       ...prev,
       config: { ...prev.config, center: formatted },
