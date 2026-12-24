@@ -246,6 +246,7 @@ interface Props {
   onChange: (updater: (prev: PlannerState) => PlannerState) => void;
   /** Resolves and commits the Phase centre; returns the committed centre (null when blank). */
   onResolveTarget: (query: string, online?: boolean) => Promise<string | null>;
+  onCancelResolve: () => void;
   onSolveTime: (targetRmsJy: number, mode: SolveMode) => Promise<SolveOutcome>;
   onUploadFiles: (files: File[], attachToId?: string) => Promise<void>;
   onUploadDirectories: (
@@ -318,6 +319,7 @@ export const SetupPanel = memo(function SetupPanel({
   sessionId,
   onChange,
   onResolveTarget,
+  onCancelResolve,
   onSolveTime,
   onUploadFiles,
   onUploadDirectories,
@@ -773,6 +775,9 @@ export const SetupPanel = memo(function SetupPanel({
     if (pending && pending.text === text) return pending.promise;
     const current = (state.config.center ?? "").trim();
     if (text === current) {
+      if (pending) onCancelResolve();
+      pendingTargetRef.current = null;
+      setTargetLookup(null);
       setTargetMsg(null);
       return Promise.resolve(current || null);
     }

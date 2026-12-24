@@ -1459,6 +1459,10 @@ export function App() {
   }, [restoreModels, clearError]);
 
   const resolveSeq = useRef(0);
+  /** The user went back to the current target: a lookup still running must not change it. */
+  const handleCancelResolve = useCallback(() => {
+    resolveSeq.current++;
+  }, []);
   const handleResolveTarget = useCallback(async (query: string, online = false) => {
     const trimmed = query.trim();
     const seq = ++resolveSeq.current;
@@ -2504,6 +2508,7 @@ export function App() {
           sessionId={sessionId}
           onChange={updateState}
           onResolveTarget={handleResolveTarget}
+          onCancelResolve={handleCancelResolve}
           onSolveTime={handleSolveTime}
           onUploadFiles={handleUploadFiles}
           onUploadDirectories={handleUploadDirectories}
