@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { EstimateResponse, TelescopeInfo } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import { BufferedNumberInput, BufferedTextInput } from "../BufferedNumberInput";
-import { fmtDeg, fmtDuration } from "../../utils/format";
+import { fmtDeg, fmtDuration, sig } from "../../utils/format";
 import { PlotEmpty } from "../PlotEmpty";
 import { ProvenanceBadge } from "../ProvenanceBadge";
 import {
@@ -388,7 +388,7 @@ export function BeamTrackTab({
             <span>
               Bandwidth &amp; time smearing{" "}
               <span className="section-summary">
-                Δν {(estimate.grid.channel_width_mhz * 1000).toPrecision(4)} kHz · τ {estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s{" "}
+                Δν {sig(estimate.grid.channel_width_mhz * 1000, 4)} kHz · τ {estimate.sampling.dump_time_s ?? DEFAULT_DUMP_S} s{" "}
                 <ProvenanceBadge provenance="estimate" showText />
               </span>
             </span>

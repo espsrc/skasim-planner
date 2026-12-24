@@ -1,13 +1,19 @@
 /* Concise astronomy unit formatting helpers (tabular-friendly). */
 
+/** `digits` significant digits, never in exponent form ("1000", not "1.00e+3"). */
+export function sig(value: number, digits = 3): string {
+  const text = value.toPrecision(digits);
+  return text.includes("e") ? String(Number(text)) : text;
+}
+
 export function fmtJy(val: number | null | undefined, suffix = ""): string {
   if (val == null || !Number.isFinite(val)) return "—";
   const a = Math.abs(val);
   if (a === 0) return `0 Jy${suffix}`;
-  if (a < 1e-6) return `${(val * 1e9).toPrecision(3)} nJy${suffix}`;
-  if (a < 1e-3) return `${(val * 1e6).toPrecision(3)} µJy${suffix}`;
-  if (a < 1) return `${(val * 1e3).toPrecision(3)} mJy${suffix}`;
-  return `${val.toPrecision(3)} Jy${suffix}`;
+  if (a < 1e-6) return `${sig(val * 1e9)} nJy${suffix}`;
+  if (a < 1e-3) return `${sig(val * 1e6)} µJy${suffix}`;
+  if (a < 1) return `${sig(val * 1e3)} mJy${suffix}`;
+  return `${sig(val)} Jy${suffix}`;
 }
 
 /** Image noise per beam: "—" when unknown, and when the plan has no thermal noise (0 Jy is what
@@ -19,9 +25,9 @@ export function fmtRms(jy: number | null | undefined): string {
 export function fmtAngleArcsec(arcsec: number | null | undefined): string {
   if (arcsec == null || !Number.isFinite(arcsec)) return "—";
   const a = Math.abs(arcsec);
-  if (a >= 3600) return `${(arcsec / 3600).toPrecision(3)}°`;
-  if (a >= 60) return `${(arcsec / 60).toPrecision(3)}′`;
-  return `${arcsec.toPrecision(3)}″`;
+  if (a >= 3600) return `${sig(arcsec / 3600)}°`;
+  if (a >= 60) return `${sig(arcsec / 60)}′`;
+  return `${sig(arcsec)}″`;
 }
 
 export function fmtDeg(deg: number | null | undefined): string {
@@ -34,17 +40,17 @@ export function fmtKelvin(k: number | null | undefined): string {
   if (k == null || !Number.isFinite(k)) return "—";
   const a = Math.abs(k);
   if (a === 0) return "0 K";
-  if (a >= 1) return `${k.toPrecision(3)} K`;
-  if (a >= 1e-3) return `${(k * 1e3).toPrecision(3)} mK`;
-  return `${(k * 1e6).toPrecision(3)} µK`;
+  if (a >= 1) return `${sig(k)} K`;
+  if (a >= 1e-3) return `${sig(k * 1e3)} mK`;
+  return `${sig(k * 1e6)} µK`;
 }
 
 export function fmtBytes(bytes: number | null | undefined): string {
   if (bytes == null || !Number.isFinite(bytes)) return "—";
-  if (bytes >= 1e12) return `${(bytes / 1e12).toPrecision(3)} TB`;
-  if (bytes >= 1e9) return `${(bytes / 1e9).toPrecision(3)} GB`;
-  if (bytes >= 1e6) return `${(bytes / 1e6).toPrecision(3)} MB`;
-  return `${(bytes / 1e3).toPrecision(3)} KB`;
+  if (bytes >= 1e12) return `${sig(bytes / 1e12)} TB`;
+  if (bytes >= 1e9) return `${sig(bytes / 1e9)} GB`;
+  if (bytes >= 1e6) return `${sig(bytes / 1e6)} MB`;
+  return `${sig(bytes / 1e3)} KB`;
 }
 
 export function fmtDuration(seconds: number): string {
@@ -61,17 +67,13 @@ export function fmtFreq(mhz: number): string {
 }
 
 export function fmtRaDec(raDeg: number, decDeg: number): string {
-  const raH = ((raDeg % 360) + 360) % 360 / 15;
-  const h = Math.floor(raH);
-  const m = Math.floor((raH - h) * 60);
-  const s = ((raH - h) * 60 - m) * 60;
-  const sign = decDeg < 0 ? "−" : "+";
-  const ad = Math.abs(decDeg);
-  const d = Math.floor(ad);
-  const dm = Math.floor((ad - d) * 60);
-  const ds = ((ad - d) * 60 - dm) * 60;
+  // Round first, so that seconds never read 60.
+  const ds = Math.round((((raDeg % 360) + 360) % 360) / 15 * 36000) % (24 * 36000); // 0.1 s
+  const as = Math.round(Math.min(90, Math.abs(decDeg)) * 3600);
+  const sign = decDeg < 0 && as > 0 ? "−" : "+";
   const pad = (n: number, w = 2) => String(n).padStart(w, "0");
-  return `${pad(h)}h${pad(m)}m${s.toFixed(1).padStart(4, "0")}s ${sign}${pad(d)}°${pad(dm)}′${ds.toFixed(0).padStart(2, "0")}″`;
+  return `${pad(Math.floor(ds / 36000))}h${pad(Math.floor(ds / 600) % 60)}m${((ds % 600) / 10).toFixed(1).padStart(4, "0")}s ` +
+    `${sign}${pad(Math.floor(as / 3600))}°${pad(Math.floor(as / 60) % 60)}′${pad(as % 60)}″`;
 }
 
 export const MODEL_COLORS = [

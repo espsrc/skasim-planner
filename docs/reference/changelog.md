@@ -48,6 +48,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - The legend of the elevation plot no longer hides the track, and the primary-beam label no longer covers the N/E compass.
 - A title written by the planner follows the telescope ("ALMA cycle11.1 plan"); a title you wrote stays.
 - Array & PSF: the Briggs slider is disabled for OSKAR dirty passes, which always use natural weighting.
+- No more numbers like "1.1719e+5 kHz", "1.00e+3 nJy" or "09h59m60.0s".
 
 ### Robustness
 

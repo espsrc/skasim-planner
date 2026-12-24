@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { EstimateResponse, PresetsResponse, ReceiverBand } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
-import { fmtFreq, fmtJy } from "../../utils/format";
+import { fmtFreq, fmtJy, sig } from "../../utils/format";
 import { continuumPresetForBand, formatReceiverBandName, receiverBand } from "../../utils/planner";
 import {
   assignLabelRows,
@@ -934,7 +934,7 @@ export function SpectrumTab({
               <b style={{ color: "var(--ink)" }}>
                 {g.band_edges_mhz[0].toFixed(3)}–{g.band_edges_mhz[1].toFixed(3)} MHz
               </b>{" "}
-              · {nOut} {nOut !== g.n_channels ? "output " : ""}channels of {Number((outChw * 1000).toPrecision(4))} kHz ({chanVel.toPrecision(3)} km/s)
+              · {nOut} {nOut !== g.n_channels ? "output " : ""}channels of {Number((outChw * 1000).toPrecision(4))} kHz ({sig(chanVel)} km/s)
               {nOut !== g.n_channels ? ` (from ${g.n_channels} MS ch)` : ""}
               {chanRms > 0 && <> · per-channel rms {fmtJy(chanRms, "/beam")}</>}
             </>

@@ -54,7 +54,7 @@ import {
 } from "../utils/planner";
 import type { UvRange } from "../utils/uvRange";
 import type { SetupUi, TimeUnit } from "../utils/session";
-import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
+import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor, sig } from "../utils/format";
 import { looksLikeCoordinates } from "../utils/target";
 import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 import { Icon, type IconName } from "./Icons";
@@ -1495,7 +1495,7 @@ export const SetupPanel = memo(function SetupPanel({
               )}
             </div>
             <output className="derived-value">
-              {gridPair === "bw-n" && <>Δν <strong>{(grid.channelWidth * 1000).toPrecision(5)} kHz</strong></>}
+              {gridPair === "bw-n" && <>Δν <strong>{sig(grid.channelWidth * 1000, 5)} kHz</strong></>}
               {gridPair === "bw-width" && <><strong>{grid.channels}</strong> channels · effective BW <strong>{Number(grid.bandwidth.toPrecision(6))} MHz</strong></>}
               {gridPair === "n-width" && <>bandwidth <strong>{Number(grid.bandwidth.toPrecision(6))} MHz</strong></>}
             </output>
