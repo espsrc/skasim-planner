@@ -1961,7 +1961,10 @@ def build_router() -> APIRouter:
 
         def at(duration_s: int) -> tuple[float, float]:
             """On-source time and rms of the plan with this duration."""
-            observation = {**req.config["observation"], "observation_time_s": duration_s}
+            observation = {
+                **(req.config.get("observation") or {}),
+                "observation_time_s": duration_s,
+            }
             config = {**req.config, "observation": observation}
             trial, _ = _resolve_from_request(
                 req.model_copy(update={"config": config}), store, allow_external_paths=trusted_local

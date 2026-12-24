@@ -307,6 +307,18 @@ def test_configured_noise_mode(client, config, oskar):
     assert client.post("/api/solve-time", json={**req, "target_rms_jy": 1e-5}).status_code == 422
 
 
+def test_solve_time_with_the_default_observation(client, config):
+    """The schema fills in a missing observation block; solving must accept that too."""
+    config.pop("observation")
+    estimate = client.post("/api/estimate", json={"config": config})
+    assert estimate.status_code == 200
+    rms = estimate.json()["kpis"]["continuum_rms_jy"]["value"]
+    request = {"config": config, "mode": "continuum", "target_rms_jy": rms / 2}
+    solved = client.post("/api/solve-time", json=request)
+    assert solved.status_code == 200
+    assert solved.json()["reached"]
+
+
 def test_input_bounds_and_nan_inf_rejected_422(client, config):
     # 1. Absurd channel count rejected before allocating np.arange
     bad_ch = json.loads(json.dumps(config))
