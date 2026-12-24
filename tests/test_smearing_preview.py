@@ -1308,3 +1308,25 @@ def test_blurred_points_nufft_matches_the_direct_sum(sigmas):
     fast = _gaussian_nufft_rfft(n, x, y, flux, sigma)
     assert np.linalg.norm(fast - direct) < 4e-4 * np.linalg.norm(direct)
     assert np.abs(fast - direct).max() < 1e-4 * flux.sum()
+
+
+def test_smeared_sources_are_transformed_once(monkeypatch):
+    from skasim_planner.estimate import residuals
+
+    calls = []
+
+    def count(n, *args, **kwargs):
+        calls.append(n)
+        return np.zeros((n, n // 2 + 1), np.complex64)
+
+    monkeypatch.setattr(residuals, "compact_spectrum_anisotropic", count)
+    monkeypatch.setattr(residuals, "_COMPACT_CACHE", residuals._BoundedCache(2**20))
+    arrays = [np.full(3, float(i)) for i in range(10)]
+    segments = [(1.0, np.zeros(3), np.zeros(3))]
+    residuals._cached_compact_spectrum(16, *arrays, segments)
+    residuals._cached_compact_spectrum(16, *arrays, segments)
+    assert calls == [16]
+    residuals._cached_compact_spectrum(32, *arrays, segments)
+    arrays[2] = arrays[2] * 1.5
+    residuals._cached_compact_spectrum(16, *arrays, segments)
+    assert calls == [16, 32, 16]

@@ -1305,6 +1305,24 @@ def _image_plane(
     return out
 
 
+def _cached_compact_spectrum(n, *arrays_and_segments) -> np.ndarray:
+    """`compact_spectrum_anisotropic`, kept for the next image of the same field.
+
+    The spectrum depends only on these numbers: a new noise seed or beam reuses it.
+    """
+    *arrays, segments = arrays_and_segments
+    digest = hashlib.blake2b(str(n).encode(), digest_size=16)
+    for a in (*arrays, *(part for segment in segments for part in segment)):
+        digest.update(np.ascontiguousarray(a, dtype=np.float64).tobytes())
+    key = (digest.digest(),)
+    spec = _COMPACT_CACHE.get(key, None)
+    if spec is None:
+        spec = compact_spectrum_anisotropic(n, *arrays, time_segments=segments)
+        spec.flags.writeable = False
+        _COMPACT_CACHE.put(key, None, spec, spec.nbytes)
+    return spec
+
+
 def _level_spectrum(
     ctx: SplitContext,
     split: Split,
@@ -1382,7 +1400,7 @@ def _level_spectrum(
         if smear_mod is not None:
             (xbw, ybw), (xt, yt) = smear_mod.vectors_px(e, nn, cs)
             t_segs = smear_mod.time_segments_px(e, nn, cs)
-            spec += compact_spectrum_anisotropic(
+            spec += _cached_compact_spectrum(
                 n,
                 x,
                 y,
@@ -1394,7 +1412,7 @@ def _level_spectrum(
                 ybw,
                 xt,
                 yt,
-                time_segments=t_segs,
+                t_segs,
             )
         else:
             r = np.hypot(e, nn) * 3600
@@ -1429,6 +1447,7 @@ class ResidualLayer:
 
 _LEVEL0_CACHE = _BoundedCache(256 * 2**20)
 _WEIGHT_POWER_CACHE = _BoundedCache(64 * 2**20)
+_COMPACT_CACHE = _BoundedCache(128 * 2**20)
 _N_UV_BINS = 64
 _N_RADIUS_QUANTILES = 16
 
