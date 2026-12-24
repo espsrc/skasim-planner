@@ -86,7 +86,9 @@ def test_version_resolution(name, primary):
     with pytest.raises(ValueError, match="Unsupported telescope_version.*Accepted versions"):
         get_array(name, "absent")
     exported = json.loads(export_skasim_config(config(name.lower())))
-    assert (exported["telescope"], exported["telescope_version"]) == (name, primary)
+    # Karabo has a single LOFAR layout and refuses a version.
+    written = None if name == "LOFAR" else primary
+    assert (exported["telescope"], exported.get("telescope_version")) == (name, written)
 
 
 @pytest.mark.parametrize("name", ["MeerKAT", "SKA1MID", "SKA1LOW", "e-MERLIN"])

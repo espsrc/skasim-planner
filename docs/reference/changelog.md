@@ -60,6 +60,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - When the target is too low for the telescope, the message offers a declination it can see or a lower elevation limit.
 - In windows of 1,080 px or less the view stays next to the setup panel instead of a full page below it.
 - The file pickers and the station map can be used with the keyboard, and the images and remaining controls have names for screen readers.
+- Exported LOFAR configs no longer name a configuration that SKASim refuses, and checks say when SKASim would use another station layout (LOFAR) or has none (e-MERLIN).
 
 ### Robustness
 

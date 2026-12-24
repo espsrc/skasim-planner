@@ -40,7 +40,7 @@ The six core observatories (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-
 
 ## e-MERLIN with and without Lovell
 
-Because SKASim defines a single `e-MERLIN` `.tm` telescope model (all 7 antennas), `skasim-planner` exposes named planner station subsets under **Configuration**:
+SKASim defines e-MERLIN as one telescope with 7 antennas, and `skasim-planner` exposes named planner station subsets under **Configuration**:
 
 - **e-MERLIN with Lovell — 7 ant:** all 7 antennas including the 76.2 m Lovell Telescope (`SEFD = 40 Jy` in L-band). Lovell dominates natural sensitivity and sets the heterogeneous baseline beams (`PB FWHM ≈ 14.9′` at `1.51 GHz`).
 - **e-MERLIN without Lovell — 6 ant:** automatically flags the Lovell station index, leaving the six 25–32 m dishes (`PB FWHM ≈ 27.1′` at `1.51 GHz`).
@@ -49,6 +49,9 @@ If you also flag or unflag individual stations manually in **Array & PSF**, the 
 
 !!! warning "SKASim export for station subsets"
     SKASim has no config-level station-flagging mechanism. Exported SKASim JSON always writes `"telescope": "e-MERLIN"` (the full 7-antenna layout), and the planner emits a diagnostic note reminding you that SKASim simulates all stations unless you edit its `.tm` layout file.
+
+!!! warning "SKASim cannot simulate every layout"
+    SKASim takes its station layouts from Karabo. Karabo 0.36.0 has none for **e-MERLIN**, so an exported e-MERLIN config cannot run yet. For **LOFAR** it has one layout without configurations, which mixes LBA and HBA stations. The planner's estimates use its own Dutch and ILT layouts, and the exported config leaves the configuration out because SKASim would otherwise stop with an error. The checks `skasim_no_layout` and `skasim_other_layout` say so.
 
 ---
 

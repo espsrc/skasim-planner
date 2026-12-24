@@ -1719,6 +1719,25 @@ def resolve_run(
             f"e-MERLIN K-band (19–25 GHz) operates with 5 antennas: Defford (#{defford_idx + 1}) "
             f"and Lovell (#{lovell_idx + 1}) have no K-band receiver {tail}",
         )
+    if array.name in _KARABO_MISSING:
+        add(
+            Severity.WARNING,
+            "SKASim runtime",
+            "skasim_no_layout",
+            "telescope",
+            f"SKASim cannot simulate {array.name} yet: Karabo 0.36.0 has no station layout for it. "
+            "The estimates here use the planner's own layout.",
+        )
+    if array.name in _KARABO_WITHOUT_VERSIONS:
+        add(
+            Severity.WARNING,
+            "SKASim runtime",
+            "skasim_other_layout",
+            "telescope",
+            f"SKASim would simulate another {array.name} layout: Karabo 0.36.0 has a single one, "
+            f"with LBA and HBA stations together, instead of the {array.n_stations} HBA stations "
+            f"of {array.label} used here. The exported config therefore names no configuration.",
+        )
     if array.name == "LOFAR" and freq < 100:
         add(
             Severity.INFO,
@@ -1971,6 +1990,12 @@ def import_skasim_config(
     return config, _config_checks(config, Path(base_dir), allow_external_paths=allow_external_paths)
 
 
+# What Karabo 0.36.0, the version SKASim 0.5 is built on, does with telescopes that the planner
+# has its own layouts for. To be dropped once SKASim can say which telescopes it can simulate.
+_KARABO_WITHOUT_VERSIONS = frozenset({"LOFAR"})
+_KARABO_MISSING = frozenset({"e-MERLIN"})
+
+
 def export_skasim_config(
     config: SimConfig | ResolvedRun | Mapping[str, Any],
     *,
@@ -1994,7 +2019,9 @@ def export_skasim_config(
     else:
         if "telescope" in data:
             data["telescope"] = array.name
-        if array.telescope_version and (
+        if array.name in _KARABO_WITHOUT_VERSIONS:
+            data.pop("telescope_version", None)
+        elif array.telescope_version and (
             config.telescope_version is None or array.instrument not in ("MID", "LOW")
         ):
             data["telescope_version"] = array.telescope_version
