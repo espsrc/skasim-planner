@@ -1,7 +1,10 @@
 """Requests that name an ended session, or models it no longer has, must fail visibly (audit H4)."""
 
+import json
+
 import numpy as np
 import pytest
+from astropy.io import fits
 from fastapi.testclient import TestClient
 
 from skasim_planner import cli
@@ -122,3 +125,81 @@ def test_invalid_session_lifetime(value, capsys):
         cli.main(["serve", "--session-ttl", value])
     assert "--session-ttl" in capsys.readouterr().err
     assert np.isfinite(cli._seconds("0.5"))
+
+
+@pytest.fixture
+def local(tmp_path):
+    with TestClient(
+        create_app(allow_local_paths=True),
+        base_url="http://127.0.0.1:8000",
+        client=("127.0.0.1", 50000),
+    ) as c:
+        c.store = c.app.state.session_store
+        yield c
+
+
+def import_config(client, folder, sid, **fields):
+    config = {"telescope": "SKA-MID-AAstar", **fields}
+    path = folder / "run.json"
+    path.write_text(json.dumps(config))
+    return client.post("/api/config/import", json={"config_path": str(path), "session_id": sid})
+
+
+@pytest.mark.parametrize(
+    "fields,message",
+    [
+        ({"telescope": "SKA-MID-AAstra"}, "Unknown telescope 'SKA-MID-AAstra'."),
+        ({"telescope": "VLA", "telescope_version": "z"}, "Unsupported telescope_version 'z'"),
+        ({"observation": {"n_channels": 0}}, "observation.n_channels: "),
+    ],
+)
+def test_refused_import_keeps_the_sky_models(local, tmp_path, fields, message):
+    sid = local.post("/api/models/demos", json={}).json()["session_id"]
+    response = import_config(local, tmp_path, sid, **fields)
+    assert response.status_code == 422 and message in response.json()["detail"]
+    listed = local.get("/api/models", params={"session_id": sid}).json()["models"]
+    assert len(listed) == 3
+
+
+def test_import_replaces_the_session(local, tmp_path):
+    (tmp_path / "sky.csv").write_bytes(CSV)
+    old = local.post("/api/models/demos", json={}).json()["session_id"]
+    models = [{"type": "component_sky_model", "path": "sky.csv"}]
+    body = import_config(local, tmp_path, old, models=models).json()
+    assert body["session_id"] != old and list(local.store._sessions) == [body["session_id"]]
+    assert len(body["models"]) == 1 and body["models_not_loaded"] == []
+    assert "models" not in body["config"]
+
+
+@pytest.mark.parametrize(
+    "entry,name,reason",
+    [
+        ({"path": "gone.json"}, "gone.json", "not found on the server"),
+        ({"path": "sky.csv", "flux_scale": 2.0}, "sky.csv", "flux_scale"),
+        ({"catalog": "GLEAM"}, "catalogue GLEAM", "built-in catalogues"),
+        ({"path": "broken.json"}, "broken.json", "broken.json is not valid JSON"),
+    ],
+)
+def test_import_names_the_files_it_could_not_load(local, tmp_path, entry, name, reason):
+    (tmp_path / "sky.csv").write_bytes(CSV)
+    (tmp_path / "broken.json").write_bytes(b"[{")
+    data = np.zeros((8, 8), "f4")
+    data[4, 4] = 1
+    header = fits.Header({"CTYPE1": "RA---SIN", "CTYPE2": "DEC--SIN", "CRVAL1": 150.0})
+    header.update({"CRVAL2": -30.0, "CDELT1": -1e-3, "CDELT2": 1e-3, "BUNIT": "Jy/pixel"})
+    fits.PrimaryHDU(data, header).writeto(tmp_path / "good.fits")
+    good = {"type": "static_stokes_maps", "stokes_i": "good.fits"}
+    models = [good, {"type": "component_sky_model", **entry}]
+    body = import_config(local, tmp_path, None, models=models).json()
+    (problem,) = body["models_not_loaded"]
+    assert problem["name"] == name and reason in problem["reason"]
+    # All or nothing: the config still lists every file, so exporting it changes nothing.
+    assert body["models"] == [] and len(body["config"]["models"]) == 2
+    assert local.store.list_models(body["session_id"]) == []
+
+
+def test_import_on_a_shared_server_says_it_reads_no_paths(client):
+    raw = json.dumps({"models": [{"type": "component_sky_model", "path": "sky.csv"}]})
+    body = client.post("/api/config/import", json={"raw_json": raw}).json()
+    assert body["models_not_loaded"][0]["name"] == "sky.csv"
+    assert body["config"]["models"]

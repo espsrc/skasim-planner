@@ -66,8 +66,10 @@ from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
 from ..registry import BANDS, C_M_S, array_configurations, get_array, list_telescopes, station_sefds
 from ..skasim_adapter import (
     DUMP_TIME_S,
+    ComponentSkyModelEntry,
     ResolvedRun,
     SimConfig,
+    StaticStokesMapsModelEntry,
     _config_center,
     export_skasim_config,
     import_skasim_config,
@@ -669,6 +671,46 @@ def _apply_extra_fields(
             block.update(parsed.managed_fields)
             block.update(parsed.fields)
     return cfg
+
+
+#: Config model types: the field with the main file, how to load it, and the field of its companion.
+_CONFIG_MODEL_FILES = {
+    "component_sky_model": ("path", "catalogue", None),
+    "spectral_cube": ("cube", "spectral_cube", None),
+    "static_stokes_maps": ("stokes_i", "static_stokes_maps", None),
+    "continuum_i_alpha": ("stokes_i", "static_stokes_maps", "alpha"),
+    "casa_taylor_terms": ("tt0", "casa_taylor_terms", "tt1"),
+}
+
+
+def _config_model_name(entry: Any) -> str:
+    """The file (or built-in catalogue) that a config's model entry names."""
+    return getattr(entry, _CONFIG_MODEL_FILES[entry.type][0]) or f"catalogue {entry.catalog}"
+
+
+def _load_config_model(store: SessionStore, sid: str, entry: Any, base_dir: Path) -> StoredModel:
+    """Load the files of one model entry of an imported config into a session."""
+    if getattr(entry, "catalog", None):
+        raise ValueError("the planner does not have SKASim's built-in catalogues")
+    if getattr(entry, "flux_scale", 1.0) != 1.0:
+        raise ValueError("the planner does not apply flux_scale")
+    field, kind, companion_field = _CONFIG_MODEL_FILES[entry.type]
+    companion = getattr(entry, companion_field) if companion_field else None
+    frequency = entry.reference_frequency_hz if companion_field else None
+    _, model = store.add_local_path(
+        sid,
+        path_str=str(base_dir / getattr(entry, field)),
+        kind=kind,
+        reference_frequency_hz=frequency,
+    )
+    if companion:
+        _, model = store.add_local_path(
+            sid,
+            path_str=str(base_dir / companion),
+            attach_to_model_id=model.model_id,
+            reference_frequency_hz=frequency,
+        )
+    return model
 
 
 def _resolve_from_request(
@@ -2590,6 +2632,12 @@ def build_router() -> APIRouter:
             )
         except (ValidationError, ValueError) as exc:
             raise HTTPException(status_code=422, detail=error_text(exc)) from exc
+        try:
+            get_array(cfg.telescope, cfg.telescope_version)
+        except KeyError as exc:
+            raise HTTPException(422, f"Unknown telescope {cfg.telescope!r}.") from exc
+        except ValueError as exc:
+            raise HTTPException(422, error_text(exc)) from exc
         checks = [*extra_checks, *checks]
         config = cfg.model_dump(mode="json", exclude_none=True, exclude_unset=True)
         # Resolve a relative SEFD file on disk if it exists under base_dir.
@@ -2634,93 +2682,40 @@ def build_router() -> APIRouter:
         if req.parse_only:
             return out
 
-        # Reuse existing session cleanly if supplied (clearing previous models), or create fresh.
-        fresh_bucket = (
-            store.clear_models(req.session_id) if req.session_id else store.get_or_create(None)
-        )
-        sid: str | None = fresh_bucket.session_id
-        loaded_models: list[StoredModel] = []
-        has_file_models = bool(
-            any(
-                (entry.type == "component_sky_model" and entry.path)
-                or entry.type
-                in ("spectral_cube", "static_stokes_maps", "continuum_i_alpha", "casa_taylor_terms")
-                for entry in cfg.models
-            )
-            or cfg.sky_file
-            or cfg.fits_image
-        )
-        if trusted_local and has_file_models:
+        # The new models go into a new session, so a failure leaves the current one as it was.
+        sid = store.get_or_create().session_id
+        loaded: list[StoredModel] = []
+        problems: list[dict[str, str]] = []
+        entries: list[Any] = [*cfg.models]
+        for value in (cfg.sky_file, cfg.catalog):
+            if value:
+                key = "path" if value == cfg.sky_file else "catalog"
+                entries.append(ComponentSkyModelEntry(type="component_sky_model", **{key: value}))
+        if cfg.fits_image:
+            image = {"type": "static_stokes_maps", "stokes_i": cfg.fits_image}
+            entries.append(StaticStokesMapsModelEntry(**image))
+        for entry in entries:
+            name = _config_model_name(entry)
             try:
-                for entry in cfg.models:
-                    if entry.type == "component_sky_model" and entry.path:
-                        sid, m = store.add_local_path(
-                            sid, path_str=str(base_dir / entry.path), kind="catalogue"
-                        )
-                        loaded_models.append(m)
-                    elif entry.type == "spectral_cube":
-                        sid, m = store.add_local_path(
-                            sid, path_str=str(base_dir / entry.cube), kind="spectral_cube"
-                        )
-                        loaded_models.append(m)
-                    elif entry.type == "static_stokes_maps":
-                        sid, m = store.add_local_path(
-                            sid,
-                            path_str=str(base_dir / entry.stokes_i),
-                            kind="static_stokes_maps",
-                        )
-                        loaded_models.append(m)
-                    elif entry.type == "continuum_i_alpha":
-                        sid, m = store.add_local_path(
-                            sid,
-                            path_str=str(base_dir / entry.stokes_i),
-                            kind="static_stokes_maps",
-                            reference_frequency_hz=entry.reference_frequency_hz,
-                        )
-                        sid, m = store.add_local_path(
-                            sid,
-                            path_str=str(base_dir / entry.alpha),
-                            attach_to_model_id=m.model_id,
-                            reference_frequency_hz=entry.reference_frequency_hz,
-                        )
-                        loaded_models.append(m)
-                    elif entry.type == "casa_taylor_terms":
-                        sid, m = store.add_local_path(
-                            sid,
-                            path_str=str(base_dir / entry.tt0),
-                            kind="casa_taylor_terms",
-                            reference_frequency_hz=entry.reference_frequency_hz,
-                        )
-                        if entry.tt1:
-                            sid, m = store.add_local_path(
-                                sid,
-                                path_str=str(base_dir / entry.tt1),
-                                attach_to_model_id=m.model_id,
-                                reference_frequency_hz=entry.reference_frequency_hz,
-                            )
-                        loaded_models.append(m)
-                if cfg.sky_file:
-                    sid, m = store.add_local_path(
-                        sid, path_str=str(base_dir / cfg.sky_file), kind="catalogue"
-                    )
-                    loaded_models.append(m)
-                if cfg.fits_image:
-                    sid, m = store.add_local_path(
-                        sid, path_str=str(base_dir / cfg.fits_image), kind="auto"
-                    )
-                    loaded_models.append(m)
-            except (FileNotFoundError, ValueError, SessionLimitError):
-                # Keep config["models"] and checks intact if any model file is genuinely missing.
-                for m in loaded_models:
-                    if sid:
-                        store.delete_model(sid, m.model_id)
-                loaded_models = []
-            else:
-                if loaded_models:
-                    for k in ("models", "sky_file", "fits_image"):
-                        config.pop(k, None)
+                if not trusted_local:
+                    raise ValueError("this server does not read files by path")
+                loaded.append(_load_config_model(store, sid, entry, base_dir))
+            except FileNotFoundError:
+                problems.append({"name": name, "reason": "not found on the server"})
+            except (OSError, ValueError, KeyError) as exc:
+                problems.append({"name": name, "reason": error_text(exc)})
+        if problems:
+            # Keep the config's own list, so that exporting the plan does not change it.
+            for model in loaded:
+                store.delete_model(sid, model.model_id)
+            loaded = []
+        elif entries:
+            for key in ("models", "sky_file", "fits_image"):
+                config.pop(key, None)
+        store.drop(req.session_id)
         out["session_id"] = sid
-        out["models"] = [_serialize_stored_model(m) for m in loaded_models]
+        out["models"] = [_serialize_stored_model(m) for m in loaded]
+        out["models_not_loaded"] = problems
         return out
 
     def _sync_export_summary(

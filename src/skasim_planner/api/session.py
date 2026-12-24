@@ -286,15 +286,12 @@ class SessionStore:
             bucket = self.get(session_id)
             return list(bucket.models.values()) if bucket is not None else []
 
-    def clear_models(self, session_id: str | None) -> SessionBucket:
+    def drop(self, session_id: str | None) -> None:
+        """Forget a session that another one replaces."""
         with self._lock:
-            bucket = self.get(session_id) or self.get_or_create()
-            for entry in list(bucket.models.values()):
-                for p in (entry.file_path, entry.alpha_path):
-                    if p is not None and p.parent == bucket.root_dir:
-                        _remove_owned_path(p)
-            bucket.models.clear()
-            return bucket
+            bucket = self._sessions.get(session_id or "")
+            if bucket is not None and bucket.active_ops == 0:
+                self._drop(bucket)
 
     def _check_size(self, bucket, entries, *, replacing=()):
         used = sum(m.storage_bytes for mid, m in bucket.models.items() if mid not in replacing)

@@ -35,7 +35,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `POST` | `/api/sefd/generate` | Generates and returns a SKASim-compatible station SEFD JSON file for the active telescope, band, and LOW SEFD model. |
 | `POST` | `/api/config/export` | Exports the validated SKASim JSON configuration plus the list of relative and external referenced files. |
 | `POST` | `/api/config/bundle` | Builds and streams a self-contained `.zip` run bundle (`skasim-plan.json` + all relative sky-model files). |
-| `POST` | `/api/config/import` | Imports and validates a SKASim JSON config (from uploaded text or local server path) into planner state + import checks. |
+| `POST` | `/api/config/import` | Imports and validates a SKASim JSON config (from uploaded text or local server path) into planner state + import checks. The models go into a new session that replaces `session_id`. If any cannot be loaded, `models_not_loaded` gives each `name` and `reason`, none is loaded, and `config` keeps its model list. |
 | `POST` | `/api/export/summary` | Generates a formatted Markdown (`.md`) or structured JSON (`.json`) observation summary report. |
 | `POST` | `/api/session/export` | Wraps `state` (plan), `ui` (display settings) and `sky_models` (how to rebuild the models) in a session JSON file (`format_version` 2). |
 | `POST` | `/api/session/import` | Validates a saved session file (format version 1 or 2) and returns `format_version`, `state`, `ui` (`{}` when absent) and `sky_models` (`null` for version 1). |

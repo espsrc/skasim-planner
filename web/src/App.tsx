@@ -97,6 +97,9 @@ const COSMOS_RADEC: [number, number] = [150.11917, 2.20583];
 /** Results shown for the plan, each with its own request ("aux": PSF and uv coverage). */
 type ResultKind = "estimate" | "preview" | "aux";
 type ErrorSource = ResultKind | "other";
+/** Where a SKASim config names its sky models. */
+const CONFIG_SKY_FIELDS = ["models", "sky_file", "catalog", "fits_image"];
+
 /** A sky model to rebuild; after a lost session, builder catalogues keep their ID. */
 type SavedModel = SessionSkyModel & { model_id?: string };
 interface RebuiltModels {
@@ -526,6 +529,18 @@ export function App() {
     () => models.filter((m) => m.enabled).map((m) => m.model_id),
     [models],
   );
+
+  // An imported config whose files could not be loaded keeps its own model list. The page's sky
+  // models replace it as soon as there are any: a config cannot use both.
+  useEffect(() => {
+    if (!models.length) return;
+    setState((prev) => {
+      if (!prev || !CONFIG_SKY_FIELDS.some((k) => k in prev.config)) return prev;
+      const config = { ...prev.config } as Record<string, unknown>;
+      for (const k of CONFIG_SKY_FIELDS) delete config[k];
+      return { ...prev, config: config as unknown as PlannerState["config"] };
+    });
+  }, [models]);
 
   const currentTel = useMemo(
     () => (state ? findTelescope(telescopes, state.config.telescope, state.config.telescope_version) ?? null : null),
@@ -1716,6 +1731,7 @@ export function App() {
         ? { raw_json: payload, session_id: sid }
         : { session_id: sid, ...payload };
     const res = await api.importConfig(reqPayload);
+    rebuiltAt.current = performance.now(); // a late request on the replaced session needs no rebuild
     const rawTitle = (res.config as { title?: string }).title;
     const baseConfig = editableConfig(res.config);
     if (res.session_id != null) {
@@ -1724,6 +1740,13 @@ export function App() {
     } else {
       setModels((prev) => prev.filter((m) => !m.demo));
     }
+    clearError("other");
+    const lost = res.models_not_loaded ?? [];
+    setModelNotice(lost.length ? {
+      title: "Sky models not loaded.",
+      text: `The config names ${lost.map((m) => `${m.name} (${m.reason})`).join(", ")}. ` +
+        "An exported config keeps its own model list until you add a sky model here.",
+    } : null);
     setFlagState({ telescope: flagKeyFor(baseConfig), stations: NO_FLAGS });
     setChannel(null);
     resetSkyView();
@@ -1737,7 +1760,7 @@ export function App() {
       extra_flags: cleanedFlags,
     }));
     return res.checks;
-  }, [flagKeyFor, resetSkyView, updateState]);
+  }, [flagKeyFor, resetSkyView, updateState, clearError]);
 
   /** Config editor: apply an edited SKASim JSON to the current plan. Unlike a config import it
    * keeps the session's sky models, station flags, active pass, channel and sky view. */
@@ -1782,6 +1805,7 @@ export function App() {
     applySessionUi(ui);
     setBuilderTarget(null);
     setModelNotice(null);
+    clearError("other");
     // Version-1 files never listed models: keep the current ones.
     if (res.sky_models == null) return;
     const { missing, problems } = await rebuildSessionModels(readSessionModels(res.sky_models));
@@ -1793,7 +1817,7 @@ export function App() {
     }
     if (problems.length) notes.push(`Not restored: ${problems.join("; ")}.`);
     setModelNotice(notes.length ? { title: "Session restored.", text: notes.join(" ") } : null);
-  }, [flagKeyFor, applySessionUi, rebuildSessionModels, centreResetKey, layoutResetKey, uvResetKey]);
+  }, [flagKeyFor, applySessionUi, rebuildSessionModels, centreResetKey, layoutResetKey, uvResetKey, clearError]);
 
   /** Open a planner session or a SKASim config, telling them apart by the session envelope. */
   const openPlannerFile = useCallback(async (file: File): Promise<{ kind: "session" | "config"; checks: DiagnosticCheck[] }> => {

@@ -16,6 +16,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **No leftover numbers after a failed estimate:** When a plan cannot be computed, the results, plots and checks are cleared and say why, and the header shows **Not updated**. The numbers of the previous plan used to stay on screen under the new telescope's name, marked "Up to date". If the server stops answering, the message says so and offers **Try again**.
 - **No made-up sensitivity:** LOFAR, ATCA, ALMA, CARMA and SMA have no noise data in SKASim. The planner used to assume 0.2 Jy per visibility for all of them, which made LOFAR look about eight times too sensitive. Their rms now shows `—` until you give a station SEFD table or a noise level per visibility, and a check says so. A level per visibility gets its own note and formula, and a noiseless plan shows `—` instead of 0 Jy/beam.
 - **Sky models no longer vanish when the server session ends:** results and exports used to go on without them. The planner now rebuilds the demo, background and builder models, and names the uploaded files to load again. On your own machine sessions no longer expire (`--session-ttl`).
+- **Importing a config no longer loses sky models without a word:** a config with an unknown telescope is refused and leaves the current models alone, and files that cannot be loaded are named with the reason.
 
 ### Robustness
 

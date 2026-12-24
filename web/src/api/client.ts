@@ -1078,6 +1078,8 @@ export const api = {
       dump_time_s?: number;
       session_id?: string;
       models?: StoredModelInfo[];
+      /** Model files the config names but the server could not load (then none is loaded). */
+      models_not_loaded?: { name: string; reason: string }[];
     }>("/api/config/import", {
       method: "POST",
       headers: { "Content-Type": "application/json" },

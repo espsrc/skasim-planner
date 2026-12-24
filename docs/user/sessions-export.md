@@ -26,7 +26,7 @@
 
 You can open either a **SKASim config (`.json`)** or a **Planner session (`.json`)** via **Export → Open…** or the **Config** tab's **Open a file** dropzone — the planner detects which format it is automatically:
 
-- **SKASim config:** validates the JSON against SKASim's schema (`SimConfig`), populates telescope, observation, noise, imaging passes, and WSClean flags, and displays any import diagnostic notes.
+- **SKASim config:** validates the JSON against SKASim's schema (`SimConfig`), populates telescope, observation, noise, imaging passes, and WSClean flags, and displays any import diagnostic notes. It replaces the current plan and its sky models. A config with an error, such as an unknown telescope, is refused and changes nothing. If a sky-model file it names cannot be loaded, a banner says which one and why; the config keeps its own model list until you add a sky model.
 - **Planner session:** restores the plan, the display and the sky models listed in [What a planner session contains](#what-a-planner-session-contains). Uploaded files and server paths are **not** inside the file: a banner after opening names the ones to add again.
 - **Load from server path** *(localhost only, unless `--disable-local-paths`)*: enter a path on disk in the **Config** tab to load a SKASim config in place, automatically resolving and attaching relative sky-model paths next to it.
 - **Paste a SKASim config:** expand **Paste a SKASim config instead**, paste raw JSON, and click **Validate & load**.
