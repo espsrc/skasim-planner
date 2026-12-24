@@ -86,10 +86,15 @@ def choose(page, telescope):
     page.locator("[data-section=telescope]").get_by_role("button", name=telescope).click()
 
 
-def add_file(page):
+def open_sky_models(page):
     picker = "[data-section=models] input[type=file]:not([webkitdirectory])"
     if not page.locator(picker).count():
         page.locator("[data-section=models] .section-head").click()
+    return picker
+
+
+def add_file(page):
+    picker = open_sky_models(page)
     catalogue = {"name": "mine.csv", "mimeType": "text/csv", "buffer": b"ra,dec,i\n150,-30,0.01\n"}
     page.locator(picker).set_input_files(catalogue)
 
@@ -158,6 +163,8 @@ def test_two_tabs_do_not_share_their_sky_models(page, server):
     assert sessions[0] and sessions[1] and sessions[0] != sessions[1]
     # A reload is still the same tab, with its files.
     page.reload()
+    expect(page.locator(RMS)).to_contain_text("Jy/b")
+    open_sky_models(page)
     expect(uploaded).to_be_checked()
     expect(page.get_by_test_id("session-import-notice")).to_have_count(0)
 
