@@ -138,8 +138,11 @@ interface MissingFile {
   label: string;
   enabled: boolean;
   moved_to?: [number, number] | null;
+  /** Its entry in the session it was missing from. */
+  saved?: SavedModel;
 }
-/** Banner about sky models: `intro`, the files still missing, then `tail`. */
+/** Banner about sky models: `intro`, the files still missing, then `tail`. Until it is dismissed,
+ * the missing files stay in the plan that is kept for the next reload. */
 interface ModelNotice {
   title: string;
   intro: string;
@@ -1378,7 +1381,7 @@ export function App() {
           await placeModel(sid, hit, m).catch((e) => note(m.name, e));
         } else {
           const label = m.origin === "local" && m.path ? `${m.name} (${m.path})` : m.name;
-          missing.push({ name: m.name, label, enabled: m.enabled, moved_to: m.moved_to });
+          missing.push({ name: m.name, label, enabled: m.enabled, moved_to: m.moved_to, saved: m });
         }
       }
     }
@@ -1410,7 +1413,9 @@ export function App() {
     const { models: listed, demoCenter: dc } = cbDepsRef.current;
     const saved = writeSessionModels(listed, dc).map((m, i): SavedModel =>
       m.origin === "builder" ? { ...m, model_id: listed[i].model_id } : m);
-    return rebuildSessionModels(saved).then((res) => {
+    // Files this plan was already waiting for are still missing.
+    const waiting = (modelNoticeRef.current?.files ?? []).flatMap((f) => (f.saved ? [f.saved] : []));
+    return rebuildSessionModels([...saved, ...waiting]).then((res) => {
       if (res.missing.length || res.problems.length) {
         setModelNotice({
           title: "Sky models lost.",
@@ -1966,7 +1971,10 @@ export function App() {
         format_version: SESSION_FORMAT_VERSION,
         state: { ...st, flagged_stations: fSt },
         ui: writeSessionUi(ui),
-        sky_models: writeSessionModels(ms, dc),
+        sky_models: [
+          ...writeSessionModels(ms, dc),
+          ...(modelNoticeRef.current?.files ?? []).flatMap((f) => (f.saved ? [f.saved] : [])),
+        ],
       }),
     }, changed);
   }, []);
@@ -1979,7 +1987,7 @@ export function App() {
       window.clearTimeout(timer);
       window.removeEventListener("pagehide", keepCurrentPlan);
     };
-  }, [state, flaggedStations, models, sessionId, reopening, keepCurrentPlan]);
+  }, [state, flaggedStations, models, modelNotice, sessionId, reopening, keepCurrentPlan]);
 
   const openOfferedPlan = async (plan: SavedPlan) => {
     setOfferedPlan(null);

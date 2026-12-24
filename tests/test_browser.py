@@ -160,3 +160,22 @@ def test_two_tabs_do_not_share_their_sky_models(page, server):
     page.reload()
     expect(uploaded).to_be_checked()
     expect(page.get_by_test_id("session-import-notice")).to_have_count(0)
+
+
+def test_missing_files_are_asked_for_until_dismissed(page, server):
+    notice = page.get_by_test_id("session-import-notice")
+    expect(page.locator(RMS)).to_contain_text("Jy/b")
+    add_file(page)
+    expect(page.locator(".model-row", has_text="mine.csv")).to_have_count(1)
+    page.wait_for_timeout(1000)
+    server.stop()
+    server.start()
+    for _ in range(2):
+        page.reload()
+        expect(notice).to_contain_text("mine.csv")
+        page.wait_for_timeout(1000)
+    notice.get_by_role("button", name="Dismiss").click()
+    page.wait_for_timeout(1000)
+    page.reload()
+    expect(page.locator(RMS)).to_contain_text("Jy/b")
+    expect(notice).to_have_count(0)
