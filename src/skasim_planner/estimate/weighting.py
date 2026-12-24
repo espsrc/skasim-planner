@@ -691,9 +691,12 @@ def _compute_gain_grid(run, d, block, flags, tag, *, exact=False, frequencies_mh
 
         def beam_cells():
             fine = density()
-            if fine.last_gain is None or fine.last_gain[0] != weighting:
-                _fine_gains(fine, *weighting)
-            return *fine.uv(), fine.weight * fine.last_gain[1], fine.du
+            last = fine.last_gain  # another request may replace it at any time
+            if last is not None and last[0] == weighting:
+                gain = last[1]
+            else:
+                gain = _fine_gains(fine, *weighting)[1].astype(np.float32)
+            return *fine.uv(), fine.weight * gain, fine.du
 
         # Cells that only the sub-band samples reach take the average gain.
         briggs_gain[y, x] = fallback_gain

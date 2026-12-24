@@ -216,3 +216,22 @@ def test_passes_with_other_weights_do_not_share_results():
         assert {tag: factor(tag) for tag in reversed(tags)} == alone
     assert len({alone[tag] for tag in ("cont", "line", "wide", "padded")}) == 4
     assert alone["mf"] == pytest.approx(alone["cont"], rel=1e-9)
+
+
+def test_simultaneous_requests_keep_their_own_gains(monkeypatch):
+    """Two robust values share one density; a request in between must not change the beam."""
+    from skasim_planner.estimate import weighting
+
+    case = ("VLA", "a", "10h +30d", 1500, 1000, 16, 600, 1.0, 2048)
+    uv = compute_uv_samples(_run(case))
+    natural_ish, uniform_ish = (compute_weights(_run(case, r), uv, "cont") for r in (1.0, -1.0))
+    expected = uniform_ish.beam_cells()[2]
+    cell_centres = weighting._FineCells.uv
+
+    def interrupted(fine):
+        monkeypatch.setattr(weighting._FineCells, "uv", cell_centres)
+        natural_ish.beam_cells()
+        return cell_centres(fine)
+
+    monkeypatch.setattr(weighting._FineCells, "uv", interrupted)
+    assert np.array_equal(uniform_ish.beam_cells()[2], expected)
