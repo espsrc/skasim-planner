@@ -13,7 +13,7 @@
   "hashes": {
     "low_continuum": {
       "config": "e2938c7b8d62e7ea40b565f2e0526e2d7ee375eb6ea6a2e51cdea857897ccf24",
-      "estimate": "32b350fd1317f30bdd74033dfa591001322451f7a43e7b9654b232128da9f3f6",
+      "estimate": "5d511ac31bcee6ef6aadeacfdaacf56039f1e2cef2cc559c0e4db3a006a69261",
       "fits/dirty/0/0/1/0": "70323bda5779f48c25086c8a532f29316172c4efeb74ac0dc9bc8d5d926833ef",
       "fits/dirty/0/0/4/0": "0268f2095a670d59d6acd12d1fe67b5a54cf525e42163ee21f2a3b1541228406",
       "fits/dirty/0/1/1/0": "95094da25e3be3375449f52ac4b1fd22539ec3323fefba54fed9f14eae45a87c",
@@ -81,7 +81,7 @@
     },
     "low_cube": {
       "config": "26d838bdaef4d67349dea3945ae69c4d314020727ee1615afb2fbc148d48ce08",
-      "estimate": "2c16ae87319118d2a10a04437f1b20c5eba0b5ae6965d8eabd111b18199e3d33",
+      "estimate": "202a35b8e194a208c054c8a5e55db6facb7f21e3eebf3734d6d0e6e1d71e27c0",
       "fits/dirty/0/0/1/0": "28d24d1e11d18da6b9a56025b2498009532befca0930fe8265617f913a9db902",
       "fits/dirty/0/0/4/0": "4731848f1e338a4901d962b736d7796ca6d81588ce47ce790cc5b9bf835a1318",
       "fits/dirty/0/1/1/0": "c7caf2642d4aeec12f5476d926fa36ed1d5f010d7ab908e894fb6f99dd04ff5b",
