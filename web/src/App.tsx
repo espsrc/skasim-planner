@@ -64,6 +64,7 @@ import {
   activeBaselineRange,
   parseUvCut,
   PRESET_TITLES,
+  QUICK_SETUP_TITLES,
   titleForTelescope,
 } from "./utils/planner";
 import {
@@ -93,11 +94,6 @@ const SETUP_DEFAULT_W = 368;
 /** SKASim 0.5 pipeline correlator dump time (s). */
 const DEFAULT_DUMP_S = 8;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
-/** A title the planner writes: replaced when the telescope changes. */
-const presetTitle = (title: string) => {
-  PRESET_TITLES.add(title);
-  return title;
-};
 const THEME_KEY = "skasim-planner.theme";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
@@ -2069,7 +2065,7 @@ export function App() {
       const tel = findTelescope(tels, "MeerKAT");
       updateState((prev) => ({
         ...prev,
-        title: presetTitle("MeerKAT — L-band continuum"),
+        title: QUICK_SETUP_TITLES.meerkat,
         active_tag: "cont",
         extra_flags: { cont: "" },
         config: {
@@ -2110,7 +2106,7 @@ export function App() {
       const tel = findTelescope(tels, "VLA", "a");
       updateState((prev) => ({
         ...prev,
-        title: presetTitle("VLA-A — L-band continuum (COSMOS)"),
+        title: QUICK_SETUP_TITLES.vlaA,
         active_tag: "cont",
         extra_flags: { cont: "" },
         config: {
@@ -2153,7 +2149,7 @@ export function App() {
     if (kind === "mid_cont") {
       updateState((prev) => ({
         ...prev,
-        title: presetTitle("SKA-MID AA2 — Band 2 Continuum"),
+        title: QUICK_SETUP_TITLES.midAA2,
         active_tag: "cont",
         extra_flags: { cont: "" },
         config: {
@@ -2196,7 +2192,7 @@ export function App() {
     updateState((prev) => ({
       ...prev,
       low_model: "braun2019_anchored",
-      title: presetTitle("SKA-LOW AA* — Full Band 50–350 MHz"),
+      title: QUICK_SETUP_TITLES.lowAAstar,
       active_tag: "cont",
       extra_flags: { cont: "" },
       config: {

@@ -352,7 +352,13 @@ export function telescopeTitle(t: TelescopeInfo): string {
 }
 
 /** Titles of the worked examples and quick setups, which name a telescope and a band. */
-export const PRESET_TITLES = new Set<string>();
+export const QUICK_SETUP_TITLES = {
+  meerkat: "MeerKAT — L-band continuum",
+  vlaA: "VLA-A — L-band continuum (COSMOS)",
+  midAA2: "SKA-MID AA2 — Band 2 Continuum",
+  lowAAstar: "SKA-LOW AA* — Full Band 50–350 MHz",
+} as const;
+export const PRESET_TITLES = new Set<string>(Object.values(QUICK_SETUP_TITLES));
 
 /** Plan title after a change of telescope: a title the user wrote stays, one that the planner
  * wrote for another telescope does not (it goes into the exported reports). */
