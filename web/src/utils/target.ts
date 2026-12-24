@@ -18,7 +18,8 @@ export function lowTarget(latDeg: number, [raDeg, dec]: [number, number], minElD
   };
 }
 
-/** Text made only of what positions are written with: never sent to a name service. */
+/** Text that starts with a number and has only what positions are written with: never sent to a
+ * name service. Names such as M31 have the same characters but start with a letter. */
 export function looksLikeCoordinates(text: string): boolean {
-  return /^[\d\s+\-−–.,:;/hmsdº°'"′″]+$/i.test(text.trim());
+  return /^[+\-−–]?\s*[\d.][\d\s+\-−–.,:;/hmsdº°'"′″]*$/i.test(text.trim());
 }
