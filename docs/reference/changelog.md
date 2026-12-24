@@ -31,6 +31,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Receiver bands are checked for every telescope,** not only SKA-MID: VLA at 700 MHz or across L and S band, or MeerKAT with 2 GHz of bandwidth, now give a warning with the available bands.
 - Beam and noise with Briggs weighting now follow WSClean's own weight grid: every channel, its cell size and its weight rank filter. They agree with WSClean 3.7 within 1% on five arrays; before, the beam was up to 10% and the noise up to 15% off. Cube passes use per-channel weights.
 - Config editor: edits that are not applied yet survive a change of tab, and Apply keeps what was changed in the setup panel in the meantime.
+- Spectrum: a click on empty space in the upper plot no longer retunes the observation. Drag the observed band, or click a receiver band.
 
 ### Robustness
 

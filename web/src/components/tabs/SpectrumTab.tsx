@@ -543,8 +543,8 @@ export function SpectrumTab({
   const bandTip = (lo: number, hi: number) =>
     `${lo.toFixed(3)} – ${hi.toFixed(3)} MHz · BW ${Number((hi - lo).toPrecision(5))} MHz`;
 
-  const cursorFor = (zone: BandZone | null, inPlot: boolean, dragging: boolean) =>
-    zone === "lo" || zone === "hi" ? "ew-resize" : zone === "move" ? (dragging ? "grabbing" : "grab") : inPlot ? "pointer" : "default";
+  const cursorFor = (zone: BandZone | null, dragging: boolean) =>
+    zone === "lo" || zone === "hi" ? "ew-resize" : zone === "move" ? (dragging ? "grabbing" : "grab") : "default";
 
   const flushBandCommit = () => {
     const bc = bandCommitRef.current;
@@ -616,28 +616,22 @@ export function SpectrumTab({
         scheduleBandCommit({ kind: "band", freq: preset.freq, bw: preset.bw }, true);
         return;
       }
-      c.setPointerCapture(e.pointerId);
+      // Only the band itself can be dragged: a click elsewhere must not retune the observation.
       const zone = zoneAt(x);
+      if (!zone) return;
+      c.setPointerCapture(e.pointerId);
       const lo = Math.max(fMin, dispFreq - bwNow / 2);
       const hi = Math.min(fMax, dispFreq + bwNow / 2);
-      if (zone) {
-        dragRef.current = {
-          mode: zone,
-          offsetLog: Math.log10(fAtX()) - Math.log10(dispFreq),
-          anchorLo: lo,
-          anchorHi: hi,
-        };
-        setLiveBand({ freq: dispFreq, bw: bwNow });
-      } else {
-        // Outside the band: recentre on the clicked frequency, then keep sliding.
-        const centre = Number(clampCentre(fAtX(), bwNow).toFixed(4));
-        dragRef.current = { mode: "move", offsetLog: 0, anchorLo: centre - bwNow / 2, anchorHi: centre + bwNow / 2 };
-        setLiveBand({ freq: centre, bw: bwNow });
-        scheduleBandCommit({ kind: "retune", freq: centre }, true);
-      }
+      dragRef.current = {
+        mode: zone,
+        offsetLog: Math.log10(fAtX()) - Math.log10(dispFreq),
+        anchorLo: lo,
+        anchorHi: hi,
+      };
+      setLiveBand({ freq: dispFreq, bw: bwNow });
       setHoverZone(dragRef.current.mode);
       setDragTip({ x, text: bandTip(dragRef.current.anchorLo, dragRef.current.anchorHi) });
-      c.style.cursor = cursorFor(dragRef.current.mode, true, true);
+      c.style.cursor = cursorFor(dragRef.current.mode, true);
       return;
     }
 
@@ -652,7 +646,7 @@ export function SpectrumTab({
       setDragTip(null);
       const zone = zoneAt(x);
       setHoverZone(zone);
-      c.style.cursor = cursorFor(zone, inPlot, false);
+      c.style.cursor = cursorFor(zone, false);
       return;
     }
 
@@ -702,7 +696,7 @@ export function SpectrumTab({
     if (dragTip && !dragRef.current) setDragTip(null);
     const zone = inPlot ? zoneAt(x) : null;
     if (zone !== hoverZone) setHoverZone(zone);
-    c.style.cursor = cursorFor(zone, inPlot, false);
+    c.style.cursor = cursorFor(zone, false);
   };
 
   // ---------------- Bottom: zoomed observing band ----------------
