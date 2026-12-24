@@ -1161,6 +1161,20 @@ def _phase_center(config: SimConfig, models: Sequence[SkyModelDescriptor]) -> Sk
     return None
 
 
+def _skasim_catalogue_center(
+    config: SimConfig, models: Sequence[SkyModelDescriptor]
+) -> SkyCoord | None:
+    """Port of ``SkyModel.get_center`` (SKASim 0.5), which averages RA as a plain number: wrong
+    for a catalogue on both sides of RA 0h. Only used to warn about the difference."""
+    if config.center is not None:
+        return None
+    for model in models:
+        cols = model.source_columns
+        if cols is not None and len(cols.ra) > 0:
+            return SkyCoord(float(np.mean(cols.ra)), float(np.mean(cols.dec)), unit="deg")
+    return None
+
+
 def _hour_angle(
     start_time: datetime | None,
     track_mode: TrackMode,
@@ -1632,6 +1646,17 @@ def resolve_run(
             "preview_phase_center",
             "center",
             "The preview uses the demo field until the SKASim phase centre is supplied or loaded.",
+        )
+    skasim_center = _skasim_catalogue_center(config, loaded)
+    if skasim_center is not None and (offset := center.separation(skasim_center).deg) > 1 / 3600:
+        add(
+            Severity.WARNING,
+            "SKASim runtime",
+            "skasim_phase_center",
+            "center",
+            "The plan has no phase centre. SKASim would point at the average RA and Dec of the "
+            f"first catalogue ({skasim_center.ra.deg:.4f}°, {skasim_center.dec.deg:.4f}°), "
+            f"{offset:.3g}° from the centre of its sources used here. Set the phase centre.",
         )
     resolved_track: TrackMode = "explicit_start" if obs.start_time is not None else track_mode
     sweep = math.tau * obs.observation_time_s / SIDEREAL_DAY_S

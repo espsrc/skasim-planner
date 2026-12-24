@@ -5,6 +5,7 @@ import json
 import pytest
 
 from skasim_planner import skasim_adapter as adapter
+from skasim_planner.models import load_json_catalogue
 
 
 def _config(**fields):
@@ -42,3 +43,21 @@ def test_other_exports_keep_their_configuration():
 def test_emerlin_cannot_be_simulated_yet():
     config = _config(telescope="e-MERLIN", center="10h00m00s +50d00m00s")
     assert "Karabo 0.36.0 has no station layout" in _codes(config)["skasim_no_layout"].message
+
+
+def _catalogue(*ra):
+    row = {"dec": -30.0, "I": 1.0, "Q": 0, "U": 0, "V": 0, "ref_freq": 1.4e9, "spec_index": 0}
+    row |= {"rot_meas": 0, "major_axis": 0, "minor_axis": 0, "pa": 0}
+    row |= {"true_redshift": 0, "obs_redshift": 0}
+    return [{"ra": value, **row} for value in ra]
+
+
+def test_missing_phase_centre_across_ra_zero():
+    """SKASim averages 359.9 and 0.1 to 180 deg."""
+    model = load_json_catalogue(json.dumps(_catalogue(359.9, 0.1)))
+    check = _codes(_config(), models=[model])["skasim_phase_center"]
+    assert "(180.0000°, -30.0000°)" in check.message
+    with_center = _config(center="00h00m00s -30d00m00s")
+    assert "skasim_phase_center" not in _codes(with_center, models=[model])
+    elsewhere = load_json_catalogue(json.dumps(_catalogue(149.9, 150.1)))
+    assert "skasim_phase_center" not in _codes(_config(), models=[elsewhere])
