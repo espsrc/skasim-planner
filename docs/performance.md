@@ -41,11 +41,11 @@ UV gridding is dominated by random-access `np.add.at` scatters into large grids 
   - `compute_density_grid` uses `np.bincount` when `n ≤ 512` (unweighted integer counts when natural weights are uniform) and retains exact `u / du` division in `DensityGrid.cells` for bit-identical cell indices.
   - `grid_visibilities` walks frequencies lowest-to-highest when `clip=True` so the in-bounds subset shrinks monotonically, reuses a `float64` index scratch buffer (avoiding float32 index drift), and replaces `floor` + modulo with `+ (ng + 0.5)` + `astype(int32)` + conditional `-= ng`.
   - `estimate/calerrors.py::_build_transfers` applies the same Morton baseline ordering, evaluates float32 pixel-box `sinc` once per UV sub-band, nests clip masks from widest to narrowest UV limit, and avoids small-`k` BLAS overhead when `≤ 4` solution intervals overlap a UV step.
-- **Why results are unchanged:** `DensityGrid.cells` has `0` mismatches across `1,099,202` tested samples; `compute_density_grid`, `grid_visibilities`, `compute_psf`, and all 8 end-to-end preview combinations match serial reference implementations to `≤ 1e-6` relative L2 error (typical `4e-8–1.3e-7`, float32 summation order; `tests/test_perf_parity.py`). Calibration transfers match `a164384` to `1.03e-6–1.38e-6` relative L2 error (`handoff/work/calibration-errors/REPORT.md` Round 2 follow-up).
+- **Why results are unchanged:** `DensityGrid.cells` has `0` mismatches across `1,099,202` tested samples; `compute_density_grid`, `grid_visibilities`, `compute_psf`, and all 8 end-to-end preview combinations match serial reference implementations to `≤ 1e-6` relative L2 error (typical `4e-8–1.3e-7`, float32 summation order; `tests/test_perf_parity.py`). Calibration transfers match `a164384` to `1.03e-6–1.38e-6` relative L2 error.
 
 ### Recorded benchmark timings (shared-machine, noisy)
 
-All timings below are recorded in `handoff/work/perf/REPORT_numpy_bench.md` comparing base commit `8c21420` against `wip/perf` (merged at `e68549d`, follow-ups at `c597255`, verified bit-identical to `e68549d`). They were collected on a **shared 24-core Intel Xeon host** (Python 3.12, NumPy 2.5.5, OpenBLAS) with `benchmarks/run.py --quick --threads 4` (`N = 1` repeat per op) and are therefore **noisy**:
+All timings below compare base commit `8c21420` against `wip/perf` (merged at `e68549d`, follow-ups at `c597255`, verified bit-identical to `e68549d`). They were collected on a **shared 24-core Intel Xeon host** (Python 3.12, NumPy 2.5.5, OpenBLAS) with `benchmarks/run.py --quick --threads 4` (`N = 1` repeat per op) and are therefore **noisy**:
 
 | Operation (`--threads 4`, `N = 1`, shared machine) | Base (`8c21420`) | After (`e68549d` / `c597255`) | Speed-up (noisy) |
 | --- | ---: | ---: | ---: |
