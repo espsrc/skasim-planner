@@ -22,6 +22,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Images in Jy/beam are converted to Jy/pixel:** they were used as if they were in Jy/pixel, which made the flux too high by the beam area in pixels. Files whose flux scale is unknown are refused. Exports now contain a FITS file that SKASim can read for converted images, images with extra axes, compressed images, images in a FITS extension, and CASA cubes.
 - **Adding several files at once reports every file that failed,** by name. Only the last error used to be shown.
 - **A session file keeps the moved position of uploaded and server-path sky models.** Add the file again after opening the session and it returns to its saved position and on/off state.
+- **New option `--max-sessions`** for servers with many visitors (default 64, as before).
 
 ### Robustness
 

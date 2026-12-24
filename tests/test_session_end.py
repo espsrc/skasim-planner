@@ -214,3 +214,14 @@ def test_uploaded_catalogue_keeps_its_name(client, name):
         raw = json.dumps([{**source, "ra": 150.0, "dec": -30.0, "I": 1.0}]).encode()
     body = client.post("/api/models", files={"file": (name, raw)}).json()
     assert body["model"]["name"] == name
+
+
+def test_max_sessions_option(monkeypatch, capsys):
+    seen = {}
+    monkeypatch.setattr("skasim_planner.api.create_app", lambda **kw: seen.update(kw))
+    monkeypatch.setattr("uvicorn.Server.run", lambda self, sockets: setattr(self, "started", True))
+    assert cli.main(["serve", "--no-browser", "--max-sessions", "200"]) == 0
+    assert seen["max_sessions"] == 200
+    with pytest.raises(SystemExit):
+        cli.main(["serve", "--max-sessions", "0"])
+    assert "--max-sessions" in capsys.readouterr().err

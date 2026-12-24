@@ -128,6 +128,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         allow_local_paths=allow_local,
         max_upload_bytes=int(args.max_upload_mb * 1024 * 1024),
         session_ttl_seconds=ttl or None,
+        max_sessions=args.max_sessions,
     )
     url = _display_url(host, port)
     print(f"skasim-planner v{__version__} listening on {url}", flush=True)
@@ -336,6 +337,13 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="SECONDS",
         help="Forget a page's sky models after this idle time; 0 keeps them as long as the server "
         "runs (default: 0 on localhost, 3600 on other hosts).",
+    )
+    p_serve.add_argument(
+        "--max-sessions",
+        type=_positive_int,
+        default=64,
+        metavar="N",
+        help="Sessions kept at once; a new one replaces the least recently used (default: 64).",
     )
     p_serve.add_argument("--log-level", default="warning")
     p_serve.add_argument(

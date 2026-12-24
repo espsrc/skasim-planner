@@ -80,6 +80,7 @@ skasim-planner serve --host 0.0.0.0 --port 8080 --no-browser
 | `--disable-local-paths` | off | Disable reading FITS/CASA sky models or configs directly from local server disk even on localhost. |
 | `--max-upload-mb MB` | `256.0` | Maximum uploaded file size in MiB. |
 | `--session-ttl SECONDS` | `0` on localhost, `3600` on other hosts | Idle time after which the server forgets a page's sky models; `0` keeps them as long as it runs. |
+| `--max-sessions N` | `64` | Sessions kept at once. When the limit is reached, a new page replaces the least recently used session. |
 | `--threads N` | `min(8, CPU count)` | BLAS and FFT worker thread limit. Passing an explicit `--threads N` sets `OPENBLAS_NUM_THREADS`, `OMP_NUM_THREADS`, `MKL_NUM_THREADS`, and `SKASIM_FFT_THREADS` to `N` before NumPy imports; when omitted and no BLAS thread variable is set, `serve` caps `OPENBLAS_NUM_THREADS` at `min(8, CPU count)` while `fft_num_threads()` independently defaults to `min(8, CPU count)`. See [Thread settings](../performance/optimisation.md#3-thread-settings). |
 | `--tm-dir PATHS` | *(none)* | Colon-separated search path for additional OSKAR `.tm` station layout directories (also configurable via `SKASIM_TM_DIR`). |
 | `--log-level LEVEL` | `warning` | Uvicorn log verbosity (`critical`, `error`, `warning`, `info`, `debug`). |

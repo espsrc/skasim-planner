@@ -52,7 +52,7 @@ Invoking `skasim-planner` with no subcommand (or only `serve` flags) defaults to
 ```text
 skasim-planner serve [--host HOST] [--port PORT] [--no-browser]
                      [--disable-local-paths] [--max-upload-mb MB]
-                     [--session-ttl SECONDS] [--log-level LEVEL]
+                     [--session-ttl SECONDS] [--max-sessions N] [--log-level LEVEL]
                      [--threads N] [--tm-dir PATHS]
 ```
 
