@@ -7,7 +7,7 @@ from typing import Any
 import numpy as np
 
 from ..flags import pass_imaging_flags
-from ..provenance import DiagnosticCheck, Provenance
+from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
 from ..registry import station_sefds
 from ..skasim_adapter import (
     DUMP_TIME_S,
@@ -235,6 +235,24 @@ def estimate_observation(
         run_checks = tuple(c for c in run_checks if c.code != "model_beyond_half_power") + tuple(
             c for c in model_validation_checks(run, primary) if c.code == "model_beyond_half_power"
         )
+    # SKASim's sampling check uses λ/Bmax. Add what the beam of this pass gives, and keep it as
+    # a note when that beam is well sampled.
+    geometry = run.geometries[tag]
+    fitted = psf.min_arcsec / geometry.effective_cell_size_arcsec
+    run_checks = tuple(
+        c.model_copy(
+            update={
+                "message": f"{c.message} The beam fitted with this weighting spans "
+                f"{fitted:.1f} px.",
+                "severity": CheckSeverity.INFO
+                if geometry.pixels_per_beam < 3 <= fitted
+                else c.severity,
+            }
+        )
+        if c.code == "image_geometry" and c.message.startswith(f"[{tag}] ")
+        else c
+        for c in run_checks
+    )
     # The run carries the elevation diagnostics (low_elevation, never_rises, ...).
     checks = [*run_checks, *fidelity_checks(run, tag)]
     if extrapolated:

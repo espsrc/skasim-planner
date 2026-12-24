@@ -412,3 +412,22 @@ def test_smearing_reports_the_edge_of_the_estimated_pass():
     assert list(cont) == ["primary_beam_half_power", "image_edge_cont"]
     assert list(wide) == ["primary_beam_half_power", "image_edge_wide"]
     assert cont["image_edge_cont"][1] < wide["image_edge_wide"][1]
+
+
+def test_sampling_check_names_both_beams():
+    """SKASim's check uses λ/Bmax; the note adds the fitted beam, which decides the severity."""
+    config = {
+        "telescope": "SKA-MID-AAstar",
+        "telescope_version": "ska-ost-array-config-2.3.1",
+        "center": "10h00m00s -30d00m00s",
+        "observation": {"frequency_mhz": 1355, "bandwidth_mhz": 810, "n_channels": 8},
+        "imaging": [{"tag": "a", "imager": "wsclean", "pixels": 8192, "fov_deg": 0.7}],
+    }
+    for pixels, severity in ((8192, "info"), (1024, "warning")):
+        config["imaging"][0]["pixels"] = pixels
+        est = estimate_observation(config)
+        (check,) = [c for c in est.checks if c.code == "image_geometry"]
+        assert check.severity == severity
+        assert "λ/Bmax (0.42" in check.message
+        spans = est.min_arcsec / (0.7 * 3600 / pixels)
+        assert f"weighting spans {spans:.1f} px" in check.message

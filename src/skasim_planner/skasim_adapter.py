@@ -1767,7 +1767,8 @@ def resolve_run(
                     "SKASim runtime",
                     "image_geometry",
                     f"imaging[{index}]",
-                    f"[{block.tag}] {warning}",
+                    f"[{block.tag}] {warning} SKASim compares the pixel with λ/Bmax "
+                    f"({geometry.theoretical_beam_arcsec:.3g}″), the narrowest possible beam.",
                 )
         if block.imager == "oskar-dirty" and block.robust != 0:
             add(
