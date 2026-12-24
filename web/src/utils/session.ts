@@ -332,6 +332,8 @@ export type SessionSkyModel =
     enabled: boolean;
     path: string | null;
     alpha_path: string | null;
+    /** Undefined in files saved before the position was recorded. */
+    moved_to?: [number, number] | null;
   };
 
 const movedTo = (m: StoredModelInfo): [number, number] | null =>
@@ -365,6 +367,7 @@ export function writeSessionModels(models: StoredModelInfo[], demoCenter: [numbe
         enabled: m.enabled,
         path: origin === "local" ? m.source_path ?? null : null,
         alpha_path: origin === "local" ? m.alpha_source_path ?? null : null,
+        moved_to: movedTo(m),
       });
     }
   }
@@ -427,11 +430,13 @@ export function readSessionModels(raw: unknown): SessionSkyModel[] {
       case "local":
         out.push({
           origin: item.origin,
-          name: str(item.name, "sky model"),
+          // Older files recorded catalogues with the server's own prefix.
+          name: str(item.name, "sky model").replace(/^[0-9a-f]{12}_(?=.)/, ""),
           kind: str(item.kind, "auto"),
           enabled,
           path: typeof item.path === "string" ? item.path : null,
           alpha_path: typeof item.alpha_path === "string" ? item.alpha_path : null,
+          ...("moved_to" in item ? { moved_to: moved } : {}),
         });
         break;
       default:

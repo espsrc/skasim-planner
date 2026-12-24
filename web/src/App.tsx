@@ -97,11 +97,42 @@ const COSMOS_RADEC: [number, number] = [150.11917, 2.20583];
 /** Results shown for the plan, each with its own request ("aux": PSF and uv coverage). */
 type ResultKind = "estimate" | "preview" | "aux";
 type ErrorSource = ResultKind | "other";
+/** Give a model on the server the position and the on/off state it was saved with. */
+async function placeModel(
+  sid: string,
+  model: StoredModelInfo,
+  saved: { enabled: boolean; moved_to?: [number, number] | null },
+): Promise<void> {
+  if (saved.moved_to) {
+    await api.moveModel(model.model_id, {
+      session_id: sid, target_ra_deg: saved.moved_to[0], target_dec_deg: saved.moved_to[1],
+    });
+  } else if (saved.moved_to === null && model.moved) {
+    await api.moveModel(model.model_id, { session_id: sid, restore: true });
+  }
+  if (model.enabled !== saved.enabled) await api.toggleModel(model.model_id, sid, saved.enabled);
+}
+
 /** Where a SKASim config names its sky models. */
 const CONFIG_SKY_FIELDS = ["models", "sky_file", "catalog", "fits_image"];
 
 /** A sky model to rebuild; after a lost session, builder catalogues keep their ID. */
 type SavedModel = SessionSkyModel & { model_id?: string };
+/** A sky-model file the user must add again, and what to do with it then. */
+interface MissingFile {
+  name: string;
+  label: string;
+  enabled: boolean;
+  moved_to?: [number, number] | null;
+}
+/** Banner about sky models: `intro`, the files still missing, then `tail`. */
+interface ModelNotice {
+  title: string;
+  intro: string;
+  files: MissingFile[];
+  tail: string;
+}
+const fileList = (files: MissingFile[]) => files.map((f) => f.label).join(", ");
 interface ModelResponse {
   session_id: string;
   model: StoredModelInfo;
@@ -111,7 +142,7 @@ interface RebuiltModels {
   /** The page's models on the server now. */
   models: StoredModelInfo[];
   /** Files the user must add again. */
-  missing: string[];
+  missing: MissingFile[];
   problems: string[];
 }
 
@@ -402,7 +433,9 @@ export function App() {
   const [arrayView, setArrayView] = useState<ArrayView>(DEFAULT_ARRAY_VIEW);
   const [setupUi, setSetupUi] = useState<SetupUi>(DEFAULT_SETUP_UI);
   /** The sky models the user must add again (uploads, server paths), and why. */
-  const [modelNotice, setModelNotice] = useState<{ title: string; text: string } | null>(null);
+  const [modelNotice, setModelNotice] = useState<ModelNotice | null>(null);
+  const modelNoticeRef = useRef(modelNotice);
+  modelNoticeRef.current = modelNotice;
   const handleArrayViewChange = useCallback((patch: Partial<ArrayView>) =>
     setArrayView((v) => ({ ...v, ...patch })), []);
   const handleSetupUiChange = useCallback((patch: Partial<SetupUi>) =>
@@ -1185,7 +1218,7 @@ export function App() {
     const current = sid ? (await api.listModels(sid)).models : [];
     if (!current.length) sid = null;
     const problems: string[] = [];
-    const missing: string[] = [];
+    const missing: MissingFile[] = [];
     const note = (what: string, e: unknown) =>
       problems.push(`${what}: ${e instanceof Error ? e.message : String(e)}`);
 
@@ -1288,9 +1321,10 @@ export function App() {
       } else {
         const hit = kept.get(m);
         if (hit && sid) {
-          if (hit.enabled !== m.enabled) await finish(hit.model_id, m.enabled, null, m.name);
+          await placeModel(sid, hit, m).catch((e) => note(m.name, e));
         } else {
-          missing.push(m.origin === "local" && m.path ? `${m.name} (${m.path})` : m.name);
+          const label = m.origin === "local" && m.path ? `${m.name} (${m.path})` : m.name;
+          missing.push({ name: m.name, label, enabled: m.enabled, moved_to: m.moved_to });
         }
       }
     }
@@ -1323,12 +1357,14 @@ export function App() {
     const saved = writeSessionModels(listed, dc).map((m, i): SavedModel =>
       m.origin === "builder" ? { ...m, model_id: listed[i].model_id } : m);
     return rebuildSessionModels(saved).then((res) => {
-      const text: string[] = [];
-      if (res.missing.length) text.push(`Load these files again: ${res.missing.join(", ")}.`);
-      if (res.problems.length) text.push(`Not restored: ${res.problems.join("; ")}.`);
-      if (text.length) {
-        text.unshift("The page's session ended on the server (idle for too long, or the server was restarted).");
-        setModelNotice({ title: "Sky models lost.", text: text.join(" ") });
+      if (res.missing.length || res.problems.length) {
+        setModelNotice({
+          title: "Sky models lost.",
+          intro: "The page's session ended on the server (idle for too long, or the server was restarted)." +
+            (res.missing.length ? " Load these files again: " : ""),
+          files: res.missing,
+          tail: res.problems.length ? `Not restored: ${res.problems.join("; ")}.` : "",
+        });
       }
       return res;
     });
@@ -1357,7 +1393,7 @@ export function App() {
       if (!canRestore(e)) throw e;
       const { models: restored, missing } = await restoreModels();
       if (exporting && missing.length) {
-        throw new Error(`Nothing was exported, because these sky models must be loaded again first: ${missing.join(", ")}. To go without them, export again.`);
+        throw new Error(`Nothing was exported, because these sky models must be loaded again first: ${fileList(missing)}. To go without them, export again.`);
       }
       return call(sessionRef.current, restored.filter((m) => m.enabled).map((m) => m.model_id));
     }
@@ -1560,14 +1596,34 @@ export function App() {
     const ordered = [...items].sort((x, y) => Number(isCompanion(x)) - Number(isCompanion(y)));
     const centre = await planCentre().catch(() => null);
     const errors: string[] = [];
+    const added = new Map<string, StoredModelInfo>();
     for (const item of ordered) {
       try {
-        applyModelResponse(await inSession((sid) => add(item, sid, centre)));
+        const res = await inSession((sid) => add(item, sid, centre));
+        applyModelResponse(res);
+        added.set(res.model.model_id, res.model);
       } catch (e) {
         const text = e instanceof Error ? e.message : String(e);
         const name = nameOf(item).split("/").pop() || nameOf(item);
         errors.push(text.includes(name) ? text : `${name}: ${text}`);
       }
+    }
+    // Files a restored session was waiting for go back to where they were saved.
+    let waiting = modelNoticeRef.current?.files ?? [];
+    for (const model of added.values()) {
+      const file = waiting.find((f) => f.name === model.name);
+      const sid = sessionRef.current;
+      if (!file || !sid) continue;
+      try {
+        await placeModel(sid, model, file);
+        waiting = waiting.filter((f) => f !== file);
+      } catch (e) {
+        errors.push(`${model.name}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    if (waiting.length !== (modelNoticeRef.current?.files.length ?? 0) && sessionRef.current) {
+      setModels((await api.listModels(sessionRef.current)).models);
+      setModelNotice((n) => (n && (waiting.length || n.tail) ? { ...n, files: waiting } : null));
     }
     if (errors.length === 1) setErrorBanner(errors[0]);
     else if (errors.length) setErrorBanner(`${errors.length} of ${items.length} files were not added. ${errors.join(" ")}`);
@@ -1723,8 +1779,11 @@ export function App() {
     const lost = res.models_not_loaded ?? [];
     setModelNotice(lost.length ? {
       title: "Sky models not loaded.",
-      text: `The config names ${lost.map((m) => `${m.name} (${m.reason})`).join(", ")}. ` +
-        "An exported config keeps its own model list until you add a sky model here.",
+      intro: "An exported config keeps its own model list until you add a sky model here. The config names: ",
+      files: lost.map((m) => ({
+        name: m.name.split("/").pop() || m.name, label: `${m.name} (${m.reason})`, enabled: true,
+      })),
+      tail: "",
     } : null);
     setFlagState({ telescope: flagKeyFor(baseConfig), stations: NO_FLAGS });
     setChannel(null);
@@ -1788,14 +1847,14 @@ export function App() {
     // Version-1 files never listed models: keep the current ones.
     if (res.sky_models == null) return;
     const { missing, problems } = await rebuildSessionModels(readSessionModels(res.sky_models));
-    const notes: string[] = [];
-    if (missing.length) {
-      notes.push(
-        `Add these sky models again (a session file names uploaded files and server paths but does not contain them): ${missing.join(", ")}.`,
-      );
-    }
-    if (problems.length) notes.push(`Not restored: ${problems.join("; ")}.`);
-    setModelNotice(notes.length ? { title: "Session restored.", text: notes.join(" ") } : null);
+    setModelNotice(missing.length || problems.length ? {
+      title: "Session restored.",
+      intro: missing.length
+        ? "Add these sky models again (a session file names uploaded files and server paths but does not contain them): "
+        : "",
+      files: missing,
+      tail: problems.length ? `Not restored: ${problems.join("; ")}.` : "",
+    } : null);
   }, [flagKeyFor, applySessionUi, rebuildSessionModels, centreResetKey, layoutResetKey, uvResetKey, clearError]);
 
   /** Open a planner session or a SKASim config, telling them apart by the session envelope. */
@@ -2342,7 +2401,8 @@ export function App() {
           {modelNotice && (
             <div className="info-banner" role="status" data-testid="session-import-notice">
               <span>
-                <b>{modelNotice.title}</b> {modelNotice.text}
+                <b>{modelNotice.title}</b> {modelNotice.intro}
+                {modelNotice.files.length > 0 && `${fileList(modelNotice.files)}. `}{modelNotice.tail}
               </span>
               <button className="btn btn-sm" onClick={() => setFocusedSection({ section: "models", field: "models" })}>
                 Sky models…
