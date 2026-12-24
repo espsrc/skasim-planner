@@ -1777,6 +1777,10 @@ export function SkyPreviewTab({
                 <canvas
                   ref={canvasRef}
                   className="sky-overlay-canvas"
+                  role="img"
+                  aria-label={preview
+                    ? `Predicted sky image, ${preview.meta.view} view: the flux scale is in the colour bar, the position and flux under the pointer in the line below`
+                    : "Predicted sky image: not available"}
                   style={{
                     width: boxPx,
                     height: boxPx,
@@ -1895,6 +1899,8 @@ export function SkyPreviewTab({
             <div className="cbar-wrap" style={{ height: boxPx, width: CBAR_BLOCK, marginBottom: AXIS_BOTTOM }}>
               <canvas
                 ref={cbarRef}
+                role="img"
+                aria-label="Colour bar with the flux scale; its limits can also be typed under Display"
                 title="Drag up/down to raise/lower vmax (logarithmic) · double-click to reset"
                 style={{
                   width: CBAR_W,

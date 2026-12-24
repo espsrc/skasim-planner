@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type MouseEvent as ReactMouseEvent } from "react";
 import type { EstimateResponse, PsfResponse, TelescopeInfo, UvResponse } from "../../api/client";
 import { downloadCanvasPng } from "../../utils/canvasExport";
 import type { ArrayView, PsfScale } from "../../utils/session";
@@ -389,6 +389,28 @@ export function ArrayPsfTab({
       if (Math.hypot(px - bx, py - by) <= 2.5) group.push(i);
     }
     return { idx: best, group: group.length ? group : [best], x, y };
+  };
+  /** Keyboard: arrows go from station to station, Enter or space flags the marked one. */
+  const onStationKey = (ev: ReactKeyboardEvent<HTMLCanvasElement>) => {
+    const g = stationGeom.current;
+    if (!g || !telescope || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[ev.key];
+    if (step) {
+      const n = telescope.e.length;
+      let idx = hoverIdx ?? (step > 0 ? -1 : n);
+      do idx = (idx + step + n) % n; while (bandSet.has(idx) && bandSet.size < n);
+      setHoverStation({
+        idx,
+        group: [idx],
+        x: g.cx + telescope.e[idx] * g.scale,
+        y: g.cy - telescope.n[idx] * g.scale,
+      });
+    } else if (hoverStation && (ev.key === "Enter" || ev.key === " ")) {
+      toggleStations(hoverStation.group);
+    } else if (hoverStation && ev.key === "Escape") {
+      setHoverStation(null);
+    } else return;
+    ev.preventDefault();
   };
   const hoverInfo = hoverStation && telescope && hoverStation.idx < telescope.e.length
     ? (() => {
@@ -1094,7 +1116,11 @@ export function ArrayPsfTab({
             </div>
             <canvas
               ref={arrCanvas}
-              aria-label="Station layout — click a station to flag or unflag it; mouse wheel zooms"
+              tabIndex={0}
+              role="application"
+              aria-label="Station layout: arrow keys go from station to station, Enter flags or unflags; or click a station, mouse wheel zooms"
+              onKeyDown={onStationKey}
+              onBlur={() => setHoverStation(null)}
               style={{ cursor: hoverStation ? "pointer" : "crosshair" }}
               onMouseMove={(ev) => {
                 const hit = stationAt(ev);
@@ -1111,6 +1137,7 @@ export function ArrayPsfTab({
             {hoverInfo && (
               <span
                 className="station-tip"
+                role="status"
                 style={{
                   left: Math.max(4, Math.min(arrSize.width - 250, hoverInfo.x + 12)),
                   top: Math.max(4, hoverInfo.y - 44),

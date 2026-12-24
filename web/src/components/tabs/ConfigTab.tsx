@@ -398,7 +398,8 @@ export function ConfigTab({
               <input
                 type="file"
                 accept=".json,application/json"
-                hidden
+                className="file-input"
+                aria-label="Open a SKASim config or planner session (.json)"
                 onChange={(e) => {
                   const f = e.target.files?.[0];
                   if (f) void openFile(f);

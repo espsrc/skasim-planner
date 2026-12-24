@@ -66,6 +66,7 @@ Open the **Array & PSF** tab (`3`) to flag or unflag individual stations directl
 
 - **Hover** any station marker to see its index (`#i`), station type, distance from array centre, and status.
 - **Click** a station to toggle its flagged state (flagged stations render as red `×` markers and are excluded from sensitivity, uv coverage, PSF, and effective primary beam). At least **2 stations** must remain active.
+- **Keyboard:** move to the plot with ++tab++, go from station to station with the arrow keys, and press ++enter++ to flag or unflag the marked one.
 - **Zoom** into dense cores with the **Full** / **Core** presets, **−** / **+** buttons, or the mouse wheel; clicking stacked markers at wide zoom toggles all co-located stations within `2.5 px` together.
 - Click **Unflag all (N)** in the plot header to restore every manually flagged station.
 

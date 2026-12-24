@@ -1011,7 +1011,7 @@ export function SpectrumTab({
                   if (f != null && zoomLayout) onSelectChannel(zoomLayout.chanOf(f));
                 }}
               />
-              <canvas ref={zoomOverlay} className="overlay" />
+              <canvas ref={zoomOverlay} className="overlay" aria-hidden="true" />
             </>
           ) : (
             <span className="section-summary">{missing}</span>

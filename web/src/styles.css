@@ -2844,6 +2844,23 @@ input.switch:focus-visible {
 /* ------------------------------------------------------------------ */
 /* Dropzone & models                                                   */
 /* ------------------------------------------------------------------ */
+/* File pickers inside a label: out of sight, but reached with the Tab key. */
+label:has(> .file-input) {
+  position: relative;
+}
+.file-input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  pointer-events: none;
+}
+label:has(> .file-input:focus-visible),
+.plot-canvas-wrap canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
 .dropzone {
   border: 1px dashed var(--border-strong);
   border-radius: var(--radius-sm);

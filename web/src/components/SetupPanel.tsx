@@ -1150,6 +1150,7 @@ export const SetupPanel = memo(function SetupPanel({
                 <select
                   value={currentTel ? telescopeKey(currentTel) : ""}
                   data-field="telescope"
+                  aria-label={isSka ? "Assembly" : "Configuration"}
                   onChange={(e) => {
                     const arr = obsArrays.find((t) => telescopeKey(t) === e.target.value);
                     if (!arr) return;
@@ -1864,7 +1865,8 @@ export const SetupPanel = memo(function SetupPanel({
                       type="file"
                       accept=".fits,.fit,.fts,.json,.csv,.txt"
                       multiple
-                      style={{ display: "none" }}
+                      className="file-input"
+                      aria-label="Add sky model files"
                       onChange={(e) => {
                         const list = Array.from(e.target.files ?? []);
                         if (list.length) void onUploadFiles(list);
@@ -1879,7 +1881,8 @@ export const SetupPanel = memo(function SetupPanel({
                       type="file"
                       {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
                       multiple
-                      style={{ display: "none" }}
+                      className="file-input"
+                      aria-label="Add a CASA image folder"
                       onChange={(e) => {
                         const entries = filesToDirEntries(e.target.files);
                         if (entries.length) void onUploadDirectories([entries]);
@@ -2052,6 +2055,7 @@ export const SetupPanel = memo(function SetupPanel({
                     <span className="color-swatch" style={{ background: modelColor(m.color_index) }} />
                     <input
                       type="checkbox"
+                      aria-label={`Use the sky model ${m.name}`}
                       checked={m.enabled}
                       onChange={(e) => void onToggleModel(m.model_id, e.target.checked)}
                     />
