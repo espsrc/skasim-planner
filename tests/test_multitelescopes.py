@@ -703,3 +703,27 @@ def test_station_diameters_in_the_api(client):
     assert sizes["e-MERLIN"] == [25.0, 31.1, 32.0, 76.2]
     assert sizes["SKA-MID-AAstar"] == [13.5, 15.0]
     assert all(len(a["station_diameters_m"]) == a["n_stations"] for a in arrays.values())
+
+
+@pytest.mark.parametrize(
+    "telescope,version,freq,bandwidth,code",
+    [
+        ("VLA", "a", 1500, 1000, None),  # exactly L band
+        ("VLA", "a", 2000, 1000, "receiver_band_straddle"),
+        ("VLA", "a", 700, 50, "outside_receiver_bands"),
+        ("MeerKAT", None, 1500, 2000, "receiver_band_straddle"),
+        ("e-MERLIN", None, 3000, 100, "outside_receiver_bands"),
+        ("SKA-MID-AAstar", None, 1700, 300, "receiver_band_straddle"),
+        ("SKA-LOW-AAstar", None, 200, 300, None),
+        ("ALMA", "cycle11.1", 120e3, 100, "outside_receiver_bands"),
+    ],
+)
+def test_observed_band_against_the_receivers(telescope, version, freq, bandwidth, code):
+    cfg = config(telescope)
+    cfg["telescope_version"] = version
+    cfg["observation"] |= {"frequency_mhz": freq, "bandwidth_mhz": bandwidth, "n_channels": 10}
+    cfg["observation"].pop("channel_width_mhz", None)
+    codes = {c.code for c in resolve_run(cfg).checks}
+    assert codes & {"receiver_band_straddle", "outside_receiver_bands"} == (
+        {code} if code else set()
+    )

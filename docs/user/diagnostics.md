@@ -37,7 +37,8 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 
 | Code | Severity | Meaning & how to resolve |
 | --- | --- | --- |
-| `receiver_band_straddle` | Warning | Observed band spans across two SKA-MID receiver bands. Narrow $B$ or shift $\nu_{\mathrm{center}}$ into a single band. |
+| `receiver_band_straddle` | Warning | The observed band does not fit in one receiver band of the telescope. Narrow $B$ or shift $\nu_{\mathrm{center}}$ into a single band. |
+| `outside_receiver_bands` | Warning | The telescope has no receiver at the observed frequencies. The message lists its bands. |
 | `sefd_band_mismatch` | Warning | Selected `sefd_file` belongs to a different band than $\nu_{\mathrm{center}}$ (loaded verbatim to match SKASim). Pick the matching band SEFD or regenerate one. |
 | `missing_sefd_file` | Error | Local `sefd_file` path does not exist on disk (for observatories without a bundled SEFD table, switch to **OSKAR visibility noise range** or provide a valid JSON file). |
 | `generated_sefd_file` | Info | SKASim has no SEFD table for this SKA array and band (for example MID AA2). The run bundle contains the planner's own estimate under that name. |

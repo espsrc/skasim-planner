@@ -88,7 +88,7 @@ Open the **Array & PSF** tab (`3`) to flag or unflag individual stations directl
 | **SMA** | 230 (`180000–280000`), 345 (`280000–420000`); continuum presets are one `12 GHz` sideband |
 | **CARMA** | 1cm (`27000–35000`), 3mm (`85000–116000`), 1mm (`215000–270000`); continuum presets are one `4 GHz` sideband |
 
-In SKA-MID band overlap regions (e.g. `950–1050 MHz`), bands with a bundled SKASim SEFD table take precedence, followed by nearest band centre. Straddling two SKA-MID receiver bands triggers a `receiver_band_straddle` warning.
+In SKA-MID band overlap regions (e.g. `950–1050 MHz`), bands with a bundled SKASim SEFD table take precedence, followed by nearest band centre. For every telescope, an observed band that does not fit in one receiver band triggers a `receiver_band_straddle` warning.
 
 ---
 

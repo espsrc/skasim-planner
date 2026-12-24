@@ -1819,16 +1819,23 @@ def resolve_run(
             f"The observing band [{lo:g}, {hi:g}] MHz exceeds the array's "
             f"[{coverage[0]:g}, {coverage[1]:g}] MHz coverage.",
         )
-    elif array.instrument == "MID" and not any(
-        band.lo_mhz <= lo and hi <= band.hi_mhz for band in BANDS["MID"]
-    ):
-        add(
-            Severity.WARNING,
-            "Planner",
-            "receiver_band_straddle",
-            "observation",
-            "The observing band straddles SKA-MID receiver bands.",
-        )
+    elif bands := BANDS.get(array.instrument, ()):
+        touched = [b for b in bands if b.lo_mhz < hi and lo < b.hi_mhz]
+        if not any(b.lo_mhz <= lo and hi <= b.hi_mhz for b in touched):
+            ranges = ", ".join(f"{b.id} ({b.lo_mhz:g}–{b.hi_mhz:g} MHz)" for b in touched or bands)
+            add(
+                Severity.WARNING,
+                "Planner",
+                "receiver_band_straddle" if touched else "outside_receiver_bands",
+                "observation",
+                f"The observed band {lo:g}–{hi:g} MHz "
+                + (
+                    f"does not fit in one {array.observatory} receiver band: it reaches {ranges}. "
+                    "Reduce the bandwidth or move the centre frequency."
+                    if touched
+                    else f"is outside every {array.observatory} receiver band: {ranges}."
+                ),
+            )
     sefd = _resolve_sefds(
         config,
         raw_array,
