@@ -60,6 +60,8 @@ On wide screens (`≥ 1440 px`), the **Results** column sits on the right; press
 
 ## 1. Sky tab (`1`)
 
+In a window between 760 and 1,080 px wide (half of a desktop screen) the setup panel and the view stay side by side, and the **Results** column opens over the view. In narrower windows the view comes first and the setup panel below it.
+
 The **Sky** tab renders interactive Fourier-plane sky previews on a GPU-accelerated WebGL2 canvas (with automatic Canvas 2D fallback) so colour stretches, colour-bar drags, panning, and zooming feel instantaneous.
 
 ### Top toolbar

@@ -585,7 +585,23 @@ button:focus-visible,
   height: 52px;
 }
 
+/* Half of a desktop screen: setup and view side by side, all results over the view. */
 @media (max-width: 1080px) {
+  .app-body,
+  .app-body.rail-open {
+    position: relative;
+    grid-template-columns: min(var(--setup-w), 36vw) 6px minmax(0, 1fr);
+  }
+  .app-body.rail-open > .results-rail {
+    position: absolute;
+    z-index: 20;
+    inset: 0 0 0 auto;
+    width: var(--rail-w);
+    box-shadow: -8px 0 24px rgb(0 0 0 / 18%);
+  }
+}
+/* Too narrow for two columns: the view first, the setup below it. */
+@media (max-width: 760px) {
   .app-shell {
     height: auto;
     overflow: auto;
@@ -594,6 +610,9 @@ button:focus-visible,
   .app-body.rail-open {
     grid-template-columns: 1fr;
     overflow: visible;
+  }
+  .workspace {
+    order: -1;
   }
   .panel-resizer {
     display: none;
@@ -2665,6 +2684,11 @@ input.switch:focus-visible {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 14px;
+}
+@media (max-width: 1080px) {
+  .plot-grid-2 {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 .plot-card {
   border: 1px solid var(--border);

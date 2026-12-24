@@ -58,6 +58,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - After a change of telescope or configuration, a note offers to fit the image to the new primary beam and resolution when it no longer suits them.
 - Imaging passes can be renamed and duplicated.
 - When the target is too low for the telescope, the message offers a declination it can see or a lower elevation limit.
+- In windows of 1,080 px or less the view stays next to the setup panel instead of a full page below it.
 
 ### Robustness
 
