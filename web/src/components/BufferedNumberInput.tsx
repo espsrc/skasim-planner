@@ -29,7 +29,15 @@ export interface BufferedNumberInputProps extends NativeProps {
   /** Allow committing an empty field (calls `onClear`). Otherwise empty reverts. */
   allowEmpty?: boolean;
   onClear?: () => void;
+  /** Units accepted after the number, lower case, as factors to the unit of the field. */
+  units?: Record<string, number>;
 }
+
+/** Frequency units for a field in MHz. */
+export const MHZ_UNITS = { hz: 1e-6, khz: 1e-3, mhz: 1, ghz: 1e3 };
+export const KHZ_UNITS = { hz: 1e-3, khz: 1, mhz: 1e3, ghz: 1e6 };
+
+const UNIT_NAMES: Record<string, string> = { hz: "Hz", khz: "kHz", mhz: "MHz", ghz: "GHz" };
 
 const defaultFormat = (v: number) => String(Number(v.toPrecision(10)));
 
@@ -43,6 +51,7 @@ export function BufferedNumberInput({
   format = integer ? (v: number) => String(Math.round(v)) : defaultFormat,
   allowEmpty = false,
   onClear,
+  units,
   onFocus,
   onBlur,
   onKeyDown,
@@ -56,8 +65,10 @@ export function BufferedNumberInput({
   const parse = (text: string): number | null | "empty" => {
     const t = text.trim().replace(/\s+/g, "").replace(",", ".");
     if (t === "") return "empty";
-    const v = Number(t);
-    return Number.isFinite(v) ? v : null;
+    const unit = units && t.match(/^(.*[\d.])([a-z]+)$/i);
+    const factor = unit ? units[unit[2].toLowerCase()] : 1;
+    const v = Number(unit ? unit[1] : t) * (factor ?? NaN);
+    return Number.isFinite(v) ? Number(v.toPrecision(12)) : null;
   };
 
   const clampValue = (v: number) => {
@@ -93,6 +104,14 @@ export function BufferedNumberInput({
     if (e.defaultPrevented) return;
     if (e.key === "Enter") {
       e.preventDefault();
+      if (draft != null && parse(draft) === null) {
+        // Say so instead of silently going back to the old value.
+        e.currentTarget.setCustomValidity(
+          units ? `Not a number. Units you can add: ${Object.keys(units).map((u) => UNIT_NAMES[u] ?? u).join(", ")}.` : "Not a number.",
+        );
+        e.currentTarget.reportValidity();
+        return;
+      }
       const committed = commit();
       setDraft(committed ?? shown);
     } else if (e.key === "Escape") {
@@ -124,9 +143,13 @@ export function BufferedNumberInput({
         setDraft(shown);
         onFocus?.(e);
       }}
-      onChange={(e) => setDraft(e.target.value)}
+      onChange={(e) => {
+        e.target.setCustomValidity("");
+        setDraft(e.target.value);
+      }}
       onKeyDown={handleKeyDown}
       onBlur={(e) => {
+        e.target.setCustomValidity("");
         if (!skipBlurCommit.current) commit();
         skipBlurCommit.current = false;
         setDraft(null);

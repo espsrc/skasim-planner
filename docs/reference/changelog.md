@@ -49,6 +49,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - A title written by the planner follows the telescope ("ALMA cycle11.1 plan"); a title you wrote stays.
 - Array & PSF: the Briggs slider is disabled for OSKAR dirty passes, which always use natural weighting.
 - No more numbers like "1.1719e+5 kHz", "1.00e+3 nJy" or "09h59m60.0s".
+- Frequency, bandwidth and channel-width fields accept a unit ("1.4 GHz"). Text that is not a number is refused with a message instead of being dropped silently.
 
 ### Robustness
 

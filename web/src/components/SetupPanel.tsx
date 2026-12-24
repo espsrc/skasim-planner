@@ -56,7 +56,7 @@ import type { UvRange } from "../utils/uvRange";
 import type { SetupUi, TimeUnit } from "../utils/session";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor, sig } from "../utils/format";
 import { looksLikeCoordinates } from "../utils/target";
-import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
+import { BufferedNumberInput, BufferedTextInput, KHZ_UNITS, MHZ_UNITS } from "./BufferedNumberInput";
 import { Icon, type IconName } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 import { Switch } from "./Switch";
@@ -1444,6 +1444,7 @@ export const SetupPanel = memo(function SetupPanel({
                   value={obs.frequency_mhz}
                   data-field="frequency_mhz"
                   aria-label="Centre frequency in MHz"
+                    units={MHZ_UNITS}
                   onCommit={(f) => setObservation({ frequency_mhz: f })}
                 />
               </Unit>
@@ -1461,6 +1462,7 @@ export const SetupPanel = memo(function SetupPanel({
                 <Unit unit="MHz">
                   <BufferedNumberInput min={0.001} step={1} value={obs.bandwidth_mhz ?? grid.bandwidth}
                     aria-label="Bandwidth in MHz"
+                    units={MHZ_UNITS}
                     data-field="bandwidth_mhz"
                     onCommit={(bw) => setObservation({
                       bandwidth_mhz: bw,
@@ -1485,6 +1487,7 @@ export const SetupPanel = memo(function SetupPanel({
                 <Unit unit="kHz">
                   <BufferedNumberInput min={0.01} step={1} value={Number((grid.channelWidth * 1000).toPrecision(10))}
                     aria-label="Channel width in kHz"
+                    units={KHZ_UNITS}
                     data-field="channel_width_mhz"
                     onCommit={(khz) => setObservation({
                       channel_width_mhz: khz / 1000,
