@@ -56,6 +56,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - A preview that the browser replaces while it is being computed stops soon after, instead of delaying the next one.
 - The plan survives a reload of the page, and a new visit offers the last plan.
 - After a change of telescope or configuration, a note offers to fit the image to the new primary beam and resolution when it no longer suits them.
+- Imaging passes can be renamed and duplicated.
 
 ### Robustness
 

@@ -25,6 +25,8 @@ A single SKASim observation can run one or more **imaging passes** (for example,
 
 - Click a pass chip (e.g. `cont`, `hi`) to make it the **active pass**. The Results column, Sky preview, and Array & PSF tab all display the active pass.
 - Click **+ Add** to append a new pass (defaulting to a primary-beam-sized continuum WSClean pass) or **− Remove** to delete the active pass (at least one pass must remain).
+- Click **Duplicate** to add a copy of the active pass with all its settings and WSClean flags, for example to compare two robust values.
+- Type in **Name** to rename the active pass (Enter applies it). SKASim uses the name in its output files, so it has to be unique and cannot contain spaces or any of `/ \ : * ? " < > |`.
 - You can also switch passes directly from the **Results** column header or the **Sky** tab toolbar.
 
 ---

@@ -3120,6 +3120,11 @@ input.switch:focus-visible {
 /* ------------------------------------------------------------------ */
 /* Inline hints & status lines                                         */
 /* ------------------------------------------------------------------ */
+.field-problem {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--red);
+}
 .inline-hint {
   display: flex;
   flex-direction: column;

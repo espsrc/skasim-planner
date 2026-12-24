@@ -54,6 +54,7 @@ import {
 } from "../utils/planner";
 import type { UvRange } from "../utils/uvRange";
 import type { SetupUi, TimeUnit } from "../utils/session";
+import { PassNameInput } from "./PassNameInput";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor, sig } from "../utils/format";
 import { looksLikeCoordinates } from "../utils/target";
 import { BufferedNumberInput, BufferedTextInput, KHZ_UNITS, MHZ_UNITS } from "./BufferedNumberInput";
@@ -713,6 +714,36 @@ export const SetupPanel = memo(function SetupPanel({
       extra_flags: { ...prev.extra_flags, [base]: "" },
       config: { ...prev.config, imaging: [...prev.config.imaging, newPass] },
     }));
+  };
+
+  const duplicatePass = (tag: string) => {
+    const tags = state.config.imaging.map((p) => p.tag);
+    let copy = `${tag}-copy`;
+    for (let n = 2; tags.includes(copy); n++) copy = `${tag}-copy${n}`;
+    onChange((prev) => ({
+      ...prev,
+      active_tag: copy,
+      extra_flags: { ...prev.extra_flags, [copy]: prev.extra_flags[tag] ?? "" },
+      config: {
+        ...prev.config,
+        imaging: prev.config.imaging.flatMap((p) => (p.tag === tag ? [p, { ...p, tag: copy }] : [p])),
+      },
+    }));
+  };
+
+  const renamePass = (tag: string, name: string) => {
+    onChange((prev) => {
+      const { [tag]: flags = "", ...others } = prev.extra_flags;
+      return {
+        ...prev,
+        active_tag: prev.active_tag === tag ? name : prev.active_tag,
+        extra_flags: { ...others, [name]: flags },
+        config: {
+          ...prev.config,
+          imaging: prev.config.imaging.map((p) => (p.tag === tag ? { ...p, tag: name } : p)),
+        },
+      };
+    });
   };
 
   const removePass = (tag: string) => {
@@ -2267,12 +2298,24 @@ export const SetupPanel = memo(function SetupPanel({
               <button className="chip" onClick={addPass}>
                 + Add
               </button>
+              <button className="chip" onClick={() => duplicatePass(activePass.tag)}
+                title={`Add a copy of “${activePass.tag}” with the same settings and WSClean flags`}>
+                Duplicate
+              </button>
               {state.config.imaging.length > 1 && (
                 <button className="chip btn-danger" onClick={() => removePass(activePass.tag)}>
                   − Remove
                 </button>
               )}
             </div>
+            <Prop label="Name">
+              <PassNameInput
+                key={activePass.tag}
+                tag={activePass.tag}
+                others={state.config.imaging.filter((p) => p !== activePass).map((p) => p.tag)}
+                onRename={(name) => renamePass(activePass.tag, name)}
+              />
+            </Prop>
 
             <Prop label="Imager">
               <div className="seg seg-full">
