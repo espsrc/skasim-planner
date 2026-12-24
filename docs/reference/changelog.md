@@ -37,6 +37,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Phase centre: pressing Enter on an unknown name now looks it up online (CDS Sesame), as the docs said. Nothing is sent at any other time.
 - When the first load fails, the page says so and offers "Try again".
 - The keys `+`, `-`, `0` and `d` act only while the Sky tab is open.
+- The light or dark theme is remembered.
 
 ### Robustness
 

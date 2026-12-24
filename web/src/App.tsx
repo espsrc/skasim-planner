@@ -86,6 +86,7 @@ const SETUP_DEFAULT_W = 368;
 /** SKASim 0.5 pipeline correlator dump time (s). */
 const DEFAULT_DUMP_S = 8;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
+const THEME_KEY = "skasim-planner.theme";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
 const NO_FLAGS: number[] = [];
@@ -311,7 +312,13 @@ const checkSections: Partial<Record<string, SetupSection>> = {
 };
 
 export function App() {
-  const [theme, setTheme] = useState<"light" | "dark">("light");
+  const [theme, setTheme] = useState<"light" | "dark">(() => {
+    try {
+      return window.localStorage.getItem(THEME_KEY) === "dark" ? "dark" : "light";
+    } catch {
+      return "light";
+    }
+  });
   const [railOpen, setRailOpen] = useState(() => window.innerWidth >= RAIL_MIN_WINDOW_W);
   const [checksPing, setChecksPing] = useState(0);
   const [showProvText, setShowProvText] = useState(false);
@@ -515,6 +522,11 @@ export function App() {
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
+    try {
+      window.localStorage.setItem(THEME_KEY, theme);
+    } catch {
+      // storage unavailable (private mode): the theme just isn't remembered
+    }
   }, [theme]);
 
   // Initial bootstrap: health, telescopes, presets, default state + 3 demo models
