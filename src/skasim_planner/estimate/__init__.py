@@ -269,8 +269,11 @@ def estimate_observation(
                 "increasing thermal noise; reduce cell_size_arcsec or increase pixels.",
             )
         )
-    radii = {"primary_beam_half_power": pb * 1800}
-    radii.update({f"image_edge_{t}": g.effective_fov_deg * 1800 for t, g in run.geometries.items()})
+    # Smearing depends on the beam, so only the edge of the pass being estimated is reported.
+    radii = {
+        "primary_beam_half_power": pb * 1800,
+        f"image_edge_{tag}": run.geometries[tag].effective_fov_deg * 1800,
+    }
     beam = np.sqrt(psf.maj_arcsec * psf.min_arcsec)
     eff_dump_s = effective_dump_time_s(run)
     smear = {

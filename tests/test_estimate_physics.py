@@ -395,3 +395,15 @@ def test_psf_display_patch_is_exact_fourier_resampling():
         is display_psf_patch(psf, crop, "kaiser_bessel")[0]
     )
     assert display_psf_patch(psf, 32, "kaiser_bessel", target_px=1) == (None, 1)
+
+
+def test_smearing_reports_the_edge_of_the_estimated_pass():
+    """Smearing depends on the beam: the edge of another pass needs that pass's own beam."""
+    image = dict(imager="wsclean", fov_deg=1.0, pixels=1024)
+    taper = dict(image, tag="wide", wsclean_command="wsclean -taper-gaussian 30asec")
+    cfg = reference(duration=3600).config.model_dump(exclude_unset=True)
+    cfg["imaging"] = [dict(image, tag="cont"), taper]
+    cont, wide = (estimate_observation(cfg, tag=t).smearing for t in ("cont", "wide"))
+    assert list(cont) == ["primary_beam_half_power", "image_edge_cont"]
+    assert list(wide) == ["primary_beam_half_power", "image_edge_wide"]
+    assert cont["image_edge_cont"][1] < wide["image_edge_wide"][1]

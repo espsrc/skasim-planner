@@ -451,7 +451,7 @@ Each level uses a `PAD = 5` view-widths padded grid (`N_pad = 5 · size`) render
 
 ### Headline smearing check (`headline_time_smearing`, `smearing`, `estimate/__init__.py`)
 
-Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and each pass's `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`:
+Reported at `primary_beam_half_power` (`r = PB_FWHM / 2`) and at the image edge of the active pass, `image_edge_<tag>` (`r = effective_fov / 2`), emitting warning `smearing` whenever `min(R_bw, R_time) < 0.95`:
 
 - **Bandwidth term (`smearing`, Bridle & Schwab 1999, ASP Conf. Ser. 180, Ch. 18).** Evaluated at radius `r` (arcsec) for geometric-mean PSF `θ = √(θ_maj θ_min)` (arcsec), native MS channel width `df` (MHz), and frequency `ν` (MHz):
   ```text

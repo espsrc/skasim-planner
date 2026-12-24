@@ -88,7 +88,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 
 **What to look at:**
 
-- **Checks:** Any `smearing` warning indicates `< 95%` peak retention in either bandwidth or time at the PB half-power radius or an imaging-pass edge.
+- **Checks:** Any `smearing` warning indicates `< 95%` peak retention in either bandwidth or time at the PB half-power radius or at the edge of the active pass's image.
 - **Note on dump time:** setting `Dump τ` outside `[7.5, 8.5] s` triggers an informational note (`custom_dump_time`).
 
 ---
