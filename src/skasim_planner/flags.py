@@ -24,12 +24,42 @@ _FIELDS = {
     "-j": "threads",
     "-multiscale-scales": "multiscale_scales",
 }
+#: Flags the estimates use, besides the ones above.
+_MODELLED = frozenset(
+    "-taper-gaussian -minuv-l -maxuv-l -beam-size -pol -primary-beam-limit -gain -threshold "
+    "-multiscale -join-channels -local-rms".split()
+)
+#: WSClean 3.7 options that change neither the beam, the noise nor the CLEAN depth: resources,
+#: logging, extra output files, the gridder and its accuracy, and spectral fits.
+_NO_EFFECT = frozenset(
+    "-abs-mem -mem -temp-dir -log-time -quiet -verbose -v -reorder -no-reorder -save-reordered "
+    "-reuse-reordered -parallel-reordering -parallel-gridding -parallel-deconvolution "
+    "-deconvolution-threads -channel-to-node -compound-tasks -no-work-on-master "
+    "-max-mpi-message-size -update-model-required -no-update-model-required "
+    "-model-storage-manager -no-dirty -make-psf -save-first-residual -save-source-list "
+    "-save-uv -save-weights -save-psf-pb -save-aterms -store-imaging-weights -gridder "
+    "-use-wgridder -use-idg -idg-mode -direct-ft -direct-ft-precision -wgridder-accuracy "
+    "-wtowers-accuracy -wtowers-padding -wtowers-subgrid-size -wtowers-support "
+    "-wtowers-w-padding -wtowers-w-support -nwlayers -nwlayers-factor -nwlayers-for-size "
+    "-wstack-nwlayers -wstack-nwlayers-factor -wstack-nwlayers-for-size -wstack-grid-mode "
+    "-wstack-kernel-size -wstack-oversampling -grid-mode -kernel-size -oversampling "
+    "-min-grid-resolution -no-min-grid-resolution -small-inversion -no-small-inversion "
+    "-fit-spectral-pol -fit-spectral-log-pol -deconvolution-channels -join-polarizations "
+    "-link-polarizations -draw-model".split()
+)
 _KEPT = ("multiscale", "local_rms", "join_channels", "channels_out", "wsclean_predict_command")
 _FLAG = re.compile(r"^-{1,2}(?!(?:inf(?:inity)?|nan)$)[a-z]", re.IGNORECASE)
 _ANGLE = re.compile(
     r"((?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(masec|marcsec|mas|asec|arcsec|amin|arcmin|deg|[\"'])?",
     re.IGNORECASE,
 )
+
+
+def _canonical(flag: str) -> str:
+    """WSClean reads ``--flag`` as ``-flag``."""
+    return flag[1:] if flag.startswith("--") else flag
+
+
 FlagValue = float | int | list[int]
 
 
@@ -48,6 +78,7 @@ class ParsedExtra:
     pb_limit: float | None = None  # WSClean -primary-beam-limit in (0, 1)
     weight_robust: float | None = None  # R of -weight briggs R, exported as the pass's robust
     unsupported_weight: list[str] = field(default_factory=list)
+    not_modelled: list[str] = field(default_factory=list)  # flags the estimates leave out
 
 
 @dataclass(frozen=True)
@@ -112,7 +143,7 @@ def flag_groups(tokens: Sequence[str]) -> list[list[str]]:
 def split_wsclean_command(command: str) -> list[str]:
     # Accept bare angular quote suffixes on -taper-gaussian and -beam-size before shlex.
     command = re.sub(
-        r"""(?<!\S)(-(?:taper-gaussian|beam-size)\s+(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(["'])(?=\s|$)""",
+        r"""(?<!\S)(--?(?:taper-gaussian|beam-size)\s+(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?)(["'])(?=\s|$)""",
         lambda m: m[1] + ("asec" if m[2] == '"' else "amin"),
         command,
         flags=re.IGNORECASE,
@@ -138,6 +169,7 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
         if not _FLAG.match(flag):
             result.bad.append(flag)
             continue
+        flag = _canonical(flag)
         start = index
         while index < len(tokens) and not _FLAG.match(tokens[index]):
             index += 1
@@ -196,7 +228,7 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
                     result.minuv = uv
                 else:
                     result.maxuv = uv
-            if flag in {"-primary-beam-limit", "--primary-beam-limit"}:
+            if flag == "-primary-beam-limit":
                 (value,) = args
                 pbl = _number(value)
                 if not 0.0 < pbl < 1.0:
@@ -206,6 +238,8 @@ def parse_extra(extra: str | Mapping[str, Any] | None = None) -> ParsedExtra:
             result.bad.append(shlex.join([flag, *args]))
             continue
         result.passthrough.extend([flag, *args])
+        if flag not in _MODELLED and flag not in _NO_EFFECT and flag not in result.not_modelled:
+            result.not_modelled.append(flag)
     return result
 
 
@@ -224,8 +258,10 @@ def extra_from_import(imaging: Mapping[str, Any] | BaseModel) -> ImportedExtra:
         tokens = []
     first_flag = next((i for i, token in enumerate(tokens) if _FLAG.match(token)), len(tokens))
     groups = flag_groups(tokens[first_flag:])
-    args = [t for group in groups if group[0] not in _ALWAYS_ADDED for t in group]
-    overridden = tuple(shlex.join(group) for group in groups if group[0] in _ALWAYS_ADDED)
+    args = [t for group in groups if _canonical(group[0]) not in _ALWAYS_ADDED for t in group]
+    overridden = tuple(
+        shlex.join(group) for group in groups if _canonical(group[0]) in _ALWAYS_ADDED
+    )
     for flag, name in _FIELDS.items():
         value = data.get(name)
         if value is not None and value != []:
@@ -310,6 +346,15 @@ def extra_checks(imaging: Sequence[Mapping[str, Any] | BaseModel]) -> list[Diagn
                 "Planner",
                 "invalid_wsclean_flag",
                 f"Cannot parse WSClean argument {flag!r}.",
+            )
+        if parsed.not_modelled:
+            add(
+                CheckSeverity.WARNING,
+                "Planner",
+                "wsclean_flags_not_in_estimates",
+                f"The estimates do not include {', '.join(parsed.not_modelled)}. WSClean still "
+                "gets them, so its beam, noise or CLEAN depth can differ. Check the spelling: "
+                "WSClean stops at an option it does not know.",
             )
         if parsed.taper:
             add(

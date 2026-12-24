@@ -1,4 +1,5 @@
 import json
+import re
 import shlex
 from io import BytesIO
 
@@ -161,6 +162,29 @@ def test_flag_diagnostics():
     }
     assert not any(check.field == "imaging[2]" for check in checks)
     assert parse_extra("-file 'unclosed").bad
+
+
+def test_flags_outside_the_estimates_are_named():
+    extra = (
+        "-super-weight 2 -maxuvw-m 5000 -nosuchflag 3 -maxuvw-m 6000 "
+        "-abs-mem 100 -parallel-gridding 4 -no-update-model-required -gain 0.2 -threshold 1mJy"
+    )
+    assert parse_extra(extra).not_modelled == ["-super-weight", "-maxuvw-m", "-nosuchflag"]
+    for block in ({"extra": extra}, {"wsclean_command": f"wsclean {extra}"}):
+        checks = extra_checks([{"tag": "cont", "imager": "wsclean", **block}])
+        (check,) = [c for c in checks if c.code == "wsclean_flags_not_in_estimates"]
+        assert check.severity == "warning"
+        assert "-super-weight, -maxuvw-m, -nosuchflag" in check.message
+
+
+def test_double_dash_flags_mean_the_same():
+    single = '-weight briggs 1 -taper-gaussian 6" -minuv-l 100 -mgain 0.7 -abs-mem 9 -niter 5'
+    double = re.sub(r"(^| )-(?=[a-z])", r"\1--", single)
+    assert double.startswith("--weight briggs 1 --taper-gaussian")
+    assert parse_extra(double) == parse_extra(single)
+    commands = [extra_from_import({"wsclean_command": f"wsclean {f}"}) for f in (single, double)]
+    assert parse_extra(commands[0].extra) == parse_extra(commands[1].extra)
+    assert len(commands[0].overridden) == len(commands[1].overridden) == 3
 
 
 def test_primary_beam_limit_flag_validation_and_passthrough():

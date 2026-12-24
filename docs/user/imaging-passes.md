@@ -101,6 +101,8 @@ When the same flag appears more than once, **the last occurrence wins**.
 | `-threshold` | `-threshold 50uJy` (supports `Jy`, `mJy`, `uJy`/`µJy`) | Explicit CLEAN stopping threshold used alongside `-auto-threshold` and `niter` in **CLEAN residuals**. |
 | `-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale`, `-multiscale-scales` | `-multiscale-scales 0,5,15` | Mapped cleanly to SKASim's structured imaging config fields on export; `-auto-threshold` and `-multiscale` also inform **CLEAN residuals**. |
 
+Flags that only affect speed, memory, logging, output files, or the gridder (such as `-abs-mem`, `-parallel-gridding`, `-save-source-list`) are passed on without a message. Any other flag (such as `-super-weight`, `-maxuvw-m`, `-taper-tukey`, or a misspelt one) is passed on too, but the estimates do not include it: a `wsclean_flags_not_in_estimates` warning lists them. `--flag` means the same as `-flag`, as in WSClean.
+
 ### SKASim-managed flags & implicit defaults
 
 - **Managed flags (`-weight`, `-size`, `-scale`, `-niter`, `-name`, `-channels-out`, `-mgain`, `-auto-threshold`, `-auto-mask`):** SKASim adds these itself after `wsclean_command`, and WSClean uses the last value. In the extra flags, `-weight briggs`, `-niter`, `-channels-out`, `-mgain`, `-auto-threshold`, and `-auto-mask` set the matching imaging field; `-size`, `-scale`, and `-name` are not used. Inside the `wsclean_command` of an imported config they have no effect in SKASim, so the planner leaves them out too. A `managed_wsclean_flag` warning names every flag that is not used.
