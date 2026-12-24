@@ -10,6 +10,7 @@ from math import erf
 
 import numpy as np
 
+from ..cancel import check_cancelled
 from ..flags import pass_imaging_flags
 from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import DiagnosticCheck
@@ -1237,6 +1238,7 @@ def _gaussian_nufft_rfft(n: int, x, y, w, sigma) -> np.ndarray:
     kx2 = (np.fft.rfftfreq(n) ** 2).astype(np.float32)[:, None]
     out = np.zeros((n, n // 2 + 1), dtype=np.complex64)
     for node, weight in zip(at, weights, strict=True):
+        check_cancelled()
         spec = _nufft1_2d_rfft(n, x, y, (w * weight).astype(np.float32))
         c = np.float32(2.0 * math.pi**2 * node)
         spec *= np.exp(-c * ky2)
@@ -1825,6 +1827,7 @@ def smear_plane_batched(
     def _flush() -> None:
         if not patches:
             return
+        check_cancelled()
         batch = np.stack(patches, axis=0)
         k_batch = np.stack(kernels, axis=0)
         smeared_batch = irfft2(rfft2(batch) * rfft2(k_batch), s=(fft_n, fft_n))
@@ -2012,6 +2015,7 @@ def compact_spectrum_anisotropic(
             ky2 = (ky_1d * ky_1d)[:, None] if has_sig else None
             kx2 = (kx_1d * kx_1d)[:, None] if has_sig else None
             for s0 in range(0, len(wp), 1024):
+                check_cancelled()
                 sl = slice(s0, s0 + 1024)
                 py = ky_tau * yp[sl][None, :]
                 px = kx_tau * xp[sl][None, :]
@@ -2027,6 +2031,7 @@ def compact_spectrum_anisotropic(
     if len(ani_idx):
         kx = kx_1d[None, None, :]
         for s0 in range(0, len(ani_idx), 16):
+            check_cancelled()
             sl = ani_idx[s0 : s0 + 16]
             fl = flux[sl].astype(np.float32)[:, None, None]
             ey_full = np.exp(

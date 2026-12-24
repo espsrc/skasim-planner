@@ -29,6 +29,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import ValidationError
 
 from .. import __version__
+from ..cancel import Cancelled, cancellable
 from ..errors import error_text
 from ..estimate import (
     _sensitivity,
@@ -981,6 +982,29 @@ def _locate_config_base_dir(
         except OSError:
             continue
     return fallback
+
+
+async def _run_while_connected(request: Request, func, *args) -> Response:
+    """Run `func` in a thread and stop it when the browser drops the request.
+
+    Moving a slider replaces the preview many times. Without this the old ones kept running and
+    delayed the one on screen.
+    """
+    stop = threading.Event()
+
+    async def watch() -> None:
+        while not await request.is_disconnected():
+            await asyncio.sleep(0.2)
+        stop.set()
+
+    watcher = asyncio.create_task(watch())
+    try:
+        with cancellable(stop):
+            return await run_in_threadpool(func, *args)
+    except Cancelled:
+        return Response(status_code=499)
+    finally:
+        watcher.cancel()
 
 
 def build_router() -> APIRouter:
@@ -2245,7 +2269,7 @@ def build_router() -> APIRouter:
         async with _compute_semaphore(request):
             if await request.is_disconnected():
                 return Response(status_code=499)
-            return await run_in_threadpool(_sync_preview, req, store, trusted_local)
+            return await _run_while_connected(request, _sync_preview, req, store, trusted_local)
 
     def _sync_preview_fits(
         req: PreviewRequest, store: SessionStore, trusted_local: bool

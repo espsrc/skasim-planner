@@ -171,3 +171,39 @@ def test_routes_see_that_the_browser_dropped_the_request():
     }
     asyncio.run(app(scope, receive, send))
     assert sent[0]["status"] == 499
+
+
+def test_dropped_preview_stops_and_others_go_on():
+    """A preview the browser replaced must not keep the processor busy."""
+    import asyncio
+    import threading
+
+    from skasim_planner.api.routes import _run_while_connected
+    from skasim_planner.cancel import check_cancelled
+
+    class Request:
+        def __init__(self, gone):
+            self.gone = gone
+
+        async def is_disconnected(self):
+            return self.gone
+
+    steps = []
+
+    def work(name, limit):
+        while len([s for s in steps if s == name]) < limit:
+            check_cancelled()
+            steps.append(name)
+            threading.Event().wait(0.02)
+        return name
+
+    async def both():
+        return await asyncio.gather(
+            _run_while_connected(Request(True), work, "dropped", 500),
+            _run_while_connected(Request(False), work, "kept", 20),
+        )
+
+    dropped, kept = asyncio.run(both())
+    assert dropped.status_code == 499 and steps.count("dropped") < 100
+    assert kept == "kept" and steps.count("kept") == 20
+    check_cancelled()  # nothing is left behind for later work

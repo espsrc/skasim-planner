@@ -25,6 +25,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from ..cancel import check_cancelled
 from ..flags import pass_imaging_flags
 from ..models.schemas import CatalogSource, SkyModelDescriptor
 from ..projection import off_deg, wcs_pixel_to_icrs_deg
@@ -1336,6 +1337,7 @@ def _level_spectrum(
     return_exact_mask: bool = False,
 ):
     """Spectrum (rfft2) of the uncleaned sky in `zone` on one grid."""
+    check_cancelled()
     run, freqs, shares, stokes = ctx.run, ctx.freqs, ctx.shares, ctx.stokes
     comps = split.comps
     keep = zone.contains(comps.east, comps.north) & (split.fraction != 0)
