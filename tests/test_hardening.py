@@ -1,6 +1,7 @@
 """Regression tests for the 2026-12 robustness audit (imports, hostile input, uploads, IDs)."""
 
 import copy
+import json
 import subprocess
 import sys
 
@@ -135,3 +136,38 @@ def test_page_is_revalidated_after_an_upgrade():
             res = client.get(path)
             assert res.status_code == 200
             assert res.headers["cache-control"] == "no-cache"
+
+
+def test_routes_see_that_the_browser_dropped_the_request():
+    """The upload-limit middleware used to hide it, so replaced previews were all computed."""
+    import asyncio
+
+    app = create_app()
+    with TestClient(app) as client:
+        state = client.get("/api/presets").json()["default_state"]
+    body = json.dumps({"config": state["config"], "active_tag": "cont", "size": 64}).encode()
+    messages = [{"type": "http.request", "body": body, "more_body": False}]
+    sent = []
+
+    async def receive():
+        return messages.pop() if messages else {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/preview",
+        "raw_path": b"/api/preview",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"host", b"127.0.0.1")],
+        "client": ("127.0.0.1", 1),
+        "server": ("127.0.0.1", 80),
+        "root_path": "",
+    }
+    asyncio.run(app(scope, receive, send))
+    assert sent[0]["status"] == 499

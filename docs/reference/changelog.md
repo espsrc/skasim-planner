@@ -52,6 +52,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Frequency, bandwidth and channel-width fields accept a unit ("1.4 GHz"). Text that is not a number is refused with a message instead of being dropped silently.
 - Realistic smearing is much faster for resolved sources: 400 sources of 6″ × 3″ took 4 s on an idle machine and 33 s on a busy one, and now take 0.6 s; the preview changes by less than 0.02 % of the peak.
 - Realistic smearing: the transformed sources are kept, so a new image of the same field (another noise seed, robust or colour scale) skips that step.
+- Requests that the browser has already replaced are skipped when they are still waiting; the server never noticed them before.
 
 ### Robustness
 

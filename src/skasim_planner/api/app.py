@@ -24,6 +24,33 @@ _UPLOAD_PATHS = frozenset({"/api/models", "/api/models/upload-dir"})
 _MULTIPART_SLACK_BYTES = 1024 * 1024  # framing and form fields around the file bytes
 
 
+class _EarlyUploadLimit:
+    """Refuse oversized uploads from their Content-Length.
+
+    Multipart bodies are spooled before route code runs; the route's streaming check still
+    applies. This is a plain ASGI middleware because with FastAPI's ``@app.middleware("http")``
+    the routes never learn that the browser dropped a request (``request.is_disconnected()``).
+    """
+
+    def __init__(self, app: Any, max_bytes: int) -> None:
+        self.app = app
+        self.max_bytes = max_bytes
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http" and scope["method"] == "POST" and scope["path"] in _UPLOAD_PATHS:
+            try:
+                declared = int(Request(scope).headers.get("content-length", ""))
+            except ValueError:
+                declared = 0
+            if declared > self.max_bytes:
+                refusal = JSONResponse(
+                    status_code=413, content={"detail": "Upload exceeds the file size limit."}
+                )
+                await refusal(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
 def create_app(
     *,
     allow_local_paths: bool = False,
@@ -76,21 +103,7 @@ def create_app(
         content = {"detail": str(exc), "code": "session_gone", "missing_models": exc.missing}
         return JSONResponse(status_code=410, content=content)
 
-    @app.middleware("http")
-    async def _early_upload_limit(request: Request, call_next: Any) -> Any:
-        # Multipart bodies are spooled before route code runs, so refuse oversized
-        # uploads from Content-Length first. The route's streaming check still applies.
-        if request.method == "POST" and request.url.path in _UPLOAD_PATHS:
-            try:
-                declared = int(request.headers.get("content-length", ""))
-            except ValueError:
-                declared = 0
-            if declared > store.max_upload_bytes + _MULTIPART_SLACK_BYTES:
-                return JSONResponse(
-                    status_code=413, content={"detail": "Upload exceeds the file size limit."}
-                )
-        return await call_next(request)
-
+    app.add_middleware(_EarlyUploadLimit, max_bytes=store.max_upload_bytes + _MULTIPART_SLACK_BYTES)
     app.state.session_store = store
     app.include_router(build_router())
 
