@@ -114,7 +114,8 @@ def test_bundle_loads_in_its_own_folder(local, skasim, tmp_path, telescope, tabl
     session = local.post("/api/models/demos", json={}).json()["session_id"]
     folder = unpack_bundle(local, tmp_path, plan(telescope, table, freq), session_id=session)
     n_models, sefds = skasim(LOAD_BUNDLE, folder)
-    assert n_models == 3
+    # The demo HI cube only fits plans around 1393 MHz: SKASim would stop on it elsewhere.
+    assert n_models == (3 if freq == 1400.0 else 2)
     original = json.loads((_skasim_src().parent / table).read_text())["antennas"]
     assert sefds == [a["sefd_jy"] for a in original]
     assert json.loads((folder / table).read_text())["antennas"] == original

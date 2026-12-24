@@ -14,7 +14,7 @@ import zipfile
 from collections import OrderedDict, deque
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any
@@ -63,6 +63,7 @@ from ..models import (
     generate_background_catalogue,
     model_intrinsic_geometry,
 )
+from ..models.loaders import cube_misses_band
 from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..projection import off_deg, wcs_pixel_to_icrs_deg
@@ -80,6 +81,7 @@ from ..skasim_adapter import (
     generated_sefd_name,
     import_skasim_config,
     observation_time_for_on_source,
+    resolve_grid,
     resolve_run,
     sefd_file_source,
 )
@@ -721,11 +723,37 @@ def _load_config_model(store: SessionStore, sid: str, entry: Any, base_dir: Path
     return model
 
 
+def _without_unusable_demos(
+    entries: list[StoredModel], config: dict[str, Any]
+) -> tuple[list[StoredModel], list[StoredModel]]:
+    """Split off the demo cubes that do not overlap the band.
+
+    SKASim stops on such a cube. The user did not choose the demo models, so they are left out of
+    the plan and of the exported config instead of being reported as errors.
+    """
+    obs = config.get("observation") or {}
+    try:
+        frequency = float(obs.get("frequency_mhz", 700.0))
+        bandwidth = resolve_grid(
+            obs.get("bandwidth_mhz"), obs.get("n_channels"), obs.get("channel_width_mhz")
+        ).bandwidth_mhz
+    except (TypeError, ValueError, AttributeError):
+        return entries, []  # reported when the config is resolved
+    out = [
+        m
+        for m in entries
+        if m.descriptor.demo and cube_misses_band(m.descriptor, frequency, bandwidth)
+    ]
+    return [m for m in entries if m not in out], out
+
+
 def _resolve_from_request(
     req: ObservationRequest, store: SessionStore, *, allow_external_paths: bool = False
 ) -> tuple[ResolvedRun, list[StoredModel]]:
     cfg = _apply_extra_fields(req.config, req.extra_flags)
-    stored = store.selected_entries(req.session_id, req.model_ids)
+    stored, left_out = _without_unusable_demos(
+        store.selected_entries(req.session_id, req.model_ids), cfg
+    )
     descriptors = tuple(m.descriptor for m in stored)
     try:
         run = resolve_run(
@@ -743,6 +771,19 @@ def _resolve_from_request(
         )
     except (ValidationError, ValueError, KeyError) as exc:
         raise HTTPException(status_code=422, detail=error_text(exc)) from exc
+    if left_out:
+        notes = tuple(
+            DiagnosticCheck(
+                severity=CheckSeverity.INFO,
+                source="Planner",
+                code="demo_left_out",
+                field=m.descriptor.path,
+                message=f"{m.descriptor.name} — This demo model has no emission in the observing "
+                "band. It is left out of the estimates and of the exported config.",
+            )
+            for m in left_out
+        )
+        run = replace(run, checks=(*run.checks, *notes))
     return run, stored
 
 
@@ -2369,7 +2410,9 @@ def build_router() -> APIRouter:
             return claim(f"{base}{suffix}")
 
         if not config.get("models") and req.session_id:
-            entries = _store(request).selected_entries(req.session_id, req.model_ids)
+            entries, _ = _without_unusable_demos(
+                _store(request).selected_entries(req.session_id, req.model_ids), config
+            )
             models = []
             components = []
             for entry in entries:

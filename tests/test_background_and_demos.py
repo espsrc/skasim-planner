@@ -1156,3 +1156,29 @@ def test_background_api_density_degrees_cap_and_backward_compat():
             },
         )
         assert r_both_ab.status_code == 422
+
+
+def test_demo_cube_outside_the_band_is_left_out():
+    """The user never chose the demo models: no errors about them, and exports that run."""
+    with TestClient(create_app()) as client:
+        demos = client.post("/api/models/demos", json={}).json()
+        config = client.get("/api/presets").json()["default_state"]["config"]
+        request = {
+            "config": config,
+            "session_id": demos["session_id"],
+            "model_ids": [m["model_id"] for m in demos["models"]],
+        }
+
+        def plan():
+            checks = client.post("/api/estimate", json=request).json()["checks"]
+            exported = client.post("/api/config/export", json=request).json()
+            models = json.loads(exported["json"])["models"]
+            return {c["code"] for c in checks}, [m["type"] for m in models]
+
+        codes, models = plan()
+        assert "demo_left_out" not in codes and "spectral_cube" in models
+        config["observation"].update(frequency_mhz=700.0, bandwidth_mhz=400.0)
+        config["noise_injection"]["sefd_file"] = "data/sefd/ska-mid-aastar-band1-sefd.json"
+        codes, models = plan()
+        assert "demo_left_out" in codes and "cube_outside_band" not in codes
+        assert "spectral_cube" not in models and len(models) == 2
