@@ -548,6 +548,10 @@ export function App() {
       if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
       if (e.key >= "1" && e.key <= "5") {
         setTab(TABS[Number(e.key) - 1].id);
+      } else if (e.key.toLowerCase() === "r") {
+        setRailOpen((o) => !o);
+      } else if (tab !== "sky") {
+        return; // the keys below belong to the Sky view
       } else if (e.key === "+" || e.key === "=") {
         setZoom((z) => Math.min(MAX_SKY_ZOOM, z * 2));
       } else if (e.key === "-") {
@@ -558,13 +562,11 @@ export function App() {
         setCenterM(0);
       } else if (e.key.toLowerCase() === "d") {
         setView((v) => (v === "dirty" ? "restored" : "dirty"));
-      } else if (e.key.toLowerCase() === "r") {
-        setRailOpen((o) => !o);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [tab]);
 
   const enabledModelIds = useMemo(
     () => models.filter((m) => m.enabled).map((m) => m.model_id),
