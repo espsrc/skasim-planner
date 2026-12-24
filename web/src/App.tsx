@@ -61,6 +61,8 @@ import {
   withUvCut,
   activeBaselineRange,
   parseUvCut,
+  PRESET_TITLES,
+  titleForTelescope,
 } from "./utils/planner";
 import {
   DEFAULT_ARRAY_VIEW,
@@ -86,6 +88,11 @@ const SETUP_DEFAULT_W = 368;
 /** SKASim 0.5 pipeline correlator dump time (s). */
 const DEFAULT_DUMP_S = 8;
 const SETUP_W_KEY = "skasim-planner.setupWidth";
+/** A title the planner writes: replaced when the telescope changes. */
+const presetTitle = (title: string) => {
+  PRESET_TITLES.add(title);
+  return title;
+};
 const THEME_KEY = "skasim-planner.theme";
 const clampSetupWidth = (w: number) => Math.round(Math.min(SETUP_MAX_W, Math.max(SETUP_MIN_W, w)));
 const DEMO_CENTER: [number, number] = [150, -30];
@@ -542,6 +549,7 @@ export function App() {
         setPresets(pre);
         setSessionId(demoRes.session_id);
         setModels(demoRes.models);
+        for (const s of [pre.default_state, pre.hi_state]) if (s) PRESET_TITLES.add(s.title);
         setState(pre.default_state);
       })
       .catch((e) => {
@@ -1076,8 +1084,14 @@ export function App() {
   }, []);
 
   const updateReceiver = useCallback((updater: (prev: PlannerState) => PlannerState) => {
-    updateState((prev) => updateSefdForReceiver(prev, updater(prev), bands));
-  }, [updateState, bands]);
+    updateState((prev) => {
+      const next = updateSefdForReceiver(prev, updater(prev), bands);
+      if (next.config.telescope === prev.config.telescope &&
+          next.config.telescope_version === prev.config.telescope_version) return next;
+      const arr = findTelescope(telescopes, next.config.telescope, next.config.telescope_version ?? undefined);
+      return { ...next, title: titleForTelescope(next.title, arr, telescopes) };
+    });
+  }, [updateState, bands, telescopes]);
 
   const setFlaggedStations = useCallback((next: number[]) => {
     setFlagState((prev) => ({
@@ -1952,7 +1966,7 @@ export function App() {
       const tel = findTelescope(tels, "MeerKAT");
       updateState((prev) => ({
         ...prev,
-        title: "MeerKAT — L-band continuum",
+        title: presetTitle("MeerKAT — L-band continuum"),
         active_tag: "cont",
         extra_flags: { cont: "" },
         config: {
@@ -1993,7 +2007,7 @@ export function App() {
       const tel = findTelescope(tels, "VLA", "a");
       updateState((prev) => ({
         ...prev,
-        title: "VLA-A — L-band continuum (COSMOS)",
+        title: presetTitle("VLA-A — L-band continuum (COSMOS)"),
         active_tag: "cont",
         extra_flags: { cont: "" },
         config: {
@@ -2036,7 +2050,7 @@ export function App() {
     if (kind === "mid_cont") {
       updateState((prev) => ({
         ...prev,
-        title: "SKA-MID AA2 — Band 2 Continuum",
+        title: presetTitle("SKA-MID AA2 — Band 2 Continuum"),
         active_tag: "cont",
         extra_flags: { cont: "" },
         config: {
@@ -2079,7 +2093,7 @@ export function App() {
     updateState((prev) => ({
       ...prev,
       low_model: "braun2019_anchored",
-      title: "SKA-LOW AA* — Full Band 50–350 MHz",
+      title: presetTitle("SKA-LOW AA* — Full Band 50–350 MHz"),
       active_tag: "cont",
       extra_flags: { cont: "" },
       config: {

@@ -46,6 +46,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - The image-sampling check explains its number: SKASim compares the pixel with λ/Bmax, and the check now also gives the pixels across the fitted beam. It is only a note when that beam is well sampled.
 - Beam & track: plain names in the smearing table and checks, and a UTC start time written as `YYYY-MM-DD HH:MM` whatever the language of the browser.
 - The legend of the elevation plot no longer hides the track, and the primary-beam label no longer covers the N/E compass.
+- A title written by the planner follows the telescope ("ALMA cycle11.1 plan"); a title you wrote stays.
 
 ### Robustness
 

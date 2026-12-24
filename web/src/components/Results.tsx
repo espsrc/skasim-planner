@@ -13,7 +13,7 @@ import type {
   TelescopeInfo,
 } from "../api/client";
 import { fmtAngleArcsec, fmtBytes, fmtDeg, fmtDuration, fmtFreq, fmtKelvin, fmtLength, fmtRaDecShort, fmtRms } from "../utils/format";
-import { observatoryOf, stationSizes } from "../utils/planner";
+import { observatoryOf, telescopeTitle, stationSizes } from "../utils/planner";
 import { Icon } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 
@@ -258,12 +258,6 @@ export interface PlanInfo {
   observation: SimConfigPayload["observation"];
   /** Correlator dump time (s) from the plan, used until the estimate reports one. */
   dumpTimeS?: number;
-}
-
-/** "SKA-MID AA*", "VLA-A", "ATCA 6a", "MeerKAT". */
-function telescopeTitle(t: TelescopeInfo): string {
-  const obs = observatoryOf(t);
-  return t.label.toLowerCase().includes(obs.toLowerCase()) ? t.label : `${obs} ${t.label}`;
 }
 
 function stationWord(t: TelescopeInfo): string {

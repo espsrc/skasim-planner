@@ -345,6 +345,22 @@ export function defaultSefdFor(t: TelescopeInfo | undefined, observatory: string
   return FALLBACK_SEFD[observatory] ?? null;
 }
 
+/** "SKA-MID AA*", "VLA-A", "ATCA 6a", "MeerKAT". */
+export function telescopeTitle(t: TelescopeInfo): string {
+  const obs = observatoryOf(t);
+  return t.label.toLowerCase().includes(obs.toLowerCase()) ? t.label : `${obs} ${t.label}`;
+}
+
+/** Titles of the worked examples and quick setups, which name a telescope and a band. */
+export const PRESET_TITLES = new Set<string>();
+
+/** Plan title after a change of telescope: a title the user wrote stays, one that the planner
+ * wrote for another telescope does not (it goes into the exported reports). */
+export function titleForTelescope(title: string, arr: TelescopeInfo | undefined, telescopes: TelescopeInfo[]): string {
+  const ours = PRESET_TITLES.has(title) || telescopes.some((t) => title === `${telescopeTitle(t)} plan`);
+  return arr && ours ? `${telescopeTitle(arr)} plan` : title;
+}
+
 /** Switch the plan to another observatory: select its default configuration, retune the
  * receiver when the current frequency is outside `arr.freq_range_mhz` (or crossing between
  * SKA-Low/LOFAR <=350 MHz and GHz-band SKASim examples) and pick the bundled SEFD table. Without
