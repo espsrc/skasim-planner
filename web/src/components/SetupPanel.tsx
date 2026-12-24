@@ -55,7 +55,7 @@ import {
 import type { UvRange } from "../utils/uvRange";
 import type { SetupUi, TimeUnit } from "../utils/session";
 import { fmtAngleArcsec, fmtDeg, fmtDuration, fmtFreq, fmtJy, fmtRaDecShort, fmtSkasimCenter, modelColor } from "../utils/format";
-import { BufferedNumberInput } from "./BufferedNumberInput";
+import { BufferedNumberInput, BufferedTextInput } from "./BufferedNumberInput";
 import { Icon, type IconName } from "./Icons";
 import { ProvenanceBadge } from "./ProvenanceBadge";
 import { Switch } from "./Switch";
@@ -803,6 +803,10 @@ export const SetupPanel = memo(function SetupPanel({
   const sefdFile = state.config.noise_injection?.sefd_file ?? null;
   /** SKASim has no SEFD table for this telescope: the noise level has to come from the user. */
   const noSefdData = !isSka && !defaultSefdFor(currentTel, observatory);
+  /** Table used when the user names none; null when SKASim has none for this telescope. */
+  const defaultSefd = isSka
+    ? sefdFileFor(state.config.telescope, receiverBand(bands[skaInstrument ?? "MID"] ?? [], obs.frequency_mhz))
+    : defaultSefdFor(currentTel, observatory);
   const noiseSummary = {
     inject: isBundledSefd(sefdFile)
       ? "SEFD (bundled)"
@@ -2652,10 +2656,7 @@ export const SetupPanel = memo(function SetupPanel({
                 disabled={sefdBusy}
                 onChange={(e) => {
                   const mode = e.target.value;
-                  const file = state.config.noise_injection?.sefd_file?.trim() ||
-                    (isSka
-                      ? sefdFileFor(state.config.telescope, receiverBand(bands[skaInstrument ?? "MID"] ?? [], obs.frequency_mhz))
-                      : defaultSefdFor(currentTel, observatory) ?? undefined);
+                  const file = state.config.noise_injection?.sefd_file?.trim() || (defaultSefd ?? undefined);
                   changeNoiseMode(mode, file);
                 }}
               >
@@ -2679,18 +2680,25 @@ export const SetupPanel = memo(function SetupPanel({
               </Prop>
             )}
             <Prop label="SEFD file">
-              <input className="mono" data-field="sefd_file" aria-label="SEFD file" value={state.config.noise_injection?.sefd_file ?? ""}
+              <BufferedTextInput className="mono" data-field="sefd_file" aria-label="SEFD file" value={state.config.noise_injection?.sefd_file ?? ""}
                 disabled={sefdBusy}
                 placeholder="Path to station SEFD JSON"
-                onChange={(e) => {
-                  const sefd_file = e.target.value;
+                title={defaultSefd ? "Press Enter to apply. Empty: the default table." : "Press Enter to apply."}
+                onCommit={(text) => {
+                  // Cleared: back to the telescope's own table. A path for a telescope without
+                  // noise data is the noise level it was waiting for.
+                  const sefd_file = text.trim() || defaultSefd;
                   onChange((prev) => {
                     const noise = prev.config.noise_injection;
                     return {
                       ...prev,
                       config: {
                         ...prev.config,
-                        noise_injection: { enabled: !!noise?.enabled && !!sefd_file.trim(), sefd_file: sefd_file || null, eta_c: noise?.eta_c ?? 0.88 },
+                        noise_injection: {
+                          enabled: !!sefd_file && (!!noise?.enabled || (noSefdData && noiseMode === "none")),
+                          sefd_file,
+                          eta_c: noise?.eta_c ?? 0.88,
+                        },
                       },
                     };
                   });
