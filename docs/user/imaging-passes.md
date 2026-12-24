@@ -13,7 +13,7 @@ A single SKASim observation can run one or more **imaging passes** (for example,
 4. **Mode** — **Auto**, **Continuum (MFS)**, or **Cube**.
 5. **Geometry inputs** — choose which two of `(FoV, pixels, cell)` you type in.
 6. **Field of view and image size** — active geometry parameters.
-7. **Suggest buttons** — auto-fill FoV (primary beam) and/or cell (`PSF / 5`).
+7. **Suggest buttons** — fill in the FoV (primary beam), the cell (`PSF / 5`), or both.
 8. **Briggs robust weighting** — slider from `−2.0` (uniform-like) to `+2.0` (natural-like), with ticks every `0.5`.
 9. **uv range** — dual-handle slider synced with `-minuv-l` and `-maxuv-l`.
 10. **Additional WSClean parameters** — expandable drawer for CLEAN iterations, `mgain`, masks, `channels_out`, and toggles.

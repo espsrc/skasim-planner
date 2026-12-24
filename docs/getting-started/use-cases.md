@@ -11,7 +11,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 1. Open **Quick setup… → MID AA2 continuum** (or select **SKA-MID** → assembly **AA\*** for 144 dishes).
 2. In **Spectral setup**, select **Continuum** and click **2** (Band 2: `1355 MHz`, `810 MHz` BW, `64 ch`).
 3. In **Observation time**, enter `3` in **Time for rms** (`µJy`), select **Continuum**, and click **Solve** to compute the required integration time.
-4. Open **Imaging passes**, click **Suggest → FoV + Cell** to frame the primary beam with $\sim 4$ pixels across the PSF minor axis, and adjust **Briggs robust** between `−0.5` (higher resolution) and `+0.5` (higher sensitivity).
+4. Open **Imaging passes**, click **Suggest → FoV + Cell** to frame the primary beam with at least 4 pixels across the PSF minor axis, and adjust **Briggs robust** between `−0.5` (higher resolution) and `+0.5` (higher sensitivity).
 5. Open **Imaging effects** and turn on **CLEAN residuals** and **Calibration errors** (**Typical**, `2% / 5°`, `60 s`).
 
 **What to look at:**
@@ -62,7 +62,7 @@ These short, concrete recipes show how to use `skasim-planner` for common radio-
 
 **Goal:** Compare sensitivity, PSF, and primary-beam field of view on e-MERLIN when including or excluding the 76.2 m Lovell dish.
 
-1. In **Telescope**, click **e-MERLIN** (7 antennas, $B_{\max} = 217.5\,\mathrm{km}$).
+1. In **Telescope**, click **e-MERLIN** (7 antennas, $B_{\max} = 217.5\,\mathrm{km}$). The default target (Dec −30°) stays below the 15° elevation limit there: click **Move target to Dec +23°** in the message, or enter a northern **Phase centre**.
 2. Under **Configuration**, switch between:
    - **e-MERLIN with Lovell — 7 ant** (Lovell 76.2 m has `SEFD = 40 Jy` in L-band, dominating natural sensitivity and shrinking the effective primary beam to `~14.9′` at `1.51 GHz`).
    - **e-MERLIN without Lovell — 6 ant** (flags Lovell automatically; all remaining dishes are 25–32 m, widening the effective primary beam to `~27′` while increasing natural RMS).

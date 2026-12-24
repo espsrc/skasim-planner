@@ -10,7 +10,7 @@ On wide screens (`≥ 1440 px`), the **Results** column sits on the right; press
 
 - **Plan card:** summarises active telescope, site latitude, active/total stations, dish diameters, $B_{\max}$, frequency/bandwidth/channels, duration & dump $\tau$, target coordinates & transit elevation, and active pass FoV/pixels/cell.
 - **Hero KPI:** **Continuum rms** for the active pass, showing `natural × weighting` underneath.
-- **KPI tiles:** **Channel rms**, **$\Delta T_b$** (brightness temperature RMS), **PSF** ($\theta_{\mathrm{maj}} \times \theta_{\mathrm{min}}$ and PA), **PB FWHM**, **Largest scale** (LAS), **Transit el.** (turns amber if part of the track falls below minimum elevation, red if target never rises), **MS size**, and **Dumps**.
+- **KPI tiles:** **Channel rms**, **$\Delta T_b$** (brightness temperature RMS), **PSF** ($\theta_{\mathrm{maj}} \times \theta_{\mathrm{min}}$ and PA), **PB FWHM**, **Largest scale** (LAS), **Transit el.** (turns amber if part of the track falls below the minimum elevation), **MS size**, and **Dumps**.
 - **Checks:** filterable list of Errors, Warnings, and Info notes (see [Diagnostics & Checks](diagnostics.md)).
 
   When the plan cannot be computed (for example, the target stays below the minimum elevation), the results show `—`, the plots are empty, the header says **Not updated**, and **Checks** gives the reason. Numbers from an earlier plan are never kept on screen.
