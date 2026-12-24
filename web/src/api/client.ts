@@ -13,6 +13,9 @@ export interface SolveTimeResponse {
   duration_s: number;
   current_rms_jy: number;
   target_rms_jy: number;
+  /** Rms of the plan with the solved duration, and whether it is the target or less. */
+  reached_rms_jy: number;
+  reached: boolean;
   /** effective mode actually used (auto resolved server-side) */
   mode: "continuum" | "channel";
   /** Time above the minimum elevation that the solved duration contains (s). */
@@ -22,7 +25,7 @@ export interface SolveTimeResponse {
 
 /** Outcome reported back to the Setup panel for inline feedback. */
 export type SolveOutcome =
-  | { ok: true; durationS: number; mode: "continuum" | "channel"; targetRmsJy: number; onSourceS?: number }
+  | { ok: true; durationS: number; mode: "continuum" | "channel"; targetRmsJy: number; onSourceS?: number; reachedRmsJy: number; reached: boolean }
   | { ok: false; error: string };
 
 export interface HealthInfo {

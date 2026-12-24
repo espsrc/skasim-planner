@@ -1909,15 +1909,39 @@ def build_router() -> APIRouter:
             raise HTTPException(
                 422, "Solving integration time requires a known positive noise level."
             )
-        # The noise integrates only the time above the elevation limit: scale the on-source
-        # time, then find the track duration (same start rule) that contains it.
-        on_source_s = solve_time_for_rms(run.on_source_time_s, current_rms, req.target_rms_jy)
-        solved_s = observation_time_for_on_source(run, on_source_s)
+
+        def at(duration_s: int) -> tuple[float, float]:
+            """On-source time and rms of the plan with this duration."""
+            observation = {**req.config["observation"], "observation_time_s": duration_s}
+            config = {**req.config, "observation": observation}
+            trial, _ = _resolve_from_request(
+                req.model_copy(update={"config": config}), store, allow_external_paths=trusted_local
+            )
+            weights = compute_weights(trial, compute_uv_samples(trial), tag, exact=req.exact)
+            _, continuum, channel = _sensitivity(trial, weights, req.channel, tag=tag)
+            return trial.on_source_time_s, channel if effective_mode == "channel" else continuum
+
+        # Only the time above the elevation limit integrates: scale it as 1/rms^2, then take the
+        # shortest track (same start rule) that contains it. A longer track also changes the uv
+        # coverage and so the weighting, so repeat with its own rms.
+        on_source_s, rms = run.on_source_time_s, current_rms
+        try:
+            for _ in range(5):
+                wanted_s = solve_time_for_rms(on_source_s, rms, req.target_rms_jy)
+                duration_s = max(1, round(observation_time_for_on_source(run, wanted_s)))
+                on_source_s, rms = at(duration_s)
+                if abs(rms / req.target_rms_jy - 1) < 0.005:
+                    break
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=error_text(exc)) from exc
         return {
-            "duration_s": int(round(solved_s)),
+            "duration_s": duration_s,
             "on_source_time_s": on_source_s,
             "current_rms_jy": current_rms,
             "target_rms_jy": req.target_rms_jy,
+            # The longest track (30 d) may not be enough; a few seconds may be more than enough.
+            "reached_rms_jy": rms,
+            "reached": bool(rms <= req.target_rms_jy * 1.01),
             "mode": effective_mode,
             "provenance": est.sensitivity_provenance.value,
         }

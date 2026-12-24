@@ -110,7 +110,7 @@ If the whole track is below the limit (or the target never rises), the estimates
 
 ### Time for rms solver
 
-Enter a target image RMS in **µJy/beam**, choose **Auto** (per-channel in `cube` mode, continuum otherwise), **Continuum**, or **Per channel**, and click **Solve**. The backend solves $T_{\mathrm{new}} = T \cdot (\sigma / \sigma_{\mathrm{target}})^2$ for the on-source time $T$ above the minimum elevation, then returns the shortest track (same start rule) that contains $T_{\mathrm{new}}$ above the limit (clamped to `[1 s, 30 d]`), and updates the plan duration immediately. When the target sets, the solved duration is longer than the on-source time, and the message shows both.
+Enter a target image RMS in **µJy/beam**, choose **Auto** (per-channel in `cube` mode, continuum otherwise), **Continuum**, or **Per channel**, and click **Solve**. The planner scales the on-source time $T$ above the minimum elevation as $T_{\mathrm{new}} = T \cdot (\sigma / \sigma_{\mathrm{target}})^2$ and takes the shortest track (same start rule) that contains $T_{\mathrm{new}}$ above the limit. A longer track also changes the weighting, so it repeats this with the new track until the rms is within 0.5% of the target, and then updates the plan duration. The longest duration is 30 days. When that is not enough, the message says which rms 30 days give. When the target sets, the solved duration is longer than the on-source time, and the message shows both.
 
 ---
 

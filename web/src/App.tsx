@@ -1448,7 +1448,8 @@ export function App() {
         },
       }));
       const effective = res.mode ?? (mode === "channel" ? "channel" : "continuum");
-      return { ok: true, durationS: res.duration_s, mode: effective, targetRmsJy, onSourceS: res.on_source_time_s };
+      return { ok: true, durationS: res.duration_s, mode: effective, targetRmsJy, onSourceS: res.on_source_time_s,
+        reachedRmsJy: res.reached_rms_jy, reached: res.reached };
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       return {

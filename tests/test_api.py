@@ -87,7 +87,9 @@ def test_resolve_estimate_psf_uv_and_binary_preview():
             json={**req, "target_rms_jy": ebody["kpis"]["continuum_rms_jy"]["value"] / 2},
         )
         assert st.status_code == 200
-        assert st.json()["duration_s"] == 7200
+        # Four times 1800 s would give slightly less than half the rms: the weighting changes.
+        assert st.json()["duration_s"] == pytest.approx(7200, rel=0.03)
+        assert st.json()["reached"]
         assert st.json()["mode"] == "continuum"
 
         st_hi = client.post(

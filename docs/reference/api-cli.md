@@ -27,7 +27,7 @@ All endpoints are served under `/api` by FastAPI (`skasim_planner.api.app.create
 | `GET` | `/api/models/{model_id}/catalogue` | Downloads a stored `component_sky_model` as formatted SKASim JSON. |
 | `POST` | `/api/resolve` | Validates a configuration and returns resolved spectral grid, geometry, active stations, primary beam, and diagnostic checks. |
 | `POST` | `/api/estimate` | Runs full observation estimation (sensitivity KPIs, PSF metrics, PB curve, elevation track, smearing, apparent spectra, detectability, checks). |
-| `POST` | `/api/solve-time` | Solves for the observation duration (`1 s`–`30 d`) required to reach a target continuum or per-channel RMS; only time above `min_el_deg` integrates, and the response includes `on_source_time_s`. |
+| `POST` | `/api/solve-time` | Solves for the observation duration (`1 s`–`30 d`) required to reach a target continuum or per-channel RMS; only time above `min_el_deg` integrates, and the response includes `on_source_time_s`, the rms of that duration (`reached_rms_jy`), and `reached`, which is `false` when 30 days are not enough. |
 | `POST` | `/api/psf` | Computes the 512² synthesised PSF image, display patch, principal-axis cuts, fitted ellipse, and radial UV weight histogram. |
 | `POST` | `/api/uv` | Computes the display `(u, v)` coverage sample set and active baseline range. |
 | `POST` | `/api/preview` | Renders an interactive `float32` Fourier sky preview (`restored`, `dirty`, `apparent`, `model`) with optional smearing, CLEAN residuals, calibration errors, and PB correction. |

@@ -1,5 +1,6 @@
 """Elevation mask: estimates integrate only the track time above the minimum elevation."""
 
+import json
 import math
 
 import numpy as np
@@ -305,3 +306,39 @@ def test_background_sources_follow_min_elevation():
         assert res.status_code == 200, res.text
         pb[el] = res.json()["summary"]["pb_fwhm_deg"]
     assert pb[30.0] < pb[15.0] * 0.95
+
+
+@pytest.mark.parametrize("case", ["VLA-A", "MID, sets", "cube"])
+def test_solved_duration_gives_the_target_rms(case):
+    """The solved plan has the target rms, although its weighting differs from the first plan's."""
+    vla = case == "VLA-A"
+    cfg = _cfg(40 if vla else -30, 3600)
+    if vla:
+        cfg |= {"telescope": "VLA", "telescope_version": "a"}
+    cfg["imaging"] = [
+        {"tag": "a", "imager": "wsclean", "fov_deg": 0.3, "pixels": 2048, "robust": -0.5}
+        | {"spectral_mode": "cube" if case == "cube" else "continuum"}
+    ]
+    kpi = "channel_rms_jy" if case == "cube" else "continuum_rms_jy"
+    with TestClient(create_app()) as client:
+
+        def rms(config):
+            response = client.post("/api/estimate", json={"config": config})
+            assert response.status_code == 200, response.text
+            return response.json()["kpis"][kpi]["value"]
+
+        first = rms(cfg)
+        for factor in (0.3, 1.7):
+            body = {"config": cfg, "target_rms_jy": first * factor}
+            solved = client.post("/api/solve-time", json=body).json()
+            again = json.loads(json.dumps(cfg))
+            again["observation"]["observation_time_s"] = solved["duration_s"]
+            assert solved["reached"]
+            assert rms(again) == pytest.approx(solved["reached_rms_jy"], rel=1e-9)
+            assert solved["reached_rms_jy"] == pytest.approx(first * factor, rel=0.01)
+
+        # 30 days are not enough: the answer says what they give.
+        body["target_rms_jy"] = first / 1000
+        solved = client.post("/api/solve-time", json=body).json()
+        assert solved["duration_s"] == 30 * 86400 and not solved["reached"]
+        assert solved["reached_rms_jy"] > 10 * body["target_rms_jy"]

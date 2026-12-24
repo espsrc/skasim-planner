@@ -26,6 +26,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **The estimates use the weighting SKASim runs.** `-weight natural` and `-weight uniform` changed the planner's numbers although SKASim always runs Briggs weighting; now the pass's robust value applies and Checks says so (use `-weight briggs 5` for natural weighting). Flags such as `-weight` or `-niter` inside an imported `wsclean_command`, which SKASim overrides, no longer change the plan either.
 - **Checks lists the WSClean flags that the estimates do not include,** such as `-super-weight` or a misspelt flag. The double-dash forms (`--weight`) are read like the single-dash ones.
 - **The smearing table shows the image edge of the active pass only.** The rows of the other passes were computed with the active pass's beam: the same edge read 61.7 % or 5.4 % depending on which pass was active.
+- **Time for rms gives a plan that reaches the target.** It repeats the calculation with the weighting of the new track (the result used to miss the target by 9 % for a 39 h VLA-A track), and when 30 days are not enough it says which rms they give.
 
 ### Robustness
 

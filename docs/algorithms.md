@@ -170,7 +170,7 @@ FITS and CASA input models use full astropy WCS transforms (`wcs_pixel_to_icrs_d
   ΔT_b = σ · 10⁻²⁶ · λ² / (2 · k_B · Ω_b)   [K],   k_B = 1.380649 × 10⁻²³ J/K
   T_new = clip( T · (σ / σ_target)², 1 s, 30 d )
   ```
-  `ΔT_b` uses `σ_chan` in `cube` mode and `σ_cont` in `continuum` mode. `T` and `T_new` are on-source times; `/api/solve-time` returns the shortest track with the run's start rule whose time above the limit reaches `T_new` (`skasim_adapter.py::observation_time_for_on_source`, bisection, capped at 30 d), plus `on_source_time_s`.
+  `ΔT_b` uses `σ_chan` in `cube` mode and `σ_cont` in `continuum` mode. `T` and `T_new` are on-source times; `/api/solve-time` repeats the step with the weighting of the new track until the rms is within 0.5% of the target (at most 5 times) and returns the shortest track with the run's start rule whose time above the limit reaches `T_new` (`skasim_adapter.py::observation_time_for_on_source`, bisection, capped at 30 d), plus `on_source_time_s`.
 
 #### Station SEFD sources (`registry.py::station_sefds`)
 

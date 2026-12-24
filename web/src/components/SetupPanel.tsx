@@ -507,18 +507,18 @@ export const SetupPanel = memo(function SetupPanel({
       setSolveStatus({ kind: "err", text: res.error });
       return;
     }
-    // The backend solver caps at 30 d; reaching the cap means the target is impractical.
-    const atCap = res.durationS >= MAX_TIME_S;
     // Only the time above the minimum elevation integrates; say so when it differs.
     const onSource = res.onSourceS != null && res.durationS - res.onSourceS > 1
       ? ` (${fmtDuration(res.onSourceS)} above ${state.min_el_deg}°)`
       : "";
-    setSolveStatus({
-      kind: atCap ? "err" : "ok",
-      text: `✓ ${atCap ? "≥ " : ""}${fmtDuration(res.durationS)}${onSource} reaches ${fmtJy(res.targetRmsJy, "/b")} ` +
-        `${res.mode === "channel" ? "per channel" : "continuum"} rms` +
-        (atCap ? " · hit the 30 d solver limit — target rms is impractical with this setup" : ""),
-    });
+    const got = `${fmtJy(res.reachedRmsJy, "/b")} ${res.mode === "channel" ? "per channel" : "continuum"} rms`;
+    // The longest duration is 30 d: say what it gives when that is not enough.
+    setSolveStatus(res.reached
+      ? { kind: "ok", text: `✓ ${fmtDuration(res.durationS)}${onSource} reaches ${got}` }
+      : {
+        kind: "err",
+        text: `Target not reached: ${fmtDuration(res.durationS)}${onSource}, the longest duration, gives ${got}, not ${fmtJy(res.targetRmsJy, "/b")}.`,
+      });
   };
   const setObservation = (patch: Partial<Observation>) => onReceiverChange((prev) => ({
     ...prev,
