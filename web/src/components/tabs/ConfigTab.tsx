@@ -15,6 +15,7 @@ import {
 import { downloadTextFile } from "../../utils/canvasExport";
 import { copyText } from "../../utils/clipboard";
 import { fmtBytes } from "../../utils/format";
+import { mergeEdits } from "../../utils/mergeConfig";
 import { BufferedNumberInput, BufferedTextInput } from "../BufferedNumberInput";
 import { Icon, type IconName } from "../Icons";
 import { ProvenanceBadge } from "../ProvenanceBadge";
@@ -50,6 +51,15 @@ interface Props {
   onDownloadBundle: (opts: { mergeCatalogues?: boolean; configText?: string }) => Promise<void>;
   /** Apply an edited config JSON to the plan (keeps sky models, flags and view); returns notes. */
   onApplyEdits: (rawJson: string) => Promise<DiagnosticCheck[]>;
+  /** Unapplied edits of the config, kept by the page while other tabs are open. */
+  draft: ConfigDraft | null;
+  onDraftChange: (draft: ConfigDraft | null) => void;
+}
+
+export interface ConfigDraft {
+  text: string;
+  /** The generated config the edits started from. */
+  base: string;
 }
 
 /* ------------------------------------------------------------------ */
@@ -177,6 +187,8 @@ export function ConfigTab({
   onOpenFile,
   onDownloadBundle,
   onApplyEdits,
+  draft: savedDraft,
+  onDraftChange,
 }: Props) {
   const [exportedJson, setExportedJson] = useState("");
   const [files, setFiles] = useState<ExportFile[]>([]);
@@ -195,7 +207,7 @@ export function ConfigTab({
   const [dragOver, setDragOver] = useState(false);
   const [copied, copy] = useCopy();
   // Editor: `draft` is the edited text (null: show the generated config).
-  const [draft, setDraft] = useState<string | null>(null);
+  const draft = savedDraft?.text ?? null;
   const [applying, setApplying] = useState(false);
   const [applyResult, setApplyResult] = useState<{ ok: boolean; message: string; checks: DiagnosticCheck[] } | null>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -249,7 +261,11 @@ export function ConfigTab({
 
   const text = draft ?? exportedJson;
   const dirty = draft !== null && draft !== exportedJson;
+  /** The plan was changed elsewhere (setup panel, sky models) after the editing began. */
+  const planChanged = dirty && exportedJson !== "" && savedDraft?.base !== exportedJson;
   const parseError = useMemo(() => (dirty ? jsonError(draft) : null), [dirty, draft]);
+  /** The current config is still being generated, so the edits cannot be merged into it yet. */
+  const awaitingPlan = exportedJson === "" && !exportErr;
   const errorLine = parseError?.line ?? null;
   const highlighted = useMemo(() => (text ? highlightJson(text, errorLine) : null), [text, errorLine]);
   const lineCount = text ? text.split("\n").length : 0;
@@ -270,29 +286,26 @@ export function ConfigTab({
   };
 
   const editText = (next: string) => {
-    setDraft(next);
+    onDraftChange({ text: next, base: savedDraft?.base ?? exportedJson });
     setApplyResult(null);
   };
   const discardEdits = () => {
-    setDraft(null);
+    onDraftChange(null);
     setApplyResult(null);
   };
   const applyEdits = async () => {
-    if (!dirty || parseError || applying || draft === null) return;
+    if (!dirty || parseError || applying || awaitingPlan || !savedDraft) return;
+    const base = JSON.parse(savedDraft.base) as Record<string, unknown>;
+    const edited = JSON.parse(savedDraft.text) as Record<string, unknown>;
     // Sky models live in the planner session (Target & sky models), not in this JSON.
-    const edited = JSON.parse(draft) as Record<string, unknown>;
-    let modelsEdited = false;
-    try {
-      const generated = JSON.parse(exportedJson) as Record<string, unknown>;
-      modelsEdited = JSON.stringify(generated.models ?? null) !== JSON.stringify(edited.models ?? null);
-    } catch {
-      /* generated config not available: nothing to compare */
-    }
-    delete edited.models;
+    const modelsEdited = JSON.stringify(base.models ?? null) !== JSON.stringify(edited?.models ?? null);
+    // The plan may have changed since the editing began: only what was edited here is applied.
+    const merged = exportedJson ? mergeEdits(base, edited, JSON.parse(exportedJson)) : edited;
+    if (typeof merged === "object" && merged !== null) delete (merged as Record<string, unknown>).models;
     setApplying(true);
     try {
-      const checks = await onApplyEdits(JSON.stringify(edited));
-      setDraft(null);
+      const checks = await onApplyEdits(JSON.stringify(merged));
+      onDraftChange(null);
       setApplyResult({
         ok: true,
         message: modelsEdited
@@ -773,14 +786,16 @@ export function ConfigTab({
             <span className="code-strip-msg">
               {parseError
                 ? `${parseError.line != null ? `Line ${parseError.line}: ` : ""}${parseError.message}`
-                : "Edited, not yet applied. Apply updates the whole plan; sky models, station flags and the view are kept."}
+                : planChanged
+                  ? "Edited, not yet applied. The plan has changed since you began: Apply keeps those changes and adds your edits; Discard shows the current config."
+                  : "Edited, not yet applied. Apply updates the whole plan; sky models, station flags and the view are kept."}
             </span>
             <button className="btn btn-sm btn-ghost" onClick={discardEdits} title="Discard the edits (Esc)">
               Discard
             </button>
             <button
               className="btn btn-sm btn-primary"
-              disabled={!!parseError || applying}
+              disabled={!!parseError || applying || awaitingPlan}
               onClick={() => void applyEdits()}
               title="Apply the edited config to the plan (Ctrl+S)"
             >

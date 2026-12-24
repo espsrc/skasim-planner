@@ -28,7 +28,7 @@ import { SetupPanel, type QuickPresetKind, type SetupSection } from "./component
 import { SourceBuilderModal } from "./components/SourceBuilderModal";
 import { ArrayPsfTab } from "./components/tabs/ArrayPsfTab";
 import { BeamTrackTab } from "./components/tabs/BeamTrackTab";
-import { ConfigTab } from "./components/tabs/ConfigTab";
+import { ConfigTab, type ConfigDraft } from "./components/tabs/ConfigTab";
 import {
   DEFAULT_SKY_DISPLAY,
   MAX_SKY_ZOOM,
@@ -440,6 +440,7 @@ export function App() {
     setArrayView((v) => ({ ...v, ...patch })), []);
   const handleSetupUiChange = useCallback((patch: Partial<SetupUi>) =>
     setSetupUi((v) => ({ ...v, ...patch })), []);
+  const [configDraft, setConfigDraft] = useState<ConfigDraft | null>(null);
   const [resetKey, setResetKey] = useState(0);
   // Bumped by "Reset all" so every view refetches even if the state identity is unchanged.
   const [requestEpoch, setRequestEpoch] = useState(0);
@@ -1545,6 +1546,7 @@ export function App() {
     setFlagState({ telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
     applySessionUi(DEFAULT_SESSION_UI);
     setBuilderTarget(null);
+    setConfigDraft(null);
     setErrorBanner(null);
     setModelNotice(null);
     setResetKey((k) => k + 1);
@@ -1777,6 +1779,7 @@ export function App() {
       setModels((prev) => prev.filter((m) => !m.demo));
     }
     clearError("other");
+    setConfigDraft(null);
     const lost = res.models_not_loaded ?? [];
     setModelNotice(lost.length ? {
       title: "Sky models not loaded.",
@@ -1843,6 +1846,7 @@ export function App() {
     });
     applySessionUi(ui);
     setBuilderTarget(null);
+    setConfigDraft(null);
     setModelNotice(null);
     clearError("other");
     // Version-1 files never listed models: keep the current ones.
@@ -2615,6 +2619,8 @@ export function App() {
                 onOpenFile={openPlannerFile}
                 onDownloadBundle={downloadBundle}
                 onApplyEdits={applyConfigEdits}
+                draft={configDraft}
+                onDraftChange={setConfigDraft}
               />
             )}
           </div>
