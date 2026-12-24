@@ -518,6 +518,7 @@ export function App() {
   }, [theme]);
 
   // Initial bootstrap: health, telescopes, presets, default state + 3 demo models
+  const [bootAttempt, setBootAttempt] = useState(0);
   useEffect(() => {
     let active = true;
     Promise.all([api.health(), api.telescopes(), api.presets(), api.loadDemos(null, 150.0, -30.0)])
@@ -537,7 +538,7 @@ export function App() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [bootAttempt]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -2246,8 +2247,23 @@ export function App() {
     return (
       <div className="app-loading">
         <img src="/skasim-logo.png" alt="SKASim" className="app-loading-logo" />
-        <p>Loading the planner…</p>
-        {errorBanner && <p className="badge-err">{errorBanner}</p>}
+        {errorBanner ? (
+          <>
+            <p>The planner could not be loaded.</p>
+            <p className="badge-err" role="alert">{errorBanner}</p>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                setErrorBanner(null);
+                setBootAttempt((n) => n + 1);
+              }}
+            >
+              Try again
+            </button>
+          </>
+        ) : (
+          <p role="status">Loading the planner…</p>
+        )}
       </div>
     );
   }

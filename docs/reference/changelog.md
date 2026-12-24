@@ -35,6 +35,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - SEFD file: applied with Enter or on leaving the field. An empty field goes back to the telescope's own table instead of switching the noise off, and a path entered for a telescope without noise data turns the noise on.
 - Spectrum: the 5σ line is always inside the plots.
 - Phase centre: pressing Enter on an unknown name now looks it up online (CDS Sesame), as the docs said. Nothing is sent at any other time.
+- When the first load fails, the page says so and offers "Try again".
 
 ### Robustness
 
