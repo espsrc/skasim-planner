@@ -463,7 +463,7 @@ def test_measured_dr_consistent_across_zooms(compact_array):
 
 
 # Byte-for-byte reference digests and noise summaries captured from commit
-# b25293a45c9f49210a79acfa737f15ac009b0d4a with beam_model="skasim".
+# c8b705d04683b45b8e5e8a9f673c9364ce7e18b0 with beam_model="skasim".
 _PARITY_FILE = Path(__file__).parent / "data" / "calerrors_parity.json"
 
 

@@ -1,5 +1,5 @@
 {
-  "base_commit": "b25293a45c9f49210a79acfa737f15ac009b0d4a",
+  "base_commit": "c8b705d04683b45b8e5e8a9f673c9364ce7e18b0",
   "environment": {
     "blas_runtime_core": "SkylakeX",
     "blas_threads": 1,
@@ -32,24 +32,24 @@
       "sigma_jy": 0.0
     },
     "z1-dirty-sm0-res0": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "06e8a503389704505abd21264d969fe2f6fcb7ec6986d1b9fc3c20cea2c2f175",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "7c6d731a7fcb2314341c20395adb57744fd057c504b02d6128dcfeb12ba01a8d",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-dirty-sm0-res1": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "06e8a503389704505abd21264d969fe2f6fcb7ec6986d1b9fc3c20cea2c2f175",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "7c6d731a7fcb2314341c20395adb57744fd057c504b02d6128dcfeb12ba01a8d",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-dirty-sm1-res0": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "d7b21522cd08b153d7a47177991d6206e2320bb8173253bed2187ff05ca29af1",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "22a863af6bf61cc528fac1ddc0aacb375e202c4edba4eca4e471be10b3a7bf4f",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-dirty-sm1-res1": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "d7b21522cd08b153d7a47177991d6206e2320bb8173253bed2187ff05ca29af1",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "22a863af6bf61cc528fac1ddc0aacb375e202c4edba4eca4e471be10b3a7bf4f",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-model-sm0-res0": {
       "expected_sigma_jy": 0.0,
@@ -72,24 +72,24 @@
       "sigma_jy": 0.0
     },
     "z1-restored-sm0-res0": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "95c31b168a5e454eb5203a9c47c223efa778e8dc9c3d129452b783efb79c5dc1",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "8d98f35102d77e983f23d3adc40406616d1e0959208d5c6d0b35c2f1a8a41bb5",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-restored-sm0-res1": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "482821341a8163e00a266ca69540e31f27667702522cdf4efc6dbf94e82dc179",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "727ad764ed6f521d1b2204e33f0d8194cad413661e104ba9066d985c661ba628",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-restored-sm1-res0": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "95c31b168a5e454eb5203a9c47c223efa778e8dc9c3d129452b783efb79c5dc1",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "8d98f35102d77e983f23d3adc40406616d1e0959208d5c6d0b35c2f1a8a41bb5",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z1-restored-sm1-res1": {
-      "expected_sigma_jy": 4.563519996032343e-07,
-      "sha256": "ac75379a465a28080081d77dbf891c32322ffdbf3da73696ddc492003bd8dbc8",
-      "sigma_jy": 4.4369275022068024e-07
+      "expected_sigma_jy": 2.443277479901727e-07,
+      "sha256": "286f4105d55c95272928fed00f058eceac43980196d0147cecb639cadcc49c55",
+      "sigma_jy": 2.602199392244137e-07
     },
     "z4-apparent-sm0-res0": {
       "expected_sigma_jy": 0.0,
@@ -112,24 +112,24 @@
       "sigma_jy": 0.0
     },
     "z4-dirty-sm0-res0": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "3565c10bd6d270bccfd36f85177af7b0296431f882a6364449452e877da06324",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "5ae7d6b639f2ec21ab457c7398e9c36eefb7662b91cbd05b4d23c242d720c2f5",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-dirty-sm0-res1": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "3565c10bd6d270bccfd36f85177af7b0296431f882a6364449452e877da06324",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "5ae7d6b639f2ec21ab457c7398e9c36eefb7662b91cbd05b4d23c242d720c2f5",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-dirty-sm1-res0": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "28dee11970f0377a1b15ad45389c53471d4e277744d2b17972f2d06d8a942eae",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "9bb83e400ad3f1fc907a5b5fc341195dfc9ec2970aad2580dbe4dc62c9e1f35b",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-dirty-sm1-res1": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "28dee11970f0377a1b15ad45389c53471d4e277744d2b17972f2d06d8a942eae",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "9bb83e400ad3f1fc907a5b5fc341195dfc9ec2970aad2580dbe4dc62c9e1f35b",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-model-sm0-res0": {
       "expected_sigma_jy": 0.0,
@@ -152,24 +152,24 @@
       "sigma_jy": 0.0
     },
     "z4-restored-sm0-res0": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "07f89c8f1740ab9004d2d923d5edb6a534b7253023f67d2744d35389ab78f791",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "3654305ebe17b2023e755127b7609f2ce3f4732009af7d486d9fd2637181bd20",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-restored-sm0-res1": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "1c431f9128d799dfb6778c77e8b80e3d0d86f4ef490839ebf624c50b0dffd0e3",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "0a69a0b3b25db9b74c474c8ba37e0c4356593c0f5d1e081ca77c15409372c508",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-restored-sm1-res0": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "07f89c8f1740ab9004d2d923d5edb6a534b7253023f67d2744d35389ab78f791",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "3654305ebe17b2023e755127b7609f2ce3f4732009af7d486d9fd2637181bd20",
+      "sigma_jy": 7.976434061934449e-07
     },
     "z4-restored-sm1-res1": {
-      "expected_sigma_jy": 1.3895926131127566e-06,
-      "sha256": "3f9bf5bb878fc3238bc1fbb8aaa8d83041dc2304ea94cd42d04cab32b3679169",
-      "sigma_jy": 1.4492878725361626e-06
+      "expected_sigma_jy": 7.821183306842848e-07,
+      "sha256": "67f7dbb2e5d0ebade3dc9cb04dc49d7ae9dbfea3c573c2ffd7cd271acaa3f740",
+      "sigma_jy": 7.976434061934449e-07
     }
   }
 }
