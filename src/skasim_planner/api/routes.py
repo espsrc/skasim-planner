@@ -63,7 +63,7 @@ from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
-from ..registry import BANDS, C_M_S, array_configurations, get_array, list_telescopes, station_sefds
+from ..registry import BANDS, C_M_S, array_configurations, get_array, list_telescopes
 from ..skasim_adapter import (
     DUMP_TIME_S,
     ComponentSkyModelEntry,
@@ -72,9 +72,12 @@ from ..skasim_adapter import (
     StaticStokesMapsModelEntry,
     _config_center,
     export_skasim_config,
+    generated_sefd_json,
+    generated_sefd_name,
     import_skasim_config,
     observation_time_for_on_source,
     resolve_run,
+    sefd_file_source,
 )
 from ..wsclean import wsclean_commands_payload
 from .schemas import (
@@ -184,8 +187,10 @@ def _verify_mutation_origin(request: Request, store: SessionStore) -> None:
                 )
 
 
-def _bundle_bytes(path: Path | SkyModelDescriptor) -> int | None:
+def _bundle_bytes(path: Path | SkyModelDescriptor | str) -> int | None:
     """Size of a model file or CASA image directory (None when gone); FITS size for a demo."""
+    if isinstance(path, str):
+        return len(path.encode())
     if isinstance(path, SkyModelDescriptor):
         nbytes = 0 if path.data is None else int(np.asarray(path.data).size) * 4
         return (nbytes // 2880 + 2) * 2880  # header block + padded data
@@ -2267,25 +2272,20 @@ def build_router() -> APIRouter:
     def generate_sefd(req: SEFDRequest):
         try:
             array = get_array(req.telescope, req.telescope_version)
-            table = station_sefds(array, req.frequency_mhz, req.bandwidth_mhz, req.low_model)
+            table, text = generated_sefd_json(
+                array, req.frequency_mhz, req.bandwidth_mhz, req.low_model
+            )
         except (ValueError, KeyError) as exc:
             raise HTTPException(422, error_text(exc)) from exc
-        antennas = [
-            {
-                "name": table.antenna_names[i - 1] if table.antenna_names else f"station{i:03d}",
-                "sefd_jy": float(value),
-            }
-            for i, value in enumerate(table.value, 1)
-        ]
         filename = (
             table.skasim_file.rsplit("/", 1)[-1]
             if table.skasim_file
-            else f"{array.name.lower()}-band{table.band.id}-sefd.json"
+            else generated_sefd_name(array, req.frequency_mhz)
         )
         return {
             "filename": filename,
-            "json": json.dumps({"antennas": antennas}, indent=2),
-            "n_stations": len(antennas),
+            "json": text,
+            "n_stations": len(table.value),
             "band": table.band.id,
             "provenance": table.provenance.value,
         }
@@ -2295,13 +2295,14 @@ def build_router() -> APIRouter:
 
         Catalogues the planner generates go to ``catalogues``. ``files`` maps every other
         relative path in the config to its source: a file or CASA directory in the session
-        store, or an in-memory model (the demos) that is written as FITS on demand. Paths
+        store, an in-memory model (the demos) that is written as FITS on demand, or the text of
+        an SEFD table. Paths
         outside the session (attached from the server's disk) stay absolute in the config and
         are listed under ``external``.
         """
         config = dict(req.config)
         catalogues: dict[str, list[dict[str, Any]]] = {}
-        files: dict[str, Path | SkyModelDescriptor] = {}
+        files: dict[str, Path | SkyModelDescriptor | str] = {}
         external: list[str] = []
         component_catalogue_count = 0
 
@@ -2461,6 +2462,27 @@ def build_router() -> APIRouter:
                 ):
                     config.pop(key, None)
                 config["models"] = models
+        noise = config.get("noise_injection")
+        if isinstance(noise, dict) and isinstance(table := noise.get("sefd_file"), str) and table:
+            trusted = _store(request).allow_local_paths and _is_trusted_loopback_request(request)
+            try:
+                source = sefd_file_source(
+                    SimConfig.model_validate(config),
+                    low_model=req.low_model,
+                    base_dir=".",
+                    allow_external_paths=trusted,
+                )
+            except (ValidationError, ValueError, KeyError) as exc:
+                raise HTTPException(status_code=422, detail=error_text(exc)) from exc
+            if source is None:
+                external.append(table)
+            else:
+                pure = PurePosixPath(table)
+                if pure.is_absolute() or pure.parts[:1] == ("~",) or ".." in pure.parts:
+                    table = f"data/sefd/{pure.name}"
+                table = claim(table)
+                files[table] = source
+                config["noise_injection"] = {**noise, "sefd_file": table}
         try:
             text = export_skasim_config(config, extra_flags=req.extra_flags)
         except (ValidationError, ValueError) as exc:
@@ -2476,6 +2498,8 @@ def build_router() -> APIRouter:
     @router.post("/config/export")
     def api_config_export(req: ConfigExportRequest, request: Request) -> dict[str, Any]:
         out = _export_config(req, request)
+        parsed = json.loads(out["json"])
+        sefd_path = (parsed.get("noise_injection") or {}).get("sefd_file")
         manifest = [
             {
                 "path": p,
@@ -2486,12 +2510,17 @@ def build_router() -> APIRouter:
             }
             for p, rows in out["catalogues"].items()
         ] + [
-            {"path": p, "source": "session", "sources": None, "bytes": _bundle_bytes(src)}
+            {
+                "path": p,
+                "source": "sefd" if p == sefd_path else "session",
+                "sources": None,
+                "bytes": _bundle_bytes(src),
+            }
             for p, src in out["files"].items()
         ]
         return {
             "json": out["json"],
-            "parsed": json.loads(out["json"]),
+            "parsed": parsed,
             "catalogues": out["catalogues"],
             "component_catalogue_count": out["component_catalogue_count"],
             "files": manifest,
@@ -2530,6 +2559,8 @@ def build_router() -> APIRouter:
                         zf.writestr(f"{root}/{path}", model_fits_bytes(src))
                     except ValueError as exc:
                         raise HTTPException(422, error_text(exc)) from exc
+                elif isinstance(src, str):
+                    zf.writestr(f"{root}/{path}", src)
                 elif src.is_dir():  # CASA image directories
                     for f in sorted(src.rglob("*")):
                         if f.is_file():

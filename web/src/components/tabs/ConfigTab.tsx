@@ -206,7 +206,7 @@ export function ConfigTab({
     setFiles([]);
     setExternalFiles([]);
     setExportErr(null);
-    inSession((sid, ids) => api.exportConfig(state.config, state.extra_flags, sid, ids, mergeCatalogues))
+    inSession((sid, ids) => api.exportConfig(state.config, state.extra_flags, sid, ids, mergeCatalogues, state.low_model))
       .then((res) => {
         if (!active) return;
         setExportedJson(res.json);
@@ -222,7 +222,7 @@ export function ConfigTab({
     return () => {
       active = false;
     };
-  }, [state.config, state.extra_flags, inSession, modelIds, mergeCatalogues]);
+  }, [state.config, state.extra_flags, inSession, modelIds, mergeCatalogues, state.low_model]);
 
   // WSClean commands (SKASim rule), refreshed with the plan.
   const [ws, setWs] = useState<WscleanCommandsResponse | null>(null);
@@ -539,7 +539,9 @@ export function ConfigTab({
                     title={
                       f.source === "generated"
                         ? `${f.path}: component catalogue written by the planner (${(f.sources ?? 0).toLocaleString()} sources)`
-                        : `${f.path}: sky-model file from this session`
+                        : f.source === "sefd"
+                          ? `${f.path}: noise table (SEFD per station)`
+                          : `${f.path}: sky-model file from this session`
                     }
                   >
                     <Icon name="file" size={15} />
@@ -548,7 +550,7 @@ export function ConfigTab({
                   </li>
                 ))}
                 {externalFiles.map((f) => (
-                  <li key={f} className="file-row is-ext" title="An absolute path on the server: the config points to it, it is not copied into the bundle">
+                  <li key={f} className="file-row is-ext" title="The config points to this file, but it is not copied into the bundle">
                     <Icon name="alert" size={15} />
                     <span className="file-name mono">{f}</span>
                     <span className="file-meta">not bundled</span>
@@ -557,7 +559,7 @@ export function ConfigTab({
               </ul>
               {externalFiles.length > 0 && (
                 <p className="cfg-note cfg-note-gap">
-                  Files loaded from a server path stay where they are: run SKASim on a machine that can read them.
+                  These files stay where they are: run SKASim on a machine that can read them.
                 </p>
               )}
             </div>

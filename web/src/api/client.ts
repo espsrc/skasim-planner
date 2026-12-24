@@ -283,8 +283,9 @@ export interface PlannerState {
 /** A file referenced by an exported SKASim config. */
 export interface ExportFile {
   path: string;
-  /** "generated": a catalogue the planner writes; "session": a sky-model file (or demo). */
-  source: "generated" | "session";
+  /** "generated": a catalogue the planner writes; "session": a sky-model file (or demo);
+   * "sefd": the station noise table. */
+  source: "generated" | "session" | "sefd";
   /** Component count of a generated catalogue. */
   sources: number | null;
   bytes: number | null;
@@ -1024,6 +1025,7 @@ export const api = {
     session_id?: string | null,
     model_ids?: string[],
     merge_catalogues = true,
+    low_model?: PlannerState["low_model"],
   ) =>
     jsonReq<{
       json: string;
@@ -1037,7 +1039,7 @@ export const api = {
     }>("/api/config/export", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ config, extra_flags, session_id, model_ids, merge_catalogues }),
+      body: JSON.stringify({ config, extra_flags, session_id, model_ids, merge_catalogues, low_model }),
     }),
 
   /** Run bundle: zip of the config and every sky-model file it references. */
@@ -1047,6 +1049,7 @@ export const api = {
     session_id?: string | null;
     model_ids?: string[];
     merge_catalogues?: boolean;
+    low_model?: PlannerState["low_model"];
     /** Use this config text (edited in the Config tab) instead of the generated one. */
     config_text?: string;
     folder?: string;

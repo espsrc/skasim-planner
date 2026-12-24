@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import shlex
@@ -952,17 +953,32 @@ def _config_checks(
     if config.noise_injection.sefd_file is not None:
         path = config.noise_injection.sefd_file
         known_tables = skasim_metadata()["sefd_tables"]
-        if (
-            allow_external_paths
-            and path not in known_tables
-            and not _path_in(path, base_dir).is_file()
-        ):
-            add(
-                Severity.ERROR,
-                "missing_sefd_file",
-                "noise_injection.sefd_file",
-                f"SEFD file {path!r} is missing.",
-            )
+        readable = allow_external_paths and _path_in(path, base_dir).is_file()
+        if path not in known_tables and not readable:
+            fallback = "The sensitivity uses the planner's own table for this telescope, if any."
+            if array and path == generated_sefd_name(array, config.observation.frequency_mhz):
+                add(
+                    Severity.INFO,
+                    "generated_sefd_file",
+                    "noise_injection.sefd_file",
+                    f"SKASim has no SEFD table for this setup. The planner's own estimate goes "
+                    f"into the run bundle as {path}.",
+                )
+            elif allow_external_paths:
+                add(
+                    Severity.ERROR,
+                    "missing_sefd_file",
+                    "noise_injection.sefd_file",
+                    f"SEFD file {path!r} is missing. {fallback}",
+                )
+            else:
+                add(
+                    Severity.WARNING,
+                    "sefd_file_not_read",
+                    "noise_injection.sefd_file",
+                    f"This server does not read SEFD files by path, so {path!r} is not used and "
+                    f"is not in the run bundle. {fallback}",
+                )
         if array and path in known_tables and config.noise_injection.enabled:
             expected = next(
                 (name for name, file in DEFAULT_SEFD_FILES.items() if file == path),
@@ -1158,6 +1174,53 @@ class _AntennaSEFD(BaseModel):
 
 class _ExternalSEFD(BaseModel):
     antennas: list[_AntennaSEFD]
+
+
+def generated_sefd_name(array: TelescopeArray, freq_mhz: float) -> str | None:
+    """File name of the SEFD table the planner writes where SKASim ships none (SKA arrays)."""
+    band = pick_band(array.instrument, freq_mhz)
+    return band and f"{array.name.lower()}-band{band.id}-sefd.json"
+
+
+def _sefd_json(names: Sequence[str] | None, values: Iterable[float]) -> str:
+    antennas = [
+        {"name": names[i] if names else f"station{i + 1:03d}", "sefd_jy": float(value)}
+        for i, value in enumerate(values)
+    ]
+    return json.dumps({"antennas": antennas}, indent=2)
+
+
+def generated_sefd_json(
+    array: TelescopeArray, freq_mhz: float, bw_mhz: float, low_model: LowModel
+) -> tuple[StationSEFDs, str]:
+    """The planner's SEFD table of an array, and the same in SKASim's file format."""
+    table = station_sefds(array, freq_mhz, bw_mhz, low_model)
+    return table, _sefd_json(table.antenna_names, table.value)
+
+
+def sefd_file_source(
+    config: SimConfig, *, low_model: LowModel, base_dir: str | Path, allow_external_paths: bool
+) -> str | Path | None:
+    """The SEFD table a config names: its JSON text or its file, None if the planner has neither.
+
+    SKASim opens the path relative to the folder it runs in, so a run bundle needs a copy even of
+    the tables that come with SKASim's source code.
+    """
+    path = config.noise_injection.sefd_file or ""
+    if row := skasim_metadata()["sefd_tables"].get(path):
+        values = row["sefd_jy"] or [row["uniform_sefd_jy"]] * row["n_stations"]
+        return _sefd_json(row["antenna_names"], values)
+    if allow_external_paths and (file := _path_in(path, Path(base_dir))).is_file():
+        return file
+    array = get_array(config.telescope, config.telescope_version)
+    freq = config.observation.frequency_mhz
+    if path and path == generated_sefd_name(array, freq):
+        obs = config.observation
+        bandwidth = resolve_grid(
+            obs.bandwidth_mhz, obs.n_channels, obs.channel_width_mhz
+        ).bandwidth_mhz
+        return generated_sefd_json(array, freq, bandwidth, low_model)[1]
+    return None
 
 
 def _resolve_sefds(

@@ -1646,7 +1646,7 @@ export function App() {
     const { state: st } = cbDepsRef.current;
     if (!st) return;
     try {
-      const res = await inSession((sid, ids) => api.exportConfig(st.config, st.extra_flags, sid, ids, true), true);
+      const res = await inSession((sid, ids) => api.exportConfig(st.config, st.extra_flags, sid, ids, true, st.low_model), true);
       downloadTextFile(res.json, "skasim-plan.json", "application/json");
     } catch (e) {
       setErrorBanner(e instanceof Error ? e.message : String(e));
@@ -1663,6 +1663,7 @@ export function App() {
       session_id: sid,
       model_ids: ids,
       merge_catalogues: opts.mergeCatalogues ?? true,
+      low_model: st.low_model,
       config_text: opts.configText,
     }), true);
     downloadBlob(blob, "skasim-plan.zip");

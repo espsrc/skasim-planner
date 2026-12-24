@@ -18,6 +18,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - **Sky models no longer vanish when the server session ends:** results and exports used to go on without them. The planner now rebuilds the demo, background and builder models, and names the uploaded files to load again. On your own machine sessions no longer expire (`--session-ttl`).
 - **Importing a config no longer loses sky models without a word:** a config with an unknown telescope is refused and leaves the current models alone, and files that cannot be loaded are named with the reason.
 - **Uploaded catalogues keep their file name** in the model list, without an internal prefix.
+- **Run bundles contain the noise table (SEFD):** SKASim refused to load a bundle with thermal noise from the bundle's own folder, because the table was not in it. Custom tables and the planner's own tables (MID AA2, for example) are included too, and a table that cannot be read is reported.
 
 ### Robustness
 

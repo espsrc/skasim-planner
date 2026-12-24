@@ -73,7 +73,7 @@ Under **Export for SKASim** (in the **Config** tab) — or from the top-right **
 
 | Action | Output | Best used for |
 | --- | --- | --- |
-| **Download run bundle (`.zip`)** | `skasim-plan.zip` containing `skasim-plan/skasim-plan.json` plus every relative sky-model file (`models/*.json`, `models/*.fits`, etc.) | Moving a complete, self-contained simulation to a cluster or workstation running `skasim[sim]`. |
+| **Download run bundle (`.zip`)** | `skasim-plan.zip` containing `skasim-plan/skasim-plan.json` plus every relative sky-model file (`models/*.json`, `models/*.fits`, etc.) and the station noise table (`data/sefd/*.json`) | Moving a complete, self-contained simulation to a cluster or workstation running `skasim[sim]`. |
 | **Config only (`.json`)** | `skasim-plan.json` | Updating just the configuration when sky-model files are already on disk. |
 | **WSClean commands (`.sh`)** | `wsclean_commands.sh` | Re-imaging the Measurement Set of a finished SKASim run by hand, or checking which WSClean flags SKASim will use. |
 

@@ -142,6 +142,8 @@ class ConfigExportRequest(BaseModel):
     config: dict[str, Any]
     extra_flags: dict[str, str] | None = None
     merge_catalogues: bool = True
+    # For the SEFD table the planner writes where SKASim ships none.
+    low_model: Literal["braun2019_anchored", "skasim_flat", "poc_v21"] = "braun2019_anchored"
 
 
 class ConfigBundleRequest(ConfigExportRequest):

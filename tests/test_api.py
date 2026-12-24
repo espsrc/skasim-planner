@@ -564,6 +564,7 @@ def test_config_bundle_contains_every_referenced_file():
             if k != "type" and isinstance(v, str) and v.startswith("models/")
         }
         listed = {f["path"] for f in exp["files"]}
+        referenced.add(cfg["noise_injection"]["sefd_file"])
         assert listed == referenced and exp["external_files"] == []
         assert all(f["bytes"] for f in exp["files"])
 
@@ -623,7 +624,8 @@ def test_bundle_converts_catalogues_skasim_cannot_read(tmp_path, source, filenam
         req = {"config": config, "session_id": res.json()["session_id"]}
 
         exported = client.post("/api/config/export", json=req).json()
-        assert [f["path"] for f in exported["files"]] == ["models/cat.json"]
+        models = [f["path"] for f in exported["files"] if f["source"] != "sefd"]
+        assert models == ["models/cat.json"]
         assert exported["external_files"] == []
         bundle = client.post("/api/config/bundle", json=req)
         assert bundle.status_code == 200, bundle.text

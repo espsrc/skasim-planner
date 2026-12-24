@@ -2712,7 +2712,7 @@ export const SetupPanel = memo(function SetupPanel({
               ) : sefdFile ? (
                 <div className="inline-hint info">
                   <span>
-                    <b>{sefdFile}</b> is a custom SEFD table: place it next to your config before running SKASim.
+                    <b>{sefdFile}</b> is your own SEFD table. The run bundle contains it if the server can read it.
                   </span>
                 </div>
               ) : (
@@ -2735,13 +2735,20 @@ export const SetupPanel = memo(function SetupPanel({
                   )}
                 </div>
               )
+            ) : sefdFile && !isBundledSefd(sefdFile) && !/^[a-z0-9-]+-band\w+-sefd\.json$/.test(sefdFile) ? (
+              <div className="inline-hint info">
+                <span>
+                  <b>{sefdFile}</b> is your own SEFD table. The run bundle contains it if the server can read it;
+                  otherwise see Checks.
+                </span>
+              </div>
             ) : sefdFile && !isBundledSefd(sefdFile) ? (
               <div className="inline-hint info">
                 <span>
                   <b>{sefdFile}</b> is not bundled with SKASim. The planner already uses the SEFD model of{" "}
                   {currentTel?.label ?? state.config.telescope} at {fmtFreq(obs.frequency_mhz)} for sensitivity, preview
-                  noise and <i>Solve time</i>; download the station table and place it next to your config before
-                  running SKASim.
+                  noise and <i>Solve time</i>, and puts that table into the run bundle. If you export only the config,
+                  download the table and place it next to it.
                 </span>
                 <div className="hint-actions">
                   <button className="btn btn-sm btn-primary" disabled={sefdBusy} onClick={() => void generateSefd()}>
