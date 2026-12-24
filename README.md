@@ -59,7 +59,7 @@ pip install "git+https://github.com/espsrc/skasim-planner.git"
 git clone https://github.com/espsrc/skasim-planner.git
 cd skasim-planner
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev]"     # extras: dev (pytest, httpx, ruff), bench (matplotlib), docs (mkdocs-material)
+pip install -e ".[dev]"     # extras: dev (pytest, httpx, ruff), browser (playwright), bench (matplotlib), docs (mkdocs-material)
 ```
 
 **Frontend development** (Node.js 22):
@@ -99,7 +99,8 @@ See the [HTTP API & CLI reference](https://espsrc.github.io/skasim-planner/refer
 
 ```bash
 pytest -o addopts= -q -p no:warnings          # test suite
-ruff check src tests && ruff format --check src tests
+ruff check src tests scripts benchmarks && ruff format --check src tests
+(cd web && npm test)                       # helper functions of the interface
 cd web && npm ci && npm run build             # TypeScript check + production build
 ```
 
