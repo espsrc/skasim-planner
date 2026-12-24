@@ -102,6 +102,11 @@ const CONFIG_SKY_FIELDS = ["models", "sky_file", "catalog", "fits_image"];
 
 /** A sky model to rebuild; after a lost session, builder catalogues keep their ID. */
 type SavedModel = SessionSkyModel & { model_id?: string };
+interface ModelResponse {
+  session_id: string;
+  model: StoredModelInfo;
+  models?: StoredModelInfo[];
+}
 interface RebuiltModels {
   /** The page's models on the server now. */
   models: StoredModelInfo[];
@@ -1516,11 +1521,7 @@ export function App() {
     }
   }, [flagKeyFor, setErrorBanner, applySessionUi]);
 
-  const applyModelResponse = useCallback((res: {
-    session_id: string;
-    model: StoredModelInfo;
-    models?: StoredModelInfo[];
-  }) => {
+  const applyModelResponse = useCallback((res: ModelResponse) => {
     setSessionId(res.session_id);
     if (res.models) {
       setModels(res.models);
@@ -1546,81 +1547,58 @@ export function App() {
     return res.resolved && res.ra_deg != null && res.dec_deg != null ? [res.ra_deg, res.dec_deg] : null;
   }, []);
 
-  const isCompanionName = (name: string) =>
-    /(?:alpha|spidx|sp_idx|spectral[_-]?index|(?:[._-]tt1)$)/i.test(name.replace(/\/+$/, ""));
-
-  const handleUploadFiles = useCallback(async (files: File[], attachToId?: string) => {
-    // Upload primary Stokes I / cube / catalogue files before companion alpha maps so they pair.
-    const ordered = [...files].sort(
-      (a, b) => Number(isCompanionName(a.name)) - Number(isCompanionName(b.name)),
-    );
+  /** Add files, folders or server paths one after the other. The ones that fail are reported
+   * together, by name. Returns whether all were added. */
+  const addModels = useCallback(async <T,>(
+    items: T[],
+    nameOf: (item: T) => string,
+    add: (item: T, sid: string | null, centre: [number, number] | null) => Promise<ModelResponse>,
+  ): Promise<boolean> => {
+    // Images, cubes and catalogues before the maps that belong to them, so that they pair.
+    const isCompanion = (item: T) =>
+      /(?:alpha|spidx|sp_idx|spectral[_-]?index|(?:[._-]tt1)$)/i.test(nameOf(item).replace(/\/+$/, ""));
+    const ordered = [...items].sort((x, y) => Number(isCompanion(x)) - Number(isCompanion(y)));
     const centre = await planCentre().catch(() => null);
-    for (const file of ordered) {
+    const errors: string[] = [];
+    for (const item of ordered) {
       try {
-        const res = await inSession((sid) => api.uploadModel(file, {
-          sessionId: sid,
-          attachToModelId: attachToId,
-          centerRaDeg: centre?.[0],
-          centerDecDeg: centre?.[1],
-        }));
-        applyModelResponse(res);
+        applyModelResponse(await inSession((sid) => add(item, sid, centre)));
       } catch (e) {
-        setErrorBanner(e instanceof Error ? e.message : String(e));
+        const text = e instanceof Error ? e.message : String(e);
+        const name = nameOf(item).split("/").pop() || nameOf(item);
+        errors.push(text.includes(name) ? text : `${name}: ${text}`);
       }
     }
-  }, [applyModelResponse, planCentre, setErrorBanner]);
+    if (errors.length === 1) setErrorBanner(errors[0]);
+    else if (errors.length) setErrorBanner(`${errors.length} of ${items.length} files were not added. ${errors.join(" ")}`);
+    return !errors.length;
+  }, [applyModelResponse, planCentre, inSession, setErrorBanner]);
+
+  const handleUploadFiles = useCallback(async (files: File[], attachToId?: string) => {
+    await addModels(files, (file) => file.name, (file, sessionId, centre) => api.uploadModel(file, {
+      sessionId, attachToModelId: attachToId, centerRaDeg: centre?.[0], centerDecDeg: centre?.[1],
+    }));
+  }, [addModels]);
 
   const handleUploadDirectories = useCallback(async (
     dirBatches: Array<Array<{ file: File; relpath: string }>>,
     attachToId?: string,
   ) => {
-    const dirNameOf = (entries: Array<{ file: File; relpath: string }>) =>
-      (entries[0]?.relpath.split("/")[0] ?? entries[0]?.file.name ?? "");
-    const ordered = [...dirBatches].sort(
-      (a, b) => Number(isCompanionName(dirNameOf(a))) - Number(isCompanionName(dirNameOf(b))),
+    await addModels(
+      dirBatches.filter((entries) => entries.length > 0),
+      (entries) => entries[0].relpath.split("/")[0] || entries[0].file.name,
+      (entries, sessionId, centre) => api.uploadModelDirectory(entries, {
+        sessionId, attachToModelId: attachToId, centerRaDeg: centre?.[0], centerDecDeg: centre?.[1],
+      }),
     );
-    const centre = await planCentre().catch(() => null);
-    for (const entries of ordered) {
-      if (!entries.length) continue;
-      try {
-        const res = await inSession((sid) => api.uploadModelDirectory(entries, {
-          sessionId: sid,
-          attachToModelId: attachToId,
-          centerRaDeg: centre?.[0],
-          centerDecDeg: centre?.[1],
-        }));
-        applyModelResponse(res);
-      } catch (e) {
-        setErrorBanner(e instanceof Error ? e.message : String(e));
-      }
-    }
-  }, [applyModelResponse, planCentre, setErrorBanner]);
+  }, [addModels]);
 
   const handleAttachLocalPath = useCallback(async (rawPath: string, attachToId?: string): Promise<boolean> => {
-    const parts = rawPath
-      .split(/[\n,]+/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (!parts.length) return false;
-    const ordered = [...parts].sort(
-      (a, b) => Number(isCompanionName(a)) - Number(isCompanionName(b)),
-    );
-    let allOk = true;
-    for (const path of ordered) {
-      try {
-        const res = await inSession((sid) => api.attachLocalModel({
-          session_id: sid,
-          path,
-          attach_to_model_id: attachToId ?? null,
-        }));
-        applyModelResponse(res);
-      } catch (e) {
-        setErrorBanner(e instanceof Error ? e.message : String(e));
-        allOk = false;
-      }
-    }
-    return allOk;
-  }, [applyModelResponse, setErrorBanner]);
+    const paths = rawPath.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+    if (!paths.length) return false;
+    return addModels(paths, (path) => path, (path, session_id) =>
+      api.attachLocalModel({ session_id, path, attach_to_model_id: attachToId ?? null }));
+  }, [addModels]);
 
   const handleSaveBuilder = async (name: string, sources: InlineSourceInput[]) => {
     const editId = builderTarget && builderTarget !== "new" ? builderTarget.model_id : null;
