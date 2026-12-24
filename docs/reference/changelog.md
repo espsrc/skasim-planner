@@ -45,6 +45,7 @@ Summary of recent feature milestones, physics improvements, and performance work
 - Checks lists errors first, then warnings, then information.
 - The image-sampling check explains its number: SKASim compares the pixel with λ/Bmax, and the check now also gives the pixels across the fitted beam. It is only a note when that beam is well sampled.
 - Beam & track: plain names in the smearing table and checks, and a UTC start time written as `YYYY-MM-DD HH:MM` whatever the language of the browser.
+- The legend of the elevation plot no longer hides the track, and the primary-beam label no longer covers the N/E compass.
 
 ### Robustness
 

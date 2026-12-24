@@ -1032,8 +1032,10 @@ export function SkyPreviewTab({
         const fy = Math.max(0, fovBox[1]);
         avoid.push([fx, fy, fx + 170, fy + 22]); // image "<tag>" label
       }
-      const overlapsAvoid = (x1: number, y1: number, x2: number, y2: number) =>
-        avoid.some(([ax1, ay1, ax2, ay2]) => x1 < ax2 && x2 > ax1 && y1 < ay2 && y2 > ay1);
+      /** Pixels² of a label that would cover something else. */
+      const overlapArea = (x1: number, y1: number, x2: number, y2: number) =>
+        avoid.reduce((sum, [ax1, ay1, ax2, ay2]) =>
+          sum + Math.max(0, Math.min(x2, ax2) - Math.max(x1, ax1)) * Math.max(0, Math.min(y2, ay2) - Math.max(y1, ay1)), 0);
       const sinHorizonDeg = 180 / Math.PI;
 
       ctx.save();
@@ -1093,15 +1095,17 @@ export function SkyPreviewTab({
             const dir = dirs[dIdx];
             const ox = dir * dx / r;
             const oy = dir * dy / r;
-            const pad = 5;
-            const ax = px + ox * pad;
-            const ay = py + oy * pad;
-            const lx = ox < -0.2 ? ax - tw : ox > 0.2 ? ax : ax - tw / 2;
-            const ly = oy > 0.2 ? ay + th : oy < -0.2 ? ay : ay + th / 2;
-            if (lx < 6 || lx + tw > boxPx - 6 || ly - th < 6 || ly > boxPx - 6) continue;
-            const hitHud = overlapsAvoid(lx, ly - th, lx + tw, ly);
-            const score = (hitHud ? 100 : 0) + dIdx * 10 + angDist;
-            if (!best || score < best.score) best = { lx, ly, score };
+            // A ring that only crosses the corners has no free place on it: step away from it.
+            for (const pad of [5, 14, 24, 36]) {
+              const ax = px + ox * pad;
+              const ay = py + oy * pad;
+              const lx = ox < -0.2 ? ax - tw : ox > 0.2 ? ax : ax - tw / 2;
+              const ly = oy > 0.2 ? ay + th : oy < -0.2 ? ay : ay + th / 2;
+              if (lx < 6 || lx + tw > boxPx - 6 || ly - th < 6 || ly > boxPx - 6) continue;
+              const covered = overlapArea(lx, ly - th, lx + tw, ly);
+              const score = (covered > 0 ? 100 + covered : 0) + dIdx * 10 + pad / 4 + angDist;
+              if (!best || score < best.score) best = { lx, ly, score };
+            }
           }
         }
         if (best) {

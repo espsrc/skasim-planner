@@ -320,6 +320,61 @@ export interface LegendItem {
   fill?: string;
 }
 
+/** Width of the sample drawn before a legend label. */
+const SWATCH_W = 20;
+
+function drawLegendItem(ctx: CanvasRenderingContext2D, it: LegendItem, x0: number, cy: number, th: PlotTheme): void {
+  ctx.strokeStyle = it.color;
+  ctx.fillStyle = it.fill ?? it.color;
+  ctx.lineWidth = 2;
+  ctx.setLineDash(it.kind === "dash" ? [5, 3] : it.kind === "dot" ? [1.5, 2.5] : []);
+  if (it.kind === "box" || it.kind === "fill") {
+    ctx.fillRect(x0 + 3, cy - 4.5, SWATCH_W - 6, 9);
+    if (it.kind === "fill") {
+      ctx.lineWidth = 1;
+      ctx.strokeRect(x0 + 3.5, cy - 4, SWATCH_W - 7, 8);
+    }
+  } else if (it.kind === "marker") {
+    ctx.beginPath();
+    ctx.arc(x0 + SWATCH_W / 2, cy, 3.5, 0, Math.PI * 2);
+    ctx.fill();
+  } else if (it.kind === "ring") {
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.arc(x0 + SWATCH_W / 2, cy, 3.5, 0, Math.PI * 2);
+    ctx.stroke();
+  } else {
+    line(ctx, x0, cy, x0 + SWATCH_W, cy);
+  }
+  ctx.setLineDash([]);
+  ctx.fillStyle = th.ink;
+  ctx.textAlign = "left";
+  ctx.textBaseline = "middle";
+  ctx.fillText(it.label, x0 + SWATCH_W + 6, cy);
+}
+
+/** Unframed legend in rows of width `maxW`, for plots without a free corner. Returns its height. */
+export function drawLegendRows(
+  ctx: CanvasRenderingContext2D, x: number, y: number, maxW: number, items: LegendItem[], th: PlotTheme,
+): number {
+  const rowH = 16;
+  ctx.save();
+  ctx.font = font(10.5);
+  let cx = 0;
+  let row = 0;
+  for (const it of items) {
+    const w = SWATCH_W + 6 + ctx.measureText(it.label).width;
+    if (cx > 0 && cx + w > maxW) {
+      cx = 0;
+      row++;
+    }
+    drawLegendItem(ctx, it, x + cx, y + row * rowH + rowH / 2, th);
+    cx += w + 14;
+  }
+  ctx.restore();
+  return (row + 1) * rowH;
+}
+
 /** Framed legend box anchored at a corner of `box`. */
 export function drawLegend(
   ctx: CanvasRenderingContext2D,
@@ -332,10 +387,9 @@ export function drawLegend(
   ctx.save();
   ctx.font = font(10.5);
   const rowH = 15;
-  const sw = 20;
   const pad = 6;
   const textW = Math.max(...items.map((i) => ctx.measureText(i.label).width));
-  const w = pad * 2 + sw + 6 + textW;
+  const w = pad * 2 + SWATCH_W + 6 + textW;
   const h = pad * 2 + rowH * items.length - 3;
   const x = corner.endsWith("r") ? box.x + box.w - w - 6 : box.x + 6;
   const y = corner.startsWith("t") ? box.y + 6 : box.y + box.h - h - 6;
@@ -346,37 +400,7 @@ export function drawLegend(
   ctx.strokeStyle = th.grid;
   ctx.lineWidth = 1;
   ctx.strokeRect(crisp(x), crisp(y), Math.round(w), Math.round(h));
-  items.forEach((it, i) => {
-    const cy = y + pad + i * rowH + 5;
-    const x0 = x + pad;
-    ctx.strokeStyle = it.color;
-    ctx.fillStyle = it.fill ?? it.color;
-    ctx.lineWidth = 2;
-    ctx.setLineDash(it.kind === "dash" ? [5, 3] : it.kind === "dot" ? [1.5, 2.5] : []);
-    if (it.kind === "box" || it.kind === "fill") {
-      ctx.fillRect(x0 + 3, cy - 4.5, sw - 6, 9);
-      if (it.kind === "fill") {
-        ctx.lineWidth = 1;
-        ctx.strokeRect(x0 + 3.5, cy - 4, sw - 7, 8);
-      }
-    } else if (it.kind === "marker") {
-      ctx.beginPath();
-      ctx.arc(x0 + sw / 2, cy, 3.5, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (it.kind === "ring") {
-      ctx.lineWidth = 1.3;
-      ctx.beginPath();
-      ctx.arc(x0 + sw / 2, cy, 3.5, 0, Math.PI * 2);
-      ctx.stroke();
-    } else {
-      line(ctx, x0, cy, x0 + sw, cy);
-    }
-    ctx.setLineDash([]);
-    ctx.fillStyle = th.ink;
-    ctx.textAlign = "left";
-    ctx.textBaseline = "middle";
-    ctx.fillText(it.label, x0 + sw + 6, cy);
-  });
+  items.forEach((it, i) => drawLegendItem(ctx, it, x + pad, y + pad + i * rowH + 5, th));
   ctx.restore();
 }
 

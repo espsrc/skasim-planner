@@ -9,6 +9,7 @@ import {
   crisp,
   drawFrame,
   drawLegend,
+  drawLegendRows,
   drawXAxis,
   drawYAxis,
   fmtTick,
@@ -20,6 +21,7 @@ import {
   setupCanvas,
   useElementWidth,
   type Box,
+  type LegendItem,
   type Theme,
 } from "../../utils/plot";
 
@@ -184,7 +186,19 @@ export function BeamTrackTab({
     const H = Math.round(Math.max(260, W * 0.68));
     const ctx = setupCanvas(c, W, H, th.bg);
     if (!ctx) return;
-    const box: Box = { x: 60, y: 12, w: W - 60 - 16, h: H - 12 - 48 };
+    const ha = estimate.track.ha_hours;
+    const spanH = ha.length ? ha[ha.length - 1] - ha[0] : 0;
+    // Above the plot: the track can pass through every corner.
+    const legend: LegendItem[] = [
+      { label: "Target, full sidereal day", color: th.muted, kind: "line" },
+      { label: `Observed track (${spanH.toFixed(1)} h${spanH > 24 ? ", wraps" : ""})`, color: th.primary, kind: "line" },
+      ...(estimate.track.fraction_below_limit > 0 ? [{ label: "Excluded: below the limit", color: th.red, kind: "dash" as const }] : []),
+      { label: "Transit", color: th.secondary, kind: "marker" },
+      { label: "Below elevation limit", color: th.red, kind: "fill", fill: th.redFill },
+    ];
+    const plotW = W - 60 - 16;
+    const top = 8 + drawLegendRows(ctx, 60, 4, plotW, legend, th);
+    const box: Box = { x: 60, y: top, w: plotW, h: H - top - 48 };
     const elLo = -10;
     const elHi = 92;
     const xOf = (h: number) => box.x + ((h + 12) / 24) * box.w;
@@ -232,7 +246,6 @@ export function BeamTrackTab({
 
     // observed track (wrapped into −12…+12 h); time below the limit is excluded from the
     // estimates and drawn dashed
-    const ha = estimate.track.ha_hours;
     const el = estimate.track.elevation_deg;
     const limit = estimate.track.min_el_deg ?? minElDeg;
     const drawTrack = (up: boolean) => {
@@ -279,21 +292,6 @@ export function BeamTrackTab({
     }
     ctx.restore();
     drawFrame(ctx, box, th);
-    const spanH = ha.length ? ha[ha.length - 1] - ha[0] : 0;
-    const excluded = estimate.track.fraction_below_limit > 0;
-    drawLegend(
-      ctx,
-      box,
-      [
-        { label: "Target, full sidereal day", color: th.muted, kind: "line" },
-        { label: `Observed track (${spanH.toFixed(1)} h${spanH > 24 ? ", wraps" : ""})`, color: th.primary, kind: "line" },
-        ...(excluded ? [{ label: "Excluded: below the limit", color: th.red, kind: "dash" as const }] : []),
-        { label: "Transit", color: th.secondary, kind: "marker" },
-        { label: "Below elevation limit", color: th.red, kind: "fill", fill: th.redFill },
-      ],
-      th,
-      "tl",
-    );
   }, [estimate, elW, th, minElDeg, telescope]);
 
   const below = estimate?.track.fraction_below_limit ?? 0;
