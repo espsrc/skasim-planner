@@ -25,5 +25,6 @@ web/.vite/
 benchmarks/results/*
 !benchmarks/results/latest/
 
-# MkDocs build output
+# MkDocs / Zensical build output & internal audits
 site/
+docs/audits/

@@ -23,7 +23,7 @@ Preview locally with live reload at `http://127.0.0.1:8000`:
 Verify a clean production build (matching CI):
 
 ```bash
-.docs-venv/bin/zensical build -f mkdocs.yml --clean
+.docs-venv/bin/zensical build -f mkdocs.yml --clean --strict
 ```
 
 The built static site is written to `site/` (git-ignored).
@@ -32,7 +32,7 @@ The built static site is written to `site/` (git-ignored).
 
 ## One-time GitHub Pages setup (repository admin)
 
-The `.github/workflows/docs.yml` workflow builds the site with `zensical build -f mkdocs.yml --clean` and deploys it using the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions whenever `main` receives commits touching `docs/**`, `mkdocs.yml`, or `.github/workflows/docs.yml` (or when triggered manually via **Actions → Docs → Run workflow**).
+The `.github/workflows/docs.yml` workflow builds the site with `zensical build -f mkdocs.yml --clean --strict` and deploys it using the official `actions/upload-pages-artifact` and `actions/deploy-pages` actions whenever `main` receives commits touching `docs/**`, `mkdocs.yml`, or `.github/workflows/docs.yml` (or when triggered manually via **Actions → Docs → Run workflow**).
 
 Before the first deployment succeeds, a repository administrator must enable GitHub Pages from Actions once:
 
