@@ -32,7 +32,7 @@ bench = [
     "matplotlib>=3.8",
 ]
 docs = [
-    "mkdocs-material>=9.5",
+    "zensical>=0.0.15",
 ]
 
 [project.scripts]
