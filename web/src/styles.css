@@ -586,19 +586,6 @@ button:focus-visible,
     padding: 0 8px;
     font-size: 12px;
   }
-  .popover,
-  .popover-menu,
-  .popover-export,
-  .popover-checks {
-    position: fixed;
-    top: auto;
-    right: 8px;
-    left: 8px;
-    width: auto;
-    max-width: calc(100vw - 16px);
-    max-height: 70vh;
-    overflow-y: auto;
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -3147,6 +3134,23 @@ label:has(> .file-input:focus-visible),
   width: 400px;
   max-height: min(72vh, 600px);
   overflow-y: auto;
+}
+/* Mobile: anchor popovers to .header-actions with symmetric 8px viewport margins (placed after
+ * desktop .popover* rules so the cascade keeps mobile sizing authoritative). */
+@media (max-width: 600px) {
+  .popover,
+  .popover-menu,
+  .popover-export,
+  .popover-checks {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    width: auto;
+    max-width: none;
+    max-height: 70vh;
+    overflow-y: auto;
+  }
 }
 
 .modal-backdrop {

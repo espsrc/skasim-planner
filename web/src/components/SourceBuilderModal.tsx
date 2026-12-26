@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { InlineSourceInput } from "../api/client";
 import { BufferedNumberInput } from "./BufferedNumberInput";
 
@@ -35,6 +35,26 @@ export function SourceBuilderModal({
   const [saving, setSaving] = useState(false);
   const [err, setErr] = useState<string | null>(null);
 
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  const rowRefFreqsMhz = Array.from(
+    new Set(rows.map((r) => Number((r.reference_frequency_hz / 1e6).toFixed(3)))),
+  );
+  const effectiveRefFreqMhz = rowRefFreqsMhz.length === 1 ? rowRefFreqsMhz[0] : refFreqMhz;
+  const refFreqLabel =
+    rowRefFreqsMhz.length > 1
+      ? `per-source (${rowRefFreqsMhz.map((f) => `${f.toFixed(1)}`).join(", ")} MHz)`
+      : `${effectiveRefFreqMhz.toFixed(1)} MHz`;
+
   const updateRow = (idx: number, patch: Partial<InlineSourceInput>) => {
     setRows((prev) => prev.map((r, i) => (i === idx ? { ...r, ...patch } : r)));
   };
@@ -61,10 +81,16 @@ export function SourceBuilderModal({
 
   return (
     <div className="modal-backdrop" onClick={onClose}>
-      <div className="modal-card" onClick={(e) => e.stopPropagation()}>
+      <div
+        className="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="source-builder-title"
+        onClick={(e) => e.stopPropagation()}
+      >
         <div className="modal-head">
-          <span>Quick Source Builder (Point &amp; Gaussian Catalogue)</span>
-          <button className="btn btn-sm" onClick={onClose}>
+          <span id="source-builder-title">Quick Source Builder (Point &amp; Gaussian Catalogue)</span>
+          <button className="btn btn-sm" onClick={onClose} aria-label="Close source builder">
             ✕
           </button>
         </div>
@@ -240,12 +266,12 @@ export function SourceBuilderModal({
           <div>
             <button
               className="btn btn-sm"
-              onClick={() => setRows((prev) => [...prev, emptySource(refFreqMhz)])}
+              onClick={() => setRows((prev) => [...prev, emptySource(effectiveRefFreqMhz)])}
             >
               + Add source
             </button>
             <span style={{ marginLeft: 10, fontSize: 11, color: "var(--ink-muted)" }}>
-              Set Maj = 0″ for a point source. Reference frequency: {refFreqMhz.toFixed(1)} MHz.
+              Set Maj = 0″ for a point source. Reference frequency: {refFreqLabel}.
             </span>
           </div>
 

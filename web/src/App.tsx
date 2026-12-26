@@ -323,6 +323,66 @@ const checkSections: Partial<Record<string, SetupSection>> = {
   center: "models",
 };
 
+const NON_TEXT_INPUT_TYPES = new Set([
+  "range",
+  "checkbox",
+  "radio",
+  "button",
+  "submit",
+  "reset",
+  "color",
+  "file",
+]);
+
+function isTextEntryElement(target: HTMLElement | null): boolean {
+  if (!target) return false;
+  if (target.isContentEditable || target.tagName === "TEXTAREA") return true;
+  if (target.tagName === "INPUT") {
+    const t = ((target as HTMLInputElement).type || "text").toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(t);
+  }
+  return false;
+}
+
+interface FlagState {
+  telescope: string | null;
+  stations: number[];
+}
+
+interface PlanSnapshot {
+  state: PlannerState;
+  flagState: FlagState;
+}
+
+/** Identify rapid consecutive slider/title edits that should coalesce into one undo entry. */
+function coalesceKeyForPlan(prev: PlanSnapshot, next: PlanSnapshot): string | null {
+  if (prev.flagState !== next.flagState) return null;
+  const a = prev.state;
+  const b = next.state;
+  if (a.title !== b.title && sameJson({ ...a, title: "" }, { ...b, title: "" })) return "title";
+  if (
+    a.config.observation.observation_time_s !== b.config.observation.observation_time_s &&
+    sameJson(
+      { ...a, config: { ...a.config, observation: { ...a.config.observation, observation_time_s: 0 } } },
+      { ...b, config: { ...b.config, observation: { ...b.config.observation, observation_time_s: 0 } } },
+    )
+  ) {
+    return "obs_time";
+  }
+  if (
+    a.config.imaging.length === b.config.imaging.length &&
+    a.active_tag === b.active_tag &&
+    a.config.imaging.some((p, i) => p.robust !== b.config.imaging[i].robust) &&
+    sameJson(
+      { ...a, config: { ...a.config, imaging: a.config.imaging.map((p) => ({ ...p, robust: 0 })) } },
+      { ...b, config: { ...b.config, imaging: b.config.imaging.map((p) => ({ ...p, robust: 0 })) } },
+    )
+  ) {
+    return "robust";
+  }
+  return null;
+}
+
 export function App() {
   const [theme, setTheme] = useState<"light" | "dark">(() => {
     try {
@@ -345,12 +405,24 @@ export function App() {
     LOW: [],
   });
   const [presets, setPresets] = useState<PresetsResponse | null>(null);
-  const [planHist, setPlanHist] = useState<HistoryState<PlannerState>>(() => emptyHistory<PlannerState>());
-  const state = planHist.present;
+  const resolveSeq = useRef(0);
+  const [planHist, setPlanHist] = useState<HistoryState<PlanSnapshot>>(() =>
+    emptyHistory<PlanSnapshot>(),
+  );
+  const state = planHist.present?.state ?? null;
+  const flagState: FlagState = planHist.present?.flagState ?? { telescope: null, stations: NO_FLAGS };
   const canUndo = planHist.past.length > 0;
   const canRedo = planHist.future.length > 0;
-  const resetState = useCallback((next: PlannerState) => setPlanHist(emptyHistory(next)), []);
+  const resetState = useCallback((next: PlannerState, flags?: FlagState) => {
+    setPlanHist(
+      emptyHistory({
+        state: next,
+        flagState: flags ?? { telescope: null, stations: NO_FLAGS },
+      }),
+    );
+  }, []);
   const handleUndo = useCallback(() => {
+    resolveSeq.current++;
     setPlanHist((h) => {
       if (!h.present) return h;
       const res = undoHistory(h, h.present);
@@ -358,6 +430,7 @@ export function App() {
     });
   }, []);
   const handleRedo = useCallback(() => {
+    resolveSeq.current++;
     setPlanHist((h) => {
       if (!h.present) return h;
       const res = redoHistory(h, h.present);
@@ -380,12 +453,6 @@ export function App() {
   const [psf, setPsf] = useState<PsfResponse | null>(null);
   const [uv, setUv] = useState<UvResponse | null>(null);
   const [preview, setPreview] = useState<PreviewResult | null>(null);
-
-  // Station flags are tied to the telescope they were set on: switching telescope resets them.
-  const [flagState, setFlagState] = useState<{ telescope: string | null; stations: number[] }>({
-    telescope: null,
-    stations: NO_FLAGS,
-  });
 
   const [busyEstimate, setBusyEstimate] = useState(false);
   const [busyPreview, setBusyPreview] = useState(false);
@@ -604,10 +671,10 @@ export function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (builderTarget) return;
       const target = e.target as HTMLElement | null;
-      const inEditable = !!target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable);
       if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        if (inEditable) return;
+        if (isTextEntryElement(target)) return;
         const k = e.key.toLowerCase();
         if (k === "z" && !e.shiftKey) {
           e.preventDefault();
@@ -618,7 +685,10 @@ export function App() {
         }
         return;
       }
-      if (e.altKey || inEditable) return;
+      const inControl =
+        !!target &&
+        (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable);
+      if (e.altKey || inControl) return;
       if (e.key >= "1" && e.key <= "5") {
         setTab(TABS[Number(e.key) - 1].id);
       } else if (e.key.toLowerCase() === "r") {
@@ -639,7 +709,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tab, handleUndo, handleRedo]);
+  }, [tab, builderTarget, handleUndo, handleRedo]);
 
   const enabledModelIds = useMemo(
     () => models.filter((m) => m.enabled).map((m) => m.model_id),
@@ -651,11 +721,17 @@ export function App() {
   useEffect(() => {
     if (!models.length) return;
     setPlanHist((h) => {
-      const prev = h.present;
+      const prev = h.present?.state;
       if (!prev || !CONFIG_SKY_FIELDS.some((k) => k in prev.config)) return h;
       const config = { ...prev.config } as Record<string, unknown>;
       for (const k of CONFIG_SKY_FIELDS) delete config[k];
-      return { ...h, present: { ...prev, config: config as unknown as PlannerState["config"] } };
+      return {
+        ...h,
+        present: {
+          ...h.present!,
+          state: { ...prev, config: config as unknown as PlannerState["config"] },
+        },
+      };
     });
   }, [models]);
 
@@ -670,10 +746,19 @@ export function App() {
     return tel ? keyOfTelescope(tel) : config.telescope;
   }, [telescopes]);
 
-  // Station flags belong to one configuration: switching telescope or VLA configuration resets them.
+  // Station flags belong to one configuration: align key without creating a history step.
   const telescopeName = currentTel ? keyOfTelescope(currentTel) : state?.config.telescope ?? null;
   useEffect(() => {
-    setFlagState((prev) => (prev.telescope === telescopeName ? prev : { telescope: telescopeName, stations: NO_FLAGS }));
+    setPlanHist((h) => {
+      if (!h.present || h.present.flagState.telescope === telescopeName) return h;
+      return {
+        ...h,
+        present: {
+          ...h.present,
+          flagState: { telescope: telescopeName, stations: NO_FLAGS },
+        },
+      };
+    });
   }, [telescopeName]);
   const nStationsTel = currentTel?.e.length ?? null;
   const flaggedStations = useMemo(() => {
@@ -1133,14 +1218,30 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [coreRequest, tab, blocked, resultRequested, resultFailed, resultArrived]);
 
-  const updateState = useCallback((updater: (prev: PlannerState) => PlannerState) => {
-    setPlanHist((h) => {
-      if (!h.present) return h;
-      const next = updater(h.present);
-      if (next === h.present) return h;
-      return { present: next, ...pushHistory(h, h.present, next) };
-    });
-  }, []);
+  const updateState = useCallback(
+    (updater: (prev: PlannerState) => PlannerState, opts?: { resetFlags?: boolean }) => {
+      setPlanHist((h) => {
+        if (!h.present) return h;
+        const prevSnap = h.present;
+        const nextState = updater(prevSnap.state);
+        const telChanged =
+          nextState.config.telescope !== prevSnap.state.config.telescope ||
+          nextState.config.telescope_version !== prevSnap.state.config.telescope_version;
+        const nextFlagState: FlagState =
+          opts?.resetFlags || telChanged
+            ? { telescope: flagKeyFor(nextState.config), stations: NO_FLAGS }
+            : prevSnap.flagState;
+        if (nextState === prevSnap.state && nextFlagState === prevSnap.flagState) return h;
+        const nextSnap: PlanSnapshot = { state: nextState, flagState: nextFlagState };
+        const key = coalesceKeyForPlan(prevSnap, nextSnap);
+        return {
+          present: nextSnap,
+          ...pushHistory(h, prevSnap, nextSnap, undefined, { key, now: performance.now() }),
+        };
+      });
+    },
+    [flagKeyFor],
+  );
 
   const updateReceiver = useCallback((updater: (prev: PlannerState) => PlannerState) => {
     updateState((prev) => {
@@ -1153,10 +1254,19 @@ export function App() {
   }, [updateState, bands, telescopes]);
 
   const setFlaggedStations = useCallback((next: number[]) => {
-    setFlagState((prev) => ({
-      telescope: prev.telescope ?? telescopeName,
-      stations: next.length ? next : NO_FLAGS,
-    }));
+    setPlanHist((h) => {
+      if (!h.present) return h;
+      const prevSnap = h.present;
+      const nextFlagState: FlagState = {
+        telescope: prevSnap.flagState.telescope ?? telescopeName,
+        stations: next.length ? next : NO_FLAGS,
+      };
+      const nextSnap: PlanSnapshot = { state: prevSnap.state, flagState: nextFlagState };
+      return {
+        present: nextSnap,
+        ...pushHistory(h, prevSnap, nextSnap),
+      };
+    });
   }, [telescopeName]);
 
   /** Update (or strip) -minuv-l / -maxuv-l of the active pass, keeping every other WSClean flag. */
@@ -1491,7 +1601,6 @@ export function App() {
     }
   }, [restoreModels, clearError]);
 
-  const resolveSeq = useRef(0);
   /** The user went back to the current target: a lookup still running must not change it. */
   const handleCancelResolve = useCallback(() => {
     resolveSeq.current++;
@@ -1647,8 +1756,7 @@ export function App() {
     auxAbort.current?.abort();
     forgetRequests();
     setRequestEpoch((n) => n + 1);
-    resetState(pre.default_state);
-    setFlagState({ telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
+    resetState(pre.default_state, { telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
     applySessionUi(DEFAULT_SESSION_UI);
     setBuilderTarget(null);
     setConfigDraft(null);
@@ -1894,33 +2002,48 @@ export function App() {
       })),
       tail: "",
     } : null);
-    setFlagState({ telescope: flagKeyFor(baseConfig), stations: NO_FLAGS });
     setChannel(null);
     resetSkyView();
     const { config, extraFlags: cleanedFlags } = withSyncedWscleanFlags(baseConfig, res.extra_flags);
-    updateState((prev) => ({
-      ...prev,
-      title: rawTitle || prev.title,
-      dump_time_s: res.dump_time_s ?? DEFAULT_DUMP_S,
-      active_tag: config.imaging[0].tag,
-      config,
-      extra_flags: cleanedFlags,
-    }));
+    updateState(
+      (prev) => ({
+        ...prev,
+        title: rawTitle || prev.title,
+        dump_time_s: res.dump_time_s ?? DEFAULT_DUMP_S,
+        active_tag: config.imaging[0].tag,
+        config,
+        extra_flags: cleanedFlags,
+      }),
+      { resetFlags: true },
+    );
     return res.checks;
-  }, [flagKeyFor, resetSkyView, updateState, clearError]);
+  }, [resetSkyView, updateState, clearError]);
 
   /** Config editor: apply an edited SKASim JSON to the current plan. Unlike a config import it
    * keeps the session's sky models, station flags, active pass, channel and sky view. */
   const applyConfigEdits = useCallback(async (raw: string) => {
     const res = await api.importConfig({ raw_json: raw, parse_only: true });
     const { config, extraFlags } = withSyncedWscleanFlags(editableConfig(res.config), res.extra_flags);
-    updateState((prev) => ({
-      ...prev,
-      dump_time_s: res.dump_time_s ?? prev.dump_time_s,
-      active_tag: config.imaging.some((p) => p.tag === prev.active_tag) ? prev.active_tag : config.imaging[0].tag,
-      config: { ...config, models: prev.config.models },
-      extra_flags: extraFlags,
-    }));
+    updateState((prev) => {
+      const keepLofarVer =
+        config.telescope.toUpperCase() === "LOFAR" &&
+        !config.telescope_version &&
+        prev.config.telescope.toUpperCase() === "LOFAR" &&
+        prev.config.telescope_version;
+      return {
+        ...prev,
+        dump_time_s: res.dump_time_s ?? prev.dump_time_s,
+        active_tag: config.imaging.some((p) => p.tag === prev.active_tag)
+          ? prev.active_tag
+          : config.imaging[0].tag,
+        config: {
+          ...config,
+          ...(keepLofarVer ? { telescope_version: prev.config.telescope_version } : {}),
+          models: prev.config.models,
+        },
+        extra_flags: extraFlags,
+      };
+    });
     return res.checks;
   }, [updateState]);
 
@@ -1936,19 +2059,21 @@ export function App() {
     centreResetKey.current = config.center ?? "";
     layoutResetKey.current = telKey ?? "";
     uvResetKey.current = uvZoomKey(telKey, config.observation);
-    resetState({
-      ...saved,
-      beam_model: saved.beam_model === "skasim" ? "skasim" : "physical",
-      track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
-      dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
-      config,
-      active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
-        ? saved.active_tag : config.imaging[0].tag,
-    });
-    setFlagState({
-      telescope: telKey,
-      stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
-    });
+    resetState(
+      {
+        ...saved,
+        beam_model: saved.beam_model === "skasim" ? "skasim" : "physical",
+        track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
+        dump_time_s: saved.dump_time_s ?? DEFAULT_DUMP_S,
+        config,
+        active_tag: config.imaging.some((pass) => pass.tag === saved.active_tag)
+          ? saved.active_tag : config.imaging[0].tag,
+      },
+      {
+        telescope: telKey,
+        stations: Array.isArray(savedFlags) ? savedFlags.filter((i) => Number.isInteger(i) && i >= 0) : NO_FLAGS,
+      },
+    );
     applySessionUi(ui);
     setBuilderTarget(null);
     setConfigDraft(null);
@@ -2088,9 +2213,8 @@ export function App() {
   const applyQuickPreset = useCallback((kind: QuickPresetKind) => {
     const { presets: pre, telescopes: tels } = cbDepsRef.current;
     if (!pre) return;
-    setFlaggedStations(NO_FLAGS);
     if (kind === "mid_hi") {
-      updateState(() => pre.hi_state ?? pre.default_state);
+      updateState(() => pre.hi_state ?? pre.default_state, { resetFlags: true });
       setChannel(null);
       setZoom(1);
       setCenterL(0);
@@ -2136,7 +2260,7 @@ export function App() {
             },
           ],
         },
-      }));
+      }), { resetFlags: true });
       return;
     }
     if (kind === "vla_a") {
@@ -2179,7 +2303,7 @@ export function App() {
             },
           ],
         },
-      }));
+      }), { resetFlags: true });
       void recentreDemos(COSMOS_RADEC);
       return;
     }
@@ -2223,7 +2347,7 @@ export function App() {
             },
           ],
         },
-      }));
+      }), { resetFlags: true });
       return;
     }
     updateState((prev) => ({
@@ -2263,8 +2387,8 @@ export function App() {
           },
         ],
       },
-    }));
-  }, [recentreDemos, setFlaggedStations, updateState]);
+    }), { resetFlags: true });
+  }, [recentreDemos, updateState]);
 
   const handleTitleChange = useCallback((t: string) => updateState((p) => ({ ...p, title: t })), [updateState]);
   const handleToggleRail = useCallback(() => setRailOpen((o) => !o), []);
@@ -2910,6 +3034,7 @@ export function App() {
 
       {builderTarget && (
         <SourceBuilderModal
+          key={builderTarget === "new" ? "new" : builderTarget.model_id}
           initialName={builderTarget === "new" ? "Custom sources" : builderTarget.name}
           initialSources={
             builderTarget === "new" ? undefined : (builderTarget.inline_sources ?? undefined)

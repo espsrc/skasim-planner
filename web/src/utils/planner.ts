@@ -145,7 +145,7 @@ export function generatedSefdName(
 
 /** True when `file` matches the planner's auto-generated SEFD filename convention. */
 export function isGeneratedSefdFile(file: string | null | undefined): boolean {
-  return !!file && !isBundledSefd(file) && /^[a-z0-9-]+-band[A-Za-z0-9-]+-sefd\.json$/.test(file);
+  return !!file && !isBundledSefd(file) && /^[a-z0-9._-]+-band[A-Za-z0-9._-]+-sefd\.json$/.test(file);
 }
 
 /** SEFD table for a receiver: the SKASim bundled table when one exists,
@@ -630,10 +630,16 @@ export function configurationStats(
 
 /** MeerKAT dishes carry UHF/L/S-band receivers only: none for SKA-MID Bands 3, 4, 5a, 5b. */
 export const MEERKAT_MAX_FREQ_MHZ = 1760;
+/** ATCA antenna CA06 (index 5) has no 3mm receiver; midpoint between 7mm (50 GHz) and 3mm (83 GHz). */
+export const ATCA_3MM_MIN_FREQ_MHZ = 66500;
 
 /** Instant client-side rule: station indices without a receiver at `freqMhz`. */
 export function clientBandExcluded(tel: TelescopeInfo | null | undefined, freqMhz: number): number[] {
-  if (!tel || tel.instrument !== "MID" || !tel.station_types || !(freqMhz > MEERKAT_MAX_FREQ_MHZ)) return [];
+  if (!tel) return [];
+  if (tel.name === "ATCA" && tel.e.length >= 6 && freqMhz >= ATCA_3MM_MIN_FREQ_MHZ) {
+    return [5];
+  }
+  if (tel.instrument !== "MID" || !tel.station_types || !(freqMhz > MEERKAT_MAX_FREQ_MHZ)) return [];
   const out: number[] = [];
   const types = tel.station_types;
   for (let i = 0; i < types.length; i++) if (types[i] === "M") out.push(i);

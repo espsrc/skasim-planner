@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { emptyHistory, pushHistory, redoHistory, undoHistory } from "../src/utils/history.ts";
 import {
+  clientBandExcluded,
   generatedSefdName,
   hasLiteratureSefd,
   isGeneratedSefdFile,
@@ -52,6 +53,16 @@ test("undo/redo history tracks edits, truncates future on branch, and respects m
     capped = pushHistory(capped, i, i + 1, 3);
   }
   assert.deepEqual(capped.past, [3, 4, 5]);
+
+  // Rapid consecutive edits with the same coalesce key collapse into one undo step.
+  let burst = emptyHistory({ title: "a" });
+  burst = { present: { title: "ab" }, ...pushHistory(burst, { title: "a" }, { title: "ab" }, 50, { key: "title", now: 1000 }) };
+  burst = { present: { title: "abc" }, ...pushHistory(burst, { title: "ab" }, { title: "abc" }, 50, { key: "title", now: 1150 }) };
+  burst = { present: { title: "abcd" }, ...pushHistory(burst, { title: "abc" }, { title: "abcd" }, 50, { key: "title", now: 1300 }) };
+  assert.deepEqual(burst.past, [{ title: "a" }]);
+  // After the coalesce window expires, the next edit starts a new undo entry.
+  burst = { present: { title: "abcde" }, ...pushHistory(burst, { title: "abcd" }, { title: "abcde" }, 50, { key: "title", now: 2000 }) };
+  assert.deepEqual(burst.past, [{ title: "a" }, { title: "abcd" }]);
 });
 
 test("literature SEFD helpers recognize the 5 newly cited observatories and generate expected slugs", () => {
@@ -71,6 +82,17 @@ test("literature SEFD helpers recognize the 5 newly cited observatories and gene
   assert.equal(isGeneratedSefdFile("lofar-dutch-bandHBA-sefd.json"), true);
   assert.equal(isGeneratedSefdFile("alma-band6-sefd.json"), true);
   assert.equal(isGeneratedSefdFile("ska-mid-aa2-band2-sefd.json"), true);
+  assert.equal(isGeneratedSefdFile("ska-mid-aa0.5-band1-sefd.json"), true);
+  assert.equal(isGeneratedSefdFile("ska-low-aa0.5-bandLOW-sefd.json"), true);
   assert.equal(isGeneratedSefdFile("data/sefd/meerkat-sefd-Lband.json"), false);
   assert.equal(isGeneratedSefdFile("custom-my-sefd.json"), false);
+
+  // ATCA 3mm excludes CA06 (index 5) client-side at >= 66.5 GHz, and includes all 6 below.
+  const fakeAtca = {
+    name: "ATCA",
+    instrument: "ATCA",
+    e: [0, 1, 2, 3, 4, -4216],
+  } as Parameters<typeof clientBandExcluded>[0];
+  assert.deepEqual(clientBandExcluded(fakeAtca, 93000), [5]);
+  assert.deepEqual(clientBandExcluded(fakeAtca, 45000), []);
 });
