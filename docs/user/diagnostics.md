@@ -33,6 +33,7 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `legacy_low_site` | Warning | The old `SKA1LOW` layout has its site at longitude 0°, latitude −50°, so elevations and tracks are not those of the real telescope. Choose an `SKA-LOW` assembly. |
 | `flagged_stations` | Info | Some stations are flagged. SKASim simulates the full array unless its `.tm` layout is modified. |
 | `band_excludes_meerkat` | Info | The MeerKAT dishes of SKA-MID have no receiver in this band and are left out. |
+| `band_excludes_ca06` | Info | ATCA antenna CA06 has no 3mm receiver and is left out of planner estimates (exported 6-antenna SEFD tables assign CA06 `1e12` Jy). |
 | `emerlin_kband_antennas` | Info | Defford and Lovell have no K-band receiver. Exclude them in **Array & PSF**. |
 | `lofar_lba_aperture` | Info | Below 100 MHz the station positions still come from the LOFAR HBA layout, with the beam of the LBA stations. |
 | `skasim_phase_center` | Warning (SKASim runtime) | The plan has no phase centre, and SKASim would point somewhere else than the planner: it averages the RA of the catalogue as plain numbers, which fails across RA 0h. Set the **Phase centre**. |
@@ -66,11 +67,12 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `invalid_noise_rms` | Error | The noise per visibility must be a positive number. |
 | `oskar_noise` | Info | OSKAR's telescope model sets the noise, which the planner cannot predict. |
 | `band5_oskar_dirty` | Warning | In Bands 5a and 5b the MeerKAT dishes only have a very high SEFD. The **OSKAR dirty** imager does not use those weights, so the image contains their noise. Use **WSClean**. |
+| `atca_3mm_oskar_dirty` | Warning | ATCA 3mm assigns `1e12` Jy to CA06 (no 3mm receiver). The **OSKAR dirty** imager does not apply the post-simulation injection weights, so the image contains CA06 noise. Use **WSClean**. |
 | `sefd_band_mismatch` | Warning | Selected `sefd_file` belongs to a different band than $\nu_{\mathrm{center}}$ (loaded verbatim to match SKASim). Pick the matching band SEFD or regenerate one. |
 | `missing_sefd_file` | Error | Local `sefd_file` path does not exist on disk (for observatories without a bundled SEFD table, switch to **OSKAR visibility noise range** or provide a valid JSON file). |
 | `generated_sefd_file` | Info | SKASim has no SEFD table for this SKA array and band (for example MID AA2). The run bundle contains the planner's own estimate under that name. |
 | `sefd_file_not_read` | Warning | A shared server does not read SEFD files by path. The table is not used and not bundled, so the sensitivity is not the one your table gives. |
-| `no_noise` | Warning | No thermal noise is configured: SKASim simulates noiseless visibilities, and the planner shows no sensitivity. For **LOFAR**, **ATCA**, **ALMA**, **CARMA** and **SMA**, which have no SEFD table, give a station SEFD table or a noise level per visibility. |
+| `no_noise` | Warning | No thermal noise is configured: SKASim simulates noiseless visibilities, and the planner shows no sensitivity. For custom arrays without a bundled or literature SEFD table, give a station SEFD table or a noise level per visibility. |
 | `fixed_visibility_noise` | Info | The noise is a fixed level per visibility. It does not follow the channel width or the dump time, so check that it suits them. |
 | `external_paths_unchecked` | Info | Server is running with local path checks disabled (`--disable-local-paths` or non-loopback host); local file paths are not verified on disk. |
 

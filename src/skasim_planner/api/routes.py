@@ -75,6 +75,7 @@ from ..registry import (
     get_array,
     has_literature_sefd,
     list_telescopes,
+    serialize_sefd_summary,
 )
 from ..skasim_adapter import (
     DUMP_TIME_S,
@@ -1618,24 +1619,7 @@ def build_router() -> APIRouter:
                 }
                 for tag, g in run.geometries.items()
             },
-            "sefd": None
-            if run.sefd is None
-            else {
-                "band": run.sefd.band.id,
-                "median_jy": float(np.median(run.sefd.value[run.sefd.value < 1e11]))
-                if np.any(run.sefd.value < 1e11)
-                else float(np.median(run.sefd.value)),
-                "min_jy": float(np.min(run.sefd.value)),
-                "max_jy": float(np.max(run.sefd.value[run.sefd.value < 1e11]))
-                if np.any(run.sefd.value < 1e11)
-                else float(np.max(run.sefd.value)),
-                "source": run.sefd.source,
-                "note": run.sefd.note,
-                "assumptions": run.sefd.assumptions,
-                "citations": list(run.sefd.citations),
-                "skasim_file": run.sefd.skasim_file,
-                "provenance": run.sefd.provenance.value,
-            },
+            "sefd": serialize_sefd_summary(run.sefd),
             "checks": [_check_dict(c) for c in run.checks],
         }
 
@@ -1880,24 +1864,7 @@ def build_router() -> APIRouter:
                 "exact": req.exact,
                 "gridding": req.gridding,
             },
-            "sefd": None
-            if run.sefd is None
-            else {
-                "band": run.sefd.band.id,
-                "median_jy": float(np.median(run.sefd.value[run.sefd.value < 1e11]))
-                if np.any(run.sefd.value < 1e11)
-                else float(np.median(run.sefd.value)),
-                "min_jy": float(np.min(run.sefd.value)),
-                "max_jy": float(np.max(run.sefd.value[run.sefd.value < 1e11]))
-                if np.any(run.sefd.value < 1e11)
-                else float(np.max(run.sefd.value)),
-                "source": run.sefd.source,
-                "note": run.sefd.note,
-                "assumptions": run.sefd.assumptions,
-                "citations": list(run.sefd.citations),
-                "skasim_file": run.sefd.skasim_file,
-                "provenance": run.sefd.provenance.value,
-            },
+            "sefd": serialize_sefd_summary(run.sefd),
             "track": {
                 "ha_hours": (est.track.ha_rad * 12.0 / np.pi).tolist(),
                 "elevation_deg": est.track.elevation_deg.tolist(),

@@ -18,7 +18,9 @@ from skasim_planner.registry import (
     BANDS,
     get_array,
     has_literature_sefd,
+    list_telescopes,
     literature_sefd_metadata,
+    serialize_sefd_summary,
     station_sefds,
 )
 from skasim_planner.skasim_adapter import generated_sefd_name, resolve_run
@@ -346,3 +348,141 @@ def test_api_estimate_generate_bundle_and_markdown_provenance(
     md = render_summary_markdown(run, est)
     assert "## SEFD & Sensitivity Provenance" in md
     assert "**References:**" in md
+
+
+def test_atca_ca06_is_index_5_across_all_16_layouts_and_3mm_exclusion(client, tmp_path):
+    atca_layouts = [t for t in list_telescopes() if t.name == "ATCA"]
+    assert len(atca_layouts) == 16
+    for layout in atca_layouts:
+        assert layout.n_stations == 6
+        # CA06 is the fixed 6 km western station (E ~ -4216 m) at index 5 in every layout.
+        assert layout.e[5] < -3000.0
+        assert np.all(layout.e[:5] > -3000.0)
+
+    # ATCA:h75 at 93 GHz (3mm): CA06 excluded -> 5 active dishes (10 baselines), ~7.4" beam
+    cfg_h75 = _obs_config(
+        "ATCA",
+        93000.0,
+        2048.0,
+        version="h75",
+        center="10h00m00s -30d00m00s",
+        duration_s=3600.0,
+        robust=-2.0,
+        fov_deg=0.05,
+        pixels=256,
+    )
+    run = resolve_run(cfg_h75)
+    assert run.band_excluded_stations == (5,)
+    assert run.array.n_stations == 5
+    assert any(c.code == "band_excludes_ca06" for c in run.checks)
+    assert run.geometries["cont"].theoretical_beam_arcsec > 5.0
+    est_r2 = estimate_observation(run)
+    assert 0.3e-3 <= est_r2.natural_rms_jy <= 2.0e-3
+    assert est_r2.continuum_rms_jy <= est_r2.natural_rms_jy * 2.5
+
+    # oskar-dirty at 3mm: not inflated by CA06 1e12 Jy and emits atca_3mm_oskar_dirty warning
+    cfg_oskar = {
+        **cfg_h75,
+        "imaging": [
+            {
+                "tag": "dirty",
+                "imager": "oskar-dirty",
+                "spectral_mode": "continuum",
+                "fov_deg": 0.05,
+                "pixels": 256,
+                "robust": 0.0,
+            }
+        ],
+    }
+    run_oskar = resolve_run(cfg_oskar)
+    assert any(c.code == "atca_3mm_oskar_dirty" for c in run_oskar.checks)
+    est_oskar = estimate_observation(run_oskar)
+    assert est_oskar.continuum_rms_jy == pytest.approx(est_r2.natural_rms_jy, rel=1e-6)
+
+    # Noiseless and noise_rms_start also use the 5-dish H75 beam (~7.4", not ~0.15")
+    for noise_patch in (
+        {"noise_injection": {"enabled": False}},
+        {"noise_injection": {"enabled": False}, "noise_rms_start": 0.05},
+    ):
+        cfg_n = {**cfg_h75, **noise_patch}
+        r_n = resolve_run(cfg_n)
+        assert r_n.band_excluded_stations == (5,)
+        assert r_n.array.n_stations == 5
+        assert r_n.geometries["cont"].theoretical_beam_arcsec > 5.0
+
+    # Custom external SEFD file with CA06 < 1e11 keeps all 6 stations active
+    custom_sefd = tmp_path / "atca-custom-3mm.json"
+    custom_sefd.write_text(
+        json.dumps({"antennas": [{"name": f"CA0{i + 1}", "sefd_jy": 5000.0} for i in range(6)]}),
+        encoding="utf-8",
+    )
+    cfg_custom = {
+        **cfg_h75,
+        "noise_injection": {"enabled": True, "sefd_file": str(custom_sefd), "eta_c": 0.88},
+    }
+    run_custom = resolve_run(cfg_custom)
+    assert run_custom.band_excluded_stations == ()
+    assert run_custom.array.n_stations == 6
+
+    # Exported bundle still writes a 6-antenna table with CA06 = 1e12 Jy for SKASim
+    bundle = client.post("/api/config/bundle", json={"config": cfg_h75})
+    assert bundle.status_code == 200, bundle.text
+    with zipfile.ZipFile(io.BytesIO(bundle.content)) as zf:
+        sefd_entry = next(n for n in zf.namelist() if n.endswith("atca-band3mm-sefd.json"))
+        rows = json.loads(zf.read(sefd_entry))["antennas"]
+        assert len(rows) == 6
+        assert rows[5]["sefd_jy"] == 1e12
+
+    # serialize_sefd_summary masks >= 1e11 on min, median, and max
+    raw_3mm = station_sefds(get_array("ATCA", "h75"), 93000.0)
+    summary = serialize_sefd_summary(raw_3mm)
+    assert summary is not None
+    assert summary["min_jy"] < 1e5
+    assert summary["max_jy"] < 1e5
+    assert summary["median_jy"] == pytest.approx(summary["min_jy"])
+
+
+def test_lofar_ilt_bundle_export_and_reimport_roundtrip(client, tmp_path):
+    cfg = _obs_config(
+        "LOFAR",
+        144.0,
+        48.0,
+        version="ilt",
+        center="12h00m00s +53d00m00s",
+        duration_s=3600.0,
+        fov_deg=0.5,
+        pixels=512,
+    )
+    bundle = client.post("/api/config/bundle", json={"config": cfg})
+    assert bundle.status_code == 200, bundle.text
+    with zipfile.ZipFile(io.BytesIO(bundle.content)) as zf:
+        zf.extractall(tmp_path)
+    plan_file = next(tmp_path.rglob("skasim-plan.json"))
+    raw_json = plan_file.read_text(encoding="utf-8")
+
+    # Exported config strips telescope_version for Karabo, yet re-import infers LOFAR:ilt (76)
+    exported = json.loads(raw_json)
+    assert "telescope_version" not in exported
+    assert exported["noise_injection"]["sefd_file"] == "lofar-ilt-bandHBA-Low-sefd.json"
+
+    imp = client.post("/api/config/import", json={"raw_json": raw_json, "parse_only": True})
+    assert imp.status_code == 200, imp.text
+    imported_cfg = imp.json()["config"]
+    assert imported_cfg["telescope"] == "LOFAR"
+    assert imported_cfg["telescope_version"] == "ilt"
+
+    # resolve_run directly on the extracted directory resolves 76 ILT stations cleanly
+    run = resolve_run(exported, base_dir=plan_file.parent)
+    assert run.array.telescope_version == "ilt"
+    assert run.array.n_stations == 76
+
+
+def test_clamped_tail_continuum_sefd_matches_channel_inverse_variance():
+    # LOFAR LBA curve starts at 30 MHz (37000 Jy); a 20-40 MHz band has a clamped 20-30 MHz tail
+    dutch = get_array("LOFAR", "dutch")
+    band_sefd = station_sefds(dutch, 30.0, bw_mhz=20.0).value[0]
+    # Dense uniform channel inverse-variance average over [20, 40] MHz
+    freqs = np.linspace(20.05, 39.95, 200)
+    ch_sefds = np.array([station_sefds(dutch, float(f), bw_mhz=0.0).value[0] for f in freqs])
+    inv_var_avg = float(np.mean(ch_sefds**-2) ** -0.5)
+    assert band_sefd == pytest.approx(inv_var_avg, rel=5e-3)

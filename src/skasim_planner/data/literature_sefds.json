@@ -88,7 +88,7 @@
           "freq_mhz": [30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80],
           "dutch_sefd_jy": [37000, 32000, 31000, 29000, 27500, 26500, 27500, 31000, 38000, 48000, 60000],
           "intl_scale": 0.5,
-          "assumptions": "Zenith LBA_OUTER empirical SEFD on 3C295 in the Galactic halo (van Haarlem et al. 2013, Fig. 3); international stations (indices 62-75 in LOFAR:ilt) use 96 dipoles (2x Dutch A_eff, SEFD x 0.5 per Table 1). Caveat: values below 30 MHz or above 80 MHz are clamped to the measured range; off-zenith observations lose sensitivity via dipole projection (~1.3x at Dec +30 deg) and higher Galactic-plane sky noise; OSKAR LOFAR layouts contain 62 Dutch HBA sub-station positions rather than the 38 physical Dutch LBA stations."
+          "assumptions": "Zenith LBA_OUTER empirical SEFD on 3C295 in the Galactic halo (van Haarlem et al. 2013, Fig. 3); international stations (indices 62-75 in LOFAR:ilt) use 96 dipoles (2x Dutch A_eff, SEFD x 0.5 per Table 1). Caveat: above ~60 MHz, 96-dipole LBA_INTL achieves ~1.72x rather than 2.0x the effective area of LBA_OUTER (mutual coupling), so intl_scale = 0.5 is a ~15% nominal approximation above 60 MHz; values below 30 MHz or above 80 MHz are clamped to the measured range; off-zenith observations lose sensitivity via dipole projection (~1.3x at Dec +30 deg) and higher Galactic-plane sky noise; OSKAR LOFAR layouts contain 62 Dutch HBA sub-station positions rather than the 38 physical Dutch LBA stations."
         },
         "HBA Low": {
           "freq_mhz": [120, 130, 140, 150, 160, 170, 180],
@@ -121,31 +121,31 @@
           "freq_mhz": [2100, 2500, 2900],
           "sefd_jy": [331.6, 338.6, 382.8],
           "ca06_active": true,
-          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a ~ 49-50%, Tsys ~ 46-53 K), agreeing with ATCA Users Guide Table 1.1 (55 Jy array SEFD x 6 dishes = 330 Jy at 2.1 GHz). Caveat: low-frequency sub-bands below ~1.9 GHz experience higher Tsys and severe RFI flagging."
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a ~ 49-50%, effective Tsys/eta_a ~ 46-53 K), agreeing with ATCA Users Guide Table 1.1 (55 Jy array SEFD x 6 dishes = 330 Jy at 2.1 GHz). Caveat: low-frequency sub-bands below ~1.9 GHz experience higher Tsys/eta_a and severe RFI flagging."
         },
         "4cm": {
           "freq_mhz": [5500, 7000, 9000],
           "sefd_jy": [224.3, 210.5, 227.5],
           "ca06_active": true,
-          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 64-69%, Tsys = 29-31 K)."
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 64-69%, effective Tsys/eta_a = 29-31 K)."
         },
         "15mm": {
           "freq_mhz": [17000, 21000, 24000],
           "sefd_jy": [502.6, 744.5, 1220.4],
           "ca06_active": true,
-          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 50-63%, Tsys = 69-168 K). Caveat: weather-dependent near the 22.2 GHz atmospheric H2O line (best/worst weather spans ~600-1310 Jy at 21 GHz)."
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 50-63%, effective Tsys/eta_a = 69-168 K). Caveat: weather-dependent near the 22.2 GHz atmospheric H2O line (best/worst weather spans ~600-1310 Jy at 21 GHz)."
         },
         "7mm": {
           "freq_mhz": [33000, 40000, 45000, 49000],
           "sefd_jy": [700.6, 693.6, 970.7, 1593.1],
           "ca06_active": true,
-          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 51-60%, Tsys = 96-219 K). Caveat: strongly weather- and elevation-dependent above 40 GHz (approaching 50-60 GHz O2 complex; best/worst spans ~760-1935 Jy at 45 GHz)."
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 51-60%, effective Tsys/eta_a = 96-219 K). Caveat: strongly weather- and elevation-dependent above 40 GHz (approaching 50-60 GHz O2 complex; best/worst spans ~760-1935 Jy at 45 GHz)."
         },
         "3mm": {
           "freq_mhz": [86000, 93000, 95000, 103000],
           "sefd_jy": [8547.6, 5722.1, 5761.3, 12855.5],
           "ca06_active": false,
-          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri winter weather, Dec -30 deg, elevation >= 12 deg, eta_a = 15-31%, Tsys = 788-1770 K). Antenna CA06 (station index 5) has no 3mm receiver (ATCA Users Guide Table 1.1: 5 antennas, 10 baselines) and is assigned 1e12 Jy. Caveat: strongly weather- and elevation-dependent (best/worst spans ~4530-10010 Jy at 93 GHz)."
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri winter weather, Dec -30 deg, elevation >= 12 deg, eta_a = 15-31%, effective Tsys/eta_a = 788-1770 K). Antenna CA06 (station index 5) has no 3mm receiver (ATCA Users Guide Table 1.1: 5 antennas, 10 baselines) and is excluded from planner estimates (exported 6-antenna SEFD tables assign CA06 1e12 Jy). Caveat: strongly weather- and elevation-dependent (best/worst spans ~4530-10010 Jy at 93 GHz)."
         }
       }
     },
@@ -223,7 +223,7 @@
           "eta_ap": 0.43,
           "pwv_octile": 1,
           "pwv_mm": 0.472,
-          "assumptions": "12-m antenna (eta_ap = 0.43 from Table 9.3), SSB-equivalent Tsys = 989 K at 690 GHz via Eq. 9.7 (DSB g = 1, Trx,ASC = 105 K, Table 9.2; Octile 1 PWV = 0.472 mm, Fig. 4.39 zenith transmission 55%, 60 deg elevation). Caveat: extremely sensitive to PWV, elevation, and image-sideband opacity (Fig. 4.40); requires Octile 1 dry winter conditions."
+          "assumptions": "12-m antenna (eta_ap = 0.43 from Table 9.3), SSB-equivalent Tsys = 989 K at 690 GHz via Eq. 9.7 (DSB g = 1, Trx,ASC = 105 K, Table 9.2; Octile 1 PWV = 0.472 mm, Fig. 4.39 zenith transmission 55%, 60 deg elevation). Caveat: Cycle 13 90-deg Walsh dual-sideband continuum mode correlates 15 GHz across USB+LSB simultaneously, achieving sqrt(2) lower continuum RMS than 7.5 GHz SSB-equivalent; extremely sensitive to PWV, elevation, and image-sideband opacity (Fig. 4.40); requires Octile 1 dry winter conditions."
         },
         "10": {
           "sefd_jy": 125384.0,
@@ -232,7 +232,7 @@
           "eta_ap": 0.31,
           "pwv_octile": 1,
           "pwv_mm": 0.472,
-          "assumptions": "12-m antenna (eta_ap = 0.31 from Table 9.3), SSB-equivalent Tsys = 1592 K at 870 GHz via Eq. 9.7 (DSB g = 1, Trx,ASC = 230 K, Table 9.2; Octile 1 PWV = 0.472 mm, Fig. 4.43 zenith transmission 53%, 60 deg elevation). Caveat: extremely sensitive to PWV, elevation, and image-sideband opacity (Fig. 4.44); feasible only in dry austral winter."
+          "assumptions": "12-m antenna (eta_ap = 0.31 from Table 9.3), SSB-equivalent Tsys = 1592 K at 870 GHz via Eq. 9.7 (DSB g = 1, Trx,ASC = 230 K, Table 9.2; Octile 1 PWV = 0.472 mm, Fig. 4.43 zenith transmission 53%, 60 deg elevation). Caveat: Cycle 13 90-deg Walsh dual-sideband continuum mode correlates 15 GHz across USB+LSB simultaneously, achieving sqrt(2) lower continuum RMS than 7.5 GHz SSB-equivalent; extremely sensitive to PWV, elevation, and image-sideband opacity (Fig. 4.44); feasible only in dry austral winter."
         }
       }
     },
@@ -275,7 +275,7 @@
           "tsys_ssb_k": 221.8,
           "eta_ap": 0.776,
           "pwv_mm": 2.0,
-          "assumptions": "6.0-m dish (A_geom = 28.27 m^2, Ruze eta_a = 0.805 exp(-(4 pi 20 um / lambda)^2) = 0.776 at 230 GHz; Gurwell 2020, consistent with Ho et al. 2004 70-75% and SMA Specs 70-80%). DSB receiver Trx = 6 hf/k_B = 66.2 K, Maunakea (4080 m) PWV = 2.0 mm (zenith tau_225 = 0.1096; Gurwell 2020), 60 deg elevation -> Tsys,DSB = 110.9 K, sideband-separated Tsys,SSB = 221.8 K (matching SMA Specs 6-h continuum 0.3 mJy). Caveat: strongly PWV- and elevation-dependent; assumes dual-polarisation receivers (230Rx+240Rx) — single-polarisation observations have sqrt(2) higher rms."
+          "assumptions": "6.0-m dish (A_geom = 28.27 m^2, Ruze eta_a = 0.805 exp(-(4 pi 20 um / lambda)^2) = 0.776 at 230 GHz; Gurwell 2020, consistent with Ho et al. 2004 70-75% and SMA Specs 70-80%). DSB receiver Trx = 6 hf/k_B = 66.2 K, Maunakea (4080 m) PWV = 2.0 mm (zenith tau_225 = 0.1096; Gurwell 2020), 60 deg elevation -> Tsys,DSB = 110.9 K, sideband-separated Tsys,SSB = 221.8 K (matching SMA Specs 6-h continuum 0.3 mJy for 8 dishes). Caveat: packaged OSKAR SMA layouts contain 7 of 8 dishes (21 vs 28 baselines, +15.5% array RMS); strongly PWV- and elevation-dependent; assumes dual-polarisation receivers (230Rx+240Rx) — single-polarisation observations have sqrt(2) higher rms."
         },
         "345": {
           "sefd_jy": 78891.0,
@@ -284,7 +284,7 @@
           "tsys_ssb_k": 598.1,
           "eta_ap": 0.740,
           "pwv_mm": 1.5,
-          "assumptions": "6.0-m dish (Ruze eta_a = 0.740 at 345 GHz; Gurwell 2020, consistent with SMA Specs 60-75%). DSB receiver Trx = 7 hf/k_B = 115.9 K, Maunakea PWV = 1.5 mm (zenith tau_345 ~ 0.34), 60 deg elevation -> Tsys,DSB = 299 K, sideband-separated Tsys,SSB = 598 K (matching SMA Specs 6-h continuum 1.0 mJy). Caveat: strongly PWV- and elevation-dependent; assumes dual-polarisation receivers (345Rx+400Rx) — single-polarisation observations have sqrt(2) higher rms."
+          "assumptions": "6.0-m dish (Ruze eta_a = 0.740 at 345 GHz; Gurwell 2020, consistent with SMA Specs 60-75%). DSB receiver Trx = 7 hf/k_B = 115.9 K, Maunakea PWV = 1.5 mm (zenith tau_345 ~ 0.34), 60 deg elevation -> Tsys,DSB = 299 K, sideband-separated Tsys,SSB = 598 K (matching SMA Specs 6-h continuum 1.0 mJy for 8 dishes). Caveat: packaged OSKAR SMA layouts contain 7 of 8 dishes (21 vs 28 baselines, +15.5% array RMS); strongly PWV- and elevation-dependent; assumes dual-polarisation receivers (345Rx+400Rx) — single-polarisation observations have sqrt(2) higher rms."
         }
       }
     }

@@ -593,8 +593,8 @@ def _literature_station_sefds(
     if array.name == "LOFAR":
         curve_f = np.asarray(bspec["freq_mhz"], dtype=float)
         curve_s = np.asarray(bspec["dutch_sefd_jy"], dtype=float)
-        lo = float(np.clip(freq_mhz - bw_mhz / 2, curve_f[0], curve_f[-1]))
-        hi = float(np.clip(freq_mhz + bw_mhz / 2, curve_f[0], curve_f[-1]))
+        lo = max(1e-3, freq_mhz - bw_mhz / 2)
+        hi = max(lo, freq_mhz + bw_mhz / 2)
         dutch_val = _braun_effective_sefd(lo, hi, curve_f, curve_s)
         intl_scale = float(bspec["intl_scale"])
         dutch_end = min(n, int(spec["station_layout"]["dutch_end_index"]))
@@ -620,8 +620,8 @@ def _literature_station_sefds(
     elif array.name == "ATCA":
         curve_f = np.asarray(bspec["freq_mhz"], dtype=float)
         curve_s = np.asarray(bspec["sefd_jy"], dtype=float)
-        lo = float(np.clip(freq_mhz - bw_mhz / 2, curve_f[0], curve_f[-1]))
-        hi = float(np.clip(freq_mhz + bw_mhz / 2, curve_f[0], curve_f[-1]))
+        lo = max(1e-3, freq_mhz - bw_mhz / 2)
+        hi = max(lo, freq_mhz + bw_mhz / 2)
         ant_val = _braun_effective_sefd(lo, hi, curve_f, curve_s)
         values = np.full(n, ant_val, dtype=float)
         names = tuple(f"CA{i + 1:02d}" for i in range(n))
@@ -804,3 +804,23 @@ def station_sefds(
         note=note,
         skasim_file=LOW_SEFD_FILE if array.name == "SKA-LOW-AAstar" else None,
     )
+
+
+def serialize_sefd_summary(sefd: StationSEFDs | None) -> dict[str, object] | None:
+    """Return a consistent JSON-serialisable SEFD summary masking inactive (>= 1e11 Jy) antennas."""
+    if sefd is None:
+        return None
+    active = sefd.value[sefd.value < 1e11]
+    vals = active if active.size else sefd.value
+    return {
+        "band": sefd.band.id,
+        "median_jy": float(np.median(vals)),
+        "min_jy": float(np.min(vals)),
+        "max_jy": float(np.max(vals)),
+        "source": sefd.source,
+        "note": sefd.note,
+        "assumptions": sefd.assumptions,
+        "citations": list(sefd.citations),
+        "skasim_file": sefd.skasim_file,
+        "provenance": sefd.provenance.value,
+    }

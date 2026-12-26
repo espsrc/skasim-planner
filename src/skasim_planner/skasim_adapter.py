@@ -48,6 +48,7 @@ from .registry import (
     ReceiverBand,
     StationSEFDs,
     TelescopeArray,
+    _nearest_band,
     band_includes_meerkat,
     emerlin_out_of_band_sefd_note,
     filter_array,
@@ -846,6 +847,65 @@ def _entry_paths(entry: ModelEntry) -> dict[str, str]:
     }
 
 
+def _infer_telescope_version(
+    config: SimConfig,
+    base_dir: Path,
+    allow_external_paths: bool,
+) -> str | None:
+    """Infer omitted telescope_version for exported LOFAR:ilt configs from their SEFD table."""
+    if config.telescope_version is not None:
+        return config.telescope_version
+    if config.telescope.upper() == "LOFAR":
+        sefd_path = config.noise_injection.sefd_file or ""
+        if re.search(r"(?:^|[\\/])lofar-ilt-band[a-z0-9-]+-sefd\.json$", sefd_path, re.I):
+            return "ilt"
+        if (
+            allow_external_paths
+            and sefd_path
+            and (local_path := _path_in(sefd_path, base_dir)).is_file()
+        ):
+            try:
+                table = _ExternalSEFD.model_validate_json(local_path.read_bytes())
+            except Exception:
+                pass
+            else:
+                if len(table.antennas) == 76:
+                    return "ilt"
+    return None
+
+
+def _atca_3mm_excludes_ca06(
+    config: SimConfig,
+    raw_array: TelescopeArray,
+    base_dir: Path,
+    allow_external_paths: bool,
+) -> bool:
+    """Return True when ATCA operates at 3mm without a custom SEFD activating CA06."""
+    if raw_array.name != "ATCA" or raw_array.n_stations < 6:
+        return False
+    atca_band = pick_band("ATCA", config.observation.frequency_mhz) or _nearest_band(
+        "ATCA", config.observation.frequency_mhz
+    )
+    if atca_band is None or atca_band.id != "3mm":
+        return False
+    sefd_path = config.noise_injection.sefd_file
+    if (
+        config.noise_injection.enabled
+        and allow_external_paths
+        and sefd_path
+        and sefd_path not in skasim_metadata()["sefd_tables"]
+        and (local_path := _path_in(sefd_path, base_dir)).is_file()
+    ):
+        try:
+            table = _ExternalSEFD.model_validate_json(local_path.read_bytes())
+        except Exception:
+            pass
+        else:
+            if len(table.antennas) == raw_array.n_stations and table.antennas[5].sefd_jy < 1e11:
+                return False
+    return True
+
+
 def _config_checks(
     config: SimConfig,
     base_dir: Path,
@@ -858,8 +918,9 @@ def _config_checks(
         checks.append(_diagnostic(severity, "SKASim config", code, field, message))
 
     array = None
+    inferred_version = _infer_telescope_version(config, base_dir, allow_external_paths)
     try:
-        array = get_array(config.telescope, config.telescope_version)
+        array = get_array(config.telescope, inferred_version)
     except KeyError:
         add(
             Severity.ERROR,
@@ -1262,7 +1323,8 @@ def sefd_file_source(
         return _sefd_json(row["antenna_names"], values)
     if allow_external_paths and (file := _path_in(path, Path(base_dir))).is_file():
         return file
-    array = get_array(config.telescope, config.telescope_version)
+    inferred_version = _infer_telescope_version(config, Path(base_dir), allow_external_paths)
+    array = get_array(config.telescope, inferred_version)
     freq = config.observation.frequency_mhz
     if path and path == generated_sefd_name(array, freq):
         obs = config.observation
@@ -1590,8 +1652,9 @@ def resolve_run(
     """
     if not isinstance(config, SimConfig):
         config = SimConfig.model_validate(config)
+    inferred_version = _infer_telescope_version(config, Path(base_dir), allow_external_paths)
     try:
-        raw_array = get_array(config.telescope, config.telescope_version)
+        raw_array = get_array(config.telescope, inferred_version)
     except KeyError as exc:
         raise ValueError(
             f"{config.telescope!r} is outside the planner's telescope registry."
@@ -1644,6 +1707,18 @@ def resolve_run(
                 f"Band {band.id} uses {array.n_stations} SKA 15 m dishes "
                 f"({len(band_excluded)} MeerKAT 13.5 m dishes have no Band {band.id} receiver).",
             )
+    elif _atca_3mm_excludes_ca06(config, raw_array, Path(base_dir), allow_external_paths):
+        band_excluded = (5,)
+        array = filter_array(raw_array, (*flagged_stations, *band_excluded))
+        add(
+            Severity.INFO,
+            "Planner",
+            "band_excludes_ca06",
+            "observation.frequency_mhz",
+            f"ATCA 3mm uses {array.n_stations} active 22 m dishes "
+            "(CA06 has no 3mm receiver and is excluded from uv, PSF, and noise estimates; "
+            "exported 6-antenna SEFD tables assign CA06 1e12 Jy).",
+        )
     flagged = tuple(sorted(set(flagged_stations)))
     if flagged:
         noun = "station" if len(flagged) == 1 else "stations"
@@ -1931,6 +2006,17 @@ def resolve_run(
                         f"[{block.tag}] Band {sefd.band.id} uses 1e12 Jy for MeerKAT. "
                         "OSKAR dirty imaging does not apply the post-simulation injection weights.",
                     )
+        if raw_array.name == "ATCA" and 5 in band_excluded:
+            for index, block in enumerate(config.imaging):
+                if block.imager == "oskar-dirty":
+                    add(
+                        Severity.WARNING,
+                        "Planner",
+                        "atca_3mm_oskar_dirty",
+                        f"imaging[{index}].imager",
+                        f"[{block.tag}] ATCA 3mm assigns 1e12 Jy to CA06 (no 3mm receiver). "
+                        "OSKAR dirty imaging does not apply the post-simulation injection weights.",
+                    )
     checks.extend(_noise_checks(config, sefd, low_model, raw_array, grid, dump_time_s))
 
     continuum_refs = {
@@ -2035,6 +2121,9 @@ def import_skasim_config(
 ) -> tuple[SimConfig, list[DiagnosticCheck]]:
     """Parse SKASim JSON and report compatibility and file-availability checks."""
     config = SimConfig.model_validate_json(raw_json)
+    inferred_version = _infer_telescope_version(config, Path(base_dir), allow_external_paths)
+    if config.telescope_version is None and inferred_version is not None:
+        config = config.model_copy(update={"telescope_version": inferred_version})
     return config, _config_checks(config, Path(base_dir), allow_external_paths=allow_external_paths)
 
 

@@ -9,6 +9,7 @@ from typing import Any
 from . import __version__
 from .estimate import ObservationEstimate
 from .provenance import Provenance
+from .registry import serialize_sefd_summary
 from .skasim_adapter import ResolvedRun
 
 SESSION_FORMAT_VERSION = 2
@@ -161,26 +162,7 @@ def build_summary_dict(
             "n_timesteps_up": est.n_timesteps_up,
             "provenance": Provenance.ESTIMATE.value,
         },
-        "sefd": None
-        if run.sefd is None
-        else {
-            "band": run.sefd.band.id,
-            "median_jy": float(run.sefd.value[run.sefd.value < 1e11].mean())
-            if (run.sefd.value < 1e11).any() and len(run.sefd.value) <= 2
-            else float(
-                sorted(run.sefd.value[run.sefd.value < 1e11])[
-                    len(run.sefd.value[run.sefd.value < 1e11]) // 2
-                ]
-            )
-            if (run.sefd.value < 1e11).any()
-            else float(run.sefd.value[0]),
-            "source": run.sefd.source,
-            "note": run.sefd.note,
-            "assumptions": run.sefd.assumptions,
-            "citations": list(run.sefd.citations),
-            "skasim_file": run.sefd.skasim_file,
-            "provenance": run.sefd.provenance.value,
-        },
+        "sefd": serialize_sefd_summary(run.sefd),
         "smearing": {
             loc: {"bandwidth_peak": float(bw), "time_peak": float(tm)}
             for loc, (bw, tm) in est.smearing.items()
