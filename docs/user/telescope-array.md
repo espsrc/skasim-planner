@@ -15,11 +15,11 @@ The **Telescope** section at the top of the left setup panel selects the observa
 | **MeerKAT** | `MeerKAT` | 64 | 7.7 km | 13.5 m | L-band (<span class="prov-badge prov-skasim">SKASim rule</span>) |
 | **VLA** | `VLA-A`, `B`, `C`, `D`, `BnA`, `CnB`, `DnC` | 27 | 1.0 – 36.6 km | 25 m | L-band (<span class="prov-badge prov-skasim">SKASim rule</span>) |
 | **e-MERLIN** | `with Lovell` (7 ant), `without Lovell` (6 ant) | 7 (6) | 217.5 km | 76.2 m (Lovell), 32 m, 31.1 m, 25 m | L-band (<span class="prov-badge prov-skasim">SKASim rule</span>) |
-| **LOFAR** | `LOFAR Dutch` (62 st), `LOFAR ILT` (76 st) | 62 / 76 | 120.2 / 1,980.5 km | 30.75 m / 56.5 m (HBA); 81.34 m / 65 m (LBA) | Custom `sefd_file` or visibility RMS |
-| **ALMA** | `cycle11.1` – `cycle11.10` (10 configs) | 43 | 0.16 – 16.2 km | 12 m (physical) | Custom `sefd_file` or visibility RMS |
-| **ATCA** | `1.5a–d`, `6a–d`, `750a–d`, `ew367`, `h75`, `h168`, `h214` (16 configs) | 6 | 3.75 – 6.0 km | 22 m | Custom `sefd_file` or visibility RMS |
-| **CARMA** | `a`, `b`, `c`, `d`, `e` | 15 | 0.06 – 1.68 km | 10.4 m (OVRO) + 6.1 m (BIMA) | Custom `sefd_file` or visibility RMS |
-| **SMA** | `subcompact`, `compact`, `compact.n`, `extended`, `vextended` | 7 | 0.07 – 0.47 km | 6 m (physical) | Custom `sefd_file` or visibility RMS |
+| **LOFAR** | `LOFAR Dutch` (62 st), `LOFAR ILT` (76 st) | 62 / 76 | 120.2 / 1,980.5 km | 30.75 m / 56.5 m (HBA); 81.34 m / 65 m (LBA) | LBA & HBA literature curves (<span class="prov-badge prov-estimate">Estimate</span>; van Haarlem et al. 2013) |
+| **ALMA** | `cycle11.1` – `cycle11.10` (10 configs) | 43 | 0.16 – 16.2 km | 12 m (physical) | Bands 1, 3–10 literature SEFDs (<span class="prov-badge prov-estimate">Estimate</span>; ALMA Cycle 13 Technical Handbook) |
+| **ATCA** | `1.5a–d`, `6a–d`, `750a–d`, `ew367`, `h75`, `h168`, `h214` (16 configs) | 6 | 3.75 – 6.0 km | 22 m | CABB 16 cm – 3 mm literature curves (<span class="prov-badge prov-estimate">Estimate</span>; ATCA Users Guide & ATNF Calculator) |
+| **CARMA** | `a`, `b`, `c`, `d`, `e` | 15 | 0.06 – 1.68 km | 10.4 m (OVRO) + 6.1 m (BIMA) | 1 cm, 3 mm, 1 mm heterogeneous SEFDs (<span class="prov-badge prov-estimate">Estimate</span>; CARMA Memos #33, #49, #52, #61) |
+| **SMA** | `subcompact`, `compact`, `compact.n`, `extended`, `vextended` | 7 | 0.07 – 0.47 km | 6 m (physical) | 230 & 345 GHz literature SEFDs (<span class="prov-badge prov-estimate">Estimate</span>; Ho et al. 2004 & Gurwell 2020) |
 
 The six core observatories (**SKA-MID**, **SKA-LOW**, **MeerKAT**, **VLA**, **e-MERLIN**, **LOFAR**) appear as direct quick-select pills; the remaining observatories (**ALMA**, **ATCA**, **CARMA**, **SMA**, plus any custom `.tm` telescopes) live in the **Other…** dropdown.
 

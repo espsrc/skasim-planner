@@ -180,13 +180,12 @@ def test_emerlin_discovery_and_preview(client, layout_env, tmp_path):
 
 
 @pytest.mark.parametrize("name", ["LOFAR", "ATCA:6a", "ALMA"])
-def test_array_without_bundled_sefd(name, tmp_path):
+def test_custom_sefd_override_on_literature_arrays(name, tmp_path):
     cfg = config(name)
     arr = get_array(name)
-    with pytest.raises(ValueError, match=f"SKASim does not bundle an SEFD table for {arr.name}"):
-        station_sefds(arr, 1400)
+    # Without noise_injection enabled, noiseless mode still yields 0 natural rms.
     run = resolve_run(cfg)
-    assert run.sefd is None and estimate_observation(run).natural_rms_jy == 0
+    assert run.sefd is not None and estimate_observation(run).natural_rms_jy == 0
     assert estimate_observation({**cfg, "rms": True}).continuum_rms_jy is None
     assert estimate_observation({**cfg, "noise_rms_start": 1.0}).continuum_rms_jy > 0
     path = tmp_path / "custom.json"
@@ -197,11 +196,28 @@ def test_array_without_bundled_sefd(name, tmp_path):
     assert run.sefd.antenna_names == tuple(a["name"] for a in ants if a["name"] != "1")
     assert run.sefd.value.tolist() == [a["sefd_jy"] for a in ants if a["name"] != "1"]
     assert estimate_observation(run).continuum_rms_jy > 0
-    with pytest.raises(ValueError, match="No SEFD table available"):
-        estimate_observation(cfg, base_dir=tmp_path, allow_external_paths=False)
+    # Remote mode falls back to the planner's published literature SEFD table with a warning.
+    remote = resolve_run(cfg, base_dir=tmp_path, allow_external_paths=False)
+    assert remote.sefd is not None
+    assert any(c.code == "sefd_file_not_read" for c in remote.checks)
+    assert estimate_observation(remote).continuum_rms_jy > 0
     path.write_text(json.dumps({"antennas": ants[1:]}))
     with pytest.raises(ValueError, match="requires"):
         resolve_run(cfg, base_dir=tmp_path)
+
+
+def test_unknown_tm_array_without_sefd(tmp_path, layout_env):
+    """Arrays loaded via --tm-dir without bundled or literature SEFDs still report no SEFD."""
+    write_layout(tmp_path / "gmrt.tm", 7)
+    layout_env.setenv("SKASIM_TM_DIR", str(tmp_path))
+    _arrays.cache_clear()
+    arr = get_array("GMRT")
+    with pytest.raises(ValueError, match="SKASim does not bundle an SEFD table for GMRT"):
+        station_sefds(arr, 1400)
+    cfg = config("GMRT")
+    cfg["noise_injection"] = {"enabled": True, "sefd_file": "missing.json"}
+    with pytest.raises(ValueError, match="No SEFD table available"):
+        estimate_observation(cfg, base_dir=tmp_path, allow_external_paths=False)
 
 
 def test_geometry_failure(client):

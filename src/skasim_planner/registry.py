@@ -165,6 +165,8 @@ class StationSEFDs(MeasuredValue):
     note: str
     antenna_names: tuple[str, ...] | None = None
     skasim_file: str | None = None
+    assumptions: str | None = None
+    citations: tuple[dict[str, str], ...] = ()
 
     @field_serializer("value", when_used="json")
     def _value_as_list(self, value: NDArray[np.float64]) -> list[float]:
@@ -323,6 +325,16 @@ def array_configurations(array: TelescopeArray) -> tuple[ArrayConfiguration, ...
 @cache
 def skasim_metadata():
     return json.loads(_data_file("skasim_sefd.json"))
+
+
+@cache
+def literature_sefd_metadata() -> dict:
+    return json.loads(_data_file("literature_sefds.json"))
+
+
+def has_literature_sefd(name: str) -> bool:
+    """Return True if the planner bundles published literature-cited SEFDs for ``name``."""
+    return name in literature_sefd_metadata()["telescopes"]
 
 
 def _discover_layouts(snapshot):
@@ -531,6 +543,157 @@ def _poc_sefd(freq_mhz: float, anchor: float) -> float:
     return anchor * (tsys_per_area(freq_mhz) / tsys_per_area(200.0))
 
 
+def _nearest_band(instrument: str, freq_mhz: float) -> ReceiverBand | None:
+    bands = BANDS.get(instrument, ())
+    if not bands:
+        return None
+    return min(
+        bands,
+        key=lambda b: (
+            0.0
+            if b.lo_mhz <= freq_mhz <= b.hi_mhz
+            else min(abs(freq_mhz - b.lo_mhz), abs(freq_mhz - b.hi_mhz)),
+            abs(freq_mhz - b.center_mhz),
+        ),
+    )
+
+
+def _literature_station_sefds(
+    array: TelescopeArray,
+    freq_mhz: float,
+    bw_mhz: float = 0.0,
+) -> StationSEFDs:
+    """Return literature-cited nominal station SEFDs for LOFAR, ATCA, ALMA, CARMA or SMA."""
+    meta = literature_sefd_metadata()
+    spec = meta["telescopes"][array.name]
+    all_citations = meta["citations"]
+    citations = tuple(
+        {"key": k, **{ck: str(cv) for ck, cv in all_citations[k].items()}}
+        for k in spec["citation_keys"]
+        if k in all_citations
+    )
+    band = pick_band(array.instrument, freq_mhz)
+    out_of_band = band is None
+    if band is None:
+        band = _nearest_band(array.instrument, freq_mhz)
+        if band is None:
+            raise ValueError(f"No receiver bands defined for {array.name}.")
+    bspec = spec["bands"][band.id]
+    provenance = Provenance.PLACEHOLDER if out_of_band else Provenance.ESTIMATE
+    formula: str | None = None
+    assumptions = bspec["assumptions"]
+    if out_of_band:
+        assumptions = (
+            f"Frequency {freq_mhz:g} MHz lies outside nominal {array.name} receiver bands; "
+            f"clamped to nearest band ({band.id}: {band.lo_mhz:g}-{band.hi_mhz:g} MHz). "
+            + assumptions
+        )
+
+    n = array.n_stations
+    if array.name == "LOFAR":
+        curve_f = np.asarray(bspec["freq_mhz"], dtype=float)
+        curve_s = np.asarray(bspec["dutch_sefd_jy"], dtype=float)
+        lo = float(np.clip(freq_mhz - bw_mhz / 2, curve_f[0], curve_f[-1]))
+        hi = float(np.clip(freq_mhz + bw_mhz / 2, curve_f[0], curve_f[-1]))
+        dutch_val = _braun_effective_sefd(lo, hi, curve_f, curve_s)
+        intl_scale = float(bspec["intl_scale"])
+        dutch_end = min(n, int(spec["station_layout"]["dutch_end_index"]))
+        values = np.full(n, dutch_val, dtype=float)
+        if n > dutch_end:
+            values[dutch_end:] = dutch_val * intl_scale
+        names = tuple(
+            f"CS{i + 1:03d}" if i < 48 else f"RS{i - 47:03d}" if i < 62 else f"IS{i - 61:03d}"
+            for i in range(n)
+        )
+        formula = "SEFD_eff = mean(SEFD(f)^-2)^-0.5 (van Haarlem et al. 2013, Fig. 3)"
+        if n > dutch_end:
+            note = (
+                f"LOFAR {band.id} zenith SEFD: {dutch_val:.0f} Jy (Dutch), "
+                f"{dutch_val * intl_scale:.0f} Jy (International). "
+                "Literature model (van Haarlem et al. 2013, Fig. 3 & Tables 1, 4)."
+            )
+        else:
+            note = (
+                f"LOFAR {band.id} zenith SEFD: {dutch_val:.0f} Jy per Dutch station. "
+                "Literature model (van Haarlem et al. 2013, Fig. 3)."
+            )
+    elif array.name == "ATCA":
+        curve_f = np.asarray(bspec["freq_mhz"], dtype=float)
+        curve_s = np.asarray(bspec["sefd_jy"], dtype=float)
+        lo = float(np.clip(freq_mhz - bw_mhz / 2, curve_f[0], curve_f[-1]))
+        hi = float(np.clip(freq_mhz + bw_mhz / 2, curve_f[0], curve_f[-1]))
+        ant_val = _braun_effective_sefd(lo, hi, curve_f, curve_s)
+        values = np.full(n, ant_val, dtype=float)
+        names = tuple(f"CA{i + 1:02d}" for i in range(n))
+        ca06_inactive = not bspec.get("ca06_active", True) and n >= 6
+        if ca06_inactive:
+            values[5] = 1e12
+        formula = "SEFD_eff = mean(SEFD(f)^-2)^-0.5 (ATNF ATCA Sensitivity Calculator)"
+        if ca06_inactive:
+            note = (
+                f"ATCA {band.id} nominal SEFD: {ant_val:.0f} Jy per 22 m dish (CA01-CA05; "
+                "CA06 has no 3mm receiver and is set to 1e12 Jy). "
+                "ATCA Users Guide Table 1.1 & ATNF Sensitivity Calculator."
+            )
+        else:
+            note = (
+                f"ATCA {band.id} nominal SEFD: {ant_val:.0f} Jy per 22 m dish "
+                "(typical Narrabri weather). ATCA Users Guide Table 1.1 & "
+                "ATNF Sensitivity Calculator."
+            )
+    elif array.name == "ALMA":
+        ant_val = float(bspec["sefd_jy"])
+        values = np.full(n, ant_val, dtype=float)
+        names = tuple(f"DA{i + 1:02d}" for i in range(n))
+        note = (
+            f"ALMA Band {band.id} nominal 12 m SEFD: {ant_val:.0f} Jy "
+            f"(Tsys = {bspec['tsys_k']:g} K, eta_ap = {bspec['eta_ap']:.2f}, "
+            f"PWV Octile {bspec['pwv_octile']} = {bspec['pwv_mm']} mm, 60 deg el). "
+            "ALMA Cycle 13 Technical Handbook."
+        )
+    elif array.name == "CARMA":
+        ovro_val = float(bspec["ovro_sefd_jy"])
+        bima_val = float(bspec["bima_sefd_jy"])
+        n_ovro = min(n, int(spec["station_layout"]["ovro_10m_count"]))
+        values = np.full(n, bima_val, dtype=float)
+        values[:n_ovro] = ovro_val
+        names = tuple(f"C{i + 1:02d}" for i in range(n))
+        note = (
+            f"CARMA {band.id} nominal SSB-equivalent SEFD: {ovro_val:.0f} Jy "
+            f"(6x 10.4 m OVRO) / {bima_val:.0f} Jy (9x 6.1 m BIMA) at "
+            f"Tsys,SSB = {bspec['tsys_ssb_k']:g} K, 60 deg el. "
+            "CARMA Memos #33, #49, #52 & #61."
+        )
+    elif array.name == "SMA":
+        ant_val = float(bspec["sefd_jy"])
+        values = np.full(n, ant_val, dtype=float)
+        names = tuple(f"SMA{i + 1}" for i in range(n))
+        note = (
+            f"SMA {band.id} GHz nominal SSB-equivalent SEFD: {ant_val:.0f} Jy per 6 m dish "
+            f"(Tsys,DSB = {bspec['tsys_dsb_k']:g} K, PWV = {bspec['pwv_mm']} mm, 60 deg el). "
+            "Ho et al. (2004), SMA Specs & Gurwell (2020)."
+        )
+    else:  # pragma: no cover - defensive guard
+        raise ValueError(f"Unsupported literature SEFD telescope {array.name!r}.")
+
+    if out_of_band:
+        note = f"Out of nominal {array.name} receiver bands (clamped to {band.id}). " + note
+
+    return StationSEFDs(
+        value=values,
+        antenna_names=names,
+        band=band,
+        unit="Jy",
+        source=spec["source_label"],
+        formula=formula,
+        skasim_file=None,
+        provenance=provenance,
+        note=note,
+        assumptions=assumptions,
+        citations=citations,
+    )
+
+
 def station_sefds(
     array: TelescopeArray,
     freq_mhz: float,
@@ -543,6 +706,8 @@ def station_sefds(
     if array.freq_range_mhz is None:
         file = array.default_sefd_file
         if file is None:
+            if has_literature_sefd(array.name):
+                return _literature_station_sefds(array, freq_mhz, bw_mhz)
             raise ValueError(f"SKASim does not bundle an SEFD table for {array.name}.")
         table = skasim_metadata()["sefd_tables"][file]
         count = table["n_stations"]

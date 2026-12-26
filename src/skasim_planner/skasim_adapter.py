@@ -52,6 +52,7 @@ from .registry import (
     emerlin_out_of_band_sefd_note,
     filter_array,
     get_array,
+    has_literature_sefd,
     pick_band,
     skasim_metadata,
     station_index,
@@ -1076,7 +1077,15 @@ def _load_external_models(
         try:
             if isinstance(entry, ComponentSkyModelEntry):
                 path = local["path"]
-                if entry.sky_format == "json" or path.suffix.lower() in {".json", ".csv", ".txt"}:
+                if entry.sky_format == "json" or path.suffix.lower() in {
+                    ".json",
+                    ".csv",
+                    ".txt",
+                    ".tsv",
+                    ".vot",
+                    ".votable",
+                    ".xml",
+                }:
                     models.append(
                         _cached_external_model("component_sky_model", *_stat_signature(path))
                     )
@@ -1206,10 +1215,21 @@ class _ExternalSEFD(BaseModel):
     antennas: list[_AntennaSEFD]
 
 
+def _sefd_band_slug(band_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9]+", "-", band_id.strip()).strip("-")
+
+
 def generated_sefd_name(array: TelescopeArray, freq_mhz: float) -> str | None:
-    """File name of the SEFD table the planner writes where SKASim ships none (SKA arrays)."""
+    """File name of the SEFD table the planner writes where SKASim ships none."""
     band = pick_band(array.instrument, freq_mhz)
-    return band and f"{array.name.lower()}-band{band.id}-sefd.json"
+    if band is None and has_literature_sefd(array.name):
+        band = station_sefds(array, freq_mhz).band
+    if band is None:
+        return None
+    slug = _sefd_band_slug(band.id)
+    if array.name == "LOFAR" and array.telescope_version:
+        return f"lofar-{array.telescope_version.lower()}-band{slug}-sefd.json"
+    return f"{array.name.lower()}-band{slug}-sefd.json"
 
 
 def _sefd_json(names: Sequence[str] | None, values: Iterable[float]) -> str:
@@ -1323,7 +1343,7 @@ def _resolve_sefds(
         )
     elif band:
         return station_sefds(active_array, freq, bw, low_model)
-    elif raw_array.default_sefd_file:
+    elif raw_array.default_sefd_file or has_literature_sefd(raw_array.name):
         sefd = station_sefds(raw_array, freq, bw, low_model)
     else:
         return None

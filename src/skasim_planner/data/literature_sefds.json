@@ -1,0 +1,292 @@
+{
+  "schema": "skasim-planner.literature-sefd",
+  "schema_version": 1,
+  "description": "Published, literature-cited nominal station SEFDs (in Jy, single-sideband equivalent for heterodyne interferometers) for observatories without bundled SKASim SEFD tables.",
+  "citations": {
+    "vanhaarlem2013": {
+      "text": "van Haarlem M. P. et al. 2013, A&A 556, A2, 'LOFAR: The LOw-Frequency ARray', Sect. 5, Fig. 3, Tables 1, 4 & 5",
+      "url": "https://arxiv.org/abs/1305.3550",
+      "doi": "10.1051/0004-6361/201220873"
+    },
+    "astron_lofar_sens": {
+      "text": "ASTRON Science Documentation, 'LOFAR Imaging capabilities and sensitivity', Tables 3-5 & Fig. 3",
+      "url": "https://science.astron.nl/telescopes/lofar/lofar-system-overview/observing-modes/lofar-imaging-capabilities-and-sensitivity/"
+    },
+    "shimwell2022": {
+      "text": "Shimwell T. W. et al. 2022, A&A 659, A1, 'The LOFAR Two-metre Sky Survey. V. Second data release' (LoTSS DR2 median 83 uJy/beam in 8 h at 144 MHz, 48 MHz BW)",
+      "url": "https://arxiv.org/abs/2202.11733",
+      "doi": "10.1051/0004-6361/202142484"
+    },
+    "atca_ug": {
+      "text": "CSIRO ATNF, 'Australia Telescope Compact Array Users Guide', Sect. 1.2.4 & Table 1.1 ('Observing Parameters for the 6km Compact Array')",
+      "url": "https://www.narrabri.atnf.csiro.au/observing/users_guide/html/atug.html#table_sensitivity"
+    },
+    "atca_senscalc": {
+      "text": "CSIRO ATNF, 'ATCA Sensitivity Calculator' (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, natural weighting)",
+      "url": "https://www.narrabri.atnf.csiro.au/myatca/interactive_senscalc.html"
+    },
+    "wilson2011": {
+      "text": "Wilson W. E. et al. 2011, MNRAS 416, 832, 'The Australia Telescope Compact Array Broad-band Backend: description and first results'",
+      "url": "https://arxiv.org/abs/1105.3532",
+      "doi": "10.1111/j.1365-2966.2011.19054.x"
+    },
+    "alma_th13": {
+      "text": "Cortes P. C. et al. 2026, 'ALMA Cycle 13 Technical Handbook', ALMA Doc. 13.3, ver. 1.0, Sect. 4.5 (Figs. 4.15-4.44), Sect. 8.11, and Ch. 9 (Tables 9.1-9.3, Eqs. 9.4-9.8)",
+      "url": "https://almascience.eso.org/documents-and-tools/cycle13/alma-technical-handbook",
+      "doi": "10.5281/zenodo.18793803"
+    },
+    "bock2006": {
+      "text": "Bock D. C.-J. et al. 2006, Proc. SPIE 6267, 626713, 'First results from CARMA: the Combined Array for Research in Millimeter-wave Astronomy'",
+      "url": "https://doi.org/10.1117/12.671316",
+      "doi": "10.1117/12.671316"
+    },
+    "carma_specs": {
+      "text": "CARMA Observatory Specifications (archived at University of Maryland), 10-m & 6-m Array Receiver Noise Temperatures",
+      "url": "https://www.astro.umd.edu/~mpound/mmarray.org/specs.html"
+    },
+    "carma_memo33": {
+      "text": "Woody D. 2006, CARMA Memo #33, 'Tsys calculation from ambient load and sky measurements'",
+      "url": "https://www.astro.umd.edu/~mpound/mmarray.org/memos/carma_memo33.pdf"
+    },
+    "carma_memo49": {
+      "text": "White S. M. & Zauderer B. A. 2008, CARMA Memo #49, 'Single-Dish Aperture Efficiency Measurements at CARMA'",
+      "url": "https://www.astro.umd.edu/~mpound/mmarray.org/memos/carma_memo49.pdf"
+    },
+    "carma_memo52": {
+      "text": "Wright M. C. H., MacMahon D., Corder S., & Sandell G. 2009, CARMA Memo #52, 'Aperture Efficiency, Pointing and Primary Beam Calibration' (65.0 Jy/K for 10.4 m, 145.3 Jy/K for 6.1 m)",
+      "url": "https://www.astro.umd.edu/~mpound/mmarray.org/memos/carma_memo52.pdf"
+    },
+    "carma_memo61": {
+      "text": "Plambeck R. L. 2013, CARMA Memo #61, 'CARMA 2011 VLBI Calibration' (measured 229 GHz single-dish SEFDs and Jy/K gains)",
+      "url": "https://www.astro.umd.edu/~mpound/mmarray.org/memos/carma_memo61.pdf"
+    },
+    "muchovej2007": {
+      "text": "Muchovej S. et al. 2007, ApJ 663, 708, 'Observations of High-Redshift X-Ray Selected Clusters with the Sunyaev-Zel'dovich Array' (30 GHz Tsys)",
+      "url": "https://arxiv.org/abs/astro-ph/0610115",
+      "doi": "10.1086/518649"
+    },
+    "ho2004": {
+      "text": "Ho P. T. P., Moran J. M., & Lo K. Y. 2004, ApJ 616, L1, 'The Submillimeter Array'",
+      "url": "https://arxiv.org/abs/astro-ph/0406352",
+      "doi": "10.1086/423245"
+    },
+    "sma_specs": {
+      "text": "SMA Observer Center, 'Specifications of the SMA' (6-m dishes, aperture efficiencies, Tsys, and 6-h continuum sensitivities)",
+      "url": "https://sma1.sma.hawaii.edu/specs.html"
+    },
+    "gurwell2020": {
+      "text": "Gurwell M. 2020, SMA Observer Center, 'SMA Beam Calculator & Sensitivity Estimator Notes' (Ruze surface rms 20 um, illumination 0.805, Trx = 6-9 hf/k, Maunakea PWV opacities)",
+      "url": "https://sma1.sma.hawaii.edu/beamcalc_notes2020.html"
+    }
+  },
+  "telescopes": {
+    "LOFAR": {
+      "source_label": "van Haarlem et al. (2013, A&A 556, A2) Fig. 3 & Tables 1, 4, 5",
+      "citation_keys": ["vanhaarlem2013", "astron_lofar_sens", "shimwell2022"],
+      "bands": {
+        "LBA": {
+          "freq_mhz": [30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80],
+          "dutch_sefd_jy": [37000, 32000, 31000, 29000, 27500, 26500, 27500, 31000, 38000, 48000, 60000],
+          "intl_scale": 0.5,
+          "assumptions": "Zenith LBA_OUTER empirical SEFD on 3C295 in the Galactic halo (van Haarlem et al. 2013, Fig. 3); international stations (indices 62-75 in LOFAR:ilt) use 96 dipoles (2x Dutch A_eff, SEFD x 0.5 per Table 1). Caveat: values below 30 MHz or above 80 MHz are clamped to the measured range; off-zenith observations lose sensitivity via dipole projection (~1.3x at Dec +30 deg) and higher Galactic-plane sky noise; OSKAR LOFAR layouts contain 62 Dutch HBA sub-station positions rather than the 38 physical Dutch LBA stations."
+        },
+        "HBA Low": {
+          "freq_mhz": [120, 130, 140, 150, 160, 170, 180],
+          "dutch_sefd_jy": [3600, 3000, 2850, 2900, 2850, 3100, 3700],
+          "intl_scale": 0.25,
+          "assumptions": "Zenith HBA_DUAL_INNER empirical SEFD on 3C295 in the Galactic halo (van Haarlem et al. 2013, Fig. 3): 24-tile Core sub-stations and inner-24-tile Remote stations (matching LoTSS and primary_beams.json). International stations (indices 62-75 in LOFAR:ilt) use 96 HBA tiles (4x Dutch 24-tile A_eff, SEFD x 0.25 per Table 4). Caveat: off-zenith projection losses (~1.3x at Dec +30 deg) and Galactic-plane sky temperature increase actual noise above zenith values."
+        },
+        "HBA Mid": {
+          "freq_mhz": [170, 180, 200, 210, 215, 230],
+          "dutch_sefd_jy": [3100, 3700, 6000, 6100, 6300, 11700],
+          "intl_scale": 0.25,
+          "assumptions": "Zenith HBA_DUAL_INNER SEFD from van Haarlem et al. (2013, Fig. 3 & Table 5; 200 MHz scaled from Table 5 sensitivity ratio relative to 150 MHz, 210-230 MHz from Fig. 3 bottom-left). International stations scaled by 0.25 (96 vs 24 tiles, Table 4). Caveat: 190-210 MHz and 217-228 MHz suffer heavy DAB/RFI contamination; values above 200 MHz are flagged as preliminary in van Haarlem et al. (2013) and sensitive to elevation and Galactic latitude."
+        },
+        "HBA High": {
+          "freq_mhz": [210, 215, 230, 240, 243],
+          "dutch_sefd_jy": [6100, 6300, 11700, 13700, 16000],
+          "intl_scale": 0.25,
+          "assumptions": "Zenith HBA_DUAL_INNER empirical SEFD from van Haarlem et al. (2013, Fig. 3 bottom-left); international stations scaled by 0.25 (96 vs 24 tiles, Table 4). Caveat: heavy RFI gaps across 217-228 MHz and above 244 MHz; off-zenith projection losses (~1.3x at Dec +30 deg) apply."
+        }
+      },
+      "station_layout": {
+        "dutch_end_index": 62
+      }
+    },
+    "ATCA": {
+      "source_label": "ATCA Users Guide Table 1.1 & ATNF Sensitivity Calculator (Wilson et al. 2011)",
+      "citation_keys": ["atca_ug", "atca_senscalc", "wilson2011"],
+      "bands": {
+        "16cm": {
+          "freq_mhz": [2100, 2500, 2900],
+          "sefd_jy": [331.6, 338.6, 382.8],
+          "ca06_active": true,
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a ~ 49-50%, Tsys ~ 46-53 K), agreeing with ATCA Users Guide Table 1.1 (55 Jy array SEFD x 6 dishes = 330 Jy at 2.1 GHz). Caveat: low-frequency sub-bands below ~1.9 GHz experience higher Tsys and severe RFI flagging."
+        },
+        "4cm": {
+          "freq_mhz": [5500, 7000, 9000],
+          "sefd_jy": [224.3, 210.5, 227.5],
+          "ca06_active": true,
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 64-69%, Tsys = 29-31 K)."
+        },
+        "15mm": {
+          "freq_mhz": [17000, 21000, 24000],
+          "sefd_jy": [502.6, 744.5, 1220.4],
+          "ca06_active": true,
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 50-63%, Tsys = 69-168 K). Caveat: weather-dependent near the 22.2 GHz atmospheric H2O line (best/worst weather spans ~600-1310 Jy at 21 GHz)."
+        },
+        "7mm": {
+          "freq_mhz": [33000, 40000, 45000, 49000],
+          "sefd_jy": [700.6, 693.6, 970.7, 1593.1],
+          "ca06_active": true,
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri weather, Dec -30 deg, elevation >= 12 deg, eta_a = 51-60%, Tsys = 96-219 K). Caveat: strongly weather- and elevation-dependent above 40 GHz (approaching 50-60 GHz O2 complex; best/worst spans ~760-1935 Jy at 45 GHz)."
+        },
+        "3mm": {
+          "freq_mhz": [86000, 93000, 95000, 103000],
+          "sefd_jy": [8547.6, 5722.1, 5761.3, 12855.5],
+          "ca06_active": false,
+          "assumptions": "Per-22 m antenna SEFD from ATNF ATCA Sensitivity Calculator (typical Narrabri winter weather, Dec -30 deg, elevation >= 12 deg, eta_a = 15-31%, Tsys = 788-1770 K). Antenna CA06 (station index 5) has no 3mm receiver (ATCA Users Guide Table 1.1: 5 antennas, 10 baselines) and is assigned 1e12 Jy. Caveat: strongly weather- and elevation-dependent (best/worst spans ~4530-10010 Jy at 93 GHz)."
+        }
+      }
+    },
+    "ALMA": {
+      "source_label": "ALMA Cycle 13 Technical Handbook (Cortes et al. 2026, Doc. 13.3 v1.0)",
+      "citation_keys": ["alma_th13"],
+      "bands": {
+        "1": {
+          "sefd_jy": 1526.0,
+          "ref_freq_ghz": 40.0,
+          "tsys_k": 45.0,
+          "eta_ap": 0.72,
+          "pwv_octile": 6,
+          "pwv_mm": 2.748,
+          "assumptions": "12-m antenna (A_geom = 113.1 m^2, eta_ap = 0.72 from Table 9.3), nominal Tsys = 45 K (Sect. 8.11; SSB Trx,ASC = 28 K, Octile 6 PWV = 2.748 mm, ~60 deg elevation). Caveat: SEFD = 2 k_B Tsys / (eta_ap A_geom); ALMA Eq. 9.8 also includes 3-bit quantization efficiency eta_q = 0.96 (~4% higher rms)."
+        },
+        "3": {
+          "sefd_jy": 2545.0,
+          "ref_freq_ghz": 100.0,
+          "tsys_k": 74.0,
+          "eta_ap": 0.71,
+          "pwv_octile": 5,
+          "pwv_mm": 1.796,
+          "assumptions": "12-m antenna (eta_ap = 0.71 from Table 9.3), nominal Tsys = 74 K at 100 GHz (Sect. 8.11; 2SB Trx,ASC = 40 K, Octile 5 PWV = 1.796 mm, ~60 deg elevation). Caveat: Tsys rises steeply above 112 GHz near the 118.75 GHz O2 line (Fig. 4.16); ALMA Eq. 9.8 also includes eta_q = 0.96."
+        },
+        "4": {
+          "sefd_jy": 2651.0,
+          "ref_freq_ghz": 145.0,
+          "tsys_k": 76.0,
+          "eta_ap": 0.70,
+          "pwv_octile": 5,
+          "pwv_mm": 1.796,
+          "assumptions": "12-m antenna (eta_ap = 0.70 from Table 9.3), Tsys = 76 K at 145 GHz via Eq. 9.6/9.7 (2SB Trx,ASC = 42 K, Table 9.2; Octile 5 PWV = 1.796 mm, Fig. 4.19 zenith transmission 95.5%, 60 deg elevation, eta_eff = 0.95, Tamb = 270 K). Caveat: PWV- and elevation-dependent; ALMA Eq. 9.8 also includes eta_q = 0.96."
+        },
+        "5": {
+          "sefd_jy": 3220.0,
+          "ref_freq_ghz": 198.0,
+          "tsys_k": 91.0,
+          "eta_ap": 0.69,
+          "pwv_octile": 4,
+          "pwv_mm": 1.262,
+          "assumptions": "12-m antenna (eta_ap = 0.69 from Table 9.3), Tsys = 91 K at 198 GHz (away from the 183.31 GHz H2O line) via Eq. 9.6/9.7 (2SB Trx,ASC = 50 K, Table 9.2; Octile 4 PWV = 1.262 mm, Fig. 4.23 zenith transmission 94%, 60 deg elevation). Caveat: frequencies within ~5 GHz of the 183.31 GHz atmospheric H2O line have much higher Tsys (Fig. 4.24)."
+        },
+        "6": {
+          "sefd_jy": 3590.0,
+          "ref_freq_ghz": 230.0,
+          "tsys_k": 100.0,
+          "eta_ap": 0.68,
+          "pwv_octile": 4,
+          "pwv_mm": 1.262,
+          "assumptions": "12-m antenna (eta_ap = 0.68 from Table 9.3), nominal Tsys = 100 K at 230 GHz (Sect. 8.11; 2SB Trx,ASC = 50 K, Octile 4 PWV = 1.262 mm, ~60 deg elevation). Caveat: PWV-, elevation-, and ozone-line-dependent (Fig. 4.28); ALMA Eq. 9.8 also includes eta_q = 0.96."
+        },
+        "7": {
+          "sefd_jy": 5929.0,
+          "ref_freq_ghz": 345.0,
+          "tsys_k": 153.0,
+          "eta_ap": 0.63,
+          "pwv_octile": 3,
+          "pwv_mm": 0.913,
+          "assumptions": "12-m antenna (eta_ap = 0.63 from Table 9.3), nominal Tsys = 153 K at 345 GHz (Sect. 8.11; 2SB Trx,ASC = 72 K, Octile 3 PWV = 0.913 mm, ~60 deg elevation). Caveat: strongly PWV-dependent; avoid 325 GHz H2O and 369 GHz O2 absorption lines (Fig. 4.32)."
+        },
+        "8": {
+          "sefd_jy": 11882.0,
+          "ref_freq_ghz": 405.0,
+          "tsys_k": 292.0,
+          "eta_ap": 0.60,
+          "pwv_octile": 2,
+          "pwv_mm": 0.658,
+          "assumptions": "12-m antenna (eta_ap = 0.60 from Table 9.3), Tsys = 292 K at 405 GHz via Eq. 9.6/9.7 (2SB Trx,ASC = 135 K, Table 9.2; Octile 2 PWV = 0.658 mm, Fig. 4.35 zenith transmission 78%, 60 deg elevation). Caveat: Band 8 contains deep H2O/O2 absorption bands (425, 448, 475, 487 GHz; Fig. 4.36); actual SEFD varies strongly with tuning, PWV, and elevation."
+        },
+        "9": {
+          "sefd_jy": 56155.0,
+          "ref_freq_ghz": 690.0,
+          "tsys_k": 989.0,
+          "eta_ap": 0.43,
+          "pwv_octile": 1,
+          "pwv_mm": 0.472,
+          "assumptions": "12-m antenna (eta_ap = 0.43 from Table 9.3), SSB-equivalent Tsys = 989 K at 690 GHz via Eq. 9.7 (DSB g = 1, Trx,ASC = 105 K, Table 9.2; Octile 1 PWV = 0.472 mm, Fig. 4.39 zenith transmission 55%, 60 deg elevation). Caveat: extremely sensitive to PWV, elevation, and image-sideband opacity (Fig. 4.40); requires Octile 1 dry winter conditions."
+        },
+        "10": {
+          "sefd_jy": 125384.0,
+          "ref_freq_ghz": 870.0,
+          "tsys_k": 1592.0,
+          "eta_ap": 0.31,
+          "pwv_octile": 1,
+          "pwv_mm": 0.472,
+          "assumptions": "12-m antenna (eta_ap = 0.31 from Table 9.3), SSB-equivalent Tsys = 1592 K at 870 GHz via Eq. 9.7 (DSB g = 1, Trx,ASC = 230 K, Table 9.2; Octile 1 PWV = 0.472 mm, Fig. 4.43 zenith transmission 53%, 60 deg elevation). Caveat: extremely sensitive to PWV, elevation, and image-sideband opacity (Fig. 4.44); feasible only in dry austral winter."
+        }
+      }
+    },
+    "CARMA": {
+      "source_label": "CARMA Memo #52 (Wright et al. 2009), Memo #33 (Woody 2006), Memo #49 & #61, & Bock et al. (2006)",
+      "citation_keys": ["bock2006", "carma_specs", "carma_memo33", "carma_memo49", "carma_memo52", "carma_memo61", "muchovej2007"],
+      "station_layout": {
+        "ovro_10m_count": 6,
+        "bima_6m_count": 9
+      },
+      "bands": {
+        "1cm": {
+          "ovro_sefd_jy": 3280.0,
+          "bima_sefd_jy": 7331.0,
+          "tsys_ssb_k": 50.5,
+          "assumptions": "Heterogeneous 15-element array (indices 0-5: 6x 10.4 m OVRO at 65.0 Jy/K, eta_a = 0.50; indices 6-14: 9x 6.1 m BIMA at 145.3 Jy/K, eta_a = 0.65; CARMA Memo #52 & #61). SSB receiver Trx = 30 K (CARMA Specs), Cedar Flat (2200 m) zenith tau_0 = 0.03 at 60 deg elevation -> Tsys,SSB = 50.5 K via CARMA Memo #33 (consistent with Muchovej et al. 2007 ~40 K). Caveat: CARMA was decommissioned in 2015; 1 cm aperture efficiency may slightly exceed 3 mm values."
+        },
+        "3mm": {
+          "ovro_sefd_jy": 9835.0,
+          "bima_sefd_jy": 21984.0,
+          "tsys_ssb_k": 151.3,
+          "assumptions": "Heterogeneous 15-element array (6x 10.4 m OVRO at 65.0 Jy/K, 9x 6.1 m BIMA at 145.3 Jy/K; CARMA Memo #52). DSB receiver Trx = 40 K (CARMA Specs), Cedar Flat zenith tau_0 = 0.07 (CARMA Memo #49 typical 0.06-0.08 at 95 GHz), 60 deg elevation -> Tsys,SSB = 151.3 K via CARMA Memo #33 (sideband-separated correlator). Caveat: CARMA was decommissioned in 2015; Tsys varies with weather, elevation, and proximity to the 118.75 GHz O2 line."
+        },
+        "1mm": {
+          "ovro_sefd_jy": 24871.0,
+          "bima_sefd_jy": 55597.0,
+          "tsys_ssb_k": 382.6,
+          "assumptions": "Heterogeneous 15-element array (6x 10.4 m OVRO at 65.0 Jy/K, 9x 6.1 m BIMA at 145.3 Jy/K; CARMA Memo #52 & #61). DSB receiver Trx = 70 K (CARMA Specs), good Cedar Flat weather zenith tau_0 = 0.25 (CARMA Memo #49 typical 0.2-0.8), 60 deg elevation -> Tsys,SSB = 382.6 K via CARMA Memo #33, matching CARMA Memo #61 measured 229 GHz single-10.4 m SEFD (~23-28 kJy at el 55-65 deg, tau = 0.25). Caveat: CARMA was decommissioned in 2015; strongly PWV- and elevation-dependent."
+        }
+      }
+    },
+    "SMA": {
+      "source_label": "Ho, Moran & Lo (2004, ApJ 616, L1), SMA Quick Specs & Gurwell (2020)",
+      "citation_keys": ["ho2004", "sma_specs", "gurwell2020"],
+      "bands": {
+        "230": {
+          "sefd_jy": 27932.0,
+          "ref_freq_ghz": 230.0,
+          "tsys_dsb_k": 110.9,
+          "tsys_ssb_k": 221.8,
+          "eta_ap": 0.776,
+          "pwv_mm": 2.0,
+          "assumptions": "6.0-m dish (A_geom = 28.27 m^2, Ruze eta_a = 0.805 exp(-(4 pi 20 um / lambda)^2) = 0.776 at 230 GHz; Gurwell 2020, consistent with Ho et al. 2004 70-75% and SMA Specs 70-80%). DSB receiver Trx = 6 hf/k_B = 66.2 K, Maunakea (4080 m) PWV = 2.0 mm (zenith tau_225 = 0.1096; Gurwell 2020), 60 deg elevation -> Tsys,DSB = 110.9 K, sideband-separated Tsys,SSB = 221.8 K (matching SMA Specs 6-h continuum 0.3 mJy). Caveat: strongly PWV- and elevation-dependent; assumes dual-polarisation receivers (230Rx+240Rx) — single-polarisation observations have sqrt(2) higher rms."
+        },
+        "345": {
+          "sefd_jy": 78891.0,
+          "ref_freq_ghz": 345.0,
+          "tsys_dsb_k": 299.0,
+          "tsys_ssb_k": 598.1,
+          "eta_ap": 0.740,
+          "pwv_mm": 1.5,
+          "assumptions": "6.0-m dish (Ruze eta_a = 0.740 at 345 GHz; Gurwell 2020, consistent with SMA Specs 60-75%). DSB receiver Trx = 7 hf/k_B = 115.9 K, Maunakea PWV = 1.5 mm (zenith tau_345 ~ 0.34), 60 deg elevation -> Tsys,DSB = 299 K, sideband-separated Tsys,SSB = 598 K (matching SMA Specs 6-h continuum 1.0 mJy). Caveat: strongly PWV- and elevation-dependent; assumes dual-polarisation receivers (345Rx+400Rx) — single-polarisation observations have sqrt(2) higher rms."
+        }
+      }
+    }
+  }
+}

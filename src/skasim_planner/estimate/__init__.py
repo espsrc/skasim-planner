@@ -8,7 +8,7 @@ import numpy as np
 
 from ..flags import pass_imaging_flags
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
-from ..registry import station_sefds
+from ..registry import get_array, has_literature_sefd, station_sefds
 from ..skasim_adapter import (
     DUMP_TIME_S,
     BeamModel,
@@ -147,19 +147,28 @@ def _sensitivity(run, weights, channel=None, tag=None):
             channel,
         )
     if (
-        run.array.instrument == "LOW"
-        and run.sefd
+        run.sefd
         and run.sefd.formula
         and cfg.noise_rms_start is None
+        and (run.array.instrument == "LOW" or has_literature_sefd(run.array.name))
     ):
         # The registry's inverse-square band mean applies only to the continuum.
         out_freqs_mhz, df_out_mhz = output_channel_frequencies_mhz(run, tag)
         frequency = (
             cfg.observation.frequency_mhz if channel is None else float(out_freqs_mhz[channel])
         )
-        sefd = station_sefds(run.array, frequency, df_out_mhz, run.low_model)
+        if run.array.instrument == "LOW":
+            chan_sefd = station_sefds(run.array, frequency, df_out_mhz, run.low_model)
+        else:
+            raw_arr = get_array(run.array.name, run.array.telescope_version)
+            band_ref = station_sefds(
+                raw_arr, cfg.observation.frequency_mhz, run.grid.bandwidth_mhz, run.low_model
+            )
+            chan_ref = station_sefds(raw_arr, frequency, df_out_mhz, run.low_model)
+            scale = float(chan_ref.value[0] / band_ref.value[0])
+            chan_sefd = run.sefd.model_copy(update={"value": run.sefd.value * scale})
         channel_rms = weights.penalty * sigma_natural_jy(
-            sefd,
+            chan_sefd,
             run.on_source_time_s,
             df_out_mhz * 1e6,
             cfg.noise_injection.eta_c,

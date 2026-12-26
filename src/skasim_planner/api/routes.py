@@ -69,7 +69,13 @@ from ..models.writers import model_fits_bytes
 from ..presets import CHW, CONT, LINEF, TARGETS, ZOOMW, resolve_target_name
 from ..projection import off_deg, wcs_pixel_to_icrs_deg
 from ..provenance import CheckSeverity, DiagnosticCheck, Provenance
-from ..registry import BANDS, array_configurations, get_array, list_telescopes
+from ..registry import (
+    BANDS,
+    array_configurations,
+    get_array,
+    has_literature_sefd,
+    list_telescopes,
+)
 from ..skasim_adapter import (
     DUMP_TIME_S,
     ComponentSkyModelEntry,
@@ -1036,6 +1042,7 @@ def build_router() -> APIRouter:
                     "has_layout": arr.has_layout,
                     "missing_layout_reason": arr.missing_layout_reason,
                     "default_sefd_file": arr.default_sefd_file,
+                    "has_literature_sefd": has_literature_sefd(arr.name),
                     "label": arr.label,
                     "instrument": arr.instrument,
                     "telescope_version": arr.telescope_version,
@@ -1615,8 +1622,17 @@ def build_router() -> APIRouter:
             if run.sefd is None
             else {
                 "band": run.sefd.band.id,
-                "median_jy": float(np.median(run.sefd.value)),
+                "median_jy": float(np.median(run.sefd.value[run.sefd.value < 1e11]))
+                if np.any(run.sefd.value < 1e11)
+                else float(np.median(run.sefd.value)),
+                "min_jy": float(np.min(run.sefd.value)),
+                "max_jy": float(np.max(run.sefd.value[run.sefd.value < 1e11]))
+                if np.any(run.sefd.value < 1e11)
+                else float(np.max(run.sefd.value)),
+                "source": run.sefd.source,
                 "note": run.sefd.note,
+                "assumptions": run.sefd.assumptions,
+                "citations": list(run.sefd.citations),
                 "skasim_file": run.sefd.skasim_file,
                 "provenance": run.sefd.provenance.value,
             },
@@ -1868,8 +1884,17 @@ def build_router() -> APIRouter:
             if run.sefd is None
             else {
                 "band": run.sefd.band.id,
-                "median_jy": float(np.median(run.sefd.value)),
+                "median_jy": float(np.median(run.sefd.value[run.sefd.value < 1e11]))
+                if np.any(run.sefd.value < 1e11)
+                else float(np.median(run.sefd.value)),
+                "min_jy": float(np.min(run.sefd.value)),
+                "max_jy": float(np.max(run.sefd.value[run.sefd.value < 1e11]))
+                if np.any(run.sefd.value < 1e11)
+                else float(np.max(run.sefd.value)),
+                "source": run.sefd.source,
                 "note": run.sefd.note,
+                "assumptions": run.sefd.assumptions,
+                "citations": list(run.sefd.citations),
                 "skasim_file": run.sefd.skasim_file,
                 "provenance": run.sefd.provenance.value,
             },

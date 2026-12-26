@@ -161,6 +161,26 @@ def build_summary_dict(
             "n_timesteps_up": est.n_timesteps_up,
             "provenance": Provenance.ESTIMATE.value,
         },
+        "sefd": None
+        if run.sefd is None
+        else {
+            "band": run.sefd.band.id,
+            "median_jy": float(run.sefd.value[run.sefd.value < 1e11].mean())
+            if (run.sefd.value < 1e11).any() and len(run.sefd.value) <= 2
+            else float(
+                sorted(run.sefd.value[run.sefd.value < 1e11])[
+                    len(run.sefd.value[run.sefd.value < 1e11]) // 2
+                ]
+            )
+            if (run.sefd.value < 1e11).any()
+            else float(run.sefd.value[0]),
+            "source": run.sefd.source,
+            "note": run.sefd.note,
+            "assumptions": run.sefd.assumptions,
+            "citations": list(run.sefd.citations),
+            "skasim_file": run.sefd.skasim_file,
+            "provenance": run.sefd.provenance.value,
+        },
         "smearing": {
             loc: {"bandwidth_peak": float(bw), "time_peak": float(tm)}
             for loc, (bw, tm) in est.smearing.items()
@@ -260,6 +280,24 @@ def render_summary_markdown(
         f"| Shadowed weight | {est.shadow_fraction:.2%} | Estimate |",
         f"| Estimated MS size | {_fmt_bytes(est.ms_size_bytes)} | Estimate |",
     ]
+    if s["sefd"]:
+        sefd = s["sefd"]
+        lines += [
+            "",
+            "## SEFD & Sensitivity Provenance",
+            "",
+            f"- **Band:** `{sefd['band']}`",
+            f"- **Source:** {sefd['source']}",
+            f"- **Note:** {sefd['note']}",
+        ]
+        if sefd.get("assumptions"):
+            lines.append(f"- **Assumptions & caveats:** {sefd['assumptions']}")
+        if sefd.get("citations"):
+            lines.append("- **References:**")
+            for cit in sefd["citations"]:
+                doi_part = f" (DOI: `{cit['doi']}`)" if cit.get("doi") else ""
+                url_part = f" — {cit['url']}" if cit.get("url") else ""
+                lines.append(f"  - {cit['text']}{doi_part}{url_part}")
     if s["smearing"]:
         lines += [
             "",
