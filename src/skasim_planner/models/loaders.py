@@ -672,8 +672,32 @@ _NULL_TOKENS = frozenset({"", "-", "--", "---", "null", "none", "nan", "n/a", "n
 _FLUX_UNIT_SCALE = {"jy": 1.0, "mjy": 1e-3, "ujy": 1e-6, "µjy": 1e-6, "njy": 1e-9}
 _FREQ_UNIT_SCALE = {"hz": 1.0, "khz": 1e3, "mhz": 1e6, "ghz": 1e9}
 _ANGLE_ARCSEC_SCALE = {"arcsec": 1.0, "asec": 1.0, "mas": 1e-3, "arcmin": 60.0, "deg": 3600.0}
+_COORD_UNITS = frozenset(
+    {
+        "deg",
+        "d",
+        "°",
+        "rad",
+        "radian",
+        "radians",
+        "h",
+        "hr",
+        "hour",
+        "hours",
+        "hourangle",
+        "hms",
+        "dms",
+        "h:m:s",
+        "d:m:s",
+        "sexagesimal",
+    }
+)
 _HEADER_UNIT_RE = re.compile(r"^(.*?)\s*[\(\[]\s*([^\)\]]+?)\s*[\)\]]\s*$")
+_BEAM_SUFFIX_RE = re.compile(r"(?:\s*/\s*beam|\s*beam\s*(?:\*\*\s*-1|\^-1|-1))$", re.I)
 _SEXAGESIMAL_RE = re.compile(r"[:hHdDmMsS\s]")
+_SEXAGESIMAL_INT_RE = re.compile(r"^[+-]?\d+$")
+_SEXAGESIMAL_MIN_RE = re.compile(r"^\d{1,2}$")
+_SEXAGESIMAL_SEC_RE = re.compile(r"^\d{1,2}(?:\.\d+)?$")
 CATALOGUE_SUFFIXES = frozenset({".json", ".csv", ".txt", ".tsv", ".vot", ".votable", ".xml"})
 
 
@@ -704,34 +728,91 @@ def _split_header_and_unit(raw_header: str) -> tuple[str, str | None]:
 def _unit_scale(field_name: str, unit_str: str | None) -> float:
     if not unit_str:
         return 1.0
-    token = unit_str.strip().lower().replace(" ", "")
+    raw = unit_str.strip().strip("\"'")
+    if not raw or raw in ("-", "--", "---"):
+        return 1.0
+    norm = raw.replace("µ", "u").replace("μ", "u")
     if field_name in ("I", "Q", "U", "V"):
-        return _FLUX_UNIT_SCALE.get(token, 1.0)
+        base = _BEAM_SUFFIX_RE.sub("", norm).strip()
+        tok = base.lower().replace(" ", "")
+        if tok in _FLUX_UNIT_SCALE:
+            return _FLUX_UNIT_SCALE[tok]
+        for fmt in ("cds", None):
+            try:
+                parsed = u.Unit(base, format=fmt) if fmt else u.Unit(base)
+                return float((1.0 * parsed).to_value(u.Jy))
+            except (ValueError, u.UnitConversionError):
+                continue
+        raise ValueError(f"Unrecognized flux unit {unit_str!r} for {field_name}.")
     if field_name == "ref_freq":
-        return _FREQ_UNIT_SCALE.get(token, 1.0)
+        tok = norm.lower().replace(" ", "")
+        if tok in _FREQ_UNIT_SCALE:
+            return _FREQ_UNIT_SCALE[tok]
+        for fmt in ("cds", None):
+            try:
+                parsed = u.Unit(norm, format=fmt) if fmt else u.Unit(norm)
+                return float((1.0 * parsed).to_value(u.Hz))
+            except (ValueError, u.UnitConversionError):
+                continue
+        raise ValueError(f"Unrecognized frequency unit {unit_str!r} for {field_name}.")
     if field_name in ("major_axis", "minor_axis"):
-        return _ANGLE_ARCSEC_SCALE.get(token, 1.0)
+        tok = norm.lower().replace(" ", "")
+        if tok in _ANGLE_ARCSEC_SCALE:
+            return _ANGLE_ARCSEC_SCALE[tok]
+        for fmt in ("cds", None):
+            try:
+                parsed = u.Unit(norm, format=fmt) if fmt else u.Unit(norm)
+                return float((1.0 * parsed).to_value(u.arcsec))
+            except (ValueError, u.UnitConversionError):
+                continue
+        raise ValueError(f"Unrecognized angular unit {unit_str!r} for {field_name}.")
+    if field_name == "pa":
+        tok = norm.lower().replace(" ", "")
+        if tok in ("deg", "degree", "degrees", "°"):
+            return 1.0
+        for fmt in ("cds", None):
+            try:
+                parsed = u.Unit(norm, format=fmt) if fmt else u.Unit(norm)
+                return float((1.0 * parsed).to_value(u.deg))
+            except (ValueError, u.UnitConversionError):
+                continue
+        raise ValueError(f"Unrecognized position-angle unit {unit_str!r}.")
     return 1.0
 
 
+def _normalize_gaussian_axes(fields: dict[str, float]) -> None:
+    """Normalize Gaussian axes: blank MinAxis becomes circular; reject minor > major."""
+    maj = float(fields.get("major_axis", 0.0))
+    min_ = float(fields.get("minor_axis", 0.0))
+    if maj > 0.0 and min_ == 0.0:
+        fields["minor_axis"] = maj
+    elif min_ > 0.0 and maj == 0.0:
+        fields["major_axis"] = min_
+    elif min_ > maj:
+        raise ValueError(f"minor_axis ({min_:g}) must not exceed major_axis ({maj:g}).")
+
+
 def _parse_coord_deg(raw: str, *, is_ra: bool, unit_hint: str | None = None) -> float:
-    text = raw.strip()
+    text = raw.strip().replace("−", "-").replace("–", "-")
     if not text:
         raise ValueError("missing coordinate")
+    hint = unit_hint.strip().strip("\"'").lower() if unit_hint else ""
+    if hint and hint not in _COORD_UNITS:
+        raise ValueError(f"Unrecognized coordinate unit {unit_hint!r}.")
     try:
         val = float(text)
     except ValueError:
         pass
     else:
-        if unit_hint and unit_hint.strip().lower() in ("rad", "radian", "radians"):
+        if hint in ("rad", "radian", "radians"):
             val = float(np.degrees(val))
-        elif is_ra and unit_hint and unit_hint.strip().lower() in ("h", "hr", "hour", "hours"):
+        elif is_ra and hint in ("h", "hr", "hour", "hours", "hourangle"):
             val *= 15.0
         return val
     if not _SEXAGESIMAL_RE.search(text):
         raise ValueError(f"could not parse coordinate {raw!r}")
     if is_ra:
-        has_deg = "d" in text.lower() or "°" in text or (unit_hint or "").lower() in ("deg", "d")
+        has_deg = "d" in text.lower() or "°" in text or hint in ("deg", "d")
         unit = u.deg if has_deg else u.hourangle
         return float(Angle(text, unit=unit).wrap_at(360 * u.deg).deg)
     return float(Angle(text, unit=u.deg).deg)
@@ -739,36 +820,96 @@ def _parse_coord_deg(raw: str, *, is_ra: bool, unit_hint: str | None = None) -> 
 
 def _is_separator_row(row: Sequence[str]) -> bool:
     non_empty = [cell.strip() for cell in row if cell.strip()]
-    return bool(non_empty) and all(set(cell) <= {"-", "=", "+"} for cell in non_empty)
+    return bool(non_empty) and all(
+        set(cell) <= {"-", "=", "+", ":"} and any(ch in cell for ch in ("-", "="))
+        for cell in non_empty
+    )
 
 
 def _extract_unit_row(row: Sequence[str], columns: dict[str, int]) -> dict[str, str] | None:
     """Detect a VizieR-style second header line containing column units (e.g. deg, mJy, hms)."""
-    known_units = (
-        set(_FLUX_UNIT_SCALE)
-        | set(_FREQ_UNIT_SCALE)
-        | set(_ANGLE_ARCSEC_SCALE)
-        | {"deg", "rad", "hms", "dms", "h:m:s", "d:m:s", "hr", "hours", '"', "''"}
-    )
     found: dict[str, str] = {}
     for field_name, col_idx in columns.items():
         if col_idx >= len(row):
             continue
-        cell = row[col_idx].strip().strip("()[]").lower()
-        if not cell or cell in ("-", "--"):
+        cell = row[col_idx].strip().strip("\"'()[]")
+        low = cell.lower()
+        if not low or low in ("-", "--", "---"):
             continue
-        if cell in known_units:
-            found[field_name] = cell
+        # Reject data-like numbers or sexagesimal coordinates immediately.
+        try:
+            float(low)
+        except ValueError:
+            pass
         else:
-            # If any mapped cell looks like a coordinate/number rather than a unit, not a unit row.
+            return None
+        if field_name in ("ra", "dec"):
+            if low in _COORD_UNITS or low in ('"', "''"):
+                found[field_name] = cell
+                continue
+            return None
+        if low in ("deg", "rad", '"', "''"):
+            found[field_name] = cell
+            continue
+        if field_name in ("I", "Q", "U", "V", "ref_freq", "major_axis", "minor_axis", "pa"):
             try:
-                float(cell)
+                _unit_scale(field_name, cell)
             except ValueError:
-                if ":" in cell or "h" in cell or "d" in cell:
-                    return None
-            else:
                 return None
+            found[field_name] = cell
+            continue
+        if ":" in low or any(ch.isdigit() for ch in low):
+            return None
     return found if found else None
+
+
+def _looks_sexagesimal_triplet(tokens: Sequence[str]) -> bool:
+    if len(tokens) != 3:
+        return False
+    t0 = tokens[0].replace("−", "-").replace("–", "-")
+    return bool(
+        _SEXAGESIMAL_INT_RE.match(t0)
+        and _SEXAGESIMAL_MIN_RE.match(tokens[1])
+        and _SEXAGESIMAL_SEC_RE.match(tokens[2])
+    )
+
+
+def _reassemble_whitespace_row(
+    row: list[str], n_headers: int, columns: dict[str, int]
+) -> list[str]:
+    """Reassemble 3-token sexagesimal RA/Dec triplets in whitespace-delimited tables or reject."""
+    if len(row) == n_headers:
+        return row
+    ra_idx = columns["ra"]
+    dec_idx = columns["dec"]
+    if len(row) == n_headers + 4:
+        first_idx, second_idx = sorted((ra_idx, dec_idx))
+        shift_second = second_idx + 2
+        if (
+            first_idx + 3 <= len(row)
+            and shift_second + 3 <= len(row)
+            and _looks_sexagesimal_triplet(row[first_idx : first_idx + 3])
+            and _looks_sexagesimal_triplet(row[shift_second : shift_second + 3])
+        ):
+            merged = (
+                row[:first_idx]
+                + [" ".join(row[first_idx : first_idx + 3])]
+                + row[first_idx + 3 : shift_second]
+                + [" ".join(row[shift_second : shift_second + 3])]
+                + row[shift_second + 3 :]
+            )
+            if len(merged) == n_headers:
+                return merged
+    elif len(row) == n_headers + 2:
+        candidates = []
+        for idx in (ra_idx, dec_idx):
+            if idx + 3 <= len(row) and _looks_sexagesimal_triplet(row[idx : idx + 3]):
+                merged = row[:idx] + [" ".join(row[idx : idx + 3])] + row[idx + 3 :]
+                if len(merged) == n_headers:
+                    candidates.append(merged)
+        if len(candidates) == 1:
+            return candidates[0]
+    raise ValueError(f"Expected {n_headers} whitespace-separated columns, got {len(row)}.")
 
 
 def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescriptor:
@@ -786,6 +927,7 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
     if not lines:
         raise ValueError("The catalogue is empty.")
     first = lines[0]
+    is_whitespace = False
     if "\t" in first:
         rows = csv.reader(StringIO("\n".join(lines)), delimiter="\t")
     elif "," in first:
@@ -795,6 +937,7 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
     elif "|" in first:
         rows = csv.reader(StringIO("\n".join(lines)), delimiter="|")
     else:
+        is_whitespace = True
         rows = iter([line.split() for line in lines])
     raw_headers = next(rows)
     parsed_headers = [_split_header_and_unit(h) for h in raw_headers]
@@ -816,7 +959,12 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
             if idx in columns.values():
                 continue
             if re.match(r"^(?:s|f|flux|i|stokes_i|sint|s_int)[a-z0-9._-]*$", hname) and (
-                hunit in _FLUX_UNIT_SCALE or hname.endswith(("_mjy", "_ujy", "_jy"))
+                hunit is not None
+                and _BEAM_SUFFIX_RE.sub("", hunit.replace("µ", "u").replace("μ", "u"))
+                .strip()
+                .replace(" ", "")
+                in _FLUX_UNIT_SCALE
+                or hname.endswith(("_mjy", "_ujy", "_jy"))
             ):
                 columns["I"] = idx
                 col_units["I"] = hunit
@@ -850,6 +998,8 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
             continue
         fields = defaults.copy()
         try:
+            if is_whitespace:
+                row = _reassemble_whitespace_row(list(row), len(raw_headers), columns)
             for field_name, column in columns.items():
                 raw_cell = row[column].strip() if column < len(row) else ""
                 if field_name not in required and raw_cell.lower() in _NULL_TOKENS:
@@ -866,6 +1016,7 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
                     fields[field_name] = float(raw_cell) * _unit_scale(
                         field_name, col_units.get(field_name)
                     )
+            _normalize_gaussian_axes(fields)
         except (ValueError, IndexError) as exc:
             raise ValueError(f"Invalid catalogue row {index}. {exc}") from exc
         parsed_dicts.append(fields)
@@ -975,19 +1126,47 @@ def load_votable_catalogue(data: str | bytes, *, name: str = "Catalogue") -> Sky
                         if field_name in required:
                             raise ValueError(f"non-finite value in column {col_name!r}")
                         continue
-                    if field_name in ("ra", "dec"):
+                    if field_name == "ra":
                         if unit_obj is not None:
-                            fields[field_name] = float((fval * unit_obj).to(u.deg).value)
+                            if unit_obj in (u.hour, u.hourangle) or str(
+                                unit_obj
+                            ).strip().lower() in ("h", "hr", "hour", "hours", "hourangle"):
+                                fields["ra"] = fval * 15.0
+                            else:
+                                fields["ra"] = float((fval * unit_obj).to_value(u.deg))
+                        elif unit_str:
+                            fields["ra"] = _parse_coord_deg(
+                                str(fval), is_ra=True, unit_hint=unit_str
+                            )
                         else:
-                            fields[field_name] = fval
+                            fields["ra"] = fval
+                    elif field_name == "dec":
+                        if unit_obj is not None:
+                            fields["dec"] = float((fval * unit_obj).to_value(u.deg))
+                        elif unit_str:
+                            fields["dec"] = _parse_coord_deg(
+                                str(fval), is_ra=False, unit_hint=unit_str
+                            )
+                        else:
+                            fields["dec"] = fval
                     elif field_name in ("I", "Q", "U", "V") and unit_obj is not None:
-                        fields[field_name] = float((fval * unit_obj).to(u.Jy).value)
+                        try:
+                            fields[field_name] = float((fval * unit_obj).to_value(u.Jy))
+                        except (ValueError, u.UnitConversionError):
+                            fields[field_name] = fval * _unit_scale(field_name, str(unit_obj))
                     elif field_name == "ref_freq" and unit_obj is not None:
-                        fields[field_name] = float((fval * unit_obj).to(u.Hz).value)
+                        try:
+                            fields[field_name] = float((fval * unit_obj).to_value(u.Hz))
+                        except (ValueError, u.UnitConversionError):
+                            fields[field_name] = fval * _unit_scale(field_name, str(unit_obj))
                     elif field_name in ("major_axis", "minor_axis") and unit_obj is not None:
-                        fields[field_name] = float((fval * unit_obj).to(u.arcsec).value)
+                        try:
+                            fields[field_name] = float((fval * unit_obj).to_value(u.arcsec))
+                        except (ValueError, u.UnitConversionError):
+                            fields[field_name] = fval * _unit_scale(field_name, str(unit_obj))
                     else:
                         fields[field_name] = fval * _unit_scale(field_name, unit_str)
+            _normalize_gaussian_axes(fields)
         except (ValueError, u.UnitConversionError) as exc:
             raise ValueError(f"Invalid VOTable row {row_idx + 1}. {exc}") from exc
         parsed_dicts.append(fields)

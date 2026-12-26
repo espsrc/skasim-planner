@@ -99,6 +99,72 @@ class TestVizierCsvAndTsv:
         assert model.sources[1].I == pytest.approx(0.0085, rel=1e-6)
         assert model.sources[1].spec_index == pytest.approx(-0.7)
 
+    def test_negative_zero_declinations_and_gfm_pipe_table(self):
+        gfm = "\n".join(
+            [
+                "| RAJ2000 | DEJ2000 | Sint (mJy/beam) | MajAxis (arcsec) | MinAxis (arcsec) |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+                "| 10 00 00.0 | -00 12 34.5 | 12.0 | 5.0 | |",
+                "| 10:00:00.0 | -00:12:34.5 | 8.0 | 0.0 | 0.0 |",
+                "| 10h00m00.0s | −00d12m34.5s | 4.0 | 6.0 | 3.0 |",
+            ]
+        )
+        model = load_csv_catalogue(gfm, name="gfm.txt")
+        expected_dec = -(12.0 / 60.0 + 34.5 / 3600.0)
+        assert len(model.sources) == 3
+        for src in model.sources:
+            assert src.dec == pytest.approx(expected_dec, abs=1e-6)
+            assert src.dec < 0.0
+        # Row 0: blank MinAxis normalizes to circular Gaussian (minor == major)
+        assert model.sources[0].I == pytest.approx(0.012, rel=1e-6)
+        assert model.sources[0].major_axis == pytest.approx(5.0)
+        assert model.sources[0].minor_axis == pytest.approx(5.0)
+        assert model.sources[2].major_axis == pytest.approx(6.0)
+        assert model.sources[2].minor_axis == pytest.approx(3.0)
+
+    def test_cds_power_of_ten_and_beam_units_and_unknown_unit_rejected(self):
+        cds_tsv = "\n".join(
+            [
+                "RAJ2000\tDEJ2000\tSint\tFreq",
+                "deg\tdeg\t10-3Jy/beam\t10+6Hz",
+                "---\t---\t---\t---",
+                "150.0\t-30.0\t25.0\t1400.0",
+            ]
+        )
+        model = load_csv_catalogue(cds_tsv, name="cds.tsv")
+        assert model.sources[0].I == pytest.approx(0.025, rel=1e-6)
+        assert model.sources[0].ref_freq == pytest.approx(1.4e9, rel=1e-6)
+
+        # Unrecognized flux unit in header must raise ValueError, never silently default to 1.0
+        bad_unit = "ra,dec,flux (K)\n150.0,-30.0,10.0\n"
+        with pytest.raises(ValueError, match="Unrecognized flux unit"):
+            load_csv_catalogue(bad_unit, name="bad_unit.csv")
+
+        # minor_axis > major_axis must raise ValueError
+        bad_gauss = "ra,dec,I,major_axis,minor_axis\n150.0,-30.0,1.0,2.0,5.0\n"
+        with pytest.raises(ValueError, match="minor_axis"):
+            load_csv_catalogue(bad_gauss, name="bad_gauss.csv")
+
+    def test_whitespace_sexagesimal_triplets_and_bad_column_count_rejection(self):
+        ws_ok = "\n".join(
+            [
+                "RAJ2000 DEJ2000 Sint_mJy alpha",
+                "10 00 00.0 -00 12 34.5 15.0 -0.8",
+                "10:04:00.0 -30:00:00.0 20.0 -0.7",
+            ]
+        )
+        model = load_csv_catalogue(ws_ok, name="ws_sexagesimal.txt")
+        assert len(model.sources) == 2
+        assert model.sources[0].ra == pytest.approx(150.0, abs=1e-6)
+        assert model.sources[0].dec == pytest.approx(-(12.0 / 60.0 + 34.5 / 3600.0), abs=1e-6)
+        assert model.sources[0].I == pytest.approx(0.015, rel=1e-6)
+        assert model.sources[0].spec_index == pytest.approx(-0.8)
+
+        # Misaligned whitespace row (extra token in name/comment) must be rejected, not shifted
+        ws_bad = "ra dec I alpha\n150.0 -30.0 1.0 -0.7 extra_garbage\n"
+        with pytest.raises(ValueError, match="whitespace-separated columns"):
+            load_csv_catalogue(ws_bad, name="ws_bad.txt")
+
 
 _SAMPLE_VOTABLE = """<?xml version="1.0" encoding="UTF-8"?>
 <VOTABLE version="1.4" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
@@ -141,6 +207,24 @@ _SEXAGESIMAL_VOTABLE = """<?xml version="1.0" encoding="UTF-8"?>
 </VOTABLE>
 """
 
+_HOUR_AND_BEAM_VOTABLE = """<?xml version="1.0" encoding="UTF-8"?>
+<VOTABLE version="1.3" xmlns="http://www.ivoa.net/xml/VOTable/v1.3">
+  <RESOURCE>
+    <TABLE name="ra_hours_mjy_beam">
+      <FIELD name="RA" datatype="double" unit="h" ucd="pos.eq.ra"/>
+      <FIELD name="Dec" datatype="double" unit="deg" ucd="pos.eq.dec"/>
+      <FIELD name="Speak" datatype="float" unit="mJy/beam" ucd="phot.flux.density"/>
+      <FIELD name="MajAxis" datatype="float" unit="arcsec" ucd="phys.angSize.smajAxis"/>
+      <DATA>
+        <TABLEDATA>
+          <TR><TD>10.0</TD><TD>-30.0</TD><TD>25.0</TD><TD>4.0</TD></TR>
+        </TABLEDATA>
+      </DATA>
+    </TABLE>
+  </RESOURCE>
+</VOTABLE>
+"""
+
 
 class TestVotableCatalogue:
     def test_votable_ucd_detection_units_and_masked_optionals(self):
@@ -161,6 +245,18 @@ class TestVotableCatalogue:
         assert s1.I == pytest.approx(0.0025, rel=1e-6)
         assert s1.spec_index == pytest.approx(-0.7)
         assert s1.major_axis == pytest.approx(0.0)
+        # First row had major_axis=6.0 with no minor_axis column -> circular Gaussian
+        assert s0.minor_axis == pytest.approx(6.0, rel=1e-6)
+
+    def test_votable_ra_hours_and_mjy_per_beam(self):
+        model = load_votable_catalogue(_HOUR_AND_BEAM_VOTABLE, name="hours.vot")
+        assert len(model.sources) == 1
+        s0 = model.sources[0]
+        assert s0.ra == pytest.approx(150.0, abs=1e-6)
+        assert s0.dec == pytest.approx(-30.0, abs=1e-6)
+        assert s0.I == pytest.approx(0.025, rel=1e-6)
+        assert s0.major_axis == pytest.approx(4.0, rel=1e-6)
+        assert s0.minor_axis == pytest.approx(4.0, rel=1e-6)
 
     def test_votable_sexagesimal_and_microjansky(self, tmp_path):
         vot_path = tmp_path / "vizier.vot"
