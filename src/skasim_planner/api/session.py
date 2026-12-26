@@ -80,8 +80,9 @@ def _reading(path: Path, name: str) -> Iterator[None]:
     except Exception as exc:  # astropy, zlib and numpy raise many different types here
         logger.info("Cannot read sky model %s", name, exc_info=True)
         raise ValueError(
-            f"{name} cannot be read: it is damaged, incomplete or not a supported format. Load a "
-            "FITS image or cube, a CASA image folder, or a JSON, CSV or TXT catalogue."
+            f"{name} cannot be read: it is damaged, incomplete or not a supported format. "
+            "Load a FITS image or cube, a CASA image folder, or a JSON, CSV, TSV, TXT or "
+            "VOTable catalogue."
         ) from exc
 
 
@@ -1137,7 +1138,10 @@ def _load_by_kind(
                 "folder, use 'browse folder', or paste the folder path."
             )
         suffix = path.suffix.lower()
-        if kind == "catalogue" or (kind == "auto" and suffix in {".json", ".csv", ".txt"}):
+        if kind == "catalogue" or (
+            kind == "auto"
+            and suffix in {".json", ".csv", ".txt", ".tsv", ".vot", ".votable", ".xml"}
+        ):
             return load_catalogue(path, name=name)
         if kind == "spectral_cube":
             return load_spectral_cube(path, name=name, max_bytes=max_bytes)

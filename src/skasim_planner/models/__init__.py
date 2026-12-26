@@ -21,6 +21,7 @@ from .background import (
 from .casa_image import is_casa_image_dir, load_casa_image
 from .demos import DEMOS, demo_catalogue, demo_frii, demo_hi
 from .loaders import (
+    CATALOGUE_SUFFIXES,
     footprint_radius_deg,
     load_alpha_fits,
     load_catalogue,
@@ -29,6 +30,7 @@ from .loaders import (
     load_json_catalogue,
     load_spectral_cube,
     load_stokes_i_fits,
+    load_votable_catalogue,
     validate_models,
 )
 from .schemas import CatalogSource, InlineSourceInput, SkyModelDescriptor, build_inline_catalogue
@@ -40,6 +42,7 @@ from .transform import (
 )
 
 __all__ = [
+    "CATALOGUE_SUFFIXES",
     "COUNTS_REFERENCE",
     "COUNTS_SHORT_REF",
     "DEFAULT_DENSITY_PER_DEG2",
@@ -73,6 +76,7 @@ __all__ = [
     "load_json_catalogue",
     "load_spectral_cube",
     "load_stokes_i_fits",
+    "load_votable_catalogue",
     "median_angular_size_arcsec",
     "model_intrinsic_geometry",
     "move_celestial_wcs",

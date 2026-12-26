@@ -13,8 +13,9 @@ from typing import BinaryIO
 
 import numpy as np
 from astropy import units as u
-from astropy.coordinates import SkyCoord, SpectralCoord
+from astropy.coordinates import Angle, SkyCoord, SpectralCoord
 from astropy.io import fits
+from astropy.io.votable import parse as parse_votable
 from astropy.wcs import WCS
 from astropy.wcs.utils import proj_plane_pixel_area
 from numpy.typing import NDArray
@@ -595,25 +596,188 @@ def load_json_catalogue(text: str | bytes, *, name: str = "Catalogue") -> SkyMod
 
 
 _CSV_ALIASES = {
-    "ra": ("ra", "ra_deg"),
-    "dec": ("dec", "dec_deg"),
-    "I": ("i", "flux", "s", "flux_jy", "stokes_i"),
+    "ra": (
+        "ra",
+        "ra_deg",
+        "raj2000",
+        "_raj2000",
+        "ra_icrs",
+        "ra_j2000",
+        "ra2000",
+        "alpha_j2000",
+    ),
+    "dec": (
+        "dec",
+        "dec_deg",
+        "dej2000",
+        "_dej2000",
+        "de_icrs",
+        "dec_j2000",
+        "de2000",
+        "delta_j2000",
+    ),
+    "I": (
+        "i",
+        "flux",
+        "s",
+        "flux_jy",
+        "stokes_i",
+        "s_int",
+        "sint",
+        "total_flux",
+        "int_flux",
+        "s_peak",
+        "speak",
+        "peak_flux",
+        "f_int",
+        "fint",
+        "s1.4",
+        "f1.4",
+        "s_1.4",
+        "flux_mjy",
+        "flux_ujy",
+        "s_mjy",
+        "s_ujy",
+        "sint_mjy",
+        "sint_ujy",
+        "f_mjy",
+        "f_ujy",
+        "i_mjy",
+        "i_ujy",
+        "s1.4_mjy",
+        "f1.4_mjy",
+    ),
     "Q": ("q", "stokes_q"),
     "U": ("u", "stokes_u"),
     "V": ("v", "stokes_v"),
-    "ref_freq": ("ref_freq", "freq", "reference_frequency_hz"),
-    "spec_index": ("spec_index", "alpha"),
+    "ref_freq": (
+        "ref_freq",
+        "freq",
+        "reference_frequency",
+        "reference_frequency_hz",
+        "freq_hz",
+        "freq_mhz",
+        "freq_ghz",
+    ),
+    "spec_index": ("spec_index", "alpha", "spidx", "si"),
     "rot_meas": ("rot_meas", "rm"),
-    "major_axis": ("major_axis", "maj"),
-    "minor_axis": ("minor_axis", "min"),
-    "pa": ("pa",),
+    "major_axis": ("major_axis", "majaxis", "maj", "bmaj", "fwhm_maj", "a"),
+    "minor_axis": ("minor_axis", "minaxis", "min", "bmin", "fwhm_min", "b"),
+    "pa": ("pa", "bpa", "posang"),
     "true_redshift": ("true_redshift",),
-    "obs_redshift": ("obs_redshift",),
+    "obs_redshift": ("obs_redshift", "z", "redshift"),
 }
+
+_NULL_TOKENS = frozenset({"", "-", "--", "---", "null", "none", "nan", "n/a", "na"})
+_FLUX_UNIT_SCALE = {"jy": 1.0, "mjy": 1e-3, "ujy": 1e-6, "µjy": 1e-6, "njy": 1e-9}
+_FREQ_UNIT_SCALE = {"hz": 1.0, "khz": 1e3, "mhz": 1e6, "ghz": 1e9}
+_ANGLE_ARCSEC_SCALE = {"arcsec": 1.0, "asec": 1.0, "mas": 1e-3, "arcmin": 60.0, "deg": 3600.0}
+_HEADER_UNIT_RE = re.compile(r"^(.*?)\s*[\(\[]\s*([^\)\]]+?)\s*[\)\]]\s*$")
+_SEXAGESIMAL_RE = re.compile(r"[:hHdDmMsS\s]")
+CATALOGUE_SUFFIXES = frozenset({".json", ".csv", ".txt", ".tsv", ".vot", ".votable", ".xml"})
+
+
+def _split_header_and_unit(raw_header: str) -> tuple[str, str | None]:
+    cleaned = raw_header.strip().lstrip("\ufeff")
+    match = _HEADER_UNIT_RE.match(cleaned)
+    if match:
+        return match.group(1).strip().lower(), match.group(2).strip().lower()
+    lower = cleaned.lower()
+    for suffix, unit in (
+        ("_mjy", "mjy"),
+        ("_ujy", "ujy"),
+        ("_njy", "njy"),
+        ("_jy", "jy"),
+        ("_ghz", "ghz"),
+        ("_mhz", "mhz"),
+        ("_khz", "khz"),
+        ("_hz", "hz"),
+        ("_arcmin", "arcmin"),
+        ("_arcsec", "arcsec"),
+        ("_mas", "mas"),
+    ):
+        if lower.endswith(suffix) and len(lower) > len(suffix):
+            return lower[: -len(suffix)], unit
+    return lower, None
+
+
+def _unit_scale(field_name: str, unit_str: str | None) -> float:
+    if not unit_str:
+        return 1.0
+    token = unit_str.strip().lower().replace(" ", "")
+    if field_name in ("I", "Q", "U", "V"):
+        return _FLUX_UNIT_SCALE.get(token, 1.0)
+    if field_name == "ref_freq":
+        return _FREQ_UNIT_SCALE.get(token, 1.0)
+    if field_name in ("major_axis", "minor_axis"):
+        return _ANGLE_ARCSEC_SCALE.get(token, 1.0)
+    return 1.0
+
+
+def _parse_coord_deg(raw: str, *, is_ra: bool, unit_hint: str | None = None) -> float:
+    text = raw.strip()
+    if not text:
+        raise ValueError("missing coordinate")
+    try:
+        val = float(text)
+    except ValueError:
+        pass
+    else:
+        if unit_hint and unit_hint.strip().lower() in ("rad", "radian", "radians"):
+            val = float(np.degrees(val))
+        elif is_ra and unit_hint and unit_hint.strip().lower() in ("h", "hr", "hour", "hours"):
+            val *= 15.0
+        return val
+    if not _SEXAGESIMAL_RE.search(text):
+        raise ValueError(f"could not parse coordinate {raw!r}")
+    if is_ra:
+        has_deg = "d" in text.lower() or "°" in text or (unit_hint or "").lower() in ("deg", "d")
+        unit = u.deg if has_deg else u.hourangle
+        return float(Angle(text, unit=unit).wrap_at(360 * u.deg).deg)
+    return float(Angle(text, unit=u.deg).deg)
+
+
+def _is_separator_row(row: Sequence[str]) -> bool:
+    non_empty = [cell.strip() for cell in row if cell.strip()]
+    return bool(non_empty) and all(set(cell) <= {"-", "=", "+"} for cell in non_empty)
+
+
+def _extract_unit_row(row: Sequence[str], columns: dict[str, int]) -> dict[str, str] | None:
+    """Detect a VizieR-style second header line containing column units (e.g. deg, mJy, hms)."""
+    known_units = (
+        set(_FLUX_UNIT_SCALE)
+        | set(_FREQ_UNIT_SCALE)
+        | set(_ANGLE_ARCSEC_SCALE)
+        | {"deg", "rad", "hms", "dms", "h:m:s", "d:m:s", "hr", "hours", '"', "''"}
+    )
+    found: dict[str, str] = {}
+    for field_name, col_idx in columns.items():
+        if col_idx >= len(row):
+            continue
+        cell = row[col_idx].strip().strip("()[]").lower()
+        if not cell or cell in ("-", "--"):
+            continue
+        if cell in known_units:
+            found[field_name] = cell
+        else:
+            # If any mapped cell looks like a coordinate/number rather than a unit, not a unit row.
+            try:
+                float(cell)
+            except ValueError:
+                if ":" in cell or "h" in cell or "d" in cell:
+                    return None
+            else:
+                return None
+    return found if found else None
 
 
 def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescriptor:
-    """Convert CSV, semicolon-separated, or whitespace-separated sources to SKASim rows."""
+    """Convert CSV, TSV, semicolon-, pipe-, or whitespace-separated sources to SKASim rows.
+
+    Accepts VizieR conventions: ``RAJ2000``/``DEJ2000`` columns, sexagesimal coordinates,
+    flux/frequency/size unit suffixes or parenthetical headers (e.g. ``mJy``, ``uJy``, ``MHz``),
+    optional VizieR unit/rule lines below the header, and blank optional cells.
+    """
     lines = [
         line.strip()
         for line in text.splitlines()
@@ -621,27 +785,87 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
     ]
     if not lines:
         raise ValueError("The catalogue is empty.")
-    if "," in lines[0] or ";" in lines[0]:
-        rows = csv.reader(StringIO("\n".join(lines)), delimiter="," if "," in lines[0] else ";")
+    first = lines[0]
+    if "\t" in first:
+        rows = csv.reader(StringIO("\n".join(lines)), delimiter="\t")
+    elif "," in first:
+        rows = csv.reader(StringIO("\n".join(lines)), delimiter=",")
+    elif ";" in first:
+        rows = csv.reader(StringIO("\n".join(lines)), delimiter=";")
+    elif "|" in first:
+        rows = csv.reader(StringIO("\n".join(lines)), delimiter="|")
     else:
         rows = iter([line.split() for line in lines])
-    headers = [header.strip().lower().lstrip("\ufeff") for header in next(rows)]
-    columns = {
-        key: next(headers.index(alias) for alias in aliases if alias in headers)
-        for key, aliases in _CSV_ALIASES.items()
-        if any(alias in headers for alias in aliases)
-    }
+    raw_headers = next(rows)
+    parsed_headers = [_split_header_and_unit(h) for h in raw_headers]
+    header_names = [h for h, _ in parsed_headers]
+    header_units = [unit for _, unit in parsed_headers]
+
+    columns: dict[str, int] = {}
+    col_units: dict[str, str | None] = {}
+    for key, aliases in _CSV_ALIASES.items():
+        for alias in aliases:
+            if alias in header_names:
+                idx = header_names.index(alias)
+                columns[key] = idx
+                col_units[key] = header_units[idx]
+                break
+    # Fallback: recognise custom flux columns like "S1400 (mJy)" or "F_tot_mJy".
+    if "I" not in columns:
+        for idx, (hname, hunit) in enumerate(parsed_headers):
+            if idx in columns.values():
+                continue
+            if re.match(r"^(?:s|f|flux|i|stokes_i|sint|s_int)[a-z0-9._-]*$", hname) and (
+                hunit in _FLUX_UNIT_SCALE or hname.endswith(("_mjy", "_ujy", "_jy"))
+            ):
+                columns["I"] = idx
+                col_units["I"] = hunit
+                break
+
     if not {"ra", "dec", "I"} <= columns.keys():
-        raise ValueError("CSV requires RA, Dec, and I (or flux) columns in degrees and Jy.")
+        raise ValueError(
+            "Catalogue requires RA (or RAJ2000), Dec (or DEJ2000), and I/flux columns."
+        )
     raw_rows = list(rows)
+    start_row = 2
+    while raw_rows and _is_separator_row(raw_rows[0]):
+        raw_rows.pop(0)
+        start_row += 1
+    if raw_rows and (row_units := _extract_unit_row(raw_rows[0], columns)):
+        for field_name, unit_str in row_units.items():
+            if not col_units.get(field_name):
+                col_units[field_name] = unit_str
+        raw_rows.pop(0)
+        start_row += 1
+        while raw_rows and _is_separator_row(raw_rows[0]):
+            raw_rows.pop(0)
+            start_row += 1
+
     defaults = dict.fromkeys(CatalogSource.model_fields, 0.0)
     defaults.update(ref_freq=1.4e9, spec_index=-0.7)
+    required = {"ra", "dec", "I"}
     parsed_dicts = []
-    for index, row in enumerate(raw_rows, start=2):
+    for index, row in enumerate(raw_rows, start=start_row):
+        if _is_separator_row(row) or not any(c.strip() for c in row):
+            continue
         fields = defaults.copy()
         try:
             for field_name, column in columns.items():
-                fields[field_name] = float(row[column])
+                raw_cell = row[column].strip() if column < len(row) else ""
+                if field_name not in required and raw_cell.lower() in _NULL_TOKENS:
+                    continue
+                if field_name == "ra":
+                    fields["ra"] = _parse_coord_deg(
+                        raw_cell, is_ra=True, unit_hint=col_units.get("ra")
+                    )
+                elif field_name == "dec":
+                    fields["dec"] = _parse_coord_deg(
+                        raw_cell, is_ra=False, unit_hint=col_units.get("dec")
+                    )
+                else:
+                    fields[field_name] = float(raw_cell) * _unit_scale(
+                        field_name, col_units.get(field_name)
+                    )
         except (ValueError, IndexError) as exc:
             raise ValueError(f"Invalid catalogue row {index}. {exc}") from exc
         parsed_dicts.append(fields)
@@ -651,7 +875,7 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
         sources = _CATALOGUE.validate_python(parsed_dicts)
     except Exception:
         sources = []
-        for index, fields in enumerate(parsed_dicts, start=2):
+        for index, fields in enumerate(parsed_dicts, start=start_row):
             try:
                 sources.append(CatalogSource.model_validate(fields))
             except ValueError as exc:
@@ -660,12 +884,147 @@ def load_csv_catalogue(text: str, *, name: str = "Catalogue") -> SkyModelDescrip
     return _converted_catalogue(model)
 
 
+_VOTABLE_UCD_PREFIXES: dict[str, tuple[str, ...]] = {
+    "ra": ("pos.eq.ra",),
+    "dec": ("pos.eq.dec",),
+    "I": ("phot.flux.density",),
+    "spec_index": ("spect.index",),
+    "major_axis": ("phys.angsize.smajaxis",),
+    "minor_axis": ("phys.angsize.sminaxis",),
+    "pa": ("pos.posang",),
+    "ref_freq": ("em.freq",),
+    "obs_redshift": ("src.redshift",),
+}
+
+
+def load_votable_catalogue(data: str | bytes, *, name: str = "Catalogue") -> SkyModelDescriptor:
+    """Load a VOTable (.vot/.xml) source catalogue (e.g. from VizieR) into SKASim format."""
+    raw = data.encode("utf-8") if isinstance(data, str) else data
+    try:
+        vot = parse_votable(BytesIO(raw))
+        table = vot.get_first_table().to_table()
+    except Exception as exc:
+        raise ValueError(f"{name}: could not parse VOTable ({exc}).") from exc
+    if len(table) == 0:
+        raise ValueError("A component catalogue requires at least one source.")
+
+    col_names = list(table.colnames)
+    lower_names = [_split_header_and_unit(c)[0] for c in col_names]
+    ucds = [
+        str(getattr(table[c].meta, "get", lambda *_: "")("ucd") or "").lower() for c in col_names
+    ]
+    # Also read field UCDs directly from VOTable Field objects when astropy strips them from meta.
+    vot_fields = list(vot.get_first_table().fields)
+    for idx, field in enumerate(vot_fields):
+        if idx < len(ucds) and not ucds[idx] and field.ucd:
+            ucds[idx] = str(field.ucd).lower()
+
+    columns: dict[str, str] = {}
+    for key, aliases in _CSV_ALIASES.items():
+        for alias in aliases:
+            if alias in lower_names:
+                columns[key] = col_names[lower_names.index(alias)]
+                break
+    for key, prefixes in _VOTABLE_UCD_PREFIXES.items():
+        if key in columns:
+            continue
+        for idx, ucd in enumerate(ucds):
+            if any(ucd.startswith(p) for p in prefixes) and col_names[idx] not in columns.values():
+                columns[key] = col_names[idx]
+                break
+
+    if not {"ra", "dec", "I"} <= columns.keys():
+        raise ValueError(
+            "VOTable requires RA (or RAJ2000 / pos.eq.ra), Dec (or DEJ2000 / pos.eq.dec), "
+            "and flux (I / phot.flux.density) columns."
+        )
+
+    defaults = dict.fromkeys(CatalogSource.model_fields, 0.0)
+    defaults.update(ref_freq=1.4e9, spec_index=-0.7)
+    required = {"ra", "dec", "I"}
+    parsed_dicts = []
+    for row_idx in range(len(table)):
+        fields = defaults.copy()
+        try:
+            for field_name, col_name in columns.items():
+                col = table[col_name]
+                val = col[row_idx]
+                if np.ma.is_masked(val):
+                    if field_name in required:
+                        raise ValueError(f"missing required column {col_name!r}")
+                    continue
+                unit_obj = col.unit
+                unit_str = (
+                    str(unit_obj) if unit_obj is not None else _split_header_and_unit(col_name)[1]
+                )
+                if isinstance(val, (bytes, np.bytes_)):
+                    val = val.decode("utf-8", errors="replace")
+                if isinstance(val, str):
+                    sval = val.strip()
+                    if field_name not in required and sval.lower() in _NULL_TOKENS:
+                        continue
+                    if field_name in ("ra", "dec"):
+                        fields[field_name] = _parse_coord_deg(
+                            sval, is_ra=(field_name == "ra"), unit_hint=unit_str
+                        )
+                    else:
+                        fields[field_name] = float(sval) * _unit_scale(field_name, unit_str)
+                else:
+                    fval = float(val)
+                    if not np.isfinite(fval):
+                        if field_name in required:
+                            raise ValueError(f"non-finite value in column {col_name!r}")
+                        continue
+                    if field_name in ("ra", "dec"):
+                        if unit_obj is not None:
+                            fields[field_name] = float((fval * unit_obj).to(u.deg).value)
+                        else:
+                            fields[field_name] = fval
+                    elif field_name in ("I", "Q", "U", "V") and unit_obj is not None:
+                        fields[field_name] = float((fval * unit_obj).to(u.Jy).value)
+                    elif field_name == "ref_freq" and unit_obj is not None:
+                        fields[field_name] = float((fval * unit_obj).to(u.Hz).value)
+                    elif field_name in ("major_axis", "minor_axis") and unit_obj is not None:
+                        fields[field_name] = float((fval * unit_obj).to(u.arcsec).value)
+                    else:
+                        fields[field_name] = fval * _unit_scale(field_name, unit_str)
+        except (ValueError, u.UnitConversionError) as exc:
+            raise ValueError(f"Invalid VOTable row {row_idx + 1}. {exc}") from exc
+        parsed_dicts.append(fields)
+
+    try:
+        sources = _CATALOGUE.validate_python(parsed_dicts)
+    except Exception:
+        sources = []
+        for idx, fields in enumerate(parsed_dicts, start=1):
+            try:
+                sources.append(CatalogSource.model_validate(fields))
+            except ValueError as exc:
+                raise ValueError(f"Invalid VOTable row {idx}. {exc}") from exc
+    model = SkyModelDescriptor(kind="component_sky_model", name=name, sources=tuple(sources))
+    return _converted_catalogue(model)
+
+
+def _looks_like_votable(text: str) -> bool:
+    head = text.lstrip()[:512].lower()
+    return "<votable" in head or (head.startswith("<?xml") and "votable" in head)
+
+
 def load_catalogue(path: str | Path, *, name: str | None = None) -> SkyModelDescriptor:
-    """Load a JSON, CSV or TXT catalogue. ``path`` is the .json file that exports refer to."""
+    """Load a JSON, CSV, TSV, TXT, or VOTable catalogue. ``path`` is the .json export path."""
     file = Path(path).expanduser()
     name = name or file.name
-    text = file.read_text(encoding="utf-8-sig")
-    has_json_suffix = file.suffix.lower() == ".json"
+    suffix = file.suffix.lower()
+    raw_bytes = file.read_bytes()
+    is_vot_xml = suffix == ".xml" and b"VOTABLE" in raw_bytes[:2048].upper()
+    if suffix in (".vot", ".votable") or is_vot_xml:
+        model = load_votable_catalogue(raw_bytes, name=name)
+        return replace(model, path=str(file.with_suffix(".json")))
+    text = raw_bytes.decode("utf-8-sig")
+    if _looks_like_votable(text):
+        model = load_votable_catalogue(raw_bytes, name=name)
+        return replace(model, path=str(file.with_suffix(".json")))
+    has_json_suffix = suffix == ".json"
     if not has_json_suffix and not text.lstrip().startswith("["):
         model = load_csv_catalogue(text, name=name)
     else:
