@@ -47,6 +47,10 @@ interface Props {
   /** Open a planner session or a SKASim config (detected from the file). */
   onOpenFile: (file: File) => void;
   onResetAll: () => void;
+  canUndo: boolean;
+  canRedo: boolean;
+  onUndo: () => void;
+  onRedo: () => void;
 }
 
 type Pop = "export" | "help" | "checks" | null;
@@ -76,6 +80,10 @@ export const Header = memo(function Header({
   onExportWsclean,
   onOpenFile,
   onResetAll,
+  canUndo,
+  canRedo,
+  onUndo,
+  onRedo,
 }: Props) {
   const [pop, setPop] = useState<Pop>(null);
   const actionsRef = useRef<HTMLDivElement>(null);
@@ -196,6 +204,26 @@ export const Header = memo(function Header({
         <span className="header-divider" aria-hidden />
 
         <button
+          className="btn btn-ghost btn-icon"
+          onClick={onUndo}
+          disabled={!canUndo}
+          title="Undo last plan change (Ctrl+Z)"
+          aria-label="Undo"
+        >
+          <Icon name="undo" />
+        </button>
+
+        <button
+          className="btn btn-ghost btn-icon"
+          onClick={onRedo}
+          disabled={!canRedo}
+          title="Redo plan change (Ctrl+Shift+Z)"
+          aria-label="Redo"
+        >
+          <Icon name="redo" />
+        </button>
+
+        <button
           className="btn btn-ghost btn-icon btn-reset"
           onClick={onResetAll}
           title="Reset the entire plan, demo models, view, zoom and channel to the default worked example"
@@ -306,7 +334,8 @@ export const Header = memo(function Header({
             <hr className="popover-sep" />
             <strong className="popover-title">Shortcuts</strong>
             <div style={{ fontSize: 11.5, color: "var(--ink-muted)" }}>
-              <code>1–5</code> switch tabs · <code>+</code>/<code>−</code>/<code>0</code> zoom sky ·{" "}
+              <code>1–5</code> switch tabs · <code>Ctrl+Z</code>/<code>Ctrl+Shift+Z</code> undo/redo ·{" "}
+              <code>+</code>/<code>−</code>/<code>0</code> zoom sky ·{" "}
               <code>d</code> toggle Dirty/Restored · <code>r</code> results column · drag the splitter to resize the setup panel
             </div>
           </div>

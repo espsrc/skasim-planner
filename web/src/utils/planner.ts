@@ -9,7 +9,7 @@ import type {
   TelescopeConfiguration,
   TelescopeInfo,
 } from "../api/client";
-import { fmtSkasimCenter } from "./format";
+import { fmtSkasimCenter } from "./format.ts";
 
 type Observation = SimConfigPayload["observation"];
 export type SpectralPair = "bw-n" | "bw-width" | "n-width";
@@ -116,21 +116,61 @@ export function bundledSefd(telescope: string, band: string | undefined) {
   return null;
 }
 
+/** Observatories for which the planner bundles published, literature-cited default SEFDs. */
+export const LITERATURE_SEFD_OBSERVATORIES = new Set(["LOFAR", "ATCA", "ALMA", "CARMA", "SMA"]);
+
+export function hasLiteratureSefd(t: TelescopeInfo | undefined, observatory?: string): boolean {
+  if (t?.has_literature_sefd != null) return t.has_literature_sefd;
+  return LITERATURE_SEFD_OBSERVATORIES.has(t?.name ?? observatory ?? "");
+}
+
+function sefdBandSlug(band: string): string {
+  return band.trim().replace(/[^A-Za-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+}
+
 /** Filename the backend's /api/sefd/generate endpoint uses for a station table
- * (`<array name lower>-band<id>-sefd.json`), so the downloaded file and the
- * config entry always match. */
-export function generatedSefdName(telescope: string, band: string | undefined) {
-  return `${telescope.toLowerCase()}-band${band ?? "X"}-sefd.json`;
+ * (`<array name lower>-band<id>-sefd.json`, or `lofar-<version>-band<id>-sefd.json` for LOFAR),
+ * so the downloaded file and the config entry always match. */
+export function generatedSefdName(
+  telescope: string,
+  band: string | undefined,
+  version?: string | null,
+) {
+  const slug = sefdBandSlug(band ?? "X");
+  if (telescope.toUpperCase() === "LOFAR" && version) {
+    return `lofar-${version.toLowerCase()}-band${slug}-sefd.json`;
+  }
+  return `${telescope.toLowerCase()}-band${slug}-sefd.json`;
+}
+
+/** True when `file` matches the planner's auto-generated SEFD filename convention. */
+export function isGeneratedSefdFile(file: string | null | undefined): boolean {
+  return !!file && !isBundledSefd(file) && /^[a-z0-9-]+-band[A-Za-z0-9-]+-sefd\.json$/.test(file);
 }
 
 /** SEFD table for a receiver: the SKASim bundled table when one exists,
  * otherwise the generated per-array/band table name. Never null. */
-export function sefdFileFor(telescope: string, band: string | undefined) {
-  return bundledSefd(telescope, band) ?? generatedSefdName(telescope, band);
+export function sefdFileFor(
+  telescope: string,
+  band: string | undefined,
+  version?: string | null,
+) {
+  return bundledSefd(telescope, band) ?? generatedSefdName(telescope, band, version);
 }
 
 export function isBundledSefd(file: string | null | undefined) {
   return !!file && file.startsWith("data/sefd/");
+}
+
+function nearestReceiverBandId(bands: ReceiverBand[], frequency: number): string | undefined {
+  const hit = receiverBand(bands, frequency);
+  if (hit) return hit;
+  if (!bands.length) return undefined;
+  return [...bands].sort((a, b) => {
+    const da = frequency < a.lo_mhz ? a.lo_mhz - frequency : frequency > a.hi_mhz ? frequency - a.hi_mhz : 0;
+    const db = frequency < b.lo_mhz ? b.lo_mhz - frequency : frequency > b.hi_mhz ? frequency - b.hi_mhz : 0;
+    return da - db || Math.abs(frequency - a.center_mhz) - Math.abs(frequency - b.center_mhz);
+  })[0]?.id;
 }
 
 /** Receiver band of an SKA array (undefined for non-SKA telescopes, which have no SKA bands). */
@@ -140,29 +180,49 @@ export function receiverBandOf(state: PlannerState, bands: Record<string, Receiv
   return receiverBand(bands[inst] ?? [], state.config.observation.frequency_mhz);
 }
 
-// SEFD-based thermal noise stays ON across every SKA array and band. On a receiver
-// change, the SEFD table follows the receiver (bundled table when SKASim ships
-// one, otherwise the generated table name) and the noise mode the user picked
-// is preserved — we never silently switch noise off. Non-SKA telescopes keep the
-// noise setup chosen when their observatory was selected (bundled SKASim table or
-// visibility rms), so a frequency edit never invents an SKA-style table name.
+// SEFD-based thermal noise stays ON across every SKA array and literature-SEFD observatory.
+// On a receiver or version change, the SEFD table follows the receiver (bundled table when
+// SKASim ships one, otherwise the generated table name) while preserving any user-supplied
+// custom SEFD path and the noise mode the user picked.
 export function updateSefdForReceiver(
   prev: PlannerState,
   next: PlannerState,
   bands: Record<string, ReceiverBand[]>,
 ): PlannerState {
   const telescope = next.config.telescope;
-  if (!isSkaTelescope(telescope)) return next;
-  const band = receiverBandOf(next, bands);
-  if (prev.config.telescope === telescope && receiverBandOf(prev, bands) === band &&
-      (!telescope.startsWith("SKA-LOW") || prev.low_model === next.low_model)) return next;
+  const isSka = isSkaTelescope(telescope);
+  const isLit = LITERATURE_SEFD_OBSERVATORIES.has(telescope);
+  if (!isSka && !isLit) return next;
+  const inst = isSka ? (skaInstrumentOf(telescope) ?? "MID") : telescope;
+  const instBands = bands[inst] ?? [];
+  const band = isSka
+    ? receiverBand(instBands, next.config.observation.frequency_mhz)
+    : nearestReceiverBandId(instBands, next.config.observation.frequency_mhz);
+  const prevBand = isSka
+    ? receiverBand(instBands, prev.config.observation.frequency_mhz)
+    : nearestReceiverBandId(instBands, prev.config.observation.frequency_mhz);
+  if (
+    prev.config.telescope === telescope &&
+    prev.config.telescope_version === next.config.telescope_version &&
+    prevBand === band &&
+    (!telescope.startsWith("SKA-LOW") || prev.low_model === next.low_model)
+  ) {
+    return next;
+  }
   const noise = next.config.noise_injection;
+  if (isLit && noise?.sefd_file && !isGeneratedSefdFile(noise.sefd_file)) {
+    return next;
+  }
   const enabled = noise?.enabled ?? true;
   return {
     ...next,
     config: {
       ...next.config,
-      noise_injection: { enabled, sefd_file: sefdFileFor(telescope, band), eta_c: noise?.eta_c ?? 0.88 },
+      noise_injection: {
+        enabled,
+        sefd_file: sefdFileFor(telescope, band, next.config.telescope_version),
+        eta_c: noise?.eta_c ?? 0.88,
+      },
     },
   };
 }
@@ -456,9 +516,16 @@ export function switchObservatory(
         channel_width_mhz: rule.width ?? null,
       }
     : obs;
-  // SKA arrays always keep SEFD injection (updateSefdForReceiver picks the exact table).
+  // SKA arrays and observatories with published literature SEFDs keep SEFD injection ON.
+  const litBand = hasLiteratureSefd(arr, observatory)
+    ? nearestReceiverBandId(instBands, observation.frequency_mhz)
+    : undefined;
   const sefd = defaultSefdFor(arr, observatory) ??
-    (isSkaTelescope(arr?.name) ? FALLBACK_SEFD[observatory] ?? FALLBACK_SEFD["SKA-MID"] : null);
+    (isSkaTelescope(arr?.name)
+      ? FALLBACK_SEFD[observatory] ?? FALLBACK_SEFD["SKA-MID"]
+      : hasLiteratureSefd(arr, observatory) && arr
+        ? generatedSefdName(arr.name, litBand, arr.telescope_version)
+        : null);
   const eta_c = prev.config.noise_injection?.eta_c ?? 0.88;
   const noise = sefd
     ? { noise_injection: { enabled: true, sefd_file: sefd, eta_c }, rms: false, noise_rms_start: null, noise_rms_end: null }

@@ -33,7 +33,9 @@ import {
   formatReceiverBandName,
   formatWscleanFlagsLines,
   groupByObservatory,
+  hasLiteratureSefd,
   isBundledSefd,
+  isGeneratedSefdFile,
   isSkaTelescope,
   matchTelescopeConfiguration,
   observatoryOf,
@@ -862,16 +864,29 @@ export const SetupPanel = memo(function SetupPanel({
         ? "oskar"
         : "none";
   const sefdFile = state.config.noise_injection?.sefd_file ?? null;
-  /** SKASim has no SEFD table for this telescope: the noise level has to come from the user. */
-  const noSefdData = !isSka && !defaultSefdFor(currentTel, observatory);
-  /** Table used when the user names none; null when SKASim has none for this telescope. */
+  const isLitSefd = hasLiteratureSefd(currentTel, observatory);
+  /** Neither SKASim nor the planner's literature SEFD table covers this telescope. */
+  const noSefdData = !isSka && !isLitSefd && !defaultSefdFor(currentTel, observatory);
+  /** Table used when the user names none; null when no default table exists. */
   const defaultSefd = isSka
     ? sefdFileFor(state.config.telescope, receiverBand(bands[skaInstrument ?? "MID"] ?? [], obs.frequency_mhz))
-    : defaultSefdFor(currentTel, observatory);
+    : isLitSefd
+      ? sefdFileFor(
+          state.config.telescope,
+          receiverBand(bands[instrument] ?? [], obs.frequency_mhz) ?? estimate?.sefd?.band,
+          state.config.telescope_version,
+        )
+      : defaultSefdFor(currentTel, observatory);
   const noiseSummary = {
     inject: isBundledSefd(sefdFile)
       ? "SEFD (bundled)"
-      : isSka ? "SEFD (generated table)" : sefdFile ? "SEFD (custom table)" : "SEFD (no table)",
+      : isLitSefd && isGeneratedSefdFile(sefdFile)
+        ? "SEFD (literature)"
+        : isSka
+          ? "SEFD (generated table)"
+          : sefdFile
+            ? "SEFD (custom table)"
+            : "SEFD (no table)",
     range: "σ range",
     oskar: "OSKAR model",
     none: noSefdData ? "Not set" : "Noiseless",
@@ -1864,11 +1879,11 @@ export const SetupPanel = memo(function SetupPanel({
                 <Icon name="upload" size={15} className="dropzone-icon" />
                 <span>
                   Drop models or{" "}
-                  <label className="dropzone-link" title="Select one or more FITS images/cubes, α maps, or JSON/CSV catalogues">
+                  <label className="dropzone-link" title="Select one or more FITS images/cubes, α maps, or JSON/CSV/TSV/VOTable catalogues">
                     <u>browse files</u>
                     <input
                       type="file"
-                      accept=".fits,.fit,.fts,.json,.csv,.txt"
+                      accept=".fits,.fit,.fts,.json,.csv,.tsv,.txt,.vot,.votable,.xml"
                       multiple
                       className="file-input"
                       aria-label="Add sky model files"
@@ -1936,7 +1951,7 @@ export const SetupPanel = memo(function SetupPanel({
 
             <Prop
               label="Demo field"
-              title="Add the three demo models at the current phase centre"
+              title="Add the three demo models at the current phase centre, or build a custom inline source model"
             >
               <div className="inline-fields">
                 <button
@@ -1948,6 +1963,15 @@ export const SetupPanel = memo(function SetupPanel({
                   onClick={() => void addDemoField()}
                 >
                   {demoBusy ? "Adding…" : "Add demo field"}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ flex: 1 }}
+                  title="Open the Quick Source Builder to create a custom point or Gaussian source model"
+                  onClick={() => onOpenBuilder()}
+                >
+                  Create source…
                 </button>
               </div>
               {demoNotice && (
@@ -2807,9 +2831,9 @@ export const SetupPanel = memo(function SetupPanel({
                   });
                 }} />
             </Prop>
-            {!isSka ? (
-              // Non-SKA telescopes: SKASim either bundles a station table (MeerKAT, VLA,
-              // e-MERLIN) or none (visibility rms, or attach a custom SEFD JSON).
+            {!isSka && !isLitSefd ? (
+              // Non-SKA telescopes without literature SEFD tables: SKASim either bundles
+              // a station table (MeerKAT, VLA, e-MERLIN) or none (custom SEFD or visibility rms).
               sefdFile && isBundledSefd(sefdFile) ? (
                 <span className="tel-info-line">
                   Bundled SKASim SEFD table for {currentTel?.label ?? state.config.telescope}.{" "}
@@ -2847,7 +2871,7 @@ export const SetupPanel = memo(function SetupPanel({
                   )}
                 </div>
               )
-            ) : sefdFile && !isBundledSefd(sefdFile) && !/^[a-z0-9-]+-band\w+-sefd\.json$/.test(sefdFile) ? (
+            ) : sefdFile && !isBundledSefd(sefdFile) && !isGeneratedSefdFile(sefdFile) ? (
               <div className="inline-hint info">
                 <span>
                   <b>{sefdFile}</b> is your own SEFD table. The run bundle contains it if the server can read it;
@@ -2857,10 +2881,45 @@ export const SetupPanel = memo(function SetupPanel({
             ) : sefdFile && !isBundledSefd(sefdFile) ? (
               <div className="inline-hint info">
                 <span>
-                  <b>{sefdFile}</b> is not bundled with SKASim. The planner already uses the SEFD model of{" "}
-                  {currentTel?.label ?? state.config.telescope} at {fmtFreq(obs.frequency_mhz)} for sensitivity, preview
-                  noise and <i>Solve time</i>, and puts that table into the run bundle. If you export only the config,
-                  download the table and place it next to it.
+                  {isLitSefd && estimate?.sefd ? (
+                    <>
+                      <b>Published literature SEFD ({estimate.sefd.band})</b>:{" "}
+                      {estimate.sefd.min_jy != null &&
+                      estimate.sefd.max_jy != null &&
+                      Math.abs(estimate.sefd.max_jy - estimate.sefd.min_jy) > 1
+                        ? `${Math.round(estimate.sefd.min_jy).toLocaleString()}–${Math.round(estimate.sefd.max_jy).toLocaleString()} Jy`
+                        : `${Math.round(estimate.sefd.median_jy).toLocaleString()} Jy`}{" "}
+                      ({estimate.sefd.source ?? "published reference"}).{" "}
+                      <b>{sefdFile}</b> is generated automatically in the run bundle.
+                      {estimate.sefd.assumptions && (
+                        <details className="sefd-provenance-details">
+                          <summary>Assumptions &amp; citations</summary>
+                          <p>{estimate.sefd.assumptions}</p>
+                          {estimate.sefd.citations && estimate.sefd.citations.length > 0 && (
+                            <ul className="sefd-citation-list">
+                              {estimate.sefd.citations.map((c) => (
+                                <li key={c.key}>
+                                  {c.url ? (
+                                    <a href={c.url} target="_blank" rel="noreferrer">{c.text}</a>
+                                  ) : (
+                                    c.text
+                                  )}
+                                  {c.doi ? ` (DOI: ${c.doi})` : ""}
+                                </li>
+                              ))}
+                            </ul>
+                          )}
+                        </details>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <b>{sefdFile}</b> is not bundled with SKASim. The planner already uses the SEFD model of{" "}
+                      {currentTel?.label ?? state.config.telescope} at {fmtFreq(obs.frequency_mhz)} for sensitivity, preview
+                      noise and <i>Solve time</i>, and puts that table into the run bundle. If you export only the config,
+                      download the table and place it next to it.
+                    </>
+                  )}
                 </span>
                 <div className="hint-actions">
                   <button className="btn btn-sm btn-primary" disabled={sefdBusy} onClick={() => void generateSefd()}>

@@ -85,6 +85,7 @@ import {
   SESSION_FORMAT_VERSION,
 } from "./utils/session";
 import { forgetReloadedPlan, keepPlan, lastPlan, reloadedPlan, type SavedPlan } from "./utils/autosave";
+import { emptyHistory, pushHistory, redoHistory, undoHistory, type HistoryState } from "./utils/history";
 import { sameJson } from "./utils/mergeConfig";
 import { looksLikeCoordinates, lowTarget, type LowTarget } from "./utils/target";
 
@@ -344,7 +345,25 @@ export function App() {
     LOW: [],
   });
   const [presets, setPresets] = useState<PresetsResponse | null>(null);
-  const [state, setState] = useState<PlannerState | null>(null);
+  const [planHist, setPlanHist] = useState<HistoryState<PlannerState>>(() => emptyHistory<PlannerState>());
+  const state = planHist.present;
+  const canUndo = planHist.past.length > 0;
+  const canRedo = planHist.future.length > 0;
+  const resetState = useCallback((next: PlannerState) => setPlanHist(emptyHistory(next)), []);
+  const handleUndo = useCallback(() => {
+    setPlanHist((h) => {
+      if (!h.present) return h;
+      const res = undoHistory(h, h.present);
+      return res ? { present: res.current, ...res.stack } : h;
+    });
+  }, []);
+  const handleRedo = useCallback(() => {
+    setPlanHist((h) => {
+      if (!h.present) return h;
+      const res = redoHistory(h, h.present);
+      return res ? { present: res.current, ...res.stack } : h;
+    });
+  }, []);
 
   const [sessionId, setSessionIdState] = useState<string | null>(null);
   /** The same ID without waiting for the next render: several requests can follow each other. */
@@ -571,7 +590,7 @@ export function App() {
           setSessionId(demoRes.session_id);
           setModels(demoRes.models);
         }
-        setState(pre.default_state);
+        resetState(pre.default_state);
         setOfferedPlan(lastPlan());
       })
       .catch((e) => {
@@ -585,9 +604,21 @@ export function App() {
   // Keyboard shortcuts
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
-      if (target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName)) return;
+      const inEditable = !!target && (["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName) || target.isContentEditable);
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (inEditable) return;
+        const k = e.key.toLowerCase();
+        if (k === "z" && !e.shiftKey) {
+          e.preventDefault();
+          handleUndo();
+        } else if ((k === "z" && e.shiftKey) || (k === "y" && !e.shiftKey)) {
+          e.preventDefault();
+          handleRedo();
+        }
+        return;
+      }
+      if (e.altKey || inEditable) return;
       if (e.key >= "1" && e.key <= "5") {
         setTab(TABS[Number(e.key) - 1].id);
       } else if (e.key.toLowerCase() === "r") {
@@ -608,7 +639,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [tab]);
+  }, [tab, handleUndo, handleRedo]);
 
   const enabledModelIds = useMemo(
     () => models.filter((m) => m.enabled).map((m) => m.model_id),
@@ -619,11 +650,12 @@ export function App() {
   // models replace it as soon as there are any: a config cannot use both.
   useEffect(() => {
     if (!models.length) return;
-    setState((prev) => {
-      if (!prev || !CONFIG_SKY_FIELDS.some((k) => k in prev.config)) return prev;
+    setPlanHist((h) => {
+      const prev = h.present;
+      if (!prev || !CONFIG_SKY_FIELDS.some((k) => k in prev.config)) return h;
       const config = { ...prev.config } as Record<string, unknown>;
       for (const k of CONFIG_SKY_FIELDS) delete config[k];
-      return { ...prev, config: config as unknown as PlannerState["config"] };
+      return { ...h, present: { ...prev, config: config as unknown as PlannerState["config"] } };
     });
   }, [models]);
 
@@ -1102,7 +1134,12 @@ export function App() {
   }, [coreRequest, tab, blocked, resultRequested, resultFailed, resultArrived]);
 
   const updateState = useCallback((updater: (prev: PlannerState) => PlannerState) => {
-    setState((prev) => (prev ? updater(prev) : prev));
+    setPlanHist((h) => {
+      if (!h.present) return h;
+      const next = updater(h.present);
+      if (next === h.present) return h;
+      return { present: next, ...pushHistory(h, h.present, next) };
+    });
   }, []);
 
   const updateReceiver = useCallback((updater: (prev: PlannerState) => PlannerState) => {
@@ -1610,7 +1647,7 @@ export function App() {
     auxAbort.current?.abort();
     forgetRequests();
     setRequestEpoch((n) => n + 1);
-    setState(pre.default_state);
+    resetState(pre.default_state);
     setFlagState({ telescope: flagKeyFor(pre.default_state.config), stations: NO_FLAGS });
     applySessionUi(DEFAULT_SESSION_UI);
     setBuilderTarget(null);
@@ -1899,7 +1936,7 @@ export function App() {
     centreResetKey.current = config.center ?? "";
     layoutResetKey.current = telKey ?? "";
     uvResetKey.current = uvZoomKey(telKey, config.observation);
-    setState({
+    resetState({
       ...saved,
       beam_model: saved.beam_model === "skasim" ? "skasim" : "physical",
       track_mode: saved.track_mode && saved.track_mode !== "explicit_start" ? saved.track_mode : "centred",
@@ -1941,7 +1978,7 @@ export function App() {
         if (!active) return;
         setSessionId(res.session_id);
         setModels(res.models);
-        setState(cbDepsRef.current.presets!.default_state);
+        resetState(cbDepsRef.current.presets!.default_state);
         setErrorBanner(`The plan of this tab could not be opened again: ${e instanceof Error ? e.message : String(e)}`);
       })
       .catch((e) => active && setErrorBanner(e instanceof Error ? e.message : String(e)))
@@ -2053,7 +2090,7 @@ export function App() {
     if (!pre) return;
     setFlaggedStations(NO_FLAGS);
     if (kind === "mid_hi") {
-      setState(pre.hi_state ?? pre.default_state);
+      updateState(() => pre.hi_state ?? pre.default_state);
       setChannel(null);
       setZoom(1);
       setCenterL(0);
@@ -2482,6 +2519,10 @@ export function App() {
         onExportWsclean={handleExportWscleanClick}
         onOpenFile={handleOpenFileClick}
         onResetAll={handleResetAllClick}
+        canUndo={canUndo}
+        canRedo={canRedo}
+        onUndo={handleUndo}
+        onRedo={handleRedo}
       />
 
       <div

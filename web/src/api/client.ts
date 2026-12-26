@@ -58,6 +58,7 @@ export interface TelescopeInfo {
   missing_layout_reason?: string | null;
   /** SKASim-bundled SEFD table for this array, if any. */
   default_sefd_file?: string | null;
+  has_literature_sefd?: boolean;
   lon_deg: number;
   lat_deg: number;
   /** Real diameter of every station. */
@@ -395,7 +396,12 @@ export interface EstimateResponse {
   sefd: {
     band: string;
     median_jy: number;
+    min_jy?: number;
+    max_jy?: number;
+    source?: string;
     note: string;
+    assumptions?: string | null;
+    citations?: Array<{ key: string; text: string; url?: string; doi?: string }>;
     skasim_file: string | null;
     provenance: Provenance;
   } | null;

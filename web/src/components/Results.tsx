@@ -395,6 +395,21 @@ function detailGroups(e: EstimateResponse): Array<{ title: string; rows: DetailR
         { label: "Continuum rms", value: fmtRms(k.continuum_rms_jy.value), provenance: k.continuum_rms_jy.provenance },
         { label: "Channel rms", value: fmtRms(k.channel_rms_jy.value), provenance: k.channel_rms_jy.provenance },
         { label: "Brightness temp. rms", value: isNoiseless(e) ? "—" : fmtKelvin(k.brightness_temp_k.value), provenance: k.brightness_temp_k.provenance, formula: k.brightness_temp_k.formula },
+        ...(e.sefd
+          ? [
+              {
+                label: `Station SEFD (${e.sefd.band})`,
+                value:
+                  e.sefd.min_jy != null &&
+                  e.sefd.max_jy != null &&
+                  Math.abs(e.sefd.max_jy - e.sefd.min_jy) > 1
+                    ? `${Math.round(e.sefd.min_jy).toLocaleString()}–${Math.round(e.sefd.max_jy).toLocaleString()} Jy`
+                    : `${Math.round(e.sefd.median_jy).toLocaleString()} Jy`,
+                provenance: e.sefd.provenance,
+                formula: [e.sefd.source, e.sefd.note].filter(Boolean).join(" — "),
+              },
+            ]
+          : []),
       ],
     },
     {
@@ -560,6 +575,24 @@ export const ResultsRail = memo(function ResultsRail({
                     </span>
                   </div>
                 ))}
+                {g.title === "Sensitivity" && estimate.sefd?.citations && estimate.sefd.citations.length > 0 && (
+                  <details className="sefd-provenance-details">
+                    <summary>SEFD provenance &amp; citations</summary>
+                    {estimate.sefd.assumptions && <p>{estimate.sefd.assumptions}</p>}
+                    <ul className="sefd-citation-list">
+                      {estimate.sefd.citations.map((c) => (
+                        <li key={c.key}>
+                          {c.url ? (
+                            <a href={c.url} target="_blank" rel="noreferrer">{c.text}</a>
+                          ) : (
+                            c.text
+                          )}
+                          {c.doi ? ` (DOI: ${c.doi})` : ""}
+                        </li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
               </div>
             ))}
         </section>
