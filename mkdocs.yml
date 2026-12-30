@@ -79,6 +79,7 @@ nav:
   - Getting Started:
       - Installation & Quick Start: getting-started/index.md
       - Use Cases: getting-started/use-cases.md
+      - Showcase Gallery Guide: getting-started/gallery-reproduction.md
   - User Guide:
       - Telescope & Array: user/telescope-array.md
       - Observation & Time: user/observation.md

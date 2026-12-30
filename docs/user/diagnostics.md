@@ -90,6 +90,7 @@ Clicking any check row that targets a specific setting **jumps directly to that 
 | `ignored_wsclean_flags` | Warning | WSClean flags were provided on an `oskar-dirty` pass, which ignores them. |
 | `wsclean_taper` / `mapped_wsclean_fields` | Info | Confirms that `-taper-gaussian` or structured flags (`-mgain`, `-auto-threshold`, `-auto-mask`, `-padding`, `-j`, `-multiscale-scales`) are mapped into planner calculations and SKASim fields. |
 | `wsclean_defaults` | Info | Lists implicit flags SKASim adds automatically (`-local-rms`, `-join-channels`, `-multiscale`, `-auto-threshold 0.3`, `-auto-mask 3.0`). |
+| `cube_disables_multiscale` | Warning | `multiscale` or `multiscale_scales` was set on a cube-mode WSClean pass, but SKASim 0.5 forces `multiscale=False` and drops `multiscale_scales` when `spectral_mode="cube"`. |
 
 ### Primary beam, smearing, sky models & fidelity
 

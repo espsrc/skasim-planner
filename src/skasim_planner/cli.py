@@ -143,19 +143,22 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
 
 def _cmd_validate(args: argparse.Namespace) -> int:
-    from .skasim_adapter import import_skasim_config, resolve_run
+    from .skasim_adapter import DUMP_TIME_S, import_skasim_config, resolve_run, sanitize_skasim_json
 
     path = Path(args.config)
     if not path.is_file():
         print(f"Error: config file not found: {path}", file=sys.stderr)
         return 2
     try:
-        cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
+        raw_text = path.read_text(encoding="utf-8")
+        sanitized, dump_time_s, compat_checks = sanitize_skasim_json(raw_text)
+        cfg, _ = import_skasim_config(sanitized, base_dir=path.parent)
         run = resolve_run(
             cfg,
             track_mode=args.track_mode,
             low_model=args.low_model,
             beam_model=args.beam_model,
+            dump_time_s=dump_time_s if dump_time_s is not None else DUMP_TIME_S,
             base_dir=path.parent,
             min_el_deg=args.min_el,
         )
@@ -166,7 +169,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
             print(f"Validation error: {error_text(exc)}", file=sys.stderr)
         return 1
 
-    all_checks = run.checks
+    all_checks = (*compat_checks, *run.checks)
     has_errors = any(
         (c.severity.value if hasattr(c.severity, "value") else str(c.severity)) == "error"
         for c in all_checks
@@ -207,24 +210,31 @@ def _cmd_validate(args: argparse.Namespace) -> int:
 
 
 def _cmd_estimate(args: argparse.Namespace) -> int:
+    from dataclasses import replace
+
     from .estimate import estimate_observation
     from .export import build_summary_dict, render_summary_markdown
-    from .skasim_adapter import import_skasim_config, resolve_run
+    from .skasim_adapter import DUMP_TIME_S, import_skasim_config, resolve_run, sanitize_skasim_json
 
     path = Path(args.config)
     if not path.is_file():
         print(f"Error: config file not found: {path}", file=sys.stderr)
         return 2
     try:
-        cfg, _ = import_skasim_config(path.read_text(encoding="utf-8"), base_dir=path.parent)
+        raw_text = path.read_text(encoding="utf-8")
+        sanitized, dump_time_s, compat_checks = sanitize_skasim_json(raw_text)
+        cfg, _ = import_skasim_config(sanitized, base_dir=path.parent)
         run = resolve_run(
             cfg,
             track_mode=args.track_mode,
             low_model=args.low_model,
             beam_model=args.beam_model,
+            dump_time_s=dump_time_s if dump_time_s is not None else DUMP_TIME_S,
             base_dir=path.parent,
             min_el_deg=args.min_el,
         )
+        if compat_checks:
+            run = replace(run, checks=(*compat_checks, *run.checks))
         est = estimate_observation(
             run,
             tag=args.imaging_pass,

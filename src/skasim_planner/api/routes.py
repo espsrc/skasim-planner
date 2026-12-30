@@ -91,11 +91,11 @@ from ..skasim_adapter import (
     observation_time_for_on_source,
     resolve_grid,
     resolve_run,
+    sanitize_skasim_json,
     sefd_file_source,
 )
 from ..wsclean import wsclean_commands_payload
 from .schemas import (
-    MAX_DUMP_TIME_S,
     BackgroundSourcesRequest,
     ConfigBundleRequest,
     ConfigExportRequest,
@@ -2681,8 +2681,6 @@ def build_router() -> APIRouter:
         if not raw_text:
             raise HTTPException(status_code=422, detail="Provide raw_json or config_path.")
 
-        dump_time_s: float | None = None
-        extra_checks: list[DiagnosticCheck] = []
         try:
             parsed_raw = json.loads(raw_text)
         except json.JSONDecodeError as exc:
@@ -2690,30 +2688,7 @@ def build_router() -> APIRouter:
         except RecursionError as exc:
             raise HTTPException(status_code=422, detail="Invalid JSON: nested too deeply.") from exc
 
-        sanitized_text = raw_text
-        if isinstance(parsed_raw, dict) and isinstance(parsed_raw.get("observation"), dict):
-            obs_dict = parsed_raw["observation"]
-            if "integration_time_s" in obs_dict:
-                integ = obs_dict.pop("integration_time_s")
-                note = ""
-                if isinstance(integ, (int, float)) and not isinstance(integ, bool) and integ > 0:
-                    dump_time_s = float(min(integ, MAX_DUMP_TIME_S))
-                    if integ > MAX_DUMP_TIME_S:
-                        note = f", the planner's maximum instead of {integ:g} s,"
-                extra_checks.append(
-                    DiagnosticCheck(
-                        severity=CheckSeverity.WARNING,
-                        source="SKASim config",
-                        message=(
-                            "observation.integration_time_s is not accepted by SKASim's ObsConfig; "
-                            f"mapped to planner dump time ({dump_time_s or DUMP_TIME_S:g} s{note}) "
-                            "and omitted from SKASim export."
-                        ),
-                        field="observation.integration_time_s",
-                        code="ignored_integration_time",
-                    )
-                )
-                sanitized_text = json.dumps(parsed_raw)
+        sanitized_text, dump_time_s, extra_checks = sanitize_skasim_json(raw_text)
 
         # In localhost mode, if the browser uploaded a config JSON without its parent path,
         # look for the matching directory under cwd so relative sky models resolve automatically.

@@ -55,6 +55,7 @@ Every scientific value in the interface, API responses, and exported summaries c
 
 - **[Installation & Quick Start](getting-started/index.md)** — install `skasim-planner`, launch the UI, and build your first observation plan in 5 minutes.
 - **[Use Cases](getting-started/use-cases.md)** — step-by-step recipes for continuum, HI cubes, SKA-LOW wide fields, e-MERLIN, smearing checks, and SKASim export.
+- **[Showcase Gallery Guide](getting-started/gallery-reproduction.md)** — reproducing the five published `skasim-gallery` science cases (MIGHTEE, circular polarization, staged delivery, redshifted galaxies, HI kinematics) with benchmark tables and SKASim 0.5 caveats.
 - **[User Guide](user/telescope-array.md)** — detailed walkthrough of every setup section, tab, and export option.
 - **[Physical & Mathematical Models](physics/models.md)** — complete equations, conventions, and literature references behind every calculation.
 - **[Synthetic Sky Population](physics/sky-population.md)** — the demo field and background source models, adopted numbers, and the surveys behind them.

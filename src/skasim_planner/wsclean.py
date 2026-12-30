@@ -265,6 +265,10 @@ def wsclean_commands(run: ResolvedRun) -> list[WscleanPassCommand]:
         fov = (img.fov_deg * u.deg).to(u.rad)  # compute_fov, pipeline.py:134-135
         argv = build_wsclean_argv(img, visibility_path, fov, f"{tag}_wsclean", n_channels)
         notes = [n for n in (_weight_note(run, tag, img.robust),) if n]
+        if mode == "cube" and (block.multiscale is True or block.multiscale_scales):
+            notes.append(
+                "SKASim 0.5 disables -multiscale and -multiscale-scales in spectral_mode='cube'."
+            )
         out.append(
             WscleanPassCommand(
                 tag,

@@ -26,6 +26,9 @@ from ..provenance import DiagnosticCheck, Provenance
 from .schemas import CatalogSource, ModelKind, SkyModelDescriptor
 
 FITSInput = str | Path | bytes | BinaryIO
+DEFAULT_FITS_MAX_BYTES = 1024 * 1024 * 1024
+_WSCLEAN_MODEL_NAME = re.compile(r"-model(?:-pb)?\.fits$", re.IGNORECASE)
+_C_M_S = 299_792_458.0
 _JY_PER_PIXEL = frozenset(
     {
         "jy/pixel",
@@ -104,7 +107,7 @@ def _first_image_hdu(hdus: fits.HDUList, *, max_bytes: int | None = None):
 
 
 def _read_fits(
-    source: FITSInput, *, max_bytes: int | None = 512 * 1024 * 1024
+    source: FITSInput, *, max_bytes: int | None = DEFAULT_FITS_MAX_BYTES
 ) -> tuple[NDArray[np.float32], fits.Header, str | None, bool]:
     """Data, header, path, and whether the image is where SKASim looks for it: in the first HDU."""
     path = str(Path(source).expanduser()) if isinstance(source, (str, Path)) else None
@@ -144,13 +147,25 @@ _FLUX_UNIT = re.compile(
 _FLUX_PREFIX = {"": 1.0, "m": 1e-3, "u": 1e-6, "µ": 1e-6, "μ": 1e-6, "n": 1e-9}
 
 
+def _is_wsclean_model_image(header: fits.Header, name: str) -> bool:
+    """True for WSClean CLEAN model images, which store Jy/pixel despite BUNIT='JY/BEAM'."""
+    origin = str(header.get("ORIGIN") or "").strip().lower()
+    return origin == "wsclean" and bool(_WSCLEAN_MODEL_NAME.search(name))
+
+
 def finish_image(
-    model: SkyModelDescriptor, beam_deg: tuple[float, float] | None, *, plain: bool = True
+    model: SkyModelDescriptor,
+    beam_deg: tuple[float, float] | None,
+    *,
+    plain: bool = True,
+    wsclean_model: bool = False,
 ) -> SkyModelDescriptor:
     """Bring an image to Jy/pixel and add its checks.
 
     ``beam_deg`` is the restoring beam (major, minor FWHM) in the file, if any. ``plain=False``
-    means that SKASim cannot read the file's layout. In both cases exports write a new file.
+    means that SKASim cannot read the file's layout. ``wsclean_model=True`` marks a WSClean
+    ``-model.fits`` / ``-model-pb.fits`` product whose pixels are already in Jy/pixel even when
+    its header declares ``BUNIT='JY/BEAM'``. In all converted cases exports write a new file.
     """
     unit = model.bunit.strip()
     notes = []
@@ -162,19 +177,29 @@ def finish_image(
                 "the beam in the header."
             )
         scale = _FLUX_PREFIX[match[1]]
-        note = f"The image was converted from {unit} to Jy/pixel"
-        if match[2]:
-            if beam_deg is None or not min(beam_deg) > 0:
-                raise ValueError(
-                    f"{model.name} is in {unit}, but its header does not give the beam (BMAJ and "
-                    "BMIN), so its flux is unknown. Convert it to Jy/pixel first."
-                )
-            assert model.wcs is not None
-            beam_area = np.pi * beam_deg[0] * beam_deg[1] / (4 * np.log(2))
-            scale *= float(proj_plane_pixel_area(model.wcs.celestial)) / beam_area
-            note += f" with its beam of {beam_deg[0] * 3600:.4g}″ × {beam_deg[1] * 3600:.4g}″"
+        if match[2] and wsclean_model:
+            note = (
+                f"WSClean model images store flux in Jy/pixel even when BUNIT says {unit}; "
+                "pixel values were kept in Jy/pixel without dividing by the beam"
+            )
+        else:
+            note = f"The image was converted from {unit} to Jy/pixel"
+            if match[2]:
+                if beam_deg is None or not min(beam_deg) > 0:
+                    raise ValueError(
+                        f"{model.name} is in {unit}, but its header does not give the beam "
+                        "(BMAJ and BMIN), so its flux is unknown. Convert it to Jy/pixel first."
+                    )
+                assert model.wcs is not None
+                beam_area = np.pi * beam_deg[0] * beam_deg[1] / (4 * np.log(2))
+                scale *= float(proj_plane_pixel_area(model.wcs.celestial)) / beam_area
+                note += f" with its beam of {beam_deg[0] * 3600:.4g}″ × {beam_deg[1] * 3600:.4g}″"
         assert model.data is not None
-        data = (model.data * np.float32(scale)).astype(np.float32, copy=False)
+        data = (
+            model.data
+            if scale == 1.0
+            else (model.data * np.float32(scale)).astype(np.float32, copy=False)
+        )
         model = replace(model, data=data, bunit="Jy/pixel")
         notes.append(f"{note}.")
     if not plain:
@@ -322,7 +347,7 @@ def _load_image(
     kind: ModelKind,
     name: str | None,
     *,
-    max_bytes: int | None = 512 * 1024 * 1024,
+    max_bytes: int | None = DEFAULT_FITS_MAX_BYTES,
 ) -> SkyModelDescriptor:
     data, header, path, plain = _read_fits(source, max_bytes=max_bytes)
     plane, celestial = _squeeze_image_plane(data, header, kind)
@@ -334,17 +359,22 @@ def _load_image(
         wcs=celestial,
         bunit=str(header.get("BUNIT") or ""),
     )
-    return finish_image(model, _header_beam(header), plain=plain and data.ndim == 2)
+    return finish_image(
+        model,
+        _header_beam(header),
+        plain=plain and data.ndim == 2,
+        wsclean_model=_is_wsclean_model_image(header, model.name),
+    )
 
 
 def load_stokes_i_fits(
-    source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
+    source: FITSInput, *, name: str | None = None, max_bytes: int | None = DEFAULT_FITS_MAX_BYTES
 ) -> SkyModelDescriptor:
     return _load_image(source, "static_stokes_maps", name, max_bytes=max_bytes)
 
 
 def load_alpha_fits(
-    source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
+    source: FITSInput, *, name: str | None = None, max_bytes: int | None = DEFAULT_FITS_MAX_BYTES
 ) -> SkyModelDescriptor:
     return _load_image(source, "alpha", name, max_bytes=max_bytes)
 
@@ -355,7 +385,7 @@ def load_continuum_i_alpha(
     reference_frequency_hz: float,
     *,
     name: str | None = None,
-    max_bytes: int | None = 512 * 1024 * 1024,
+    max_bytes: int | None = DEFAULT_FITS_MAX_BYTES,
 ) -> SkyModelDescriptor:
     if not np.isfinite(reference_frequency_hz) or reference_frequency_hz <= 0:
         raise ValueError("reference_frequency_hz must be finite and positive.")
@@ -430,8 +460,64 @@ def _spectral_samples(
     return frequencies[1::2].copy(), frequencies[::2].copy()
 
 
+def _resolve_legacy_velocity_ctype(header: fits.Header, axis_number: int, ctype: str) -> str:
+    """Resolve legacy AIPS ``VELO-*`` / ``VELOCITY`` axes using ``VELREF`` or ``ALTRVAL``.
+
+    When ``VELREF`` is absent on a legacy ``VELO-HEL`` / ``VELO-LSR`` cube (as written by
+    pyHIARD/GIPSY/MIRIAD), astropy's ``spcfix`` defaults to ``VELREF=0`` (optical ``VOPT``),
+    shifting radio-convention HI cubes by ~0.5 MHz (~100 km/s at z ~ 0.02). If ``ALTRVAL``
+    gives the frequency in Hz at ``ALTRPIX`` (or ``CRPIX``), infer whether radio, optical, or
+    relativistic Doppler reproduces ``ALTRVAL``.
+    """
+    if ctype == "VELOCITY":
+        return "VELO"
+    if not ctype.startswith("VELO-"):
+        return ctype
+    velref = header.get("VELREF")
+    if isinstance(velref, (int, float)) and not isinstance(velref, bool) and int(velref) > 0:
+        return "VRAD" if int(velref) > 256 else "VOPT"
+    altrval = header.get("ALTRVAL")
+    rest = header.get("RESTFRQ", header.get("RESTFREQ"))
+    crval = header.get(f"CRVAL{axis_number}")
+    cdelt = header.get(f"CDELT{axis_number}")
+    if not all(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(v)
+        for v in (altrval, rest, crval, cdelt)
+    ):
+        return ctype
+    altrval_hz = float(altrval)
+    rest_hz = float(rest)
+    if altrval_hz <= 0 or rest_hz <= 0:
+        return ctype
+    crpix = float(header.get(f"CRPIX{axis_number}", 1.0))
+    altrpix = float(header.get("ALTRPIX", crpix))
+    vel_raw = float(crval) + (altrpix - crpix) * float(cdelt)
+    cunit = str(header.get(f"CUNIT{axis_number}") or "m/s").strip()
+    try:
+        vel_m_s = float((vel_raw * u.Unit(cunit)).to_value(u.m / u.s))
+    except (ValueError, u.UnitConversionError):
+        return ctype
+    beta = vel_m_s / _C_M_S
+    if abs(beta) >= 1.0:
+        return ctype
+    candidates = [
+        ("VRAD", rest_hz * (1.0 - beta)),
+        ("VOPT", rest_hz / (1.0 + beta)),
+        ("VELO", rest_hz * float(np.sqrt((1.0 - beta) / (1.0 + beta)))),
+    ]
+    ranked = sorted(
+        ((name, abs(freq - altrval_hz) / altrval_hz) for name, freq in candidates),
+        key=lambda item: item[1],
+    )
+    best_name, best_err = ranked[0]
+    second_err = ranked[1][1]
+    if best_err < 1e-4 and best_err * 2.0 < second_err:
+        return best_name
+    return ctype
+
+
 def load_spectral_cube(
-    source: FITSInput, *, name: str | None = None, max_bytes: int | None = 512 * 1024 * 1024
+    source: FITSInput, *, name: str | None = None, max_bytes: int | None = DEFAULT_FITS_MAX_BYTES
 ) -> SkyModelDescriptor:
     """Load data as (channel, y, x), preserving ascending or descending order."""
     data, header, path, plain = _read_fits(source, max_bytes=max_bytes)
@@ -447,7 +533,7 @@ def load_spectral_cube(
     ctype = ctypes[spec_axis]
     velocity = ctype.startswith(_VELOCITY_TYPES)
     axis_number = spec_axis + 1
-    header[f"CTYPE{axis_number}"] = "VELO" if ctype == "VELOCITY" else ctype
+    header[f"CTYPE{axis_number}"] = _resolve_legacy_velocity_ctype(header, axis_number, ctype)
     unit_key = f"CUNIT{axis_number}"
     if ctype.startswith("FREQ") and unit_key in header:
         unit = str(header[unit_key]).strip()

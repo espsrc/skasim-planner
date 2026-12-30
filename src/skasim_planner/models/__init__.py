@@ -22,6 +22,7 @@ from .casa_image import is_casa_image_dir, load_casa_image
 from .demos import DEMOS, demo_catalogue, demo_frii, demo_hi
 from .loaders import (
     CATALOGUE_SUFFIXES,
+    DEFAULT_FITS_MAX_BYTES,
     footprint_radius_deg,
     load_alpha_fits,
     load_catalogue,
@@ -46,6 +47,7 @@ __all__ = [
     "COUNTS_REFERENCE",
     "COUNTS_SHORT_REF",
     "DEFAULT_DENSITY_PER_DEG2",
+    "DEFAULT_FITS_MAX_BYTES",
     "DEFAULT_PB_FRACTION",
     "DEMOS",
     "EXTENDED_MORPHOLOGY_PROBS",

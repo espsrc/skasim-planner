@@ -61,6 +61,7 @@ from .registry import (
 )
 
 DUMP_TIME_S = 8.0
+MAX_DUMP_TIME_S = 3600.0
 SKASIM_PIPELINE_DUMP_S = 7.997
 SKASIM_WSCLEAN_MGAIN = 0.8
 SKASIM_WSCLEAN_AUTO_THRESHOLD = 0.3
@@ -1021,7 +1022,7 @@ def _config_checks(
         readable = allow_external_paths and _path_in(path, base_dir).is_file()
         if path not in known_tables and not readable:
             fallback = "The sensitivity uses the planner's own table for this telescope, if any."
-            if array and path == generated_sefd_name(array, config.observation.frequency_mhz):
+            if array and _is_generated_sefd_path(path, array, config.observation.frequency_mhz):
                 add(
                     Severity.INFO,
                     "generated_sefd_file",
@@ -1293,6 +1294,19 @@ def generated_sefd_name(array: TelescopeArray, freq_mhz: float) -> str | None:
     return f"{array.name.lower()}-band{slug}-sefd.json"
 
 
+def _is_generated_sefd_path(path: str, array: TelescopeArray, freq_mhz: float) -> bool:
+    """True when ``path`` matches this array/band's generated SEFD filename (bare or data/sefd/)."""
+    expected = generated_sefd_name(array, freq_mhz)
+    if not expected:
+        return False
+    names = {expected}
+    # skasim-gallery configs spell AA0.5 SEFD filenames without the decimal point (aa05).
+    if "aa0.5" in expected:
+        names.add(expected.replace("aa0.5", "aa05"))
+    candidates = names | {f"data/sefd/{name}" for name in names}
+    return path in candidates
+
+
 def _sefd_json(names: Sequence[str] | None, values: Iterable[float]) -> str:
     antennas = [
         {"name": names[i] if names else f"station{i + 1:03d}", "sefd_jy": float(value)}
@@ -1326,7 +1340,7 @@ def sefd_file_source(
     inferred_version = _infer_telescope_version(config, Path(base_dir), allow_external_paths)
     array = get_array(config.telescope, inferred_version)
     freq = config.observation.frequency_mhz
-    if path and path == generated_sefd_name(array, freq):
+    if path and _is_generated_sefd_path(path, array, freq):
         obs = config.observation
         bandwidth = resolve_grid(
             obs.bandwidth_mhz, obs.n_channels, obs.channel_width_mhz
@@ -1935,6 +1949,20 @@ def resolve_run(
             flag_block["join_channels"] = False
         if block.imager == "wsclean" and effective_mode == "cube":
             flag_block["multiscale"] = False
+            extra_text = (extra_flags or {}).get(block.tag, "")
+            if (
+                block.multiscale is True
+                or block.multiscale_scales
+                or (extra_text and "multiscale_scales" in parse_extra(extra_text).fields)
+            ):
+                add(
+                    Severity.WARNING,
+                    "SKASim rule",
+                    "cube_disables_multiscale",
+                    f"imaging[{index}].multiscale",
+                    f"[{block.tag}] SKASim 0.5 disables -multiscale and -multiscale-scales in "
+                    "spectral_mode='cube'; WSClean will run standard CLEAN per channel.",
+                )
         if extra_flags and extra_flags.get(block.tag):
             flag_block["extra"] = extra_flags[block.tag]
         flag_blocks.append(flag_block)
@@ -2113,6 +2141,44 @@ def model_validation_checks(run, effective_beam):
     )
 
 
+def sanitize_skasim_json(
+    raw_json: str | bytes,
+) -> tuple[str, float | None, list[DiagnosticCheck]]:
+    """Strip legacy ``observation.integration_time_s`` from SKASim JSON and return dump time."""
+    text = raw_json.decode("utf-8") if isinstance(raw_json, bytes) else raw_json
+    try:
+        parsed_raw = json.loads(text)
+    except (json.JSONDecodeError, RecursionError):
+        return text, None, []
+    if not isinstance(parsed_raw, dict) or not isinstance(parsed_raw.get("observation"), dict):
+        return text, None, []
+    obs_dict = parsed_raw["observation"]
+    if "integration_time_s" not in obs_dict:
+        return text, None, []
+    integ = obs_dict.pop("integration_time_s")
+    dump_time_s: float | None = None
+    note = ""
+    if (
+        isinstance(integ, (int, float))
+        and not isinstance(integ, bool)
+        and math.isfinite(integ)
+        and integ > 0
+    ):
+        dump_time_s = float(min(integ, MAX_DUMP_TIME_S))
+        if integ > MAX_DUMP_TIME_S:
+            note = f", the planner's maximum instead of {integ:g} s,"
+    check = _diagnostic(
+        Severity.WARNING,
+        "SKASim config",
+        "ignored_integration_time",
+        "observation.integration_time_s",
+        "observation.integration_time_s is not accepted by SKASim's ObsConfig; "
+        f"mapped to planner dump time ({dump_time_s or DUMP_TIME_S:g} s{note}) "
+        "and omitted from SKASim export.",
+    )
+    return json.dumps(parsed_raw), dump_time_s, [check]
+
+
 def import_skasim_config(
     raw_json: str | bytes,
     *,
@@ -2120,11 +2186,15 @@ def import_skasim_config(
     allow_external_paths: bool = True,
 ) -> tuple[SimConfig, list[DiagnosticCheck]]:
     """Parse SKASim JSON and report compatibility and file-availability checks."""
-    config = SimConfig.model_validate_json(raw_json)
+    sanitized, _, compat_checks = sanitize_skasim_json(raw_json)
+    config = SimConfig.model_validate_json(sanitized)
     inferred_version = _infer_telescope_version(config, Path(base_dir), allow_external_paths)
     if config.telescope_version is None and inferred_version is not None:
         config = config.model_copy(update={"telescope_version": inferred_version})
-    return config, _config_checks(config, Path(base_dir), allow_external_paths=allow_external_paths)
+    return config, [
+        *compat_checks,
+        *_config_checks(config, Path(base_dir), allow_external_paths=allow_external_paths),
+    ]
 
 
 # What Karabo 0.36.0, the version SKASim 0.5 is built on, does with telescopes that the planner

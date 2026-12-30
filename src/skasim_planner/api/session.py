@@ -37,7 +37,7 @@ from ..models import (
     load_stokes_i_fits,
     move_model_to_center,
 )
-from ..models.loaders import FITSByteLimitError
+from ..models.loaders import DEFAULT_FITS_MAX_BYTES, FITSByteLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -175,9 +175,15 @@ class SessionStore:
         base_dir: Path | None = None,
     ) -> None:
         self.max_upload_bytes = int(max_upload_bytes)
-        self.max_session_bytes = (
-            2 * self.max_upload_bytes if max_session_bytes is None else max_session_bytes
-        )
+        if max_session_bytes is None:
+            default_session = 2 * self.max_upload_bytes
+            self.max_session_bytes = (
+                max(default_session, DEFAULT_FITS_MAX_BYTES)
+                if allow_local_paths
+                else default_session
+            )
+        else:
+            self.max_session_bytes = max_session_bytes
         self.max_sessions = max_sessions
         if min(self.max_upload_bytes, self.max_session_bytes, self.max_sessions) < 1:
             raise ValueError("Session limits must be positive")
@@ -1125,7 +1131,7 @@ def _load_by_kind(
     name: str,
     reference_frequency_hz: float | None,
     *,
-    max_bytes: int | None = 512 * 1024 * 1024,
+    max_bytes: int | None = DEFAULT_FITS_MAX_BYTES,
 ) -> SkyModelDescriptor:
     from ..models.loaders import _first_image_hdu
 
